@@ -677,7 +677,7 @@ Set these in `~/.config/crq/env` (sourced automatically) or as environment varia
 | `CRQ_TIDY` | `0` | set to `1` to delete crq's own spent review-trigger comments as reviewers finish (`crq tidy` by hand is unaffected) |
 | `CRQ_REQUIRED_BOTS` | `coderabbitai[bot]` | bots that must review the head for convergence (crq waits for all of them) |
 | `CRQ_REVIEW_ONCE` | `greptile` | reviewers (names or logins, the primary included) that review each PR once instead of every push; set empty for every push everywhere. Per repo: `crq reviewers set <repo> --once` |
-| `CRQ_COBOTS` | `codex,bugbot,macroscope,greptile` | co-reviewers crq surfaces and (optionally) triggers; set empty to disable all |
+| `CRQ_COBOTS` | `codex,bugbot,macroscope,greptile` | co-reviewers crq waits for when they take part and (optionally) triggers; set empty to disable all. Their findings surface whether enabled or not (see `CRQ_FEEDBACK_BOTS`) |
 | `CRQ_COBOT_<NAME>_REQUIRED` | `0` | make that co-reviewer gate convergence (folds it into `CRQ_REQUIRED_BOTS`); `<NAME>` ∈ `CODEX`, `BUGBOT`, `MACROSCOPE`, `GREPTILE` |
 | `CRQ_COBOT_<NAME>_TRIGGER` | codex: `always` iff required, else `never`; greptile: `always` iff required, else `selfheal`; bugbot/macroscope: `selfheal` | when crq posts that bot's command — `never`, `selfheal` (only nudge an active bot that missed the head past its grace), or `always` (post in the fire step) |
 | `CRQ_COBOT_<NAME>_CMD` | focused `@codex review …` / `bugbot run` / `@macroscope-app review` / `@greptile` | that bot's trigger comment; empty forces `never` |
@@ -685,7 +685,7 @@ Set these in `~/.config/crq/env` (sourced automatically) or as environment varia
 | `CRQ_COBOT_<NAME>_GRACE` | `10m` | how long a `selfheal` trigger waits for the bot to show up on its own before nudging |
 | `CRQ_RL_CO_DEGRADE` | on | while CodeRabbit is rate-limited, run co-reviewer-only rounds instead of waiting the window out; set `0` to disable (legacy alias: `CRQ_RL_CODEX_DEGRADE`) |
 | `CRQ_PREFLIGHT_SKIP_BLOCKED` | on | skip local CodeRabbit preflight successfully while shared quota state is blocked; set `0` to force the CLI request |
-| `CRQ_FEEDBACK_BOTS` | required bots + enabled co-reviewers | bots whose findings are surfaced — a superset of required bots, so co-reviewer findings show up without gating convergence on repos where those bots aren't installed |
+| `CRQ_FEEDBACK_BOTS` | required bots + every known co-reviewer | bots whose findings are surfaced — a superset of required bots, so co-reviewer findings show up without gating convergence on repos where those bots aren't installed. By default this includes co-reviewers a repository leaves out, since an installed bot reviews unasked; their review-body findings count only on the head they name. Setting it surfaces the required bots plus exactly the bots it names |
 | `CRQ_TZ` | `UTC` | dashboard display timezone (IANA name, e.g. `Europe/Oslo`) |
 | `CRQ_MIN_INTERVAL` | `90s` | minimum time between fired reviews |
 | `CRQ_POLL` | `15s` | how often `crq loop` checks its place in line |
@@ -721,9 +721,11 @@ any bot's wording.
 
 **Co-reviewers (Codex, Cursor Bugbot, Macroscope, Greptile):** a co-reviewer is a review bot that isn't the
 configured primary and spends no CodeRabbit quota — so its rounds never take the fire slot. All four
-are enabled by default (`CRQ_COBOTS`), which means crq *surfaces their findings* and waits for a bot
-that is demonstrably participating; it does not make them required. Add one to `CRQ_REQUIRED_BOTS`
-(or set `CRQ_COBOT_<NAME>_REQUIRED=1`) to gate convergence on it unconditionally.
+are enabled by default (`CRQ_COBOTS`), which means crq waits for a bot that is demonstrably
+participating; it does not make them required. Add one to `CRQ_REQUIRED_BOTS`
+(or set `CRQ_COBOT_<NAME>_REQUIRED=1`) to gate convergence on it unconditionally. By default crq
+*surfaces their findings* whether or not they are enabled — globally or by `crq reviewers set` — because a bot
+installed on a repository reviews it unasked.
 
 Whether crq ever *posts* a bot's trigger is the separate `CRQ_COBOT_<NAME>_TRIGGER` knob. Codex keeps
 its historical behavior — `always` when it is required, so the `@codex review` command goes out in

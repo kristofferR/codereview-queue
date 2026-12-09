@@ -322,6 +322,80 @@ func TestNoConfirmationFromAReviewerDoneWithThePR(t *testing.T) {
 	}
 }
 
+// A reviewer missing from the repository's reviewer set still reviews on its
+// own when it is installed, as Greptile does on every new pull request. Its
+// findings count until they are settled. crq never asks that reviewer, so
+// settling them asks nobody for a confirmation pass.
+func TestUnconfiguredReviewerFindingsCountWithoutConfirmation(t *testing.T) {
+	for _, tc := range []struct {
+		bot, reviewBody string
+	}{
+		// Greptile's inline findings arrive in an empty carrier review.
+		{dialect.GreptileLogin, ""},
+		{dialect.CodexBotLogin, "### \U0001F4A1 Codex Review\n\nReviewed the changes."},
+	} {
+		t.Run(tc.bot, func(t *testing.T) {
+			f := newReplayFixture(t, time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC))
+			repo, pr, head := "owner/repo", 1315, "8674e32b3"
+			f.openPull(repo, pr, head)
+			f.setCommitDate(head, f.clk.now().Add(-time.Hour))
+			f.setLocalWork(false, "")
+			th := confirmationThread(tc.bot, head, 950, false)
+			th.Comments.Nodes = nil
+			installConfirmationThread(f, &th)
+			f.wantAction(f.next(repo, pr), engine.ActionWait)
+
+			f.clk.advance(time.Minute)
+			f.botReview(repo, pr, 900, head, f.clk.now())
+			review := ghapi.Review{ID: 950, CommitID: head, State: "COMMENTED", SubmittedAt: f.clk.now(), Body: tc.reviewBody}
+			review.User.Login = tc.bot
+			f.gh.mu.Lock()
+			f.gh.reviews[fakeKey(repo, pr)] = append(f.gh.reviews[fakeKey(repo, pr)], review)
+			f.gh.mu.Unlock()
+			th = confirmationThread(tc.bot, head, 950, false)
+			f.wantAction(f.next(repo, pr), engine.ActionFix)
+
+			th.IsResolved = true
+			before := len(f.gh.posted)
+			f.wantAction(f.next(repo, pr), engine.ActionDone)
+			if r := f.round(repo, pr); r != nil && r.ConfirmationAfter != nil {
+				t.Fatalf("settling an unasked reviewer's finding queued a confirmation: %+v", r)
+			}
+			if got := len(f.gh.posted); got != before {
+				t.Fatalf("posted %d commands, want none", got-before)
+			}
+		})
+	}
+}
+
+// Nobody asks an unconfigured reviewer about a later head, so a finding it left
+// in a review body on an earlier head cannot hold the new head for ever.
+func TestUnconfiguredReviewerBodyFindingsStayOnTheirHead(t *testing.T) {
+	base := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	f := newReplayFixture(t, base)
+	repo, pr, old, head := "owner/repo", 1316, "aaaaaaaa1", "bbbbbbbb2"
+	f.openPull(repo, pr, old)
+	f.setCommitDate(old, base.Add(-2*time.Hour))
+	review := ghapi.Review{ID: 950, CommitID: old, State: "COMMENTED", SubmittedAt: base.Add(-90 * time.Minute),
+		Body: corpusMessage(t, "codex/findings-outside-diff.md")}
+	review.User.Login = dialect.CodexBotLogin
+	f.gh.mu.Lock()
+	f.gh.reviews[fakeKey(repo, pr)] = append(f.gh.reviews[fakeKey(repo, pr)], review)
+	f.gh.mu.Unlock()
+	rep, err := f.svc.Feedback(f.ctx, repo, pr)
+	if err != nil || len(rep.Findings) != 1 {
+		t.Fatalf("want the body finding on its own head: %+v %v", rep.Findings, err)
+	}
+
+	f.setHead(repo, pr, head)
+	f.setCommitDate(head, base.Add(-time.Hour))
+	seedRound(t, f.store, f.cfg, repo, pr, head, PhaseReviewing, base.Add(-10*time.Minute), 400)
+	f.botReview(repo, pr, 900, head, base.Add(-5*time.Minute))
+	if rep, err = f.svc.Feedback(f.ctx, repo, pr); err != nil || !rep.Converged {
+		t.Fatalf("an earlier head's body finding held the new head: %+v %v", rep, err)
+	}
+}
+
 // A confirmation pass asks the co-reviewers that gate or took part in the pull
 // request, not every enabled one: Greptile, enabled by default but never seen
 // here, must not be asked to spend a credit.

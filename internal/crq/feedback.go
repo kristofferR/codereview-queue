@@ -370,12 +370,19 @@ func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int,
 		report.PrimaryUnavailableReason = cfg.Bot + " " + why
 	}
 
-	// extractBots is the broader set whose findings we surface — a superset that
-	// includes Codex — so a bot that reviews without being required (and would
-	// hang convergence if it were) still has its findings reported instead of
-	// dropped. It always includes the required bots: a bot crq waits for whose
-	// findings it didn't surface would hang the loop forever.
-	extractBots := cfg.evidenceBots()
+	// extractBots is the broader set whose findings we surface: every configured
+	// reviewer plus any registry co-reviewer that reviews here unasked, so a bot
+	// installed on the repository but missing from its reviewer set still has its
+	// findings reported instead of dropped. It always includes the required bots:
+	// a bot crq waits for whose findings it didn't surface would hang the loop
+	// forever.
+	extractBots := cfg.findingBots()
+	// confirms reports whether settling login's findings at this head calls for
+	// a confirmation pass. Only a reviewer crq asks can run one, and a reviewer
+	// that reviews each pull request once and already has will not.
+	confirms := func(login string) bool {
+		return dialect.InBots(evidenceBots, login) && !cfg.policy().DoneForPR(obs.eng, login)
+	}
 
 	// Review-body findings — CodeRabbit's detailed and "Prompt for AI agents"
 	// blocks — carry no per-finding resolution state, only the review's commit.
@@ -396,12 +403,11 @@ func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int,
 		}
 		// Empty carrier reviews and pending drafts are not a subsequent verdict
 		// on a resolved thread. GraphQL and REST spell bot logins differently.
-		// Nor is a reviewer that reviews each pull request once and already has:
-		// it will not take a confirmation pass, so resolving its findings must
-		// not queue one.
+		// Nor is a review from a reviewer that will not take a confirmation pass,
+		// so resolving its findings must not queue one.
 		if !strings.EqualFold(review.State, "PENDING") &&
 			!(strings.EqualFold(review.State, "COMMENTED") && strings.TrimSpace(review.Body) == "") &&
-			!cfg.policy().DoneForPR(obs.eng, login) {
+			confirms(login) {
 			key := dialect.NormalizeBotName(login)
 			if cur, ok := confirmationReviews[key]; !ok || reviewNewer(review, cur) {
 				confirmationReviews[key] = review
@@ -414,6 +420,13 @@ func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int,
 		if anchorOK && cfg.isConfiguredBot(login) &&
 			(head == "" || !strings.HasPrefix(review.CommitID, head)) &&
 			!notBefore(review.SubmittedAt, anchorCutoff) {
+			continue
+		}
+		// A reviewer crq does not ask is never asked to review a later head, so
+		// nothing would supersede a body it left on an earlier one. Its body
+		// findings count only on the head they name.
+		if !dialect.InBots(evidenceBots, login) &&
+			(head == "" || !strings.HasPrefix(review.CommitID, head)) {
 			continue
 		}
 		if cur, ok := latestReview[login]; !ok || reviewNewer(review, cur) {
@@ -677,7 +690,7 @@ func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int,
 			// the ID alone would hide a review thread that is open.
 			if dismissibleSources[finding.Source] && finding.ThreadID == "" && dismissalRound.IsDismissed(finding.ID) {
 				if (finding.Commit == "" || dialect.SHAPrefixMatch(finding.Commit, head)) &&
-					!cfg.policy().DoneForPR(obs.eng, finding.Bot) {
+					confirms(finding.Bot) {
 					report.confirmationRequired = true
 				}
 				continue

@@ -317,6 +317,24 @@ func TestLoadConfigEmptySkipAuthorsDisablesFilter(t *testing.T) {
 	}
 }
 
+func TestBuildConfigSkipLabelsAndDrafts(t *testing.T) {
+	cfg, err := BuildConfig(map[string]string{"CRQ_REPO": "o/gate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SkipLabels) != 0 || cfg.ReviewDrafts {
+		t.Fatalf("defaults = labels %v drafts %t, want no labels and drafts skipped", cfg.SkipLabels, cfg.ReviewDrafts)
+	}
+	cfg, err = BuildConfig(map[string]string{"CRQ_REPO": "o/gate",
+		"CRQ_AUTOREVIEW_SKIP_LABELS": " No-Review , wip,", "CRQ_AUTOREVIEW_DRAFTS": "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.SkipLabels) != 2 || !cfg.SkipLabels["no-review"] || !cfg.SkipLabels["wip"] || !cfg.ReviewDrafts {
+		t.Fatalf("parsed = labels %v drafts %t", cfg.SkipLabels, cfg.ReviewDrafts)
+	}
+}
+
 func TestLoadConfigDefaultAutoReviewSkipMarker(t *testing.T) {
 	t.Setenv("CRQ_CONFIG", filepath.Join(t.TempDir(), "missing-env"))
 	t.Setenv("CRQ_AUTOREVIEW_SKIP_MARKER", "restore-after-test")

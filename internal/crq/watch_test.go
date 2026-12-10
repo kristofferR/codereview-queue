@@ -624,35 +624,44 @@ func (r *recordingLogger) contains(want string) bool {
 	return false
 }
 
-func TestWatchEmitsAnEventForASkipMarkedPullRequest(t *testing.T) {
-	cfg := firingConfig()
-	cfg.AllowRepos = map[string]bool{"o/r": true}
-	cfg.SkipMarker = "<!-- crq:skip-autoreview -->"
-	gh := newFakeGitHub()
-	var pull ghapi.Pull
-	pull.State = "open"
-	pull.Number = 9
-	pull.Body = cfg.SkipMarker
-	gh.pulls[fakeKey("o/r", 9)] = pull
-	store := NewMemoryStore(cfg)
-	svc := NewService(cfg, gh, store, nil)
+func TestWatchEmitsAnEventForASkippedPullRequest(t *testing.T) {
+	for name, skip := range map[string]func(*ghapi.Pull){
+		"marker": func(p *ghapi.Pull) { p.Body = "<!-- crq:skip-autoreview -->" },
+		"label": func(p *ghapi.Pull) {
+			p.Labels = ghapi.Labels{{Name: "No-Review"}}
+		},
+		"draft": func(p *ghapi.Pull) { p.Draft = true },
+	} {
+		cfg := firingConfig()
+		cfg.AllowRepos = map[string]bool{"o/r": true}
+		cfg.SkipMarker = "<!-- crq:skip-autoreview -->"
+		cfg.SkipLabels = labelSet("no-review")
+		gh := newFakeGitHub()
+		var pull ghapi.Pull
+		pull.State = "open"
+		pull.Number = 9
+		skip(&pull)
+		gh.pulls[fakeKey("o/r", 9)] = pull
+		store := NewMemoryStore(cfg)
+		svc := NewService(cfg, gh, store, nil)
 
-	var events []WatchEvent
-	if err := svc.watchPass(context.Background(), WatchOptions{}, newDispatchPool(0), func(event WatchEvent) error {
-		events = append(events, event)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(events) != 1 || events[0].Action != "skipped" || events[0].Reason == "" {
-		t.Fatalf("events = %#v, want one explained skip", events)
-	}
-	st, _, err := store.Load(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Round("o/r", 9) != nil {
-		t.Fatal("skip-marked PR was passed to the mutating Next oracle")
+		var events []WatchEvent
+		if err := svc.watchPass(context.Background(), WatchOptions{}, newDispatchPool(0), func(event WatchEvent) error {
+			events = append(events, event)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(events) != 1 || events[0].Action != "skipped" || events[0].Reason == "" {
+			t.Fatalf("%s: events = %#v, want one explained skip", name, events)
+		}
+		st, _, err := store.Load(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Round("o/r", 9) != nil {
+			t.Fatalf("%s: skipped PR was passed to the mutating Next oracle", name)
+		}
 	}
 }
 

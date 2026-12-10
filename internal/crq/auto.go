@@ -323,6 +323,9 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	if resolved := fleetCfg.AutoReviewMaxScan; resolved > 0 {
 		maxScan = resolved
 	}
+	// Labels make the repository listing about ten times dearer in GraphQL
+	// points, so they are listed only for a fleet that filters on them.
+	withLabels := len(fleetCfg.SkipLabels) > 0
 	// Owner-wide searches only when there is no allow-list at all. An allow-list
 	// with nothing left active in it scans NOTHING: falling back to CRQ_SCOPE
 	// there made every pass walk the organisation's whole open-PR result set for
@@ -382,7 +385,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	// for them, but work in flight still holds the old name.
 	var holdOff map[string]bool
 	if withPRs, namesOnly := s.lookupsFor(state, targets); len(withPRs)+len(namesOnly) > 0 {
-		looked, lerr := s.gh.LookupRepos(ctx, withPRs, namesOnly)
+		looked, lerr := s.gh.LookupRepos(ctx, withPRs, namesOnly, withLabels)
 		if lerr == nil {
 			// The lookup can sit out a throttle. Whatever it says is applied
 			// only by a process that is still the leader.
@@ -469,11 +472,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 		if holdOff[repo] || !s.reviewsRepo(state, repo) {
 			return false, nil
 		}
-		skips := repoSkips(repo)
-		if skips.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(pr.Author))] {
-			return false, nil
-		}
-		if skips.SkipsReview(pr.Body) {
+		if repoSkips(repo).autoReviewSkip(pr.Author, pr.Body, pr.Labels, pr.Draft) != "" {
 			return false, nil
 		}
 		scanned++
@@ -550,6 +549,11 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 			prs, next := found.PRs, found.Next
 			for {
 				for _, pr := range prs {
+					// Listed before skip labels were turned on mid-pass: its
+					// labels are unknown, so it waits for the next pass.
+					if !withLabels && len(repoSkips(NormalizeRepo(pr.Repo)).SkipLabels) > 0 {
+						continue
+					}
 					if stop, err := visit(pr); err != nil || stop {
 						return err
 					}
@@ -558,7 +562,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 					return nil
 				}
 				var err error
-				if prs, next, err = s.gh.MoreOpenPRs(ctx, found.Name, next); err != nil {
+				if prs, next, err = s.gh.MoreOpenPRs(ctx, found.Name, next, withLabels); err != nil {
 					return err
 				}
 			}

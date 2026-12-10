@@ -39,7 +39,10 @@ func (g *repoGraph) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(in.Query, fmt.Sprintf("$c%d:", i)) {
 			page := map[string]any{
 				"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
-				"nodes":    []map[string]any{{"number": 1, "title": "first", "body": "b", "author": map[string]string{"login": "dependabot"}}},
+				"nodes":    []map[string]any{{"number": 1, "title": "first", "body": "b", "isDraft": true, "author": map[string]string{"login": "dependabot"}}},
+			}
+			if strings.Contains(in.Query, "labels(") {
+				page["nodes"].([]map[string]any)[0]["labels"] = map[string]any{"nodes": []map[string]string{{"name": "no-review"}}}
 			}
 			if name == "many" {
 				if in.Variables[fmt.Sprintf("c%d", i)] == "CURSOR" {
@@ -87,11 +90,12 @@ func TestLookupReposAnswersForEachRepositoryOnItsOwn(t *testing.T) {
 
 	got, err := g.LookupRepos(t.Context(),
 		[]string{"o/app", "o/renamed", "o/gone", "o/many", "o/archived"},
-		[]string{"o/forbidden", "o/quiet"})
+		[]string{"o/forbidden", "o/quiet"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app := got["o/app"]; app.Name != "o/app" || len(app.PRs) != 1 || app.PRs[0].Repo != "o/app" || app.PRs[0].Author != "dependabot" || app.Next != "" {
+	if app := got["o/app"]; app.Name != "o/app" || len(app.PRs) != 1 || app.PRs[0].Repo != "o/app" || app.PRs[0].Author != "dependabot" ||
+		!app.PRs[0].Draft || app.PRs[0].Labels != nil || app.Next != "" {
 		t.Errorf("o/app = %+v", app)
 	}
 	if renamed := got["o/renamed"]; renamed.Name != "o/Current" || len(renamed.PRs) != 1 || renamed.PRs[0].Repo != "o/Current" {
@@ -114,9 +118,24 @@ func TestLookupReposAnswersForEachRepositoryOnItsOwn(t *testing.T) {
 	if many.Next != "CURSOR" || len(many.PRs) != 1 {
 		t.Fatalf("o/many = %+v, want a first page and a cursor", many)
 	}
-	more, next, err := g.MoreOpenPRs(t.Context(), many.Name, many.Next)
+	more, next, err := g.MoreOpenPRs(t.Context(), many.Name, many.Next, false)
 	if err != nil || next != "" || len(more) != 1 || more[0].Number != 2 || more[0].Author != "" {
 		t.Fatalf("second page = %+v, next = %q, err = %v", more, next, err)
+	}
+}
+
+// Labels multiply the query's cost, so they are listed only when asked for.
+func TestLookupReposListsLabelsOnRequest(t *testing.T) {
+	srv := httptest.NewServer(&repoGraph{})
+	defer srv.Close()
+	g := NewTestClient(srv.URL, srv.Client())
+
+	got, err := g.LookupRepos(t.Context(), []string{"o/app"}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prs := got["o/app"].PRs; len(prs) != 1 || len(prs[0].Labels) != 1 || prs[0].Labels[0] != "no-review" {
+		t.Fatalf("o/app pull requests = %+v, want the labels listed", prs)
 	}
 }
 
@@ -133,7 +152,7 @@ func TestLookupReposBatchesAndFailsOnlyWhenTheQueryDoes(t *testing.T) {
 	for i := range 3 {
 		names = append(names, fmt.Sprintf("o/named%d", i))
 	}
-	got, err := g.LookupRepos(t.Context(), withPRs, names)
+	got, err := g.LookupRepos(t.Context(), withPRs, names, false)
 	if err != nil || len(got) != len(withPRs)+len(names) {
 		t.Fatalf("answers = %d, err = %v", len(got), err)
 	}
@@ -148,7 +167,7 @@ func TestLookupReposBatchesAndFailsOnlyWhenTheQueryDoes(t *testing.T) {
 	for i := range repoPRChunk {
 		first = append(first, fmt.Sprintf("o/ok%d", i))
 	}
-	split, err := g.LookupRepos(t.Context(), append(first, "o/broken", "o/after"), nil)
+	split, err := g.LookupRepos(t.Context(), append(first, "o/broken", "o/after"), nil, false)
 	if err != nil {
 		t.Fatalf("a failed query failed the whole lookup: %v", err)
 	}
@@ -158,7 +177,7 @@ func TestLookupReposBatchesAndFailsOnlyWhenTheQueryDoes(t *testing.T) {
 	}
 	// A malformed name is its own entry's problem, and is never sent.
 	before := len(graph.queries)
-	mixed, err := g.LookupRepos(t.Context(), []string{"not-a-repository", "o/app"}, nil)
+	mixed, err := g.LookupRepos(t.Context(), []string{"not-a-repository", "o/app"}, nil, false)
 	if err != nil || mixed["not-a-repository"].Err == nil || mixed["o/app"].Name != "o/app" {
 		t.Fatalf("mixed lookup = %+v, err = %v", mixed, err)
 	}

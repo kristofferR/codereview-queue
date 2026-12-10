@@ -264,7 +264,7 @@ func (s *Service) watchPass(ctx context.Context, opts WatchOptions, pool *dispat
 	// names it leaves alone are carried into this pass's own.
 	holdOff := map[string]bool{}
 	if excluded := sortedRepoList(fleetCfg.ExcludeRepos); len(excluded) > 0 {
-		looked, lerr := s.gh.LookupRepos(ctx, nil, excluded)
+		looked, lerr := s.gh.LookupRepos(ctx, nil, excluded, false)
 		if lerr == nil {
 			for _, repo := range excluded {
 				// Not knowing what an excluded repository is called now is a
@@ -513,29 +513,23 @@ func (s *Service) watchPass(ctx context.Context, opts WatchOptions, pool *dispat
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			// The skip rules suppress review deliberately — the marker to protect
-			// the shared quota, the author list to keep crq off pull requests a
-			// repository has said not to touch. Next is a MUTATING oracle: it
-			// enqueues, it can fire, and it can start a fix session that runs an
-			// agent with approvals bypassed. So both are honoured BEFORE calling
-			// it, not after.
+			// The skip rules suppress review deliberately — the marker, labels
+			// and drafts to protect the shared quota, the author list to keep crq
+			// off pull requests a repository has said not to touch. Next is a
+			// MUTATING oracle: it enqueues, it can fire, and it can start a fix
+			// session that runs an agent with approvals bypassed. So all are
+			// honoured BEFORE calling it, not after.
 			//
 			// Read through the pass's state, the way autoReviewPass reads them:
-			// both are fleet- and repository-settable, and a watcher answering
+			// they are fleet- or repository-settable, and a watcher answering
 			// from its startup env reviewed pull requests the settings it was
 			// displaying had just excluded.
 			skipCfg := s.cfgFor(st, repo)
-			skipped := ""
-			switch {
-			case skipCfg.SkipsReview(pull.Body):
-				skipped = "fleet auto-review skip marker present"
-			case skipCfg.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(pull.User.Login))]:
-				skipped = "the author is on this repository's skip list"
-			}
+			skipped := skipCfg.autoReviewSkip(pull.User.Login, pull.Body, pull.Labels.Names(), pull.Draft)
 			if skipped != "" {
 				event := WatchEvent{
 					Repo: repo, PR: pull.Number,
-					Action: "skipped", Reason: skipped,
+					Action: "skipped", Reason: "pull request " + skipped,
 					At: s.clock().UTC(),
 				}
 				if emit != nil {

@@ -266,7 +266,9 @@ allowlist (`CRQ_REPOS=owner/a,owner/b`) — or exclude a few with a denylist (`C
 Dependabot PRs are skipped out of the box; tune that with `CRQ_AUTOREVIEW_SKIP_AUTHORS`.
 For an intentionally low-risk PR that has already had enough local review, include the hidden
 `<!-- crq:skip-autoreview -->` marker in its body before creating it. The fleet daemon skips marked
-PRs without spending quota; an explicit `crq loop` still reviews one.
+PRs without spending quota; an explicit `crq loop` still reviews one. Like CodeRabbit's own
+auto-review, the daemon also skips draft PRs (`CRQ_AUTOREVIEW_DRAFTS=1` reviews them) and PRs
+carrying a label listed in `CRQ_AUTOREVIEW_SKIP_LABELS`.
 
 Each pass enqueues any open PR in scope whose latest commit CodeRabbit hasn't reviewed yet (a new PR →
 its first review; new commits → an incremental review), then fires them FIFO until **every** PR is
@@ -674,6 +676,8 @@ Set these in `~/.config/crq/env` (sourced automatically) or as environment varia
 | `CRQ_EXCLUDE` | _(none)_ | denylist — crq never reviews, watches or fixes these `owner/name` repos (comma-separated) |
 | `CRQ_AUTOREVIEW_SKIP_AUTHORS` | `dependabot[bot]` | PR authors `autoreview` never enqueues, and the autofix watcher never touches (comma-separated; case and `[bot]` suffix don't matter) — set to empty to auto-review bot PRs too; manual `crq review` is unaffected |
 | `CRQ_AUTOREVIEW_SKIP_MARKER` | `<!-- crq:skip-autoreview -->` | exact PR-body marker that suppresses fleet auto-review; set empty to disable; manual `crq loop` is unaffected |
+| `CRQ_AUTOREVIEW_SKIP_LABELS` | (empty) | PR labels that suppress fleet auto-review and autofix (comma-separated, case-insensitive), like CodeRabbit's `auto_review.labels: ["!name"]`; setting it adds labels to the repository listing, which costs more GraphQL points per pass; manual `crq loop` is unaffected |
+| `CRQ_AUTOREVIEW_DRAFTS` | `0` | let fleet auto-review and autofix act on draft PRs; off matches CodeRabbit's `auto_review.drafts` default, and a draft marked ready is picked up on the next pass |
 | `CRQ_TIDY` | `0` | set to `1` to delete crq's own spent review-trigger comments as reviewers finish (`crq tidy` by hand is unaffected) |
 | `CRQ_REQUIRED_BOTS` | `coderabbitai[bot]` | bots that must review the head for convergence (crq waits for all of them) |
 | `CRQ_REVIEW_ONCE` | `greptile` | reviewers (names or logins, the primary included) that review each PR once instead of every push; set empty for every push everywhere. Per repo: `crq reviewers set <repo> --once` |

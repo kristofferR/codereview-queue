@@ -592,14 +592,13 @@ func (s *Service) PreviewEnroll(ctx context.Context, repo string) (EnrollImpact,
 			return false, nil
 		}
 		impact.Open++
+		skip := cfg.autoReviewSkip(pr.Author, pr.Body, pr.Labels, pr.Draft)
 		switch {
-		case cfg.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(pr.Author))]:
-			impact.Skipped["author is skipped"]++
-		case cfg.SkipsReview(pr.Body):
-			impact.Skipped["carries the skip marker"]++
+		case skip != "":
+			impact.Skipped[skip]++
 		case examined >= maxExamined:
-			// Past the bound. The listing already carries the author and body, so
-			// the two rules above stay free and keep being applied — only the
+			// Past the bound. The listing already carries what the skip rules
+			// read, so they stay free and keep being applied — only the
 			// reads stop. Counted rather than guessed either way: calling it
 			// eligible promises a bill crq never checked for, and calling it
 			// skipped hides one.

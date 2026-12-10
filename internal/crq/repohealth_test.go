@@ -542,7 +542,7 @@ func TestReconcileWritesNothingOnADryRun(t *testing.T) {
 	dry := cfg
 	dry.DryRun = true
 	svc := NewService(dry, gh, store, nil)
-	looked, err := gh.LookupRepos(ctx, nil, []string{"o/old", "o/gone", "o/keep"})
+	looked, err := gh.LookupRepos(ctx, nil, []string{"o/old", "o/gone", "o/keep"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -764,7 +764,7 @@ func TestRenameDoesNotAbandonSharedRoundsOverAHostLocalExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	looked, err := gh.LookupRepos(ctx, nil, []string{"o/old", "o/keep"})
+	looked, err := gh.LookupRepos(ctx, nil, []string{"o/old", "o/keep"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -971,7 +971,7 @@ func TestReconcileHoldsOffBothNamesWhenTheMoveCannotBeWritten(t *testing.T) {
 	gh := newFakeGitHub()
 	gh.renamedRepos = map[string]string{"o/old": "o/new"}
 	svc := NewService(cfg, gh, store, nil)
-	looked, err := gh.LookupRepos(context.Background(), nil, []string{"o/old"})
+	looked, err := gh.LookupRepos(context.Background(), nil, []string{"o/old"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +994,7 @@ func TestRenameKeepsAnExplicitOffOverAnEnvListingOfAnotherOldName(t *testing.T) 
 	if _, err := svc.SetEnrollment(ctx, "o/b", false, "stopped on purpose"); err != nil {
 		t.Fatal(err)
 	}
-	looked, err := gh.LookupRepos(ctx, nil, []string{"o/a", "o/b"})
+	looked, err := gh.LookupRepos(ctx, nil, []string{"o/a", "o/b"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

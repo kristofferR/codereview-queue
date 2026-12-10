@@ -585,6 +585,10 @@ For an intentionally low-risk PR that already had enough local review, include t
 `<!-- crq:skip-autoreview -->` marker in its body before creation. Fleet autoreview skips it, while
 an explicit `crq loop` still works. Configure or disable the exact marker with
 `CRQ_AUTOREVIEW_SKIP_MARKER`.
+Two more signals match CodeRabbit's own auto-review config: `CRQ_AUTOREVIEW_SKIP_LABELS`
+(comma-separated label names, case-insensitive, empty by default) skips labelled PRs, and draft PRs
+are skipped unless `CRQ_AUTOREVIEW_DRAFTS=1`; a draft marked ready is picked up on the next pass.
+The autofix watcher honours both, and manual `crq loop`/`crq review` ignore them.
 
 Diagnostics only:
 

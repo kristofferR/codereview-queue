@@ -1268,6 +1268,7 @@ type Pull struct {
 	Title   string `json:"title"`
 	Body    string `json:"body"`
 	HTMLURL string `json:"html_url"`
+	Labels  Labels `json:"labels"`
 	// User is who opened the pull request. The listing carries it for free, and
 	// the skip-author rules are applied per pull request by every path that acts
 	// on one — so a caller that reads a Pull never has to ask again.
@@ -1520,6 +1521,8 @@ func (g *GitHub) EachOpenPR(ctx context.Context, target string, byRepo bool, fn 
 				RepositoryURL string `json:"repository_url"`
 				Title         string `json:"title"`
 				Body          string `json:"body"`
+				Draft         bool   `json:"draft"`
+				Labels        Labels `json:"labels"`
 				User          struct {
 					Login string `json:"login"`
 				} `json:"user"`
@@ -1536,7 +1539,8 @@ func (g *GitHub) EachOpenPR(ctx context.Context, target string, byRepo bool, fn 
 			if repo == "" {
 				continue
 			}
-			stop, err := fn(SearchPR{Repo: repo, Number: item.Number, Author: item.User.Login, Title: item.Title, Body: item.Body})
+			stop, err := fn(SearchPR{Repo: repo, Number: item.Number, Author: item.User.Login, Title: item.Title, Body: item.Body,
+				Draft: item.Draft, Labels: item.Labels.Names()})
 			if err != nil {
 				return err
 			}
@@ -1664,6 +1668,26 @@ type SearchPR struct {
 	Author string
 	Title  string
 	Body   string
+	Draft  bool
+	// Labels are the pull request's label names. A GraphQL listing carries them
+	// only when asked to (see LookupRepos); the search listing always does.
+	Labels []string
+}
+
+// Labels is the REST shape of an issue's or pull request's labels.
+type Labels []struct {
+	Name string `json:"name"`
+}
+
+func (l Labels) Names() []string {
+	if len(l) == 0 {
+		return nil
+	}
+	out := make([]string, len(l))
+	for i, label := range l {
+		out[i] = label.Name
+	}
+	return out
 }
 
 type gitRef struct {

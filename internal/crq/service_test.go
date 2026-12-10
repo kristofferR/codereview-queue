@@ -414,7 +414,7 @@ func (f *fakeGitHub) EachOpenPR(_ context.Context, target string, _ bool, fn fun
 
 // LookupRepos answers from the fixtures the search uses: a repository's open
 // pull requests are the searchPRs that name it, under whatever it is called now.
-func (f *fakeGitHub) LookupRepos(_ context.Context, withPRs, namesOnly []string) (map[string]ghapi.RepoState, error) {
+func (f *fakeGitHub) LookupRepos(_ context.Context, withPRs, namesOnly []string, _ bool) (map[string]ghapi.RepoState, error) {
 	if f.lookupHook != nil {
 		f.lookupHook()
 	}
@@ -453,7 +453,7 @@ func (f *fakeGitHub) LookupRepos(_ context.Context, withPRs, namesOnly []string)
 	return out, nil
 }
 
-func (f *fakeGitHub) MoreOpenPRs(_ context.Context, repo, cursor string) ([]ghapi.SearchPR, string, error) {
+func (f *fakeGitHub) MoreOpenPRs(_ context.Context, repo, cursor string, _ bool) ([]ghapi.SearchPR, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	from, _ := strconv.Atoi(cursor)
@@ -1074,6 +1074,56 @@ func TestAutoReviewScanSkipsMarkedPRs(t *testing.T) {
 	}
 	if st.Round("o/app", 1) != nil {
 		t.Fatalf("marked PR must never fire, got %#v", st.Round("o/app", 1))
+	}
+}
+
+// Labels and drafts are the "don't review this" signals CodeRabbit honours on
+// its own (auto_review.labels, auto_review.drafts); crq in front of it must too.
+func TestAutoReviewScanSkipsLabeledAndDraftPRs(t *testing.T) {
+	for _, reviewDrafts := range []bool{false, true} {
+		ctx := context.Background()
+		cfg := Config{
+			GateRepo:          "o/gate",
+			Scope:             []string{"o"},
+			Host:              "h",
+			Bot:               "coderabbitai[bot]",
+			ReviewCommand:     "@coderabbitai review",
+			LeaderTTL:         time.Minute,
+			AutoReviewMaxScan: 10,
+			SkipLabels:        labelSet("no-review"),
+			ReviewDrafts:      reviewDrafts,
+		}
+		gh := newFakeGitHub()
+		gh.searchPRs = []ghapi.SearchPR{
+			{Repo: "o/app", Number: 1, Author: "alice", Labels: []string{"bug", "No-Review"}},
+			{Repo: "o/app", Number: 2, Author: "alice", Draft: true},
+			{Repo: "o/app", Number: 3, Author: "alice", Labels: []string{"bug"}},
+		}
+		for pr := 1; pr <= 3; pr++ {
+			var pull ghapi.Pull
+			pull.State = "open"
+			pull.Head.SHA = "abcdef1234567890"
+			gh.pulls[fakeKey("o/app", pr)] = pull
+		}
+		store := NewMemoryStore(cfg)
+		svc := NewService(cfg, gh, store, nil)
+
+		if err := svc.AutoReview(ctx, AutoOptions{Once: true, Incremental: true}); err != nil {
+			t.Fatal(err)
+		}
+		st, _, err := store.Load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Round("o/app", 1) != nil {
+			t.Errorf("drafts=%t: a PR with a skip label was enqueued: %#v", reviewDrafts, st.Round("o/app", 1))
+		}
+		if got := st.Round("o/app", 2) != nil; got != reviewDrafts {
+			t.Errorf("drafts=%t: draft enqueued = %t", reviewDrafts, got)
+		}
+		if st.Round("o/app", 3) == nil {
+			t.Errorf("drafts=%t: the unlabeled ready PR must still be enqueued, got rounds=%#v", reviewDrafts, st.Rounds)
+		}
 	}
 }
 

@@ -91,6 +91,10 @@ var envKeys = []EnvKey{
 		Help: "Pull-request authors auto-review never enqueues.", AllowEmpty: true},
 	{Key: "CRQ_AUTOREVIEW_SKIP_MARKER", Kind: "text", Group: "review", Label: "Skip marker",
 		Help: "A pull-request body containing this is left alone by fleet auto-review.", AllowEmpty: true},
+	{Key: "CRQ_AUTOREVIEW_SKIP_LABELS", Kind: "list", Group: "review", Label: "Skip labels",
+		Help: "Pull requests carrying any of these labels are left alone by fleet auto-review.", AllowEmpty: true},
+	{Key: "CRQ_AUTOREVIEW_DRAFTS", Kind: "bool", Group: "review", Label: "Review drafts",
+		Help: "Let fleet auto-review enqueue draft pull requests. Off, like CodeRabbit's default."},
 	{Key: "CRQ_MAX_REVIEW_ROUNDS", Kind: "int", Group: "review", Label: "Review rounds",
 		Help: "Distinct reviewed heads per PR before a silent scope hold. 0 is unlimited; also settable per repository."},
 

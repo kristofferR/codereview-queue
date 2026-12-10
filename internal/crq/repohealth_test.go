@@ -224,6 +224,7 @@ func TestAutoReviewSkipsAMissingRepositoryThenForgetsIt(t *testing.T) {
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now) // load-time normalization expires claims against this clock
 	if _, err := svc.SetEnrollment(ctx, "o/gone", true, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +301,7 @@ func TestMissingRepositoryIsTakenOutOfSchedulingHoweverItWasEnrolled(t *testing.
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now) // load-time normalization expires claims against this clock
 	fired := now.Add(-time.Minute)
 	if _, err := store.Update(ctx, func(st *State) error {
 		st.PutRound(Round{Repo: "o/gone", PR: 4, Head: "abcdef123", Phase: PhaseQueued, Seq: 1})
@@ -426,6 +428,7 @@ func TestAutoReviewRetiresRecordsOfPullRequestsThatMergedUnseen(t *testing.T) {
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now) // load-time normalization expires claims against this clock
 	if _, err := store.Update(ctx, func(st *State) error {
 		for pr := 1; pr <= 3; pr++ {
 			st.RecordTidied("o/app", pr, PostedCommand{ID: int64(pr), Bot: "coderabbitai", At: now})
@@ -517,6 +520,7 @@ func TestRenameWaitsForWorkInFlightUnderTheOldName(t *testing.T) {
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now) // load-time normalization expires claims against this clock
 	if _, err := store.Update(ctx, func(st *State) error {
 		st.PutRound(Round{Repo: "o/old", PR: 7, Head: dialect.ShortOID("abcdef1234567890"), Phase: PhaseCompleted})
 		st.WorkClaims = map[string]WorkClaim{QueueKey("o/old", 7): {Owner: "agent", ClaimedAt: now, ExpiresAt: now.Add(time.Hour)}}
@@ -750,6 +754,7 @@ func TestSoleMissingRepositoryIsSkippedButNeverForgotten(t *testing.T) {
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now)         // load-time normalization expires claims against this clock
 	reserved := now.Add(-time.Hour) // a poster that died long ago
 	if _, err := store.Update(ctx, func(st *State) error {
 		st.PutRound(Round{Repo: "o/only", PR: 4, Head: "abcdef123", Phase: PhaseReserved, Seq: 1, Token: "tok", ReservedAt: &reserved})
@@ -1131,6 +1136,7 @@ func TestMergedSweepServesTheLeastRecentlySweptRepositoryFirst(t *testing.T) {
 	svc := NewService(cfg, gh, store, nil)
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
+	store.SetClock(svc.now) // load-time normalization expires claims against this clock
 	svc.mergedSweep = map[string]mergedSweepCursor{"o/a": {doneAt: now.Add(-mergedSweepEvery - time.Hour)}}
 	if _, err := store.Update(ctx, func(st *State) error {
 		st.RecordTidied("o/a", 1, PostedCommand{ID: 1, Bot: "coderabbitai", At: now})

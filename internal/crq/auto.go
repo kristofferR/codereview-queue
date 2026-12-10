@@ -461,7 +461,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	// budget is spent, so excluded/gate-repo results can't crowd out in-scope PRs
 	// (a fixed pre-filter limit would never reach them) while pages are still
 	// not over-fetched.
-	visit := func(pr ghapi.SearchPR) (bool, error) {
+	visit := func(pr ghapi.SearchPR, labelsKnown bool) (bool, error) {
 		if scanned >= maxScan {
 			return true, nil
 		}
@@ -472,14 +472,20 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 		if holdOff[repo] || !s.reviewsRepo(state, repo) {
 			return false, nil
 		}
-		if repoSkips(repo).autoReviewSkip(pr.Author, pr.Body, pr.Labels, pr.Draft) != "" {
-			return false, nil
-		}
-		scanned++
 		if herr := beat(); herr != nil {
 			callbackErr = true
 			return false, herr
 		}
+		reviewCfg := repoSkips(repo)
+		// A heartbeat can enable skip labels after a by-name listing omitted
+		// them. Defer those PRs until the next pass can fetch their labels.
+		if !labelsKnown && len(reviewCfg.SkipLabels) > 0 {
+			return false, nil
+		}
+		if reviewCfg.autoReviewSkip(pr.Author, pr.Body, pr.Labels, pr.Draft) != "" {
+			return false, nil
+		}
+		scanned++
 		// A round that already exists at this head is not a candidate, so it
 		// would never reach enqueueBatch and would never learn its title.
 		// The scan already has one; recording it here is what stops every
@@ -490,7 +496,6 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 		// A one-pass campaign asks whether this PR has ever received its one
 		// review, regardless of later heads. The watcher owns the single fixer
 		// and exact-head merge after that boundary.
-		reviewCfg := repoSkips(repo)
 		incremental := opts.Incremental && !reviewCfg.OnePass
 		need, head, nerr := s.reviewNeeded(ctx, state, repo, pr.Number, incremental, reviewCfg.OnePass, s.logEnqueue)
 		if nerr != nil {
@@ -549,12 +554,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 			prs, next := found.PRs, found.Next
 			for {
 				for _, pr := range prs {
-					// Listed before skip labels were turned on mid-pass: its
-					// labels are unknown, so it waits for the next pass.
-					if !withLabels && len(repoSkips(NormalizeRepo(pr.Repo)).SkipLabels) > 0 {
-						continue
-					}
-					if stop, err := visit(pr); err != nil || stop {
+					if stop, err := visit(pr, withLabels); err != nil || stop {
 						return err
 					}
 				}
@@ -572,7 +572,11 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	}
 	if scoped {
 		for _, owner := range fleetCfg.Scope {
-			if err := scan(owner, func() error { return s.gh.EachOpenPR(ctx, owner, false, visit) }); err != nil {
+			if err := scan(owner, func() error {
+				return s.gh.EachOpenPR(ctx, owner, false, func(pr ghapi.SearchPR) (bool, error) {
+					return visit(pr, true)
+				})
+			}); err != nil {
 				return err
 			}
 		}

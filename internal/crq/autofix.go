@@ -425,6 +425,8 @@ func (s *Service) autofixEnv(plan AutofixInstall) map[string]string {
 		"CRQ_DISPATCH_CONCURRENCY":   fmt.Sprint(s.cfg.DispatchConcurrency),
 		"CRQ_DISPATCH_FORKS":         strconv.FormatBool(s.cfg.DispatchForks),
 		"CRQ_AUTOREVIEW_SKIP_MARKER": s.cfg.SkipMarker,
+		"CRQ_AUTOREVIEW_SKIP_LABELS": strings.Join(sortedRepoList(s.cfg.SkipLabels), ","),
+		"CRQ_AUTOREVIEW_DRAFTS":      strconv.FormatBool(s.cfg.ReviewDrafts),
 		// The session reads these; there is no script holding them any more.
 		"CRQ_FIX_AGENT": plan.Agent,
 		// Quoted, not space-joined: the session splits this back into argv, and

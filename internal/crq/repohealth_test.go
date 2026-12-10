@@ -36,6 +36,68 @@ func loadState(t *testing.T, store StateStore) State {
 	return st
 }
 
+func TestAutoReviewRechecksSkipPolicyAfterHeartbeat(t *testing.T) {
+	for _, byName := range []bool{false, true} {
+		t.Run(map[bool]string{false: "scope", true: "by-name"}[byName], func(t *testing.T) {
+			ctx := context.Background()
+			env := map[string]string{
+				"CRQ_REPO": "o/gate", "CRQ_SCOPE": "o", "CRQ_LEADER_TTL": "1m",
+			}
+			if byName {
+				env["CRQ_REPOS"] = "o/app"
+			}
+			cfg, err := BuildConfig(env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gh := &skipPolicyRefreshGitHub{fakeGitHub: newFakeGitHub()}
+			openPull(gh.fakeGitHub, "o/app", 1, "1111111111111111")
+			openPull(gh.fakeGitHub, "o/app", 2, "2222222222222222")
+			if !byName {
+				gh.searchPRs[1].Labels = []string{"no-review"}
+			}
+			store := NewMemoryStore(cfg)
+			svc := NewService(cfg, gh, store, nil)
+			gh.refresh = func() {
+				if _, err := store.Update(ctx, func(st *State) error {
+					st.Fleet.Env = map[string]string{"CRQ_AUTOREVIEW_SKIP_LABELS": "no-review"}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				// Make the existing one-minute lease need a heartbeat at the
+				// next visit without waiting for wall-clock time to elapse.
+				svc.cfg.LeaderTTL = 4 * time.Minute
+				svc.cfg.env["CRQ_LEADER_TTL"] = "4m"
+			}
+			if err := svc.AutoReview(ctx, AutoOptions{Once: true, Incremental: true}); err != nil {
+				t.Fatal(err)
+			}
+			st := loadState(t, store)
+			if st.Round("o/app", 1) == nil {
+				t.Fatal("the PR visited before the policy change was not enqueued")
+			}
+			if st.Round("o/app", 2) != nil {
+				t.Fatal("the PR visited after the heartbeat ignored the refreshed skip policy")
+			}
+		})
+	}
+}
+
+type skipPolicyRefreshGitHub struct {
+	*fakeGitHub
+	refresh func()
+}
+
+func (f *skipPolicyRefreshGitHub) GetPull(ctx context.Context, repo string, pr int) (ghapi.Pull, error) {
+	if f.refresh != nil {
+		refresh := f.refresh
+		f.refresh = nil
+		refresh()
+	}
+	return f.fakeGitHub.GetPull(ctx, repo, pr)
+}
+
 // Searching for a renamed repository by its old name fails outright, and the
 // pass used to report failure every minute for as long as the name stayed on
 // record. The lookup follows the rename, and the records follow the lookup.

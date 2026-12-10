@@ -40,11 +40,17 @@ const (
 	repoNameChunk = 50
 )
 
-const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title body author{login}}}`
+const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title body isDraft author{login}%s}}`
+
+// prLabelFields lists each pull request's labels. Asked for only on request:
+// a connection under every listed pull request multiplies the query's GraphQL
+// cost about tenfold, for a filter most fleets never configure.
+const prLabelFields = ` labels(first:100){nodes{name}}`
 
 type repoLookup struct {
 	repo   string
 	prs    bool
+	labels bool
 	cursor string
 }
 
@@ -57,19 +63,25 @@ type repoNode struct {
 			EndCursor   string `json:"endCursor"`
 		} `json:"pageInfo"`
 		Nodes []struct {
-			Number int    `json:"number"`
-			Title  string `json:"title"`
-			Body   string `json:"body"`
-			Author *struct {
+			Number  int    `json:"number"`
+			Title   string `json:"title"`
+			Body    string `json:"body"`
+			IsDraft bool   `json:"isDraft"`
+			Author  *struct {
 				Login string `json:"login"`
 			} `json:"author"`
+			Labels *struct {
+				Nodes []struct {
+					Name string `json:"name"`
+				} `json:"nodes"`
+			} `json:"labels"`
 		} `json:"nodes"`
 	} `json:"pullRequests"`
 }
 
 // LookupRepos resolves repositories by name in as few requests as it can, and
-// lists the open pull requests of the ones in withPRs. The result is keyed by
-// the names as given.
+// lists the open pull requests of the ones in withPRs — with their labels when
+// withLabels is set. The result is keyed by the names as given.
 //
 // A repository that was renamed answers under its new name, and one that no
 // longer exists answers Missing — neither fails the lookup, which is the point:
@@ -77,10 +89,10 @@ type repoNode struct {
 // every other repository its scan. A query that fails for another reason marks
 // its own repositories with the error and the rest are still asked; only a
 // throttle or an unreachable gateway fails the call.
-func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string) (map[string]RepoState, error) {
+func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string, withLabels bool) (map[string]RepoState, error) {
 	lookups := make([]repoLookup, 0, len(withPRs)+len(namesOnly))
 	for _, repo := range withPRs {
-		lookups = append(lookups, repoLookup{repo: repo, prs: true})
+		lookups = append(lookups, repoLookup{repo: repo, prs: true, labels: withLabels})
 	}
 	for _, repo := range namesOnly {
 		lookups = append(lookups, repoLookup{repo: repo})
@@ -114,9 +126,9 @@ func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string) (
 
 // MoreOpenPRs returns the next page of a repository's open pull requests, and
 // the cursor for the one after it.
-func (g *GitHub) MoreOpenPRs(ctx context.Context, repo, cursor string) ([]SearchPR, string, error) {
+func (g *GitHub) MoreOpenPRs(ctx context.Context, repo, cursor string, withLabels bool) ([]SearchPR, string, error) {
 	out := map[string]RepoState{}
-	if err := g.lookupRepoChunk(ctx, []repoLookup{{repo: repo, prs: true, cursor: cursor}}, out); err != nil {
+	if err := g.lookupRepoChunk(ctx, []repoLookup{{repo: repo, prs: true, labels: withLabels, cursor: cursor}}, out); err != nil {
 		return nil, "", err
 	}
 	state := out[repo]
@@ -157,7 +169,11 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 		fields := ""
 		if lookup.prs {
 			fmt.Fprintf(&declared, "$c%d:String,", i)
-			fields = fmt.Sprintf(repoPRFields, i)
+			labels := ""
+			if lookup.labels {
+				labels = prLabelFields
+			}
+			fields = fmt.Sprintf(repoPRFields, i, labels)
 			if lookup.cursor != "" {
 				variables[fmt.Sprintf("c%d", i)] = lookup.cursor
 			}
@@ -227,7 +243,14 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 				if pr.Author != nil {
 					author = pr.Author.Login
 				}
-				state.PRs = append(state.PRs, SearchPR{Repo: node.NameWithOwner, Number: pr.Number, Author: author, Title: pr.Title, Body: pr.Body})
+				var labels []string
+				if pr.Labels != nil {
+					for _, label := range pr.Labels.Nodes {
+						labels = append(labels, label.Name)
+					}
+				}
+				state.PRs = append(state.PRs, SearchPR{Repo: node.NameWithOwner, Number: pr.Number, Author: author,
+					Title: pr.Title, Body: pr.Body, Draft: pr.IsDraft, Labels: labels})
 			}
 			if node.PullRequests.PageInfo.HasNextPage {
 				state.Next = node.PullRequests.PageInfo.EndCursor

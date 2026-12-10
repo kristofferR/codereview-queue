@@ -45,7 +45,15 @@ type Config struct {
 	// Manual `crq loop` remains unaffected so an explicit review can override it.
 	// Read it through SkipsReview, never with a plain substring test.
 	SkipMarker string
-	StateRef   string
+	// SkipLabels are label names (lowercase) that keep fleet auto-review off a
+	// pull request, like CodeRabbit's `auto_review.labels: ["!name"]`. Empty by
+	// default, which also keeps labels out of the repository listing's query.
+	SkipLabels map[string]bool
+	// ReviewDrafts lets fleet auto-review enqueue draft pull requests. Off by
+	// default, matching CodeRabbit's `auto_review.drafts`; a draft marked
+	// ready is picked up on the next pass.
+	ReviewDrafts bool
+	StateRef     string
 	// StateGitAuthorName/Email optionally attribute commits made by the git
 	// state fallback. Empty uses the stable public noreply identity.
 	StateGitAuthorName  string
@@ -342,6 +350,8 @@ func BuildConfig(env map[string]string) (Config, error) {
 		ExcludeRepos:      repoSet(env["CRQ_EXCLUDE"]),
 		SkipAuthors:       authorSet(stringEnvAllowEmpty(env, "CRQ_AUTOREVIEW_SKIP_AUTHORS", "dependabot[bot]")),
 		SkipMarker:        stringEnvAllowEmpty(env, "CRQ_AUTOREVIEW_SKIP_MARKER", "<!-- crq:skip-autoreview -->"),
+		SkipLabels:        labelSet(env["CRQ_AUTOREVIEW_SKIP_LABELS"]),
+		ReviewDrafts:      boolEnv(env, "CRQ_AUTOREVIEW_DRAFTS", false),
 		StateRef:          stringEnv(env, "CRQ_STATE_REF", "crq-state-v3"),
 		Bot:               bot,
 		RequiredBots:      requiredBots,
@@ -837,6 +847,18 @@ func authorSet(value string) map[string]bool {
 	for _, item := range strings.Split(value, ",") {
 		item = dialect.NormalizeBotName(strings.ToLower(strings.TrimSpace(item)))
 		if item != "" {
+			set[item] = true
+		}
+	}
+	return set
+}
+
+// labelSet parses a comma-separated label list. GitHub treats label names
+// case-insensitively, so they are kept lowercase.
+func labelSet(value string) map[string]bool {
+	set := map[string]bool{}
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.ToLower(strings.TrimSpace(item)); item != "" {
 			set[item] = true
 		}
 	}

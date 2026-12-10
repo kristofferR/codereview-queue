@@ -270,6 +270,8 @@ func TestAutofixUnitCarriesEffectiveReviewerConfiguration(t *testing.T) {
 	cfg := firingConfig()
 	cfg.DispatchForks = true
 	cfg.SkipMarker = "<!-- custom-skip -->"
+	cfg.SkipLabels = labelSet("no-review,manual")
+	cfg.ReviewDrafts = true
 	cfg.Bot = "custom-reviewer[bot]"
 	cfg.RequiredBots = []string{"custom-reviewer[bot]", "cursor[bot]"}
 	cfg.FeedbackBots = []string{"custom-reviewer[bot]", "cursor[bot]", "observer[bot]"}
@@ -302,6 +304,8 @@ func TestAutofixUnitCarriesEffectiveReviewerConfiguration(t *testing.T) {
 		`CRQ_COBOT_BUGBOT_GRACE=4m0s`,
 		`CRQ_DISPATCH_FORKS=true`,
 		`CRQ_AUTOREVIEW_SKIP_MARKER=<!-- custom-skip -->`,
+		`CRQ_AUTOREVIEW_SKIP_LABELS=manual,no-review`,
+		`CRQ_AUTOREVIEW_DRAFTS=true`,
 		`CRQ_RL_CO_DEGRADE=0`,
 		`CRQ_MIN_INTERVAL=1h0m0s`,
 		`CRQ_INFLIGHT_TIMEOUT=37m0s`,

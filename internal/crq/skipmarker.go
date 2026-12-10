@@ -1,6 +1,37 @@
 package crq
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/kristofferR/codereview-queue/internal/dialect"
+)
+
+// autoReviewSkip says why fleet auto-review leaves a pull request alone, or ""
+// when it does not. Every unattended path that enqueues, previews or fixes asks
+// this one question, so a rule cannot be honoured by one and missed by another.
+// Manual `crq loop` and `crq review` never ask it.
+func (c Config) autoReviewSkip(author, body string, labels []string, draft bool) string {
+	switch {
+	case c.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(author))]:
+		return "author is skipped"
+	case c.SkipsReview(body):
+		return "carries the skip marker"
+	case c.hasSkipLabel(labels):
+		return "carries a skip label"
+	case draft && !c.ReviewDrafts:
+		return "is a draft"
+	}
+	return ""
+}
+
+func (c Config) hasSkipLabel(labels []string) bool {
+	for _, label := range labels {
+		if c.SkipLabels[strings.ToLower(strings.TrimSpace(label))] {
+			return true
+		}
+	}
+	return false
+}
 
 // SkipsReview reports whether a pull request body asks the fleet not to review
 // it.

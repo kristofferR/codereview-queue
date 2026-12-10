@@ -872,6 +872,10 @@ func configValueOf(cfg Config, key string) string {
 		return fmt.Sprint(cfg.DispatchConcurrency)
 	case "CRQ_AUTOREVIEW_SKIP_MARKER":
 		return cfg.SkipMarker
+	case "CRQ_AUTOREVIEW_SKIP_LABELS":
+		return strings.Join(sortedTrueKeys(cfg.SkipLabels), ",")
+	case "CRQ_AUTOREVIEW_DRAFTS":
+		return boolString(cfg.ReviewDrafts)
 	case "CRQ_TZ":
 		return cfg.Timezone
 	case "CRQ_TIDY":

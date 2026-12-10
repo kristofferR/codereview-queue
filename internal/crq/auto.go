@@ -323,6 +323,9 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	if resolved := fleetCfg.AutoReviewMaxScan; resolved > 0 {
 		maxScan = resolved
 	}
+	// Labels make the repository listing about ten times dearer in GraphQL
+	// points, so they are listed only for a fleet that filters on them.
+	withLabels := len(fleetCfg.SkipLabels) > 0
 	// Owner-wide searches only when there is no allow-list at all. An allow-list
 	// with nothing left active in it scans NOTHING: falling back to CRQ_SCOPE
 	// there made every pass walk the organisation's whole open-PR result set for
@@ -382,7 +385,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	// for them, but work in flight still holds the old name.
 	var holdOff map[string]bool
 	if withPRs, namesOnly := s.lookupsFor(state, targets); len(withPRs)+len(namesOnly) > 0 {
-		looked, lerr := s.gh.LookupRepos(ctx, withPRs, namesOnly)
+		looked, lerr := s.gh.LookupRepos(ctx, withPRs, namesOnly, withLabels)
 		if lerr == nil {
 			// The lookup can sit out a throttle. Whatever it says is applied
 			// only by a process that is still the leader.
@@ -458,7 +461,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	// budget is spent, so excluded/gate-repo results can't crowd out in-scope PRs
 	// (a fixed pre-filter limit would never reach them) while pages are still
 	// not over-fetched.
-	visit := func(pr ghapi.SearchPR) (bool, error) {
+	visit := func(pr ghapi.SearchPR, labelsKnown bool) (bool, error) {
 		if scanned >= maxScan {
 			return true, nil
 		}
@@ -469,18 +472,20 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 		if holdOff[repo] || !s.reviewsRepo(state, repo) {
 			return false, nil
 		}
-		skips := repoSkips(repo)
-		if skips.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(pr.Author))] {
-			return false, nil
-		}
-		if skips.SkipsReview(pr.Body) {
-			return false, nil
-		}
-		scanned++
 		if herr := beat(); herr != nil {
 			callbackErr = true
 			return false, herr
 		}
+		reviewCfg := repoSkips(repo)
+		// A heartbeat can enable skip labels after a by-name listing omitted
+		// them. Defer those PRs until the next pass can fetch their labels.
+		if !labelsKnown && len(reviewCfg.SkipLabels) > 0 {
+			return false, nil
+		}
+		if reviewCfg.autoReviewSkip(pr.Author, pr.Body, pr.Labels, pr.Draft) != "" {
+			return false, nil
+		}
+		scanned++
 		// A round that already exists at this head is not a candidate, so it
 		// would never reach enqueueBatch and would never learn its title.
 		// The scan already has one; recording it here is what stops every
@@ -491,7 +496,6 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 		// A one-pass campaign asks whether this PR has ever received its one
 		// review, regardless of later heads. The watcher owns the single fixer
 		// and exact-head merge after that boundary.
-		reviewCfg := repoSkips(repo)
 		incremental := opts.Incremental && !reviewCfg.OnePass
 		need, head, nerr := s.reviewNeeded(ctx, state, repo, pr.Number, incremental, reviewCfg.OnePass, s.logEnqueue)
 		if nerr != nil {
@@ -550,7 +554,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 			prs, next := found.PRs, found.Next
 			for {
 				for _, pr := range prs {
-					if stop, err := visit(pr); err != nil || stop {
+					if stop, err := visit(pr, withLabels); err != nil || stop {
 						return err
 					}
 				}
@@ -558,7 +562,7 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 					return nil
 				}
 				var err error
-				if prs, next, err = s.gh.MoreOpenPRs(ctx, found.Name, next); err != nil {
+				if prs, next, err = s.gh.MoreOpenPRs(ctx, found.Name, next, withLabels); err != nil {
 					return err
 				}
 			}
@@ -568,7 +572,11 @@ func (s *Service) autoReviewPass(ctx context.Context, opts AutoOptions, owner, t
 	}
 	if scoped {
 		for _, owner := range fleetCfg.Scope {
-			if err := scan(owner, func() error { return s.gh.EachOpenPR(ctx, owner, false, visit) }); err != nil {
+			if err := scan(owner, func() error {
+				return s.gh.EachOpenPR(ctx, owner, false, func(pr ghapi.SearchPR) (bool, error) {
+					return visit(pr, true)
+				})
+			}); err != nil {
 				return err
 			}
 		}

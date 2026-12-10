@@ -43,9 +43,9 @@ type GitHubAPI interface {
 	// LookupRepos resolves many repositories by name in one batched query, with
 	// the open pull requests of the first list. It is how a pass learns that a
 	// repository was renamed or is gone, which a search by name cannot say.
-	LookupRepos(ctx context.Context, withPRs, namesOnly []string) (map[string]ghapi.RepoState, error)
+	LookupRepos(ctx context.Context, withPRs, namesOnly []string, withLabels bool) (map[string]ghapi.RepoState, error)
 	// MoreOpenPRs continues one repository's open pull requests past a page.
-	MoreOpenPRs(ctx context.Context, repo, cursor string) ([]ghapi.SearchPR, string, error)
+	MoreOpenPRs(ctx context.Context, repo, cursor string, withLabels bool) ([]ghapi.SearchPR, string, error)
 	// MergedPRs says which of a repository's pull requests have merged.
 	MergedPRs(ctx context.Context, repo string, prs []int) (map[int]bool, error)
 	// ListOwnerRepos backs the dashboard's repository picker: it is the only

@@ -27,6 +27,23 @@ func openStore(t *testing.T, dir string) *Store {
 	return store
 }
 
+func TestJournalRequiresPrivateDirectory(t *testing.T) {
+	for _, mode := range []os.FileMode{0755, 0750, 0711, 0707} {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if store, err := Open(dir); err == nil {
+			store.Close()
+			t.Fatalf("accepted directory with mode %04o", mode)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		openStore(t, dir)
+	}
+}
+
 func TestOneHandoffSurvivesRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	s := openStore(t, dir)
@@ -145,6 +162,9 @@ func TestRecoveryOnlyRepairsAnInterruptedAppend(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
 			path := filepath.Join(dir, "events.jsonl")
 			if err := os.WriteFile(path, []byte(first+tc.tail), 0600); err != nil {
 				t.Fatal(err)

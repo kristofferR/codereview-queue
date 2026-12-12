@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 )
@@ -89,5 +91,39 @@ func TestDiscoverStopsOnSharedThrottle(t *testing.T) {
 	})
 	if !gh.IsThrottled(err) || n != 1 {
 		t.Fatalf("visits %v, error %v", n, err)
+	}
+}
+
+type stalledDiscovery struct{ page bool }
+
+func (c stalledDiscovery) LookupRepos(ctx context.Context, _ []string, _ []string, _ bool) (map[string]gh.RepoState, error) {
+	if c.page {
+		return map[string]gh.RepoState{"org/repo": {Name: "org/repo", PRs: []gh.SearchPR{{Number: 1}}, Next: "next"}}, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (c stalledDiscovery) MoreOpenPRs(ctx context.Context, _, _ string, _ bool) ([]gh.SearchPR, string, error) {
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func TestDiscoveryBoundsEachExchange(t *testing.T) {
+	for _, page := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			started := time.Now()
+			err := Discover(t.Context(), stalledDiscovery{page: page}, []string{"org/repo"}, func(string, int) {
+				// Queue backpressure must not use up the next exchange's deadline.
+				time.Sleep(3 * time.Minute)
+			})
+			want := 2 * time.Minute
+			if page {
+				want += 3 * time.Minute
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(started) != want {
+				t.Fatalf("page=%t: elapsed %s, error %v", page, time.Since(started), err)
+			}
+		})
 	}
 }

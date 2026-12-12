@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -35,7 +36,10 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 	if len(targets) == 0 || ctx.Err() != nil {
 		return ctx.Err()
 	}
-	listed, err := client.LookupRepos(ctx, targets, nil, false)
+	// Bound each exchange, not the sweep: visiting a page can wait on queue space.
+	requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	listed, err := client.LookupRepos(requestCtx, targets, nil, false)
+	cancel()
 	if err != nil {
 		return err
 	}
@@ -83,7 +87,9 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 				break
 			}
 			cursors[cursor] = true
-			page, cursor, err = client.MoreOpenPRs(ctx, name, cursor, false)
+			requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			page, cursor, err = client.MoreOpenPRs(requestCtx, name, cursor, false)
+			cancel()
 			if err != nil {
 				if gh.IsThrottled(err) || gh.IsServerUnreachable(err) || ctx.Err() != nil {
 					return err

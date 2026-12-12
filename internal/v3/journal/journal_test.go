@@ -1,0 +1,171 @@
+//go:build linux || darwin
+
+package journal
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+func openStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return store
+}
+
+func TestOneHandoffSurvivesRestart(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	s := openStore(t, dir)
+	if other, err := Open(dir); err == nil {
+		other.Close()
+		t.Fatal("second writer acquired the journal")
+	}
+	policy := &v3.Policy{
+		Reviewers: map[string]v3.Reviewer{"local": {Model: "one"}},
+		Rules:     []v3.Rule{{ID: "all", Reviewers: map[string]v3.Selection{"local": {Mode: "required"}}}},
+	}
+	target := v3.Target{Repo: "owner/repo", PR: 3, Head: "abc123456"}
+	pull := &v3.Pull{Target: target, Labels: []string{"docs"}, Merge: "ready"}
+	for _, e := range []v3.Event{{Policy: policy}, {Pull: pull}} {
+		if err := s.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Caller-owned buffers may be reused immediately.
+	delete(policy.Reviewers, "local")
+	pull.Labels[0] = "changed"
+	s.Read(func(st *v3.State) {
+		if st.Jobs[target.Key()].Pull.Labels[0] != "docs" {
+			t.Error("stored pull aliases input")
+		}
+	})
+
+	noWork := errors.New("no work")
+	const workers = 4
+	errs := make(chan error, workers)
+	for range workers {
+		go func() {
+			errs <- s.Update(func(st *v3.State, now time.Time) (v3.Event, error) {
+				next := st.Next("local", now)
+				if next == nil {
+					return v3.Event{}, noWork
+				}
+				return v3.Event{Request: &next.Request}, nil
+			})
+		}()
+	}
+	granted := 0
+	for range workers {
+		switch err := <-errs; err {
+		case nil:
+			granted++
+		case noWork:
+		default:
+			t.Error(err)
+		}
+	}
+	if granted != 1 {
+		t.Fatalf("granted %d requests", granted)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = openStore(t, dir)
+	req := &v3.Request{Target: target, Reviewer: "local"}
+	if err := s.Apply(v3.Event{Request: req}); err == nil {
+		t.Fatal("duplicate handoff accepted after restart")
+	}
+	s.Read(func(st *v3.State) {
+		if st.Seq != 3 || st.Next("local", st.Now) != nil {
+			t.Errorf("unexpected replay state after %d records", st.Seq)
+		}
+	})
+	log := filepath.Join(dir, "events.jsonl")
+	info, err := os.Stat(log)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("journal permissions: %v %v", info, err)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || bytes.Count(data, []byte{'\n'}) != 3 {
+		t.Fatalf("unexpected journal: %q %v", data, err)
+	}
+}
+
+func TestFailedSyncStopsHandoffs(t *testing.T) {
+	// A pipe accepts bytes but cannot sync them. The outcome of the write is
+	// uncertain, so neither a live claim nor another selection is safe.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	s := &Store{file: w, state: v3.New()}
+	defer s.Close()
+	failure := s.Apply(v3.Event{Tick: true})
+	if failure == nil || s.state.Seq != 0 {
+		t.Fatal("unsynced event reached the projection")
+	}
+	err = s.Update(func(*v3.State, time.Time) (v3.Event, error) {
+		t.Fatal("selection ran before recovery")
+		return v3.Event{}, nil
+	})
+	if !errors.Is(err, failure) {
+		t.Errorf("lost original write failure: %v", err)
+	}
+}
+
+func TestRecoveryOnlyRepairsAnInterruptedAppend(t *testing.T) {
+	const first = `{"at":"2026-10-01T00:00:00Z","tick":true}` + "\n"
+	const second = `{"at":"2026-10-01T00:01:00Z","tick":true}`
+	for _, tc := range []struct {
+		name string
+		tail string
+		want string // empty means fail closed without changing any bytes
+	}{
+		{"partial JSON", second[:25], first},
+		{"missing newline", second, first + second + "\n"},
+		{"corrupt complete line", second[:25] + "\n", ""},
+		{"junk", "bad!", ""},
+		{"future field", `{"at":"2026-10-01T00:01:00Z","tick":true,"new":1}`, ""},
+		{"malformed before partial", "{}\n" + second[:25], ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "events.jsonl")
+			if err := os.WriteFile(path, []byte(first+tc.tail), 0600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := Open(dir)
+			if store != nil {
+				store.Close()
+			}
+			want := tc.want
+			if want == "" {
+				if err == nil {
+					t.Fatal("accepted invalid log")
+				}
+				want = first + tc.tail
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != want {
+				t.Fatalf("got %q, %v; want %q", data, err, want)
+			}
+		})
+	}
+}

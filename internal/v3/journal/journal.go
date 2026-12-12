@@ -1,0 +1,163 @@
+// Package journal runs the v3 projection under a single writer. Each complete
+// line is a replayable event. Nothing is acknowledged before the log is synced.
+package journal
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+type Store struct {
+	mu    sync.RWMutex
+	file  *os.File
+	state *v3.State
+	err   error
+}
+
+// Open holds the writer lock through recovery and until Close.
+func Open(dir string) (*Store, error) {
+	file, err := openLocked(dir)
+	if err != nil {
+		return nil, err
+	}
+	state, err := restore(file)
+	if err != nil {
+		file.Close()
+		return nil, fmt.Errorf("recover %s: %w", file.Name(), err)
+	}
+	return &Store{file: file, state: state}, nil
+}
+
+func restore(file *os.File) (*v3.State, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	end := size
+	var last [1]byte
+	if size > 0 {
+		if _, err := file.ReadAt(last[:], size-1); err != nil {
+			return nil, err
+		}
+	}
+	// An interrupted append may leave a prefix of the final JSON value. Keep
+	// a complete value missing only the newline, especially a request handed
+	// off to a worker. Never truncate a complete but incompatible record.
+	missingLF := size > 0 && last[0] != '\n'
+	if missingLF {
+		buf := make([]byte, min(size, int64(v3.MaxRecordSize)+1))
+		if _, err := file.ReadAt(buf, size-int64(len(buf))); err != nil {
+			return nil, err
+		}
+		tail := buf[bytes.LastIndexByte(buf, '\n')+1:]
+		if len(tail) > v3.MaxRecordSize {
+			return nil, errors.New("oversized journal tail")
+		}
+		if err := v3.Decode(tail, &v3.Event{}); errors.Is(err, io.ErrUnexpectedEOF) {
+			end -= int64(len(tail))
+		}
+	}
+	state, err := v3.Replay(io.NewSectionReader(file, 0, end))
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case end < size:
+		err = file.Truncate(end)
+	case missingLF:
+		_, err = file.Write([]byte{'\n'})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return state, file.Sync()
+}
+
+// Read holds a read lock for fn. Do not mutate or retain the state or its
+// contents, or call back into the store.
+func (s *Store) Read(fn func(*v3.State)) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	fn(s.state)
+}
+
+// Apply records an event, using the writer clock when At is absent.
+func (s *Store) Apply(e v3.Event) error {
+	return s.update(e, nil)
+}
+
+// Update selects and records one event atomically. fn borrows the state on
+// the same terms as Read. Returning an error aborts without writing.
+func (s *Store) Update(fn func(*v3.State, time.Time) (v3.Event, error)) error {
+	return s.update(v3.Event{}, fn)
+}
+
+func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return s.err
+	}
+	if e.At.IsZero() {
+		now := time.Now().UTC()
+		if now.Before(s.state.Now) {
+			now = s.state.Now.UTC()
+		}
+		if fn != nil {
+			var err error
+			e, err = fn(s.state, now)
+			if err != nil {
+				return err
+			}
+		}
+		e.At = now
+	}
+
+	data, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	if len(data) > v3.MaxRecordSize {
+		return errors.New("oversized journal event")
+	}
+	// Validate the exact representation replay will see. This also detaches
+	// maps, slices and pointers the caller may reuse after Apply returns.
+	var record v3.Event
+	if err := v3.Decode(data, &record); err != nil {
+		return err
+	}
+	if err := s.state.Check(record); err != nil {
+		return err
+	}
+	if _, err = s.file.Write(append(data, '\n')); err == nil {
+		err = s.file.Sync()
+	}
+	if err != nil {
+		// Commit status is uncertain. A later append could turn a recoverable
+		// partial tail into corruption or grant the same handoff twice.
+		s.err = fmt.Errorf("journal write failed, reopen before continuing: %w", err)
+		return s.err
+	}
+	s.state.Accept(record)
+	return nil
+}
+
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file, s.err = nil, os.ErrClosed
+	return err
+}

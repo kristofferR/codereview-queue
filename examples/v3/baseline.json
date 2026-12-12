@@ -1,0 +1,12 @@
+{
+  "rules": [
+    {
+      "id": "host",
+      "scope": {},
+      "reviewers": {
+        "coderabbit": {"mode": "required", "must_answer": true},
+        "codex": {"mode": "optional"}
+      }
+    }
+  ]
+}

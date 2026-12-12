@@ -1,4 +1,8 @@
 {
+  "reviewers": {
+    "coderabbit": {"login": "coderabbitai[bot]"},
+    "codex": {"login": "chatgpt-codex-connector[bot]"}
+  },
   "rules": [
     {
       "id": "host",

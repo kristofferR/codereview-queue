@@ -42,11 +42,40 @@ func openLocked(dir string) (*os.File, error) {
 		}
 	}
 	if err == nil {
-		err = d.Sync() // persist the new directory entry as well as its contents
+		err = d.Sync() // persist the journal file's directory entry
+	}
+	if err == nil {
+		err = syncParents(dir)
 	}
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return f, nil
+}
+
+// Another opener or a failed sync may have left existing directories unsynced.
+// Persist the whole ancestor chain once, while holding the journal lock.
+func syncParents(dir string) error {
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	for parent := filepath.Dir(dir); parent != dir; parent = filepath.Dir(dir) {
+		d, err := os.Open(parent)
+		if err != nil {
+			return err
+		}
+		err = d.Sync()
+		d.Close()
+		if err != nil {
+			return err
+		}
+		dir = parent
+	}
+	return nil
 }

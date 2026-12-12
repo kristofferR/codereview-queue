@@ -1,0 +1,161 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/dashboard"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
+	"github.com/kristofferR/codereview-queue/internal/v3/journal"
+)
+
+func serve(ctx context.Context, dir string, args []string) error {
+	fs := flag.NewFlagSet("crq-v3 serve", flag.ContinueOnError)
+	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
+	repos := fs.String("watch", "", "comma-separated owner/repo list to observe through the GitHub gateway")
+	var opts intake.Config
+	fs.DurationVar(&opts.SweepInterval, "sweep", 15*time.Minute, "fallback discovery interval")
+	fs.IntVar(&opts.WebhookPerHour, "webhook-budget", 240, "maximum webhook observations per hour")
+	fs.IntVar(&opts.PollPerHour, "poll-budget", 120, "maximum fallback observations per hour")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || opts.SweepInterval <= 0 || opts.WebhookPerHour <= 0 || opts.PollPerHour <= 0 {
+		return errors.New("serve requires a positive sweep interval and budgets, and no positional arguments")
+	}
+	if *listen != "" {
+		host, _, err := net.SplitHostPort(*listen)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			return errors.New("--listen requires a numeric loopback IP and port")
+		}
+	}
+	store, err := journal.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	c := newControl(store)
+	if *repos != "" {
+		opts.Repos = strings.Split(*repos, ",")
+		opts.Secret = []byte(os.Getenv("CRQ_V3_WEBHOOK_SECRET"))
+		if err := c.startIntake(opts); err != nil {
+			return err
+		}
+	}
+	local, err := listenLocal(dir)
+	if err != nil {
+		return err
+	}
+	defer local.Close()
+	var web net.Listener
+	if *listen != "" {
+		web, err = net.Listen("tcp", *listen)
+		if err != nil {
+			return err
+		}
+		defer web.Close()
+		fmt.Fprintln(os.Stderr, "crq-v3 dashboard at http://"+web.Addr().String())
+	}
+	fmt.Fprintln(os.Stderr, "crq-v3 writer on", local.Addr())
+	return c.run(ctx, local, web)
+}
+
+func listenLocal(dir string) (net.Listener, error) {
+	path := filepath.Join(dir, "control.sock")
+	// Only the journal lock owner may clean up its socket after a crash.
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("reserved socket path %q is occupied", path)
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (c *control) web(addr string) http.Handler {
+	mux := http.NewServeMux()
+	c.reads(mux)
+	if c.intake != nil {
+		mux.Handle("POST /webhook", c.intake.Webhook())
+	}
+	mux.Handle("/", dashboard.Handler())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != addr {
+			http.Error(w, "unexpected host", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (c *control) run(parent context.Context, local, web net.Listener) error {
+	if err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
+		if s.Seq > 0 {
+			return v3.Event{}, errUnchanged
+		}
+		return v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}}, nil
+	}); err != nil && !errors.Is(err, errUnchanged) {
+		return err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	var group sync.WaitGroup
+	errs := make(chan error, 2)
+	start := func(l net.Listener, h http.Handler) *http.Server {
+		server := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, IdleTimeout: time.Minute,
+			BaseContext: func(net.Listener) context.Context { return ctx }}
+		group.Go(func() { errs <- server.Serve(l) })
+		return server
+	}
+	servers := []*http.Server{start(local, c.local())}
+	if web != nil {
+		servers = append(servers, start(web, c.web(web.Addr().String())))
+	}
+	if c.intake != nil {
+		group.Go(func() { c.intake.Run(ctx) })
+	}
+	var err error
+	select {
+	case <-parent.Done():
+	case err = <-errs:
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	for _, server := range servers {
+		if e := server.Shutdown(shutdown); e != nil {
+			server.Close()
+			if err == nil {
+				err = e
+			}
+		}
+	}
+	group.Wait()
+	return err
+}

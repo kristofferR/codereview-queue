@@ -1,5 +1,16 @@
 # crq architecture
 
+## Separate v3 path
+
+The production architecture below describes v2. The experimental
+[`crq-v3` command](docs/v3.md) has its own journal and Unix control socket.
+`internal/v3` owns the deterministic projection, policy and decisions.
+Only `journal` writes state. Live commands and offline replay validate the
+same events. `github` and `intake` observe through the configured gateway,
+`catalog` maps authenticated evidence through `internal/dialect`, and
+`report` only proposes changes. The [replay fixtures](examples/v3) cover
+quota retry, job recovery and stale evidence without sharing fleet data.
+
 ## Contributor pull requests
 
 - PRs from contributors other than `kristofferR` must include `AI models used: None`

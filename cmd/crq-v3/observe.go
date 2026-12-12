@@ -1,0 +1,156 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/crq"
+	"github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
+)
+
+// During the parallel rollout, v3 observes via the existing gateway. It never
+// opens the shared git state or competes with the installed review daemon.
+func (c *control) startIntake(opts intake.Config) error {
+	client, err := crq.NewGatewayClient()
+	if err != nil {
+		return err
+	}
+	client.EnableRequestLog("crq-v3")
+	client.LimitThrottleWait(5 * time.Second)
+	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
+	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
+		defer quota()
+		// Open PR listings cannot tell us about a missed close webhook.
+		// Release the read lock before pushing work into a bounded queue.
+		outstanding := map[string]v3.Target{}
+		c.store.Read(func(s *v3.State) {
+			for key, j := range s.Jobs {
+				if (!j.Pull.Closed || j.Unverified) && slices.Contains(repos, j.Pull.Repo) {
+					outstanding[key] = j.Pull.Target
+				}
+			}
+		})
+		err := github.Discover(ctx, client, repos, func(repo string, pr int) {
+			delete(outstanding, v3.Key(repo, pr))
+			visit(repo, pr)
+		})
+		if err != nil && ctx.Err() == nil {
+			err = errors.Join(err, c.invalidate(func(j *v3.Job) bool { return outstanding[j.Pull.Key()] == j.Pull.Target }))
+		}
+		if !gh.IsThrottled(err) && !gh.IsServerUnreachable(err) {
+			for _, k := range slices.Sorted(maps.Keys(outstanding)) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				visit(outstanding[k].Repo, outstanding[k].PR)
+			}
+		}
+		return err
+	}
+	observe := func(ctx context.Context, repo string, pr int) error {
+		defer quota()
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		return c.observe(ctx, client, repo, pr)
+	}
+	opts.Invalidate = c.invalidateHints
+	c.intake, err = intake.New(opts, discover, observe)
+	if err != nil {
+		return err
+	}
+	// A journal can be days old when a watched writer comes back online.
+	return c.invalidate(func(j *v3.Job) bool {
+		return slices.ContainsFunc(opts.Repos, func(repo string) bool { return strings.EqualFold(repo, j.Pull.Repo) })
+	})
+}
+
+func (c *control) invalidateHints(repo string, prs []int) error {
+	err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
+		var e v3.Event
+		for _, pr := range prs {
+			if job := s.Jobs[v3.Key(repo, pr)]; job != nil {
+				e.Invalidate = append(e.Invalidate, job.Pull.Target)
+			}
+		}
+		if len(e.Invalidate) == 0 {
+			return v3.Event{}, errUnchanged
+		}
+		return e, nil
+	})
+	if errors.Is(err, errUnchanged) {
+		return nil
+	}
+	return err
+}
+
+func (c *control) invalidate(matches func(*v3.Job) bool) error {
+	err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
+		var event v3.Event
+		for _, key := range s.Keys() {
+			j := s.Jobs[key]
+			if !j.Unverified && !j.Pull.Closed && matches(j) {
+				event.Invalidate = append(event.Invalidate, j.Pull.Target)
+			}
+		}
+		if len(event.Invalidate) == 0 {
+			return v3.Event{}, errUnchanged
+		}
+		return event, nil
+	})
+	if errors.Is(err, errUnchanged) {
+		return nil
+	}
+	return err
+}
+
+func (c *control) observe(ctx context.Context, client github.Observer, repo string, pr int) error {
+	var superseded func() bool
+	if c.intake != nil {
+		superseded = c.intake.BeginRead(repo, pr)
+	}
+	var policy v3.Policy
+	var policyRev, jobRev uint64
+	key := v3.Key(repo, pr)
+	c.store.Read(func(s *v3.State) {
+		// Policies are replaced as immutable values by the journal.
+		policy, policyRev = s.Policy, s.PolicyRevision
+		if job := s.Jobs[key]; job != nil {
+			jobRev = job.Revision
+		}
+	})
+	failed := func(err error) error {
+		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
+	}
+	pull, reviews, err := github.Observe(ctx, client, policy, repo, pr, time.Now().UTC())
+	if err != nil {
+		return failed(err)
+	}
+	err = c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
+		if superseded != nil && superseded() {
+			return v3.Event{}, errUnchanged // a newer observation is already queued
+		}
+		job := s.Jobs[key]
+		if policyRev != s.PolicyRevision || job != nil && job.Revision != jobRev {
+			if c.intake != nil {
+				c.intake.Hint(repo, pr)
+			}
+			return v3.Event{}, errors.New("observation overtaken by a newer policy or job")
+		}
+		event, changed := job.Observation(pull, reviews)
+		if !changed {
+			return v3.Event{}, errUnchanged
+		}
+		return event, nil
+	})
+	if err != nil && !errors.Is(err, errUnchanged) {
+		return failed(err)
+	}
+	return nil
+}

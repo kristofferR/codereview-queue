@@ -18,6 +18,9 @@ so a fleet of parallel agents never stampedes CodeRabbit's shared review limit.
 
 ---
 
+The [experimental v3 queue](docs/v3.md) has a separate binary and journal.
+Run the offline traces or try the local dashboard without changing a v2 fleet.
+
 ## Two jobs, one tool
 
 ### 1 · Review loops that drive themselves

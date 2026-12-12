@@ -1,0 +1,10 @@
+{"at":"2026-12-11T00:00:00Z","policy":{"reviewers":{"bot":{"model":"local","slots":1}},"rules":[{"id":"gate","reviewers":{"bot":{"mode":"required"}}},{"id":"skip","expires":"2026-12-11T02:00:00Z","reviewers":{"bot":{"mode":"off"}}}]}}
+{"at":"2026-12-11T00:00:01Z","pull":{"repo":"example/app","pr":1,"head":"old","merge":"ready"}}
+{"at":"2026-12-11T00:05:00Z","pull":{"repo":"example/app","pr":1,"head":"new","merge":"ready"}}
+{"at":"2026-12-11T02:05:00Z","tick":true}
+{"at":"2026-12-11T02:05:01Z","request":{"repo":"example/app","pr":1,"head":"new","reviewer":"bot"}}
+{"at":"2026-12-11T02:06:00Z","review":{"repo":"example/app","pr":1,"head":"new","reviewer":"bot","handoff":5,"result":"findings","findings":[{"id":"1","head":"new","title":"New finding"}]}}
+{"at":"2026-12-11T02:07:00Z","review":{"repo":"example/app","pr":1,"head":"old","reviewer":"bot","result":"findings","findings":[{"id":"1","head":"old","title":"Old finding"}]}}
+{"at":"2026-12-11T02:08:00Z","resolve":{"repo":"example/app","pr":1,"head":"new","id":"1","reason":"addressed"}}
+{"at":"2026-12-11T02:09:00Z","review":{"repo":"example/app","pr":1,"head":"new","reviewer":"bot","handoff":5,"result":"findings","findings":[{"id":"1","head":"new","title":"New finding"}]}}
+{"at":"2026-12-11T02:10:00Z","pull":{"repo":"example/app","pr":1,"head":"old","merge":"ready"}}

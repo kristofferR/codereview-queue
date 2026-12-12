@@ -1,0 +1,8 @@
+{"at":"2026-12-11T12:00:00Z","policy":{"reviewers":{"first":{"model":"fast"},"second":{"model":"thorough","effort":"high"}},"rules":[{"id":"stages","scope":{"repo":"example/app"},"deadline":"10m","reviewers":{"first":{"mode":"required"},"second":{"mode":"required","stage":1}}}]}}
+{"at":"2026-12-11T12:01:00Z","pull":{"repo":"example/app","pr":14,"head":"ac2019a","merge":"ready"}}
+{"at":"2026-12-11T12:02:00Z","request":{"repo":"example/app","pr":14,"head":"ac2019a","reviewer":"first"}}
+{"at":"2026-12-11T12:03:00Z","review":{"repo":"example/app","pr":14,"head":"ac2019a","reviewer":"first","handoff":3,"result":"clean"}}
+{"at":"2026-12-11T12:04:00Z","request":{"repo":"example/app","pr":14,"head":"ac2019a","reviewer":"second"}}
+{"at":"2026-12-11T12:11:00Z","tick":true}
+{"at":"2026-12-11T12:12:00Z","pull":{"repo":"example/app","pr":14,"head":"fe190ab","merge":"ready"}}
+{"at":"2026-12-11T12:13:00Z","review":{"repo":"example/app","pr":14,"head":"ac2019a","reviewer":"second","handoff":5,"result":"findings","findings":[{"id":"thread:1","title":"Handle an empty response"}]}}

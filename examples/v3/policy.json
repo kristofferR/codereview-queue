@@ -1,0 +1,25 @@
+{
+  "reviewers": {
+    "local": {"model": "review", "effort": "high", "slots": 2, "estimate_cents": 0},
+    "specialist": {"model": "security", "effort": "high", "slots": 1, "estimate_cents": 10}
+  },
+  "rules": [
+    {
+      "id": "default",
+      "scope": {},
+      "deadline": "10m",
+      "reviewers": {"local": {"mode": "required"}}
+    },
+    {
+      "id": "release",
+      "scope": {"repo": "example/app", "branch": "release/*"},
+      "deadline": "30m",
+      "reviewers": {"specialist": {"mode": "required", "stage": 1, "must_answer": true}}
+    },
+    {
+      "id": "stack-cap",
+      "scope": {"repo": "example/app", "stack": "24"},
+      "budget_cents": 100
+    }
+  ]
+}

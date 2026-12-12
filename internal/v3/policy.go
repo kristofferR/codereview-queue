@@ -1,0 +1,307 @@
+// Package v3 is the deterministic review engine. It has no clock, transport,
+// persistence or vendor-specific decision paths. Live jobs and replay feed it
+// the same ordered events.
+package v3
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Duration uses Go's duration syntax on the wire. An explicit "0s" clears
+// an inherited deadline. An omitted deadline inherits it.
+type Duration time.Duration
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	t, err := time.ParseDuration(s)
+	if err != nil || t < 0 {
+		return fmt.Errorf("invalid non-negative duration %q", s)
+	}
+	*d = Duration(t)
+	return nil
+}
+
+// Reviewer describes a source of evidence. Commands are proposals for a
+// worker, never shell commands executed by the engine.
+type Reviewer struct {
+	Login         string       `json:"login,omitempty"`
+	AppSlug       string       `json:"app_slug,omitempty"`
+	CheckName     string       `json:"check_name,omitempty"`
+	CleanReviews  []string     `json:"clean_reviews,omitempty"`
+	Command       string       `json:"command,omitempty"`
+	Model         string       `json:"model,omitempty"`
+	Effort        string       `json:"effort,omitempty"`
+	Slots         int          `json:"slots,omitempty"`
+	Interval      Duration     `json:"interval,omitempty"`
+	EstimateCents *int64       `json:"estimate_cents,omitempty"`
+	OSS           *Eligibility `json:"oss,omitempty"`
+	Cleanup       string       `json:"cleanup,omitempty"`
+}
+
+type Eligibility struct {
+	Stars    int      `json:"stars,omitempty"`
+	Licenses []string `json:"licenses,omitempty"`
+	Approval bool     `json:"approval,omitempty"`
+}
+
+type Scope struct {
+	Repo   string `json:"repo,omitempty"`
+	PRs    []int  `json:"prs,omitempty"`
+	Stack  string `json:"stack,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Branch string `json:"branch,omitempty"`
+	Author string `json:"author,omitempty"`
+}
+
+// An omitted selector means "any". Reject explicit empty selectors and
+// duplicated keys, which could turn a narrow agent instruction into a
+// fleet-wide change. An explicit {} is the fleet scope.
+func (s *Scope) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return fmt.Errorf("expected scope object")
+	}
+	var result Scope
+	fields := map[string]*string{
+		"repo": &result.Repo, "stack": &result.Stack, "author": &result.Author,
+		"branch": &result.Branch, "label": &result.Label,
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if key == "prs" && result.PRs == nil {
+			if err := d.Decode(&result.PRs); err != nil || len(result.PRs) == 0 {
+				return fmt.Errorf("prs needs a non-empty list of PR numbers")
+			}
+			continue
+		}
+		name, _ := key.(string)
+		field := fields[name]
+		if field == nil || *field != "" {
+			return fmt.Errorf("unknown or repeated scope selector %q", name)
+		}
+		if err := d.Decode(field); err != nil || strings.TrimSpace(*field) == "" {
+			return fmt.Errorf("empty or invalid scope selector %q", name)
+		}
+	}
+	*s = result
+	return nil
+}
+
+type Selection struct {
+	Mode       string `json:"mode"` // required, optional or off
+	Stage      int    `json:"stage,omitempty"`
+	MustAnswer bool   `json:"must_answer,omitempty"`
+}
+
+type CheckRef struct {
+	AppSlug string `json:"app_slug"`
+	Name    string `json:"name"`
+}
+
+type Rule struct {
+	ID          string               `json:"id"`
+	Scope       Scope                `json:"scope"`
+	Expires     *time.Time           `json:"expires,omitempty"`
+	Reviewers   map[string]Selection `json:"reviewers,omitempty"`
+	Deadline    *Duration            `json:"deadline,omitempty"`
+	BudgetCents *int64               `json:"budget_cents,omitempty"`
+	RetryChecks []CheckRef           `json:"retry_checks,omitempty"`
+}
+
+type Policy struct {
+	Reviewers map[string]Reviewer `json:"reviewers"`
+	Rules     []Rule              `json:"rules"`
+}
+
+// WithCatalog retains the definitions behind old evidence even if a rule
+// no longer selects them. Rules themselves are replaced as one ordered set.
+func (p Policy) WithCatalog(known map[string]Reviewer) Policy {
+	all := make(map[string]Reviewer, len(known)+len(p.Reviewers))
+	maps.Copy(all, known)
+	maps.Copy(all, p.Reviewers)
+	p.Reviewers = all
+	return p
+}
+
+var (
+	nameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$`)
+	repoRE = regexp.MustCompile(`^[a-z0-9-]+/[a-z0-9_.-]+$`)
+)
+
+func ValidRepo(repo string) bool {
+	return repoRE.MatchString(repo) && !strings.HasSuffix(repo, "/.") && !strings.HasSuffix(repo, "/..")
+}
+
+func (p Policy) Validate() error {
+	logins := map[string]string{}
+	checks := map[[2]string]string{}
+	for name, r := range p.Reviewers {
+		if !nameRE.MatchString(name) || r.Slots < 0 || r.Interval < 0 ||
+			r.EstimateCents != nil && *r.EstimateCents < 0 || r.OSS != nil && r.OSS.Stars < 0 {
+			return fmt.Errorf("invalid reviewer %q", name)
+		}
+		if r.Login == "" && r.Model == "" {
+			return fmt.Errorf("reviewer %q needs a GitHub login or worker model", name)
+		}
+		if (r.AppSlug == "") != (r.CheckName == "") || r.AppSlug != "" && r.Login == "" {
+			return fmt.Errorf("reviewer %q needs both an app slug and a check name for GitHub checks", name)
+		}
+		samples := map[string]bool{}
+		for _, body := range r.CleanReviews {
+			if !strings.HasSuffix(strings.ToLower(r.Login), "[bot]") || strings.TrimSpace(body) == "" || samples[body] {
+				return fmt.Errorf("reviewer %q needs a bot login and distinct, non-empty clean review samples", name)
+			}
+			samples[body] = true
+		}
+		if r.AppSlug != "" {
+			key := [2]string{r.AppSlug, r.CheckName}
+			if other, ok := checks[key]; ok {
+				return fmt.Errorf("reviewers %q and %q share a check", other, name)
+			}
+			checks[key] = name
+		}
+		if r.Login != "" {
+			login := strings.ToLower(r.Login)
+			if other, ok := logins[login]; ok {
+				return fmt.Errorf("reviewers %q and %q share login %q", other, name, login)
+			}
+			logins[login] = name
+		}
+		switch r.Cleanup {
+		case "", "keep", "minimize", "delete":
+		default:
+			return fmt.Errorf("invalid cleanup policy for %q", name)
+		}
+	}
+	ids := map[string]bool{}
+	for _, rule := range p.Rules {
+		if !nameRE.MatchString(rule.ID) || ids[rule.ID] {
+			return fmt.Errorf("invalid or duplicate rule %q", rule.ID)
+		}
+		ids[rule.ID] = true
+		if err := rule.validate(p.Reviewers); err != nil {
+			return fmt.Errorf("rule %s: %w", rule.ID, err)
+		}
+	}
+	return nil
+}
+
+func (r Rule) validate(known map[string]Reviewer) error {
+	s := r.Scope
+	if s.PRs != nil && len(s.PRs) == 0 {
+		return fmt.Errorf("empty PR group")
+	}
+	if s.Repo != "" && !ValidRepo(s.Repo) || s.Repo == "" && (len(s.PRs) > 0 || s.Stack != "") {
+		return fmt.Errorf("use a lowercase owner/repo for a repository, PR group or stack")
+	}
+	if _, err := path.Match(s.Branch, ""); err != nil {
+		return fmt.Errorf("invalid branch pattern %q", s.Branch)
+	}
+	for _, n := range s.PRs {
+		if n < 1 {
+			return fmt.Errorf("invalid PR %d", n)
+		}
+	}
+	for _, check := range r.RetryChecks {
+		if s.Repo == "" || !nameRE.MatchString(check.AppSlug) || strings.TrimSpace(check.Name) == "" {
+			return fmt.Errorf("check retry suggestions need a repository, app slug and check name")
+		}
+	}
+	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && len(r.RetryChecks) == 0 {
+		return fmt.Errorf("empty rule")
+	}
+	if r.Deadline != nil && *r.Deadline < 0 || r.BudgetCents != nil && *r.BudgetCents < 0 {
+		return fmt.Errorf("negative deadline or budget")
+	}
+	for name, sel := range r.Reviewers {
+		if _, ok := known[name]; !ok {
+			return fmt.Errorf("unknown reviewer %q", name)
+		}
+		if sel.Mode != "required" && sel.Mode != "optional" && sel.Mode != "off" ||
+			sel.Stage < 0 || sel.MustAnswer && sel.Mode != "required" || sel.Mode == "off" && sel.Stage != 0 {
+			return fmt.Errorf("invalid selection for %q", name)
+		}
+	}
+	return nil
+}
+
+func (s Scope) matches(p Pull) bool {
+	if s.Repo != "" && s.Repo != p.Repo || len(s.PRs) > 0 && !slices.Contains(s.PRs, p.PR) ||
+		s.Stack != "" && s.Stack != p.Stack || s.Author != "" && !strings.EqualFold(s.Author, p.Author) ||
+		s.Label != "" && !slices.ContainsFunc(p.Labels, func(l string) bool { return strings.EqualFold(l, s.Label) }) {
+		return false
+	}
+	if s.Branch != "" {
+		ok, _ := path.Match(s.Branch, p.Branch)
+		return ok
+	}
+	return true
+}
+
+type effective struct {
+	matched      []string
+	expires      *time.Time
+	deadline     Duration
+	deadlineRule string
+	reviewers    map[string]Selection
+	source       map[string]string
+	budgets      []Rule
+	retries      map[CheckRef]string
+}
+
+// Order is part of the policy, so contradictory rules are inspectable.
+// Later rules replace an individual selection or deadline. Budget caps
+// accumulate across scopes and cannot be waived by a more specific rule.
+func (p Policy) resolve(pr Pull, now time.Time) effective {
+	e := effective{deadline: Duration(30 * time.Minute), matched: []string{}, reviewers: map[string]Selection{}, source: map[string]string{}}
+	for _, rule := range p.Rules {
+		if !rule.Scope.matches(pr) || rule.Expires != nil && !now.Before(*rule.Expires) {
+			continue
+		}
+		e.matched = append(e.matched, rule.ID)
+		if rule.Expires != nil && (e.expires == nil || rule.Expires.Before(*e.expires)) {
+			e.expires = rule.Expires
+		}
+		if rule.Deadline != nil {
+			e.deadline = *rule.Deadline
+			e.deadlineRule = rule.ID
+		}
+		if rule.BudgetCents != nil {
+			e.budgets = append(e.budgets, rule)
+		}
+		for _, check := range rule.RetryChecks {
+			if e.retries == nil {
+				e.retries = map[CheckRef]string{}
+			}
+			e.retries[check] = rule.ID
+		}
+		for name, sel := range rule.Reviewers {
+			e.reviewers[name], e.source[name] = sel, rule.ID
+		}
+	}
+	return e
+}
+
+func (r Reviewer) eligible(p Pull, name string) bool {
+	return r.OSS != nil && p.Public && p.Stars >= r.OSS.Stars &&
+		(len(r.OSS.Licenses) == 0 || slices.Contains(r.OSS.Licenses, p.License)) &&
+		(!r.OSS.Approval || slices.Contains(p.Approved, name))
+}

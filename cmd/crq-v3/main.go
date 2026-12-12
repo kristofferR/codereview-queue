@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,12 +55,41 @@ The writer never executes reviewer commands or posts to GitHub.
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout); err != nil {
+	input, closeInput := interruptibleInput(ctx, os.Stdin)
+	defer closeInput()
+	if err := run(ctx, os.Args[1:], input, os.Stdout); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
 		fmt.Fprintln(os.Stderr, "crq-v3:", err)
 		os.Exit(1)
+	}
+}
+
+type lazyInput struct {
+	io.Reader
+	start func()
+}
+
+func (in lazyInput) Read(p []byte) (int, error) {
+	in.start()
+	return in.Reader.Read(p)
+}
+
+// An inherited stdin descriptor may not support interrupting an OS read.
+// Forward it only on first use, so background writers never read the terminal.
+func interruptibleInput(ctx context.Context, source io.Reader) (io.Reader, func()) {
+	r, w := io.Pipe()
+	stop := context.AfterFunc(ctx, func() { w.CloseWithError(ctx.Err()) })
+	start := sync.OnceFunc(func() {
+		go func() {
+			_, err := io.Copy(w, source)
+			w.CloseWithError(err)
+		}()
+	})
+	return lazyInput{r, start}, func() {
+		stop()
+		r.Close()
 	}
 }
 

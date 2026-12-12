@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ import (
 // Exercise the actual Unix transport and restart against the same journal.
 func start(t *testing.T, dir string) (*control, func()) {
 	t.Helper()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	store, err := journal.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +63,29 @@ func cli(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("crq-v3 %v: %v", args, err)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func TestCancellationInterruptsStdin(t *testing.T) {
+	for _, cmd := range []string{"event", "replay"} {
+		t.Run(cmd, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				in, writer := io.Pipe()
+				defer in.Close()
+				defer writer.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				input, closeInput := interruptibleInput(ctx, in)
+				defer closeInput()
+				done := make(chan error, 1)
+				go func() { done <- run(ctx, []string{cmd, "-"}, input, io.Discard) }()
+				synctest.Wait() // input is still open, with no bytes available
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled input: %v", err)
+				}
+			})
+		})
+	}
 }
 
 func TestWorkerReattachesToJournal(t *testing.T) {
@@ -141,7 +168,7 @@ func TestReplayDecisionTimeline(t *testing.T) {
 
 func TestWaitDetachesAndWakesAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store, err := journal.Open(t.TempDir())
+		store, err := journal.Open(filepath.Join(t.TempDir(), "private"))
 		if err != nil {
 			t.Fatal(err)
 		}

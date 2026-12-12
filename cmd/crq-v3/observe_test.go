@@ -151,7 +151,7 @@ func (f successfulRead) GraphQL(_ context.Context, _ string, _ map[string]any, o
 func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	t.Setenv("CRQ_SERVER_URL", "http://127.0.0.1:1")
 	t.Setenv("CRQ_SERVER_TOKEN", "")
-	store, err := journal.Open(t.TempDir())
+	store, err := journal.Open(filepath.Join(t.TempDir(), "private"))
 	if err != nil {
 		t.Fatal(err)
 	}

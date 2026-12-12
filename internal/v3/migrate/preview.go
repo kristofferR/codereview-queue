@@ -32,7 +32,9 @@ type Report struct {
 
 // Preview takes the JSON emitted by v2's debug state command. The baseline
 // supplies the effective host defaults that v2 never stored in its state ref.
-func Preview(data []byte, baseline v3.Policy, now time.Time) (Report, error) {
+// hostPrimary is the host's CRQ_BOT login; empty uses the v2 CodeRabbit default.
+// A fleet CRQ_BOT override takes precedence over hostPrimary.
+func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time) (Report, error) {
 	// Bypass v2's tolerant decoders for policy-bearing records. They preserve
 	// unknown settings on write, but here those settings would disappear.
 	type snapshot state.State
@@ -79,6 +81,9 @@ func Preview(data []byte, baseline v3.Policy, now time.Time) (Report, error) {
 	}
 	f := old.Fleet
 	primary := strings.TrimSpace(f.Env["CRQ_BOT"])
+	if primary == "" {
+		primary = strings.TrimSpace(hostPrimary)
+	}
 	if primary == "" {
 		primary = dialect.CodeRabbitLogin
 	}

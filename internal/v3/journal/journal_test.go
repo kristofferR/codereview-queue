@@ -28,7 +28,7 @@ func openStore(t *testing.T, dir string) *Store {
 }
 
 func TestOneHandoffSurvivesRestart(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "private")
+	dir := filepath.Join(t.TempDir(), "private", "journal")
 	s := openStore(t, dir)
 	if other, err := Open(dir); err == nil {
 		other.Close()
@@ -125,6 +125,28 @@ func TestFailedSyncStopsHandoffs(t *testing.T) {
 	})
 	if !errors.Is(err, failure) {
 		t.Errorf("lost original write failure: %v", err)
+	}
+}
+
+func TestOpenRequiresSyncableAncestors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open directories without read permission")
+	}
+	parent := filepath.Join(t.TempDir(), "parent")
+	dir := filepath.Join(parent, "journal")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(parent, 0700) })
+	store, err := Open(dir)
+	if store != nil {
+		store.Close()
+	}
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("opened without syncing an ancestor: %v", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package migrate
 import (
 	"encoding/json"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -45,7 +46,7 @@ func TestPreviewReviewerInheritance(t *testing.T) {
 	base := baseline()
 	deadline := v3.Duration(time.Minute)
 	base.Rules[0].Deadline = &deadline
-	report, err := Preview(data, base, now)
+	report, err := Preview(data, base, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +87,7 @@ func TestPreviewReviewerInheritance(t *testing.T) {
 
 func TestPreviewPrimaryOffWithoutAnotherGate(t *testing.T) {
 	data := []byte(`{"v":7,"rounds":{},"account":{},"repos":{"o/r":{"primary_off":true}}}`)
-	r, err := Preview(data, baseline(), time.Unix(1, 0))
+	r, err := Preview(data, baseline(), "", time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestPreviewIdentifiesCutoverBlockersWithoutExportingPrivateText(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Preview(data, base, now)
+	r, err := Preview(data, base, "", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ func TestPreviewIdentifiesCutoverBlockersWithoutExportingPrivateText(t *testing.
 	if err != nil || strings.Contains(string(output), secret) {
 		t.Fatal("private v2 state in preview or unencodable report")
 	}
-	after, err := Preview(data, base, until)
+	after, err := Preview(data, base, "", until)
 	if err != nil || after.BlockedUntil != nil || after.PacedUntil != nil || len(after.Claimed) != 0 {
 		t.Fatalf("elapsed waits remained active: %+v, %v", after, err)
 	}
@@ -155,8 +156,66 @@ func TestPreviewRejectsUnknownStateAndReviewer(t *testing.T) {
 		`{"v":7,"rounds":{},"account":{},"repos":{"o/r":{"set_cobots":true,"cobots":["linter[bot]"]}}}`,
 		`{"v":7,"rounds":{},"account":{},"repos":{"":{"primary_off":true}}}`,
 	} {
-		if _, err := Preview([]byte(raw), baseline(), time.Unix(1, 0)); err == nil {
+		if _, err := Preview([]byte(raw), baseline(), "", time.Unix(1, 0)); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
+	}
+}
+
+func TestPreviewPrimaryPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, fleet, host, primary string
+	}{
+		{"default", "", "", dialect.CodeRabbitLogin},
+		{"host", "", " cursor[bot] ", dialect.BugbotLogin},
+		{"fleet", " coderabbitai[bot] ", dialect.BugbotLogin, dialect.CodeRabbitLogin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			s.Fleet.Env = map[string]string{"CRQ_BOT": tc.fleet}
+			s.Fleet.MinInterval = "90s"
+			s.SetRepoOverride("o/r", state.RepoReviewers{PrimaryOff: true})
+			data, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := v3.Policy{
+				Reviewers: map[string]v3.Reviewer{"primary": {Login: tc.primary}},
+				Rules: []v3.Rule{{ID: "host", Reviewers: map[string]v3.Selection{
+					"primary": {Mode: "required", MustAnswer: true},
+				}}},
+			}
+			r, err := Preview(data, base, tc.host, time.Unix(1, 0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.Policy.Reviewers["primary"].Interval != v3.Duration(90*time.Second) ||
+				r.Policy.Rules[1].Reviewers["primary"].Mode != "off" {
+				t.Fatalf("incorrect primary conversion: %+v", r.Policy)
+			}
+		})
+	}
+}
+
+func TestPreviewExamples(t *testing.T) {
+	data, err := os.ReadFile("../../../examples/v3/export.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := os.ReadFile("../../../examples/v3/baseline.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base v3.Policy
+	if err := v3.Decode(policy, &base); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Preview(data, base, "", time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Revision != 42 || !slices.Equal(r.Held, []string{"example/app#12"}) ||
+		r.Policy.Rules[1].Reviewers["codex"].Mode != "required" {
+		t.Fatalf("unexpected example report: %+v", r)
 	}
 }

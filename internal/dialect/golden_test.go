@@ -306,6 +306,37 @@ func TestGoldenFindings(t *testing.T) {
 	}
 }
 
+func TestCodeRabbitSubmittedFindings(t *testing.T) {
+	for _, tc := range []struct {
+		file  string
+		lines []int
+	}{
+		{"coderabbit/findings-prompt-block.md", []int{7}},
+		{"coderabbit/findings-outside-diff-summary.md", []int{4365, 4236}},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			got := ParseCodeRabbitSubmittedFindings(readGolden(t, tc.file), ReviewMeta{})
+			if len(got) != len(tc.lines) {
+				t.Fatalf("got %d findings, want %d: %+v", len(got), len(tc.lines), got)
+			}
+			for i, line := range tc.lines {
+				if got[i].Line != line {
+					t.Errorf("finding %d line = %d, want %d", i, got[i].Line, line)
+				}
+			}
+		})
+	}
+}
+
+func TestPromptReviewFindingsKeepsLegacyIdentity(t *testing.T) {
+	got := ParsePromptReviewFindings(readGolden(t, "coderabbit/findings-prompt-block.md"), ReviewMeta{}, CodeRabbitLogin)
+	// Legacy feedback hashes this text, including the trailing section header.
+	const body = "The parser accepts stale state. Re-read the latest state before writing so concurrent updates are not lost. Outside diff comments:"
+	if len(got) != 2 || got[0].Body != body {
+		t.Fatalf("legacy prompt identity changed: %+v", got)
+	}
+}
+
 func TestCodeRabbitOutsideDiffSummaryBoundaries(t *testing.T) {
 	body := readGolden(t, "coderabbit/findings-outside-diff-summary.md")
 	// Repeat the real finding container as a sibling, including its nested AI

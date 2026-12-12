@@ -1,0 +1,227 @@
+package catalog
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+func corpus(t *testing.T, file string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "..", "dialect", "testdata", file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestChecksMatchAppNameAndCommit(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	p.Reviewers["extra"] = v3.Reviewer{Login: "extra[bot]", AppSlug: "ci-extra", CheckName: "Quality"}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		file, reviewer, result string
+	}{
+		{"bugbot/check-clean.json", "bugbot", "clean"},
+		{"bugbot/check-in-progress.json", "bugbot", "running"},
+		{"macroscope/check-correctness-clean.json", "macroscope", "clean"},
+		{"macroscope/check-correctness-skipped-billing.json", "macroscope", "unavailable"},
+		{"greptile/check-clean.json", "greptile", "clean"},
+		{"greptile/check-findings.json", "greptile", ""},
+		{"v3/cubic-check.json", "cubic", "clean"},
+		{"v3/cubic-incremental.json", "cubic", "clean"},
+		{"v3/sourcery-check.json", "sourcery", ""},
+		{"v3/sourcery-skipped.json", "sourcery", "unavailable"},
+		{"", "extra", "clean"},
+	} {
+		t.Run(tc.reviewer, func(t *testing.T) {
+			var run gh.CheckRun
+			if tc.file == "" {
+				run = gh.CheckRun{Name: "Quality", Status: "completed", Conclusion: "success", HeadSHA: "ab12345", CompletedAt: time.Unix(1234, 0)}
+				run.App.Slug = "ci-extra"
+			} else if err := json.Unmarshal(corpus(t, tc.file), &run); err != nil {
+				t.Fatal(err)
+			}
+			// This v2 corpus entry captured only the check output.
+			if tc.file == "macroscope/check-correctness-skipped-billing.json" {
+				run.HeadSHA, run.CompletedAt = "ab12345", time.Unix(1234, 0)
+			}
+			target := v3.Target{Head: run.HeadSHA}
+			got, ok := Check(p, target, run)
+			if !ReviewerCheck(p, run) || ok != (tc.result != "") || ok && (got.Reviewer != tc.reviewer || got.Result != tc.result) {
+				t.Fatalf("%s: got %q %q, want %q %q", tc.file, got.Reviewer, got.Result, tc.reviewer, tc.result)
+			}
+			for i := range 3 {
+				other := run
+				switch i {
+				case 0:
+					other.App.Slug = "other"
+				case 1:
+					other.Name += " helper"
+				case 2:
+					other.HeadSHA += "1"
+				}
+				if _, ok := Check(p, target, other); ok {
+					t.Errorf("%s: accepted unrelated check", tc.file)
+				}
+				if i < 2 && ReviewerCheck(p, other) {
+					t.Errorf("%s: hid unrelated CI check", tc.file)
+				}
+			}
+		})
+	}
+}
+
+func TestIssueNoticeUsesEditTimeAndVerifiedLogin(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	at := time.Unix(1000, 0)
+	c := gh.IssueComment{ID: 7, CreatedAt: at, UpdatedAt: at.Add(time.Hour), Body: string(corpus(t, "v3/coderabbit-limit.md"))}
+	c.User.Login = "coderabbitai"
+	if _, ok := Comment(p, v3.Target{}, c); ok {
+		t.Fatal("accepted an ordinary account as an app")
+	}
+	c.User.Login += "[bot]"
+	r, ok := Comment(p, v3.Target{}, c)
+	if !ok || r.CommentID != c.ID || !r.Observed.Equal(c.UpdatedAt) || r.RetryAt == nil || !r.RetryAt.Equal(c.UpdatedAt.Add(16*time.Minute)) {
+		t.Fatalf("notice = %+v", r)
+	}
+}
+
+func TestUnboundCommentKeepsSourceAndIdentity(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	c := gh.IssueComment{
+		ID: 91, URL: "https://example.org/comment/91", Body: string(corpus(t, "greptile/additional-comments.md")),
+		CreatedAt: time.Unix(1000, 0), UpdatedAt: time.Unix(1001, 0),
+	}
+	c.User.Login = p.Reviewers["greptile"].Login
+	got, ok := Comment(p, target, c)
+	if !ok || !got.Unbound || got.Result != "findings" || got.Reviewer != "greptile" ||
+		got.CommentID != c.ID || got.Body != c.Body || got.Observed != c.UpdatedAt ||
+		len(got.Findings) != 1 || got.Findings[0].Head != "" || got.Findings[0].URL != c.URL {
+		t.Fatalf("lost standalone finding: %+v", got)
+	}
+	target.Head = "447388ffda8ae3eb7060a6b960ea437a78780045"
+	c.Body += "\n"
+	c.UpdatedAt = c.UpdatedAt.Add(time.Minute)
+	edited, ok := Comment(p, target, c)
+	if !ok || len(edited.Findings) != 1 || edited.Findings[0].ID == "" || edited.Findings[0].ID != got.Findings[0].ID {
+		t.Fatal("edit or push changed the identity of the open finding")
+	}
+	c.User.Login = p.Reviewers["codex"].Login
+	if _, ok := Comment(p, target, c); ok {
+		t.Fatal("accepted a finding quoted by another reviewer")
+	}
+}
+
+func TestSubmittedOutsideDiffAndShell(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	review := gh.Review{ID: 81, SubmittedAt: time.Unix(1000, 0), State: "COMMENTED", CommitID: target.Head}
+	review.User.Login, review.User.Type = p.Reviewers["codex"].Login, "Bot"
+	if _, ok := Submitted(p, target, review); ok {
+		t.Error("accepted shell review")
+	}
+	review.Body = string(corpus(t, "codex/findings-outside-diff.md"))
+	r, ok := Submitted(p, target, review)
+	if !ok || r.Result != "findings" || len(r.Findings) != 1 || r.Findings[0].ID == "" || r.Findings[0].Title == "" {
+		t.Fatalf("body-only findings lost: %+v", r)
+	}
+	review.CommitID += "1"
+	if _, ok := Submitted(p, target, review); ok {
+		t.Error("accepted another head")
+	}
+}
+
+func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	review := gh.Review{
+		ID: 85, SubmittedAt: time.Unix(1000, 0), State: "COMMENTED", CommitID: target.Head,
+		Body: string(corpus(t, "coderabbit/findings-prompt-block.md")), HTMLURL: "https://example.org/review/85",
+	}
+	review.User.Login, review.User.Type = p.Reviewers["coderabbit"].Login, "Bot"
+	r, ok := Submitted(p, target, review)
+	if !ok || r.Result != "findings" || len(r.Findings) != 1 {
+		t.Fatalf("outside-diff prompt finding lost or inline quote retained: %+v", r)
+	}
+	f := r.Findings[0]
+	if f.ID == "" || f.Title != "Add the missing install warning." || f.URL != review.HTMLURL || f.Head != target.Head {
+		t.Fatalf("prompt finding lost its identity or source: %+v", f)
+	}
+}
+
+func TestPassiveReviewRequiresBoundBotAndHead(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	if p.Reviewers["copilot"].Command != "" {
+		t.Fatal("passive review must not produce a trigger comment")
+	}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	review := gh.Review{ID: 82, SubmittedAt: time.Unix(1001, 0), State: "COMMENTED", CommitID: target.Head}
+	review.User.Login, review.User.Type = p.Reviewers["copilot"].Login, "Bot"
+	review.Body = string(corpus(t, "v3/copilot-clean.md"))
+	if r, ok := Submitted(p, target, review); !ok || r.Result != "clean" || r.Reviewer != "copilot" {
+		t.Fatalf("missing approval recommendation: %+v", r)
+	}
+	review.User.Login = p.Reviewers["sourcery"].Login
+	if _, ok := Submitted(p, target, review); ok {
+		t.Fatal("accepted a marker quoted by another bot")
+	}
+}
+
+func TestCustomCleanReviewRequiresExactSubmission(t *testing.T) {
+	body := string(corpus(t, "v3/sourcery-clean.md"))
+	p := v3.Policy{Reviewers: map[string]v3.Reviewer{
+		"extra": {Login: "extra[bot]", CleanReviews: []string{body}},
+	}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	review := gh.Review{ID: 83, SubmittedAt: time.Unix(1002, 0), State: "COMMENTED", CommitID: target.Head, Body: body}
+	review.User.Login, review.User.Type = "extra[bot]", "Bot"
+	if got, ok := Submitted(p, target, review); !ok || got.Reviewer != "extra" || got.Result != "clean" || got.Body != body {
+		t.Fatalf("missing configured submission: %+v", got)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*gh.Review)
+	}{
+		{"missing actor type", func(r *gh.Review) { r.User.Type = "" }},
+		{"person", func(r *gh.Review) { r.User.Type = "User" }},
+		{"another bot", func(r *gh.Review) { r.User.Login = "other[bot]" }},
+		{"missing commit", func(r *gh.Review) { r.CommitID = "" }},
+		{"short commit", func(r *gh.Review) { r.CommitID = target.Head[:9] }},
+		{"stale commit", func(r *gh.Review) { r.CommitID = "a" + target.Head[1:] }},
+		{"dismissed review", func(r *gh.Review) { r.State = "DISMISSED" }},
+		{"extra whitespace", func(r *gh.Review) { r.Body += "\n" }},
+		{"quoted body", func(r *gh.Review) { r.Body = "> " + r.Body }},
+	} {
+		other := review
+		tc.edit(&other)
+		if _, ok := Submitted(p, target, other); ok {
+			t.Errorf("accepted %s", tc.name)
+		}
+	}
+	review.State = "CHANGES_REQUESTED"
+	if got, ok := Submitted(p, target, review); !ok || got.Result != "findings" || len(got.Findings) != 1 {
+		t.Fatalf("corpus overrode request for changes: %+v", got)
+	}
+	comment := gh.IssueComment{ID: 84, Body: body, CreatedAt: review.SubmittedAt}
+	comment.User.Login = review.User.Login
+	if _, ok := Comment(p, target, comment); ok {
+		t.Error("accepted a timeline comment as a review")
+	}
+	check := gh.CheckRun{Name: "extra", HeadSHA: target.Head, Status: "completed", Conclusion: "success", CompletedAt: review.SubmittedAt}
+	check.App.Slug, check.Output.Summary = "extra", body
+	if _, ok := Check(p, target, check); ok {
+		t.Error("accepted an unconfigured status as a review")
+	}
+}

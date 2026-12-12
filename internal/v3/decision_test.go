@@ -421,3 +421,204 @@ func TestHandoffReceiptAfterInterveningEvent(t *testing.T) {
 		t.Fatalf("worker receipt or findings lost: %+v", d)
 	}
 }
+
+func TestOmittedThreadsRemainManagedByGitHub(t *testing.T) {
+	s := New()
+	policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m"}},
+		Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}}}
+	apply(t, s, Event{At: base, Policy: &policy})
+	p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready", Threads: map[string]bool{"thread:1": false}}
+	review := Review{Request: Request{p.Target, "bot"}, Observed: base, Result: "findings",
+		Findings: []Finding{{ID: "thread:1", Title: "GitHub thread"}, {ID: "manual", Title: "Manual finding"}}}
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{review}})
+	p.Threads = nil
+	apply(t, s, Event{Pull: &p, Snapshot: true})
+	resolution := Resolution{Target: p.Target, ID: "manual", Reason: "Addressed"}
+	apply(t, s, Event{Resolve: &resolution})
+	resolution.ID = "thread:1"
+	if _, err := s.Apply(Event{At: s.Now, Resolve: &resolution}); err == nil {
+		t.Fatal("omitted GitHub thread became manually resolvable")
+	}
+	d := why(t, s, p.Target, s.Now, "fix")
+	if len(d.Findings) != 1 || d.Findings[0].ID != "thread:1" {
+		t.Fatalf("lost thread: %+v", d.Findings)
+	}
+	p.Threads = map[string]bool{"thread:1": true}
+	apply(t, s, Event{Pull: &p, Snapshot: true})
+	if d, _ := s.Why(p.Repo, p.PR, s.Now); len(d.Findings) != 0 {
+		t.Fatal("explicit GitHub resolution did not clear thread")
+	}
+}
+
+func TestInvalidationRequiresCompleteObservation(t *testing.T) {
+	s := New()
+	policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m"}},
+		Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}}}
+	apply(t, s, Event{At: base, Policy: &policy})
+	p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready"}
+	reviews := []Review{{Request: Request{p.Target, "bot"}, Observed: base, Result: "clean"}}
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: reviews})
+	why(t, s, p.Target, s.Now, "done")
+	apply(t, s, Event{Invalidate: []Target{p.Target}})
+	p.Title = "Updated title"
+	apply(t, s, Event{Pull: &p})
+	d := why(t, s, p.Target, s.Now, "wait")
+	if !d.Unverified || s.Next("bot", s.Now) != nil {
+		t.Fatal("partial observation cleared invalidation")
+	}
+	e, changed := s.Jobs[p.Key()].Observation(p, reviews)
+	if !changed || !e.Snapshot {
+		t.Fatal("identical evidence did not confirm a fresh complete observation")
+	}
+	apply(t, s, e)
+	why(t, s, p.Target, s.Now, "done")
+	if _, changed := s.Jobs[p.Key()].Observation(p, reviews); changed {
+		t.Fatal("identical verified observation was not skipped")
+	}
+}
+
+func TestSlotExpiresAfterDeadlineExemption(t *testing.T) {
+	for _, expiresAfter := range []time.Duration{10 * time.Minute, time.Hour, 0} {
+		t.Run(expiresAfter.String(), func(t *testing.T) {
+			s := New()
+			zero := Duration(0)
+			rule := Rule{ID: "exemption", Scope: Scope{PRs: []int{1}, Repo: "example/app"}, Deadline: &zero}
+			if expiresAfter > 0 {
+				expires := base.Add(expiresAfter)
+				rule.Expires = &expires
+			}
+			policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m", Slots: 1}},
+				Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}, rule}}
+			apply(t, s, Event{At: base, Policy: &policy})
+			p := Pull{Target: Target{"example/app", 1, "head"}}
+			apply(t, s, Event{At: base, Pull: &p})
+			offer := s.Next("bot", s.Now)
+			apply(t, s, Event{At: base, Request: &offer.Request})
+			// A later job must be able to use the released capacity.
+			p.PR = 2
+			end := base.Add(max(30*time.Minute, expiresAfter))
+			apply(t, s, Event{At: end.Add(-time.Minute), Pull: &p})
+			if next := s.Next("bot", s.Now); next != nil {
+				t.Fatal("released the exempt slot too early")
+			}
+			if expiresAfter == 0 {
+				if next := s.Next("bot", end); next != nil {
+					t.Fatal("released a permanently unbounded slot")
+				}
+				return
+			}
+			if until := s.inFlight[offer.Request]; !until.Equal(end) {
+				t.Fatalf("want slot end %s, got %s", end, until)
+			}
+			why(t, s, offer.Target, end, "advance")
+			if next := s.Next("bot", end); next == nil || next.PR != 2 {
+				t.Fatalf("expired exemption stranded capacity: %+v", next)
+			}
+		})
+	}
+}
+
+func TestSlotFollowsDeadlineRuleExpirations(t *testing.T) {
+	for _, short := range []Duration{Duration(15 * time.Minute), Duration(20 * time.Minute)} {
+		t.Run(time.Duration(short).String(), func(t *testing.T) {
+			s := New()
+			zero := Duration(0)
+			ten, fifteen := base.Add(10*time.Minute), base.Add(15*time.Minute)
+			policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m", Slots: 1}}, Rules: []Rule{
+				{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}},
+				{ID: "short", Scope: Scope{Repo: "example/app", PRs: []int{1}}, Deadline: &short, Expires: &fifteen},
+				{ID: "exempt", Scope: Scope{Repo: "example/app", PRs: []int{1}}, Deadline: &zero, Expires: &ten},
+			}}
+			apply(t, s, Event{At: base, Policy: &policy})
+			p := Pull{Target: Target{"example/app", 1, "head"}}
+			apply(t, s, Event{At: base, Pull: &p})
+			offer := s.Next("bot", base)
+			apply(t, s, Event{At: base, Request: &offer.Request})
+			p.PR = 2
+			apply(t, s, Event{At: base.Add(19 * time.Minute), Pull: &p})
+			end := base.Add(30 * time.Minute)
+			if until := s.inFlight[offer.Request]; !until.Equal(end) {
+				t.Fatalf("want slot end %s, got %s", end, until)
+			}
+			why(t, s, offer.Target, base.Add(20*time.Minute), "wait")
+			if next := s.Next("bot", base.Add(20*time.Minute)); next != nil {
+				t.Fatal("intermediate deadline released the running worker's slot")
+			}
+			if next := s.Next("bot", end); next == nil || next.PR != 2 {
+				t.Fatalf("final deadline did not release capacity: %+v", next)
+			}
+		})
+	}
+}
+
+func TestFiniteSlotKeepsOriginalDeadline(t *testing.T) {
+	s := New()
+	zero, hour := Duration(0), Duration(time.Hour)
+	expires := base.Add(15 * time.Minute)
+	policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m", Slots: 1}}, Rules: []Rule{
+		{ID: "gate", Deadline: &zero, Reviewers: map[string]Selection{"bot": {Mode: "required"}}},
+		{ID: "finite", Scope: Scope{Repo: "example/app", PRs: []int{1}}, Deadline: &hour, Expires: &expires},
+	}}
+	apply(t, s, Event{At: base, Policy: &policy})
+	p := Pull{Target: Target{"example/app", 1, "head"}}
+	apply(t, s, Event{At: base, Pull: &p})
+	offer := s.Next("bot", base)
+	apply(t, s, Event{At: base, Request: &offer.Request})
+	p.PR = 2
+	apply(t, s, Event{At: expires, Pull: &p})
+	end := base.Add(time.Hour)
+	if until := s.inFlight[offer.Request]; !until.Equal(end) || s.Next("bot", expires) != nil {
+		t.Fatal("rule expiry changed a finite handoff's lease")
+	}
+	if next := s.Next("bot", end); next == nil || next.PR != 2 {
+		t.Fatalf("finite handoff became unbounded: %+v", next)
+	}
+}
+
+func TestRuleScopeMustBeUnique(t *testing.T) {
+	for _, scope := range []string{
+		`"scope":{"repo":"example/app"},"scope":{}`,
+		`"scope":{"repo":"example/app"},"Scope":{}`,
+		`"scope":{"repo":"example/app"},"\u017fcope":{}`,
+	} {
+		var rule Rule
+		if err := Decode([]byte(`{"id":"rule",`+scope+`}`), &rule); err == nil {
+			t.Fatalf("accepted repeated scope: %s", scope)
+		}
+	}
+	var rule Rule
+	if err := Decode([]byte(`{"id":"fleet","scope":{}}`), &rule); err != nil || rule.Scope.Repo != "" {
+		t.Fatalf("rejected intentional fleet scope: %+v, %v", rule, err)
+	}
+	if err := Decode([]byte(`{"id":"rule","scope":{},"typo":1}`), &rule); err == nil {
+		t.Fatal("custom rule decoding accepted an unknown field")
+	}
+}
+
+func TestRunningRedeliveryAfterSlotExpiry(t *testing.T) {
+	s := New()
+	policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m", Slots: 1}},
+		Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}}}
+	apply(t, s, Event{At: base, Policy: &policy})
+	p := Pull{Target: Target{"example/app", 1, "head"}}
+	apply(t, s, Event{Pull: &p})
+	offer := s.Next("bot", s.Now)
+	receipt := apply(t, s, Event{Request: &offer.Request})
+	report := Review{Request: offer.Request, Handoff: receipt, Result: "running"}
+	apply(t, s, Event{Review: &report})
+	j := s.Jobs[p.Key()]
+	count := len(j.History)
+	end := s.inFlight[offer.Request]
+	apply(t, s, Event{At: end, Review: &report})
+	if len(j.History) != count {
+		t.Fatal("running redelivery duplicated history")
+	}
+	report.Body = "New running report"
+	if _, err := s.Apply(Event{At: s.Now, Review: &report}); err == nil {
+		t.Fatal("accepted a new running report after slot expiry")
+	}
+	report.Body, report.Handoff = "", receipt+1
+	if _, err := s.Apply(Event{At: s.Now, Review: &report}); err == nil {
+		t.Fatal("duplicate payload bypassed receipt validation")
+	}
+}

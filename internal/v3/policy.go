@@ -126,6 +126,30 @@ type Rule struct {
 	RetryChecks []CheckRef           `json:"retry_checks,omitempty"`
 }
 
+func (r *Rule) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if start, err := d.Token(); err != nil || start != json.Delim('{') {
+		return fmt.Errorf("expected rule object")
+	}
+	var seen []string
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		name, _ := key.(string)
+		if slices.ContainsFunc(seen, func(prior string) bool { return strings.EqualFold(prior, name) }) {
+			return fmt.Errorf("repeated rule field %q", name)
+		}
+		seen = append(seen, name)
+		if err := d.Decode(new(json.RawMessage)); err != nil {
+			return err
+		}
+	}
+	type wire Rule
+	return Decode(data, (*wire)(r))
+}
+
 type Policy struct {
 	Reviewers map[string]Reviewer `json:"reviewers"`
 	Rules     []Rule              `json:"rules"`

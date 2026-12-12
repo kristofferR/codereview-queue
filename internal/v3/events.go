@@ -225,6 +225,7 @@ type Job struct {
 	Rounds     map[string]*Round
 	open       map[findingKey]Finding
 	settled    map[findingKey]time.Time
+	threads    map[string]bool
 }
 
 func (j *Job) finding(id string) findingKey {
@@ -261,11 +262,11 @@ func (j *Job) recorded(r Review) bool {
 // not store another copy of every review body in the journal.
 func (j *Job) Observation(p Pull, reviews []Review) (Event, bool) {
 	e := Event{Pull: &p}
-	if j == nil || p.Head != j.Pull.Head || !reflect.DeepEqual(p.Threads, j.Pull.Threads) || !reflect.DeepEqual(reviews, j.observed) {
+	if j == nil || j.Unverified || p.Head != j.Pull.Head || !reflect.DeepEqual(p.Threads, j.Pull.Threads) || !reflect.DeepEqual(reviews, j.observed) {
 		e.Reviews, e.Snapshot = reviews, true
 		return e, true
 	}
-	return e, j.Unverified || !reflect.DeepEqual(p, j.Pull)
+	return e, !reflect.DeepEqual(p, j.Pull)
 }
 
 // State is a projection. Only accepted events change it. The journal is the
@@ -331,13 +332,13 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 		if pull != nil {
 			return fmt.Errorf("submit a worker receipt as a standalone review")
 		}
+		if job.recorded(r) {
+			return nil
+		}
 		if r.Result == "running" {
 			if _, held := s.activeSlot(r.Request, at); !held {
 				return fmt.Errorf("reviewer handoff no longer holds a slot")
 			}
-		}
-		if job.recorded(r) {
-			return nil
 		}
 	}
 	if r.Observed.After(at) {
@@ -446,7 +447,7 @@ func (s *State) Check(e Event) error {
 		if j == nil || j.Pull.Head != r.Head || j.open[j.finding(r.ID)].ID == "" || strings.TrimSpace(r.Reason) == "" {
 			return fmt.Errorf("resolution needs the current head, an open finding and a reason")
 		}
-		if _, live := j.Pull.Threads[r.ID]; live {
+		if _, live := j.threads[r.ID]; live {
 			return fmt.Errorf("resolve the review thread on GitHub first")
 		}
 	}
@@ -514,6 +515,7 @@ func (s *State) Accept(e Event) uint64 {
 			j = &Job{
 				Rounds: map[string]*Round{}, open: map[findingKey]Finding{},
 				settled: map[findingKey]time.Time{}, seen: map[evidenceKey][]int{},
+				threads: map[string]bool{},
 			}
 			s.Jobs[p.Key()] = j
 		}
@@ -523,8 +525,13 @@ func (s *State) Accept(e Event) uint64 {
 			}
 			j.observed = nil
 		}
-		j.Pull, j.Revision, j.Updated, j.Unverified = p, s.Seq, s.Now, false
+		j.Pull, j.Revision, j.Updated = p, s.Seq, s.Now
+		if e.Snapshot {
+			j.Unverified = false
+		}
 		for id, resolved := range p.Threads {
+			// Omitting a known thread never relinquishes GitHub ownership.
+			j.threads[id] = resolved
 			k := findingKey{id: id}
 			if resolved {
 				delete(j.open, k)
@@ -573,8 +580,20 @@ func (s *State) Accept(e Event) uint64 {
 			}
 		}
 		var until time.Time
-		if effective.deadline > 0 {
-			until = round.Started.Add(time.Duration(effective.deadline))
+		// Finite handoffs keep their lease; exemptions follow known expirations.
+		for at, future := e.At, effective; ; {
+			until = time.Time{}
+			if future.deadline > 0 {
+				until = round.Started.Add(time.Duration(future.deadline))
+				if until.Before(at) {
+					until = at
+				}
+			}
+			if effective.deadline > 0 || future.expires == nil || !until.IsZero() && until.Before(*future.expires) {
+				break
+			}
+			at = *future.expires
+			future = s.Policy.resolve(j.Pull, at)
 		}
 		s.inFlight[*req] = until
 		s.Last[req.Reviewer] = e.At

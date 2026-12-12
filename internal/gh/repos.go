@@ -58,8 +58,8 @@ type repoNode struct {
 	NameWithOwner string `json:"nameWithOwner"`
 	IsArchived    bool   `json:"isArchived"`
 	PullRequests  *struct {
-		PageInfo struct {
-			HasNextPage bool   `json:"hasNextPage"`
+		PageInfo *struct {
+			HasNextPage *bool  `json:"hasNextPage"`
 			EndCursor   string `json:"endCursor"`
 		} `json:"pageInfo"`
 		Nodes []struct {
@@ -237,7 +237,14 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			continue
 		}
 		state := RepoState{Name: node.NameWithOwner, Archived: node.IsArchived}
-		if node.PullRequests != nil {
+		if lookup.prs && (node.PullRequests == nil || node.PullRequests.PageInfo == nil ||
+			node.PullRequests.PageInfo.HasNextPage == nil || node.PullRequests.Nodes == nil ||
+			*node.PullRequests.PageInfo.HasNextPage && node.PullRequests.PageInfo.EndCursor == "") {
+			state.Err = fmt.Errorf("github returned an incomplete pull connection for %s", lookup.repo)
+			out[lookup.repo] = state
+			continue
+		}
+		if lookup.prs {
 			for _, pr := range node.PullRequests.Nodes {
 				author := ""
 				if pr.Author != nil {
@@ -252,7 +259,7 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 				state.PRs = append(state.PRs, SearchPR{Repo: node.NameWithOwner, Number: pr.Number, Author: author,
 					Title: pr.Title, Body: pr.Body, Draft: pr.IsDraft, Labels: labels})
 			}
-			if node.PullRequests.PageInfo.HasNextPage {
+			if *node.PullRequests.PageInfo.HasNextPage {
 				state.Next = node.PullRequests.PageInfo.EndCursor
 			}
 		}

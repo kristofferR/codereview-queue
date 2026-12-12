@@ -19,13 +19,24 @@ import (
 
 func scheduler(t *testing.T) *Scheduler {
 	t.Helper()
-	s, err := New(Config{Repos: []string{"Acme/Repo"}, Secret: []byte("test")},
+	s, err := New(Config{Repos: []string{"Acme/Repo"}, Secret: []byte("test"), Invalidate: func(string, []int) error { return nil }},
 		func(context.Context, []string, func(string, int)) error { return nil },
 		func(context.Context, string, int) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	return s
+}
+
+func TestSignedIntakeRequiresInvalidator(t *testing.T) {
+	for _, secret := range []string{"", "test"} {
+		_, err := New(Config{Repos: []string{"acme/repo"}, Secret: []byte(secret)},
+			func(context.Context, []string, func(string, int)) error { return nil },
+			func(context.Context, string, int) error { return nil })
+		if (err != nil) != (secret != "") {
+			t.Fatalf("secret %q: error %v", secret, err)
+		}
+	}
 }
 
 func send(h http.Handler, event, body, secret string) int {
@@ -152,7 +163,7 @@ func TestThrottledHintKeepsItsPlaceWhenQueueFills(t *testing.T) {
 	if !stale() || !invalidated {
 		t.Fatal("a full queue kept a stale observation live")
 	}
-	s.retry(first, hook)
+	s.retry(first, hook, true)
 	if next, _, _ := s.next(now.Add(time.Minute)); next != first {
 		t.Fatalf("lost throttled read %v, got %v", first, next)
 	}
@@ -175,6 +186,87 @@ func TestSlowDiscoveryDoesNotBlockHintOrCancellation(t *testing.T) {
 		synctest.Wait()
 		if !slices.Equal(reads, []int{7}) {
 			t.Fatalf("reads = %v", reads)
+		}
+	})
+}
+
+func TestFailedCloseHintRetriesWithinWebhookBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		var reads []int
+		s.observe = func(_ context.Context, _ string, pr int) error {
+			reads = append(reads, pr)
+			if len(reads) <= 2 {
+				return fmt.Errorf("temporary read failure")
+			}
+			return nil
+		}
+		const body = `{"repository":{"full_name":"Acme/Repo"},"number":7,"pull_request":{"state":"closed"}}`
+		if send(s.Webhook(), "pull_request", body, "test") != http.StatusAccepted {
+			t.Fatal("close hint was not accepted")
+		}
+		go s.Run(ctx)
+		synctest.Wait()
+		for range 2 {
+			before := len(reads)
+			time.Sleep(15*time.Second - time.Nanosecond)
+			synctest.Wait()
+			if len(reads) != before || s.Status().WebhookPending != 1 {
+				t.Fatalf("premature or lost retry: reads %v, status %+v", reads, s.Status())
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+		}
+		if !slices.Equal(reads, []int{7, 7, 7}) || s.Status().WebhookPending != 0 {
+			t.Fatalf("reads %v, status %+v", reads, s.Status())
+		}
+	})
+}
+
+func TestRetryPreservesWebhookPriorityOverConcurrentPoll(t *testing.T) {
+	for _, newerHint := range []bool{false, true} {
+		s := scheduler(t)
+		s.Hint("acme/repo", 7)
+		now := time.Now()
+		first, hook, _ := s.next(now)
+		s.discovered(t.Context(), "acme/repo", 8)
+		s.discovered(t.Context(), "acme/repo", 7)
+		if newerHint {
+			s.Hint("acme/repo", 7)
+		}
+		s.retry(first, hook, true)
+		if st := s.Status(); st.WebhookPending != 1 || st.PollPending != 1 {
+			t.Fatalf("newer hint %t: queues %+v", newerHint, st)
+		}
+		if next, hook, _ := s.next(now.Add(time.Minute)); next != first || !hook {
+			t.Fatalf("newer hint %t: got %+v, hook %t", newerHint, next, hook)
+		}
+	}
+}
+
+func TestFailedHintDoesNotStarveOtherHints(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		var reads []int
+		s.observe = func(_ context.Context, _ string, pr int) error {
+			reads = append(reads, pr)
+			if pr == 7 {
+				return fmt.Errorf("read failed")
+			}
+			return nil
+		}
+		s.Hint("acme/repo", 7)
+		s.Hint("acme/repo", 8)
+		go s.Run(ctx)
+		synctest.Wait()
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		if !slices.Equal(reads, []int{7, 8}) || s.Status().WebhookPending != 1 {
+			t.Fatalf("reads %v, status %+v", reads, s.Status())
 		}
 	})
 }

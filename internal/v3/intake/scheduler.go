@@ -103,6 +103,9 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 	if len(c.Repos) == 0 || discover == nil || observe == nil {
 		return nil, errors.New("intake needs a repository allowlist, discovery and observation")
 	}
+	if len(c.Secret) > 0 && c.Invalidate == nil {
+		return nil, errors.New("signed webhook intake needs a durable invalidator")
+	}
 	if c.SweepInterval < 0 || c.WebhookPerHour < 0 || c.PollPerHour < 0 {
 		return nil, errors.New("negative sweep interval or observation budget")
 	}
@@ -268,19 +271,28 @@ func (s *Scheduler) failed(operation string, err error) bool {
 	return true
 }
 
-// A refused read retains its place even when arrivals filled the queue
-// while it was in flight. A newer pending event already covers this PR.
-func (s *Scheduler) retry(t target, hook bool) {
+// A throttled read retains its place even when arrivals filled the queue
+// while it was in flight. Other failures rotate behind pending reads.
+// Only a newer hint can replace a priority read.
+func (s *Scheduler) retry(t target, hook, throttled bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hooks.pending[t] != nil || s.polls.pending[t] != nil {
+	if s.hooks.pending[t] != nil || !hook && s.polls.pending[t] != nil {
 		return
 	}
 	q := &s.polls
 	if hook {
 		q = &s.hooks
+		if s.polls.pending[t] != nil {
+			s.polls.remove(t)
+			signal(s.space)
+		}
 	}
-	q.pending[t] = q.items.PushFront(t)
+	if throttled {
+		q.pending[t] = q.items.PushFront(t)
+	} else {
+		q.pending[t] = q.items.PushBack(t)
+	}
 }
 
 // The producer runs independently of observation so a slow page never
@@ -376,8 +388,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 			caller = "v3-webhook"
 		}
 		err := s.observe(gh.WithCaller(ctx, caller), t.repo, t.pr)
-		if err != nil && ctx.Err() == nil && s.failed("observation", err) {
-			s.retry(t, hook)
+		if err != nil && ctx.Err() == nil {
+			throttled := s.failed("observation", err)
+			// Closed PRs cannot return through open-PR discovery. Retain
+			// hints on read failures; queue pacing bounds the retry rate.
+			if throttled || hook {
+				s.retry(t, hook, throttled)
+			}
 		}
 	}
 }

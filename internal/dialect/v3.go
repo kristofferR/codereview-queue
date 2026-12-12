@@ -1,0 +1,191 @@
+package dialect
+
+import (
+	"encoding/json"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// These sources belong to the v3 catalog only. An install or an available
+// command is not consent to trigger a review.
+const (
+	CubicLogin    = "cubic-dev-ai[bot]"
+	SourceryLogin = "sourcery-ai[bot]"
+	CopilotLogin  = "copilot-pull-request-reviewer[bot]"
+)
+
+type ReviewSource struct {
+	Name, Login, Command, AppSlug, CheckName string
+}
+
+func V3Sources() []ReviewSource {
+	out := []ReviewSource{
+		{"coderabbit", CodeRabbitLogin, "@coderabbitai review", "", ""},
+		{"cubic", CubicLogin, "@cubic-dev-ai review this PR", "cubic-dev-ai", "cubic · AI code reviewer"},
+		{"sourcery", SourceryLogin, "@sourcery-ai review", "sourcery-ai", "Sourcery review"},
+		// GitHub requests Copilot through its reviewers API, never a PR comment.
+		{"copilot", CopilotLogin, "", "", ""},
+	}
+	checks := map[string]string{
+		BugbotLogin: bugbotCheckName, GreptileLogin: greptileCheckName, MacroscopeLogin: macroscopeCorrectnessCheck,
+	}
+	for _, bot := range KnownCoReviewers() {
+		out = append(out, ReviewSource{bot.Name, bot.Login, bot.Command, bot.AppSlug, checks[bot.Login]})
+	}
+	return out
+}
+
+var (
+	reviewLimitRE        = regexp.MustCompile(`(?im)^\s*>?\s*(?:#{1,4}\s*)?review limit reached(?:\s*$|[^\n]*\bnext included review available in\b)`)
+	coverageRE           = regexp.MustCompile(`(?m)^<!-- final_review_risk_coverage:(\{[^\r\n]*\}) -->\r?$`)
+	cubicCleanRE         = regexp.MustCompile(`^<!-- cubic:review-summary:start -->\r?\n(?:<!-- cubic:review-summary:confidence-score:[0-5]/5 -->\r?\n)?\*\*(?:No issues found|All reported issues were addressed)\*\* across [1-9][0-9]* files?\b`)
+	cubicCheckCleanRE    = regexp.MustCompile(`^AI review completed with [1-9][0-9]* reviews?\. (?:No issues found in|0 issues found across) [1-9][0-9]* files?\b`)
+	greptileAdditionalRE = regexp.MustCompile(`(?i)^\s*<details>\s*<summary>\s*Additional Comments \(([1-9][0-9]*)\)\s*</summary>`)
+)
+
+// V3UnboundFinding extracts standalone work that has no commit witness.
+// Greptile's collapsed prompt repeats the same finding. Keep the entire
+// issue comment together, including all suggestions when there are several.
+func V3UnboundFinding(login, body string) string {
+	if login != GreptileLogin {
+		return ""
+	}
+	match := greptileAdditionalRE.FindStringSubmatch(body)
+	if match == nil {
+		return ""
+	}
+	title := greptileTitle(body)
+	if title != "" && match[1] != "1" {
+		title += " (" + match[1] + " comments)"
+	}
+	return title
+}
+
+// V3Comment requires a commit witness for PR-local verdicts. Account
+// exhaustion is the exception, as the allowance applies across heads.
+func V3Comment(login, body, head string, at time.Time) (string, *time.Time) {
+	matches := func(sha string) bool {
+		return sha != "" && strings.HasPrefix(strings.ToLower(head), sha)
+	}
+	if login == CodeRabbitLogin {
+		cr := CodeRabbit{RateLimitMarker: DefaultRateLimitMarker}
+		if cr.IsReviewSkipped(body) {
+			if matches(ReviewSkippedHeadSHA(body)) {
+				return "unavailable", nil
+			}
+			return "", nil
+		}
+		if reviewLimitRE.MatchString(body) || cr.IsRateLimited(body) {
+			// ParseAvailableIn already adds 30s. Cover a full minute of
+			// countdown rounding and anchor it to the edit, not the poll.
+			until := at.Add(time.Hour)
+			if window := ParseAvailableIn(body, at); window != nil {
+				until = window.Add(30 * time.Second)
+			}
+			return "retry", &until
+		}
+		if cr.IsReviewInProgress(body) {
+			if matches(ReviewSkippedHeadSHA(body)) {
+				return "running", nil
+			}
+			return "", nil
+		}
+		if cr.IsReviewFailure(body) || cr.IsSummaryOnlyPlan(body) || cr.IsReviewsPaused(body) {
+			return "", nil
+		}
+		if coveredClean(body, head) {
+			return "clean", nil
+		}
+		return "", nil
+	}
+	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyComment != nil {
+		ev := co.ClassifyComment(body)
+		if matches(ev.SHA) {
+			switch ev.Kind {
+			case EvCoClean:
+				return "clean", nil
+			case EvCoInProgress:
+				return "running", nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func coveredClean(body, head string) bool {
+	if !strings.Contains(body, "No actionable comments were generated in the recent review.") {
+		return false
+	}
+	matches := coverageRE.FindAllStringSubmatch(body, 2)
+	var marker struct{ SourceCommitID, CoveredCommitID, Kind string }
+	return head != "" && len(matches) == 1 && json.Unmarshal([]byte(matches[0][1]), &marker) == nil &&
+		marker.Kind == "reviewed" && marker.SourceCommitID == head && marker.CoveredCommitID == head
+}
+
+// V3CleanReview interprets a COMMENTED review already bound to the exact
+// commit by GitHub. A non-empty body or an empty review shell is insufficient.
+func V3CleanReview(login, body string) bool {
+	body = strings.TrimSpace(body)
+	switch login {
+	case CubicLogin:
+		return cubicCleanRE.MatchString(body) &&
+			strings.Contains(body, "\n<!-- cubic:review-summary:end -->")
+	case SourceryLogin:
+		return strings.HasPrefix(body, "Hey - I've reviewed your changes and they look great!") &&
+			strings.Contains(body, "\n**Approved.**") && !strings.Contains(body, "**Approval pending.**")
+	case CopilotLogin:
+		// "No open issues" also appears when Copilot wants human review.
+		body = strings.ReplaceAll(body, "\r\n", "\n")
+		return strings.HasPrefix(body, "<!-- ccr-overview-v2 -->\n\n### 🟢 Approval recommended\n") &&
+			strings.Contains(body, "\n**No open issues**")
+	case CodeRabbitLogin:
+		return strings.HasPrefix(body, "**Actionable comments posted: 0**") && IsNoActionReviewCompletion(body)
+	case CodexBotLogin:
+		return IsCodexNoActionReviewCompletion(body)
+	}
+	return false
+}
+
+// V3CustomCleanReview compares complete, unmodified submissions. A built-in
+// bot keeps its own classifier even if policy assigns it another name.
+func V3CustomCleanReview(login, body string, corpus []string) bool {
+	if !slices.Contains(corpus, body) || strings.TrimSpace(body) == "" {
+		return false
+	}
+	for _, bot := range V3Sources() {
+		if strings.EqualFold(login, bot.Login) {
+			return false
+		}
+	}
+	return true
+}
+
+// V3Check classifies only a policy-bound app and check name. A custom
+// reviewer opts into the ordinary success contract by setting both fields.
+func V3Check(login, name, title, summary, status, conclusion string) CheckVerdict {
+	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyCheck != nil {
+		return co.ClassifyCheck(name, title, summary, status, conclusion)
+	}
+	if !strings.EqualFold(status, "completed") {
+		return CheckInProgress
+	}
+	if !strings.EqualFold(conclusion, "success") {
+		return CheckFailed
+	}
+	switch login {
+	case CubicLogin:
+		if title == "AI review completed" && cubicCheckCleanRE.MatchString(summary) {
+			return CheckDoneClean
+		}
+		return CheckDone
+	case SourceryLogin:
+		// Success excludes blocking security issues only. This same check
+		// passes on reviews that found ordinary bugs.
+		return CheckDone
+	case CodeRabbitLogin, CodexBotLogin, CopilotLogin:
+		return CheckDone
+	}
+	return CheckDoneClean
+}

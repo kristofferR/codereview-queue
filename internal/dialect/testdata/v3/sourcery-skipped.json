@@ -1,0 +1,13 @@
+{
+  "head_sha": "1299b4502e1e187c2a2e0eedbb759a84664a052a",
+  "app": {"slug": "sourcery-ai"},
+  "name": "Sourcery review",
+  "started_at": "2026-12-09T11:42:39Z",
+  "completed_at": "2026-12-09T11:42:39Z",
+  "status": "completed",
+  "conclusion": "skipped",
+  "output": {
+    "title": "⏭️ Skipped",
+    "summary": "Sourcery has reached its review limit for now, so it did not review this pull request."
+  }
+}

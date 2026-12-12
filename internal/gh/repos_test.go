@@ -139,6 +139,35 @@ func TestLookupReposListsLabelsOnRequest(t *testing.T) {
 	}
 }
 
+func TestOpenPullConnectionMustBeComplete(t *testing.T) {
+	for _, tc := range []struct {
+		name, connection string
+		valid            bool
+	}{
+		{"missing", "null", false},
+		{"missing page info", `{"nodes":[]}`, false},
+		{"missing page flag", `{"nodes":[],"pageInfo":{"endCursor":""}}`, false},
+		{"missing nodes", `{"pageInfo":{"hasNextPage":false}}`, false},
+		{"missing cursor", `{"nodes":[{"number":1}],"pageInfo":{"hasNextPage":true}}`, false},
+		{"empty", `{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"data":{"r0":{"nameWithOwner":"o/app","pullRequests":%s},"r1":{"nameWithOwner":"o/healthy","pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}`, tc.connection)
+			}))
+			defer srv.Close()
+			g := NewTestClient(srv.URL, srv.Client())
+			got, err := g.LookupRepos(t.Context(), []string{"o/app", "o/healthy"}, nil, false)
+			if err != nil || (got["o/app"].Err == nil) != tc.valid || got["o/healthy"].Err != nil {
+				t.Fatalf("lookup %+v, error %v", got, err)
+			}
+			if _, _, err := g.MoreOpenPRs(t.Context(), "o/app", "CURSOR", false); (err == nil) != tc.valid {
+				t.Fatalf("continuation error %v, valid %t", err, tc.valid)
+			}
+		})
+	}
+}
+
 func TestLookupReposBatchesAndFailsOnlyWhenTheQueryDoes(t *testing.T) {
 	graph := &repoGraph{}
 	srv := httptest.NewServer(graph)

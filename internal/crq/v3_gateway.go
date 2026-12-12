@@ -12,9 +12,10 @@ import (
 // service or exporting GitHub credentials. An explicit URL never inherits
 // the token for a different server from the config file.
 func NewGatewayClient() (*gh.GitHub, error) {
-	url := strings.TrimSpace(os.Getenv("CRQ_SERVER_URL"))
+	url, explicitURL := os.LookupEnv("CRQ_SERVER_URL")
+	url = strings.TrimSpace(url)
 	token, explicit := os.LookupEnv("CRQ_SERVER_TOKEN")
-	if url == "" {
+	if !explicitURL {
 		config, err := readEnvFile(ConfigPath())
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -23,6 +24,9 @@ func NewGatewayClient() (*gh.GitHub, error) {
 		if !explicit {
 			token = config["CRQ_SERVER_TOKEN"]
 		}
+	}
+	if url == "" {
+		url = "http://127.0.0.1:7777"
 	}
 	return gh.NewGitHubViaServer(url, token)
 }

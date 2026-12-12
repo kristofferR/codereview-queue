@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -61,33 +62,41 @@ func (c *fakeDiscovery) MoreOpenPRs(_ context.Context, repo, cursor string, labe
 
 func TestDiscoverBeyondSearchCap(t *testing.T) {
 	client := &fakeDiscovery{}
-	got := map[string]int{}
+	got := map[string][]int{}
 	err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int) {
-		got[repo]++
+		got[repo] = append(got[repo], pr)
 	})
-	if !errors.Is(err, gh.ErrNotFound) || got["org/current"] != 1090 || got["org/other"] != 1 || client.lookups != 1 {
+	want := make([]int, 1090)
+	for i := range want {
+		want[i] = i + 1
+	}
+	if !errors.Is(err, gh.ErrNotFound) || !slices.Equal(got["org/current"], want) || !slices.Equal(got["org/other"], []int{2}) || len(got) != 2 || client.lookups != 1 {
 		t.Fatalf("visits %v, lookup calls %d, error %v", got, client.lookups, err)
 	}
 }
 
 func TestDiscoverRejectsRenameAndRepeatedCursor(t *testing.T) {
 	client := &fakeDiscovery{cycle: true}
-	n := 0
-	err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(string, int) {
-		n++
+	got := map[string][]int{}
+	err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(repo string, pr int) {
+		got[repo] = append(got[repo], pr)
 	})
-	if err == nil || !strings.Contains(err.Error(), "org/renamed") || !strings.Contains(err.Error(), "repeated") || n != 101 || client.pages != 1 {
-		t.Fatalf("visits %v, error %v", n, err)
+	want := make([]int, 100)
+	for i := range want {
+		want[i] = i + 1
+	}
+	if err == nil || !strings.Contains(err.Error(), "org/renamed") || !strings.Contains(err.Error(), "repeated") || !slices.Equal(got["org/current"], want) || !slices.Equal(got["org/other"], []int{2}) || len(got) != 2 || client.pages != 1 {
+		t.Fatalf("visits %v, error %v", got, err)
 	}
 }
 
 func TestDiscoverStopsOnSharedThrottle(t *testing.T) {
 	client := &fakeDiscovery{pageErr: &gh.RateLimitError{Kind: "graphql"}}
-	n := 0
-	err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(string, int) {
-		n++
+	got := map[string][]int{}
+	err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int) {
+		got[repo] = append(got[repo], pr)
 	})
-	if !gh.IsThrottled(err) || n != 1 {
-		t.Fatalf("visits %v, error %v", n, err)
+	if !gh.IsThrottled(err) || !slices.Equal(got["org/current"], []int{1}) || len(got) != 1 {
+		t.Fatalf("visits %v, error %v", got, err)
 	}
 }

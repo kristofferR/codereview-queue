@@ -454,12 +454,12 @@ func (s *State) Check(e Event) error {
 }
 
 // Apply checks first so rejected input cannot partially update the projection.
-func (s *State) Apply(e Event) error {
+// The accepted sequence is the handoff receipt for a request event.
+func (s *State) Apply(e Event) (uint64, error) {
 	if err := s.Check(e); err != nil {
-		return err
+		return 0, err
 	}
-	s.Accept(e)
-	return nil
+	return s.Accept(e), nil
 }
 
 // Rule expiry doesn't need a journal event. Schedule the first eligible
@@ -491,7 +491,8 @@ func (s *State) activate(j *Job) {
 // Accept commits an already checked event. The single writer calls Check,
 // syncs the record, then calls Accept under the same lock. Event data becomes
 // owned by this state and must not be modified afterwards.
-func (s *State) Accept(e Event) {
+// The accepted sequence is the handoff receipt for a request event.
+func (s *State) Accept(e Event) uint64 {
 	s.Now, s.Seq = e.At, s.Seq+1
 	switch {
 	case e.Policy != nil:
@@ -589,6 +590,7 @@ func (s *State) Accept(e Event) {
 		delete(j.open, k)
 		j.settled[k] = s.Now
 	}
+	return s.Seq
 }
 
 func (s *State) acceptReview(r Review, external bool) {

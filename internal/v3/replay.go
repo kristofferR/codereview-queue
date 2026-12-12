@@ -25,7 +25,7 @@ func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 		if err := Decode(scan.Bytes(), &event); err != nil {
 			return nil, fmt.Errorf("record %d: %w", s.Seq+1, err)
 		}
-		if err := s.Apply(event); err != nil {
+		if _, err := s.Apply(event); err != nil {
 			return nil, fmt.Errorf("record %d: %w", s.Seq+1, err)
 		}
 		if visit != nil {

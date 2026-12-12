@@ -12,14 +12,16 @@ import (
 
 var base = time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 
-func apply(t *testing.T, s *State, e Event) {
+func apply(t *testing.T, s *State, e Event) uint64 {
 	t.Helper()
 	if e.At.IsZero() {
 		e.At = s.Now.Add(time.Second)
 	}
-	if err := s.Apply(e); err != nil {
+	seq, err := s.Apply(e)
+	if err != nil {
 		t.Fatal(err)
 	}
+	return seq
 }
 
 func example(t *testing.T, file string) []byte {
@@ -48,7 +50,7 @@ func TestQuotaReplayRetainsPriorityAndBlocksOnlyOneReviewer(t *testing.T) {
 	p := s.Jobs["example/app#12"].Pull.Target
 	d := why(t, s, p, s.Now, "wait")
 	resumed := Review{Request: Request{p, "metered"}, Handoff: 5, Result: "running"}
-	if err := s.Apply(Event{At: s.Now, Review: &resumed}); err == nil {
+	if _, err := s.Apply(Event{At: s.Now, Review: &resumed}); err == nil {
 		t.Fatal("a retrying worker reclaimed a released slot")
 	}
 	until := s.Now.Add(30 * time.Second)
@@ -66,11 +68,11 @@ func TestQuotaReplayRetainsPriorityAndBlocksOnlyOneReviewer(t *testing.T) {
 	}
 	// A redelivered response from the earlier attempt cannot authorize another fire.
 	stale := Review{Request: work.Request, Handoff: 5, Result: "clean"}
-	if err := s.Apply(Event{At: until, Review: &stale}); err == nil {
+	if _, err := s.Apply(Event{At: until, Review: &stale}); err == nil {
 		t.Fatal("accepted an old worker's response")
 	}
 	stale.Handoff = 0
-	if err := s.Apply(Event{At: until, Review: &stale}); err == nil {
+	if _, err := s.Apply(Event{At: until, Review: &stale}); err == nil {
 		t.Fatal("missing receipt bypassed stale worker check")
 	}
 	stale.Result, stale.Observed, stale.RetryAt = "retry", until.Add(-time.Minute), &until
@@ -125,8 +127,8 @@ func TestScopesExpirationAndBudgets(t *testing.T) {
 		t.Fatalf("overrides: %+v", d)
 	}
 	req := s.Next("specialist", s.Now)
-	apply(t, s, Event{Request: &req.Request})
-	apply(t, s, Event{Review: &Review{Request: req.Request, Handoff: req.Handoff, Result: "clean"}})
+	receipt := apply(t, s, Event{Request: &req.Request})
+	apply(t, s, Event{Review: &Review{Request: req.Request, Handoff: receipt, Result: "clean"}})
 	p.PR = 14
 	apply(t, s, Event{Pull: &p})
 	d = why(t, s, p.Target, s.Now, "blocked")
@@ -154,7 +156,7 @@ func TestAtomicObservationAndGate(t *testing.T) {
 	apply(t, s, Event{At: base, Policy: &policy})
 	obs := Event{At: base.Add(time.Second), Pull: &p, Reviews: []Review{{Request: Request{Target: p.Target, Reviewer: "required"}, Result: "clean"}}}
 	obs.Reviews[0].Head = "old"
-	if err := s.Apply(obs); err == nil || len(s.Jobs) != 0 || s.Seq != 1 {
+	if _, err := s.Apply(obs); err == nil || len(s.Jobs) != 0 || s.Seq != 1 {
 		t.Fatal("invalid batch partly applied")
 	}
 	obs.Reviews[0].Head = p.Head
@@ -188,7 +190,7 @@ func TestInvalidInputFailsClosed(t *testing.T) {
 		var e Event
 		if err := Decode([]byte(in), &e); err == nil {
 			e.At = base
-			if New().Apply(e) == nil {
+			if _, err := New().Apply(e); err == nil {
 				t.Errorf("accepted %s", in)
 			}
 		}
@@ -231,9 +233,9 @@ func TestClockStartsOnEnrollmentAndKeepsTimelyAnswer(t *testing.T) {
 		t.Fatalf("bad deadline %v", d.Deadline)
 	}
 	req := s.Next("bot", start)
-	apply(t, s, Event{Request: &req.Request})
-	apply(t, s, Event{Review: &Review{Request: req.Request, Result: "clean", Handoff: req.Handoff}})
-	apply(t, s, Event{At: d.Deadline.Add(time.Minute), Review: &Review{Request: req.Request, Handoff: req.Handoff, Result: "clean", Body: "Updated summary"}})
+	receipt := apply(t, s, Event{Request: &req.Request})
+	apply(t, s, Event{Review: &Review{Request: req.Request, Result: "clean", Handoff: receipt}})
+	apply(t, s, Event{At: d.Deadline.Add(time.Minute), Review: &Review{Request: req.Request, Handoff: receipt, Result: "clean", Body: "Updated summary"}})
 	why(t, s, p.Target, s.Now, "done")
 	// A new external observation can supersede the worker. The released
 	// receipt itself cannot restart a review.
@@ -287,9 +289,9 @@ func TestSnapshotWithdrawalKeepsOnlyWorkerTiming(t *testing.T) {
 		p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready"}
 		apply(t, s, Event{Pull: &p})
 		req := s.Next("bot", s.Now)
-		apply(t, s, Event{Request: &req.Request})
+		receipt := apply(t, s, Event{Request: &req.Request})
 		early, late := base.Add(10*time.Minute), base.Add(40*time.Minute)
-		worker := Review{Request: req.Request, Handoff: req.Handoff, Observed: late, Result: "clean"}
+		worker := Review{Request: req.Request, Handoff: receipt, Observed: late, Result: "clean"}
 		external := Review{Request: req.Request, Observed: early, Result: "clean"}
 		want := "advance"
 		if timelyWorker {
@@ -319,10 +321,10 @@ func TestReplacementOrdersWorkerAndGitHubEvidence(t *testing.T) {
 			p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready"}
 			apply(t, s, Event{Pull: &p})
 			req := s.Next("bot", s.Now)
-			apply(t, s, Event{Request: &req.Request})
+			receipt := apply(t, s, Event{Request: &req.Request})
 			at := func(minute int) time.Time { return base.Add(time.Duration(minute) * time.Minute) }
 			first := Review{Request: req.Request, Observed: at(15), Result: "clean"}
-			report := Review{Request: req.Request, Handoff: req.Handoff, Result: tc.worker}
+			report := Review{Request: req.Request, Handoff: receipt, Result: tc.worker}
 			reset := at(22)
 			if tc.worker == "retry" {
 				report.RetryAt = &reset
@@ -360,14 +362,14 @@ func TestSupersededHandoffKeepsSlotUntilReplyOrDeadline(t *testing.T) {
 	p := Pull{Target: Target{"example/app", 1, "old"}}
 	apply(t, s, Event{Pull: &p})
 	req := s.Next("bot", s.Now)
-	apply(t, s, Event{Request: &req.Request})
+	receipt := apply(t, s, Event{Request: &req.Request})
 	p.Head = "new"
 	apply(t, s, Event{Pull: &p})
 	d := why(t, s, p.Target, s.Now, "wait")
 	if d.RecheckAt == nil || s.Next("bot", s.Now) != nil || s.Next("bot", *d.RecheckAt) == nil {
 		t.Fatal("slot did not survive push or did not expire")
 	}
-	apply(t, s, Event{Review: &Review{Request: req.Request, Handoff: req.Handoff, Result: "clean"}})
+	apply(t, s, Event{Review: &Review{Request: req.Request, Handoff: receipt, Result: "clean"}})
 	if got := s.Next("bot", s.Now); got == nil || got.Head != "new" {
 		t.Fatal("late answer credited to wrong head or slot still held")
 	}
@@ -381,8 +383,8 @@ func TestExternalRetryCannotReplaceRunningWorker(t *testing.T) {
 	p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready"}
 	apply(t, s, Event{Pull: &p})
 	offer := s.Next("bot", s.Now)
-	apply(t, s, Event{Request: &offer.Request})
-	report := Review{Request: offer.Request, Handoff: offer.Handoff, Result: "running"}
+	receipt := apply(t, s, Event{Request: &offer.Request})
+	report := Review{Request: offer.Request, Handoff: receipt, Result: "running"}
 	apply(t, s, Event{Review: &report})
 	reset := base.Add(time.Minute)
 	retry := Review{Request: offer.Request, Result: "retry", Observed: s.Now.Add(time.Second), RetryAt: &reset}
@@ -395,4 +397,27 @@ func TestExternalRetryCannotReplaceRunningWorker(t *testing.T) {
 	report.Result = "clean"
 	apply(t, s, Event{At: reset, Review: &report})
 	why(t, s, p.Target, s.Now, "done")
+}
+
+func TestHandoffReceiptAfterInterveningEvent(t *testing.T) {
+	s := New()
+	policy := Policy{Reviewers: map[string]Reviewer{"bot": {Model: "m", Slots: 1}},
+		Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}}}
+	apply(t, s, Event{At: base, Policy: &policy})
+	p := Pull{Target: Target{"example/app", 1, "head"}, Merge: "ready"}
+	apply(t, s, Event{Pull: &p})
+	offer := s.Next("bot", s.Now)
+	if offer == nil {
+		t.Fatal("missing offer")
+	}
+	apply(t, s, Event{Tick: true})
+	receipt := apply(t, s, Event{Request: &offer.Request})
+	apply(t, s, Event{Tick: true})
+	report := Review{Request: offer.Request, Handoff: receipt, Result: "findings",
+		Findings: []Finding{{ID: "1", Head: p.Head, Title: "Worker finding"}}}
+	apply(t, s, Event{Review: &report})
+	d := why(t, s, p.Target, s.Now, "fix")
+	if len(d.Findings) != 1 || d.Findings[0].ID != "1" || d.Reviewers[0].Handoff != report.Handoff {
+		t.Fatalf("worker receipt or findings lost: %+v", d)
+	}
 }

@@ -54,7 +54,6 @@ func (d *Decision) recheck(t, now time.Time) {
 
 type Offer struct {
 	Request
-	Handoff        uint64   `json:"handoff,omitempty"`
 	ReviewerConfig Reviewer `json:"config"`
 }
 
@@ -137,7 +136,7 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		}
 		for _, r := range d.Reviewers {
 			if r.Name == name && r.Status == "ready" {
-				first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, Handoff: s.Seq + 1, ReviewerConfig: cfg}
+				first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}
 				selected = round
 				break
 			}

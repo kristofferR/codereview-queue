@@ -1,0 +1,13 @@
+{
+  "head_sha": "951ca2b5503a33f12d79bf6a4830b878fa7e17ec",
+  "app": {"slug": "cubic-dev-ai"},
+  "name": "cubic · AI code reviewer",
+  "started_at": "2026-12-08T20:35:49Z",
+  "completed_at": "2026-12-08T20:38:37Z",
+  "status": "completed",
+  "conclusion": "success",
+  "output": {
+    "title": "AI review completed",
+    "summary": "AI review completed with 1 review. 0 issues found across 1 file (changes from recent commits)."
+  }
+}

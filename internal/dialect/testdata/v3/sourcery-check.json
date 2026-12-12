@@ -1,0 +1,13 @@
+{
+  "app": {"slug": "sourcery-ai"},
+  "name": "Sourcery review",
+  "started_at": "2026-12-12T02:32:19Z",
+  "completed_at": "2026-12-12T02:33:13Z",
+  "status": "completed",
+  "conclusion": "success",
+  "head_sha": "9f354e71e8442aebbfa9daf5844e65743dfff4b1",
+  "output": {
+    "title": "✅ Completed successfully",
+    "summary": "Sourcery completed the review and found no blocking security issues"
+  }
+}

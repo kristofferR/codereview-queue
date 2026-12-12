@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pull requests · crq</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body class="fleet">
+  <svg width="0" height="0" aria-hidden="true" class="symbols">
+    <defs>
+      <path id="branch" d="M5 5v9M5 9h6q4 0 4-4M3 3a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 3a2 2 0 1 0 4 0 2 2 0 1 0-4 0M3 16a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/>
+      <path id="bot" d="M3 6h14v11H3zM10 6V2M7 10v2m6-2v2"/>
+      <path id="check" d="M3 10l5 5 9-10"/>
+    </defs>
+  </svg>
+  <header>
+    <a class="brand" href="#queue"><b>crq</b><strong>Code Review Queue</strong></a>
+    <nav aria-label="Dashboard">
+      <a href="#queue" aria-current="page">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h14M3 10h14M3 16h9"/></svg>Queue
+      </a>
+      <a href="#reviewers">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><use href="#bot"/></svg>Reviewers
+      </a>
+      <a href="#rules">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h3m4 0h7M3 14h7m4 0h3"/><circle cx="8" cy="5" r="2"/><circle cx="12" cy="14" r="2"/></svg>Rules
+      </a>
+    </nav>
+    <div id="repositories" hidden>
+      <h2>Repositories</h2>
+      <div id="repos" role="group" aria-label="Filter by repository"></div>
+    </div>
+    <select id="layout" aria-label="Queue layout">
+      <option value="fleet">Fleet</option>
+      <option value="focus">Focus</option>
+    </select>
+    <div class="sync">
+      <span id="connection" class="dot">Connecting</span>
+      <time id="updated"></time>
+      <button id="refresh" aria-label="Refresh" title="Refresh">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 7a7 7 0 1 1 0 6M3 2v5h5"/></svg>
+      </button>
+    </div>
+  </header>
+  <main>
+    <div class="title"><h1>Pull requests</h1></div>
+    <p role="alert" id="error" hidden></p>
+    <p id="intake" hidden></p>
+    <noscript>Enable JavaScript to inspect the review queue.</noscript>
+    <div id="overview" hidden>
+      <section class="banner panel">
+        <div><small id="next"></small><h2 id="headline"></h2></div>
+        <div class="counts">
+          <span><b id="open"></b> open</span>
+          <span><b id="active"></b> in progress</span>
+          <span><b id="ready"></b> ready</span>
+        </div>
+      </section>
+      <div class="tools">
+        <label class="search">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 8a5 5 0 1 0 10 0 5 5 0 1 0-10 0M12 12l5 5"/></svg>
+          <input type="search" aria-label="Search pull requests" placeholder="Search PRs or reviewers">
+        </label>
+        <div id="filters" role="group" aria-label="Filter pull requests">
+          <button value="all">All <span></span></button>
+          <button value="attention">Attention <span></span></button>
+          <button value="progress">In progress <span></span></button>
+          <button value="done">Ready <span></span></button>
+        </div>
+        <select id="action" aria-label="Filter by action"><option value="">All actions</option></select>
+      </div>
+      <span id="result" role="status" class="sr-only"></span>
+      <div id="rows">
+        <div id="groups"></div>
+        <aside>
+          <section id="activity" class="panel">
+            <h2>Reviewers</h2>
+            <div></div>
+          </section>
+        </aside>
+      </div>
+      <div class="empty" hidden>
+        <h2></h2><p></p><button>Clear filters</button>
+      </div>
+    </div>
+    <div id="settings" hidden></div>
+    <footer><span id="stamp"></span></footer>
+  </main>
+</body>
+</html>

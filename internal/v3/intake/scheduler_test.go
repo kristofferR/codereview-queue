@@ -1,0 +1,261 @@
+package intake
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/gh"
+)
+
+func scheduler(t *testing.T) *Scheduler {
+	t.Helper()
+	s, err := New(Config{Repos: []string{"Acme/Repo"}, Secret: []byte("test")},
+		func(context.Context, []string, func(string, int)) error { return nil },
+		func(context.Context, string, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func send(h http.Handler, event, body, secret string) int {
+	r := httptest.NewRequest(http.MethodPost, "/hook", strings.NewReader(body))
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(body))
+	r.Header.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	r.Header.Set("X-GitHub-Event", event)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w.Code
+}
+
+func TestSignedHintsAreScopedAndCoalesced(t *testing.T) {
+	s := scheduler(t)
+	h := s.Webhook()
+	const repo = `{"repository":{"full_name":"ACME/repo"},`
+	const body = repo + `"number":7,"pull_request":{"number":7,"state":"closed"}}`
+	for _, tc := range []struct {
+		event, body, key string
+		code             int
+	}{
+		{"pull_request", body, "wrong", 401},
+		{"pull_request", strings.Repeat("x", maxBody+1), "test", 413},
+		{"pull_request", strings.Replace(body, "ACME", "other", 1), "test", 204},
+		{"issue_comment", repo + `"issue":{"number":8}}`, "test", 204},
+		{"pull_request", body, "test", 202},
+		{"pull_request_review", repo + `"pull_request":{"number":7}}`, "test", 202},
+		{"issue_comment", repo + `"issue":{"number":8,"pull_request":{}}}`, "test", 202},
+		{"check_run", repo + `"check_run":{"pull_requests":[{"number":7},{"number":9}]}}`, "test", 202},
+	} {
+		if got := send(h, tc.event, tc.body, tc.key); got != tc.code {
+			t.Fatalf("%s code %d, want %d", tc.event, got, tc.code)
+		}
+	}
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		next, hook, _ := s.next(now.Add(time.Duration(i) * time.Minute))
+		if !hook || next != (target{"acme/repo", 7 + i}) {
+			t.Fatalf("unexpected hint %+v", next)
+		}
+	}
+	if send(h, "pull_request", body, "test") != 202 || s.Status().WebhookPending != 0 {
+		t.Fatal("replayed delivery triggered another read")
+	}
+}
+
+func TestWebhookRetriesFailedInvalidation(t *testing.T) {
+	s := scheduler(t)
+	calls := 0
+	s.config.Invalidate = func(repo string, prs []int) error {
+		if repo != "acme/repo" || !slices.Equal(prs, []int{7, 8}) {
+			t.Fatalf("unexpected invalidation %q %v", repo, prs)
+		}
+		if s.Status().WebhookPending != 0 {
+			t.Fatal("hint was queued before the journal write")
+		}
+		calls++
+		if calls == 1 {
+			return fmt.Errorf("write failed")
+		}
+		return nil
+	}
+	h := s.Webhook()
+	const body = `{"repository":{"full_name":"Acme/Repo"},"check_run":{"pull_requests":[{"number":7},{"number":8},{"number":7}]}}`
+	for _, want := range []int{503, 202, 202} {
+		if code := send(h, "check_run", body, "test"); code != want {
+			t.Fatalf("response %d, want %d", code, want)
+		}
+	}
+	if calls != 2 || s.Status().WebhookPending != 2 {
+		t.Fatalf("got %d writes, status %+v", calls, s.Status())
+	}
+}
+
+func TestPendingPollPromotedWithoutSpendingPollBudget(t *testing.T) {
+	s := scheduler(t)
+	for i := 1; i <= 3; i++ {
+		s.discovered(t.Context(), "acme/repo", i)
+	}
+	s.Hint("acme/repo", 2)
+	s.Hint("acme/repo", 4)
+	if st := s.Status(); st.PollPending != 2 || st.WebhookPending != 2 {
+		t.Fatalf("queues = %+v", st)
+	}
+	now := time.Now()
+	for _, tc := range []struct {
+		elapsed time.Duration
+		pr      int
+		hook    bool
+	}{
+		{0, 2, true}, {0, 1, false}, {14 * time.Second, 0, false}, {15 * time.Second, 4, true}, {30 * time.Second, 3, false},
+	} {
+		next, hook, _ := s.next(now.Add(tc.elapsed))
+		if next.pr != tc.pr || hook != tc.hook {
+			t.Fatalf("at %s got %+v hook %t", tc.elapsed, next, hook)
+		}
+	}
+}
+
+func TestThrottledHintKeepsItsPlaceWhenQueueFills(t *testing.T) {
+	s := scheduler(t)
+	if s.Hint("other/repo", 1) || s.Hint("acme/repo/..", 1) || !s.Hint("ACME/Repo", 1) {
+		t.Fatal("unexpected allowlist decision")
+	}
+	now := time.Now()
+	first, hook, _ := s.next(now)
+	for i := 0; i < maxPending; i++ {
+		s.Hint("acme/repo", i+2)
+	}
+	if s.Hint("acme/repo", maxPending+2) {
+		t.Fatal("unexpected admission at capacity")
+	}
+	stale := s.BeginRead("acme/repo", 1)
+	invalidated := false
+	s.config.Invalidate = func(repo string, prs []int) error {
+		invalidated = repo == "acme/repo" && slices.Equal(prs, []int{1})
+		return nil
+	}
+	const body = `{"repository":{"full_name":"Acme/Repo"},"number":1}`
+	if code := send(s.Webhook(), "pull_request", body, "test"); code != 503 {
+		t.Fatalf("unexpected response at capacity: %d", code)
+	}
+	if !stale() || !invalidated {
+		t.Fatal("a full queue kept a stale observation live")
+	}
+	s.retry(first, hook)
+	if next, _, _ := s.next(now.Add(time.Minute)); next != first {
+		t.Fatalf("lost throttled read %v, got %v", first, next)
+	}
+}
+
+func TestSlowDiscoveryDoesNotBlockHintOrCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		s.discover = func(ctx context.Context, _ []string, _ func(string, int)) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		var reads []int
+		s.observe = func(_ context.Context, _ string, pr int) error { reads = append(reads, pr); return nil }
+		go s.Run(ctx)
+		synctest.Wait()
+		s.Hint("acme/repo", 7)
+		synctest.Wait()
+		if !slices.Equal(reads, []int{7}) {
+			t.Fatalf("reads = %v", reads)
+		}
+	})
+}
+
+func TestThrottlePausesBothAndRetriesAtReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		s.config.SweepInterval = time.Minute
+		reset := time.Now().Add(2 * time.Minute)
+		var reads []int
+		s.observe = func(_ context.Context, _ string, pr int) error {
+			reads = append(reads, pr)
+			if len(reads) == 1 {
+				return fmt.Errorf("private diagnostic: %w", &gh.RateLimitError{Until: reset})
+			}
+			return nil
+		}
+		s.Hint("acme/repo", 7)
+		go s.Run(ctx)
+		synctest.Wait()
+		s.discovered(ctx, "acme/repo", 8)
+		s.NoteQuota([]gh.QuotaSeen{{Resource: "core", Limit: 5000, Reset: reset.Add(-time.Minute)}})
+		time.Sleep(2*time.Minute - time.Nanosecond)
+		synctest.Wait()
+		st := s.Status()
+		if st.WebhookReads != 1 || st.PollReads != 0 || st.Sweeps > 1 || st.LastFailure != "observation throttled" || !st.BlockedUntil.Equal(reset) {
+			t.Fatalf("premature retry, lost deadline or leaked diagnostics: %+v", st)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !slices.Equal(reads, []int{7, 7, 8}) {
+			t.Fatalf("after reset reads = %v", reads)
+		}
+	})
+}
+
+func TestLowAllowanceReservesProgressForPolls(t *testing.T) {
+	s := scheduler(t)
+	now := time.Now()
+	s.NoteQuota([]gh.QuotaSeen{
+		{Resource: "search", Limit: 30, Remaining: 0, Reset: now.Add(time.Hour)},
+		{Resource: "core", Limit: 5000, Remaining: 250, Reset: now.Add(time.Hour)},
+	})
+	for i := 1; i <= 5; i++ {
+		s.Hint("acme/repo", i)
+	}
+	s.discovered(t.Context(), "acme/repo", 9)
+	for i, want := range []int{1, 2, 3, 9, 4} {
+		at := now.Add(time.Duration(i) * time.Minute)
+		if next, _, _ := s.next(at); next.pr != want {
+			t.Fatalf("minute %d: got %v, want %d", i, next, want)
+		}
+		if next, _, delay := s.next(at); next.pr != 0 || delay != time.Minute {
+			t.Fatalf("extra read %v or wrong wait %v", next, delay)
+		}
+	}
+}
+
+func TestFullQueueBackpressuresDiscoveryInsteadOfLosingTail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		s.config.SweepInterval = time.Hour
+		s.discover = func(_ context.Context, repos []string, visit func(string, int)) error {
+			for i := 1; i <= maxPending+1; i++ {
+				visit(repos[0], i)
+			}
+			return nil
+		}
+		go s.sweep(ctx)
+		synctest.Wait()
+		if st := s.Status(); st.Sweeps != 0 || st.PollPending != maxPending {
+			t.Fatalf("before = %+v", st)
+		}
+		s.next(time.Now())
+		synctest.Wait()
+		if st := s.Status(); st.Sweeps != 1 || st.PollPending != maxPending {
+			t.Fatalf("after = %+v", st)
+		}
+	})
+}

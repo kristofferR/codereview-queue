@@ -421,14 +421,48 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 	return out
 }
 
+// ParseCodeRabbitSubmittedFindings keeps body-only findings, including prompt
+// items outside the diff. Inline prompt quotes are owned by review threads.
+func ParseCodeRabbitSubmittedFindings(body string, review ReviewMeta) []Finding {
+	body = StripMarkdownQuote(body)
+	out := ParseDetailedReviewFindings(body, review, CodeRabbitLogin)
+	type location struct {
+		path string
+		line int
+	}
+	detailed := map[location]bool{}
+	for _, f := range out {
+		detailed[location{f.Path, f.Line}] = true
+	}
+	for _, f := range parsePromptReviewFindings(body, review, CodeRabbitLogin, true) {
+		if !detailed[location{f.Path, f.Line}] {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 func ParsePromptReviewFindings(body string, review ReviewMeta, bot string) []Finding {
+	return parsePromptReviewFindings(body, review, bot, false)
+}
+
+func parsePromptReviewFindings(body string, review ReviewMeta, bot string, outsideOnly bool) []Finding {
 	var out []Finding
 	for _, blockMatch := range promptBlockRE.FindAllStringSubmatch(body, -1) {
 		block := blockMatch[1]
 		lines := strings.Split(block, "\n")
 		currentPath := ""
+		outside := false
 		for i := 0; i < len(lines); i++ {
 			line := strings.TrimSpace(lines[i])
+			if outsideOnly && (line == "Outside diff comments:" || line == "Inline comments:") {
+				outside = line == "Outside diff comments:"
+				currentPath = ""
+				continue
+			}
+			if outsideOnly && !outside {
+				continue
+			}
 			if match := promptFileRE.FindStringSubmatch(line); match != nil {
 				currentPath = firstNonEmpty(match[1], match[2])
 				currentPath = strings.TrimPrefix(currentPath, "@")
@@ -445,7 +479,8 @@ func ParsePromptReviewFindings(body string, review ReviewMeta, bot string) []Fin
 				if next == "" {
 					continue
 				}
-				if strings.HasPrefix(next, "---") || promptFileRE.MatchString(next) || promptBulletRE.MatchString(next) {
+				if outsideOnly && (next == "Outside diff comments:" || next == "Inline comments:") ||
+					strings.HasPrefix(next, "---") || promptFileRE.MatchString(next) || promptBulletRE.MatchString(next) {
 					break
 				}
 				parts = append(parts, next)

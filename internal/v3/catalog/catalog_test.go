@@ -140,6 +140,24 @@ func TestSubmittedOutsideDiffAndShell(t *testing.T) {
 	}
 }
 
+func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	review := gh.Review{
+		ID: 85, SubmittedAt: time.Unix(1000, 0), State: "COMMENTED", CommitID: target.Head,
+		Body: string(corpus(t, "coderabbit/findings-prompt-block.md")), HTMLURL: "https://example.org/review/85",
+	}
+	review.User.Login, review.User.Type = p.Reviewers["coderabbit"].Login, "Bot"
+	r, ok := Submitted(p, target, review)
+	if !ok || r.Result != "findings" || len(r.Findings) != 1 {
+		t.Fatalf("outside-diff prompt finding lost or inline quote retained: %+v", r)
+	}
+	f := r.Findings[0]
+	if f.ID == "" || f.Title != "Add the missing install warning." || f.URL != review.HTMLURL || f.Head != target.Head {
+		t.Fatalf("prompt finding lost its identity or source: %+v", f)
+	}
+}
+
 func TestPassiveReviewRequiresBoundBotAndHead(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	if p.Reviewers["copilot"].Command != "" {

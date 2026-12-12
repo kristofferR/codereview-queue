@@ -1,0 +1,10 @@
+{
+  "v": 7,
+  "rev": 42,
+  "rounds": {},
+  "account": {},
+  "holds": {"example/app#12": {"reason": "Waiting for a maintainer"}},
+  "repos": {
+    "example/app": {"primary_off": true, "set_required": true, "required": ["chatgpt-codex-connector[bot]"]}
+  }
+}

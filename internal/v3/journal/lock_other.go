@@ -1,0 +1,12 @@
+//go:build !linux && !darwin
+
+package journal
+
+import (
+	"errors"
+	"os"
+)
+
+func openLocked(string) (*os.File, error) {
+	return nil, errors.New("the single-writer journal requires Linux or macOS")
+}

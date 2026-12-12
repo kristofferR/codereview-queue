@@ -146,7 +146,7 @@ func Submitted(policy v3.Policy, target v3.Target, review gh.Review) (v3.Review,
 	meta := dialect.ReviewMeta{ID: review.ID, CommitID: review.CommitID, HTMLURL: review.HTMLURL, SubmittedAt: review.SubmittedAt}
 	var items []dialect.Finding
 	if login == dialect.CodeRabbitLogin {
-		items = dialect.ParseDetailedReviewFindings(dialect.StripMarkdownQuote(review.Body), meta, login)
+		items = dialect.ParseCodeRabbitSubmittedFindings(review.Body, meta)
 	} else if co, found := dialect.CoReviewerByName(login); found && login == co.Login && co.ReviewBodyFindings != nil {
 		items = co.ReviewBodyFindings(review.Body, meta)
 	}

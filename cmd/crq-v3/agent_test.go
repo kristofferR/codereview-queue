@@ -234,10 +234,18 @@ func TestAgentCheckpointGates(t *testing.T) {
 
 func TestAgentCanFinishLongEditAfterRestart(t *testing.T) {
 	f := newAgentFixture(t, true)
-	f.seed(f.findings("Review", "one"))
+	snapshot := f.findings("Review", "one")
+	f.seed(snapshot)
 	r := f.report("fix", "next")
 	f.stop()
 	f.c, f.stop = start(t, f.dir)
+	// The server invalidates saved observations before accepting requests.
+	var waiting v3.Decision
+	if err := json.Unmarshal([]byte(cli(t, f.dir, "status", "o/r", "1")), &waiting); err != nil ||
+		!waiting.Unverified || waiting.Work == nil || waiting.Work.Receipt != r.Receipt {
+		t.Fatal("restart should require a fresh read with the receipt intact", err)
+	}
+	f.seed(snapshot)
 	f.c.store.Read(func(s *v3.State) {
 		now := r.Work.Updated.Add(30 * time.Minute)
 		d, err := s.ManualDecision("o/r", 1, now, r.Work.Host, r.Receipt)

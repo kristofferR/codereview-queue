@@ -53,9 +53,15 @@ type Pull struct {
 	Checks          []Check  `json:"checks,omitempty"`
 	// Explicit thread states only. A missing thread never proves resolution.
 	Threads map[string]bool `json:"threads,omitempty"`
+	// Resolved thread ID to reviewer, only for authenticated submissions
+	// from another head. Closing these must not spend a same-head pass.
+	PriorResolutions map[string]string `json:"prior_resolutions,omitempty"`
 	// Current witnesses for explicit once-per-PR rules. A dismissed
 	// submission disappears on the next complete GitHub read.
 	Prior map[string]Witness `json:"prior,omitempty"`
+	// Dated summaries can satisfy a once rule, but must never settle a
+	// command through an unguarded comment creation or completion time.
+	PriorSummaries []ReviewSummary `json:"prior_summaries,omitempty"`
 }
 
 type Witness struct {
@@ -64,6 +70,19 @@ type Witness struct {
 	// Only the latest submission supplies the once-per-PR answer. Earlier
 	// submissions still settle outstanding commands on their own commits.
 	OtherHeads map[string]time.Time `json:"other_heads,omitempty"`
+}
+
+type ReviewSummary struct {
+	Reviewer  string    `json:"reviewer"`
+	Head      string    `json:"head"`
+	CommentID int64     `json:"comment_id"`
+	CreatedAt time.Time `json:"created_at"`
+	Completed time.Time `json:"completed"`
+}
+
+func (r Review) Summary() ReviewSummary {
+	return ReviewSummary{Reviewer: r.Reviewer, Head: r.Head, CommentID: r.CommentID,
+		CreatedAt: r.CommentCreatedAt, Completed: r.Observed}
 }
 
 // Legacy commit statuses have no app identity or check-run ID.
@@ -97,18 +116,20 @@ type Review struct {
 	Request
 	// Unbound signals can surface work, diagnostics or a shared cooldown.
 	// They never answer a request or release its slot.
-	Unbound          bool       `json:"unbound,omitempty"`
-	Handoff          uint64     `json:"handoff,omitempty"`
-	CommentID        int64      `json:"comment_id,omitempty"`
-	CommentCreatedAt time.Time  `json:"comment_created_at,omitzero"`
-	CheckStartedAt   time.Time  `json:"check_started_at,omitzero"`
-	Result           string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
-	Notice           string     `json:"notice,omitempty"`
-	Observed         time.Time  `json:"observed,omitzero"`
-	RetryAt          *time.Time `json:"retry_at,omitempty"`
-	Findings         []Finding  `json:"findings,omitempty"`
-	Body             string     `json:"body,omitempty"`
-	URL              string     `json:"url,omitempty"`
+	Unbound          bool      `json:"unbound,omitempty"`
+	Handoff          uint64    `json:"handoff,omitempty"`
+	CommentID        int64     `json:"comment_id,omitempty"`
+	CommentCreatedAt time.Time `json:"comment_created_at,omitzero"`
+	// Observed comes from an exact, commit-bound run, not an edit time.
+	DatedSummary   bool       `json:"dated_summary,omitempty"`
+	CheckStartedAt time.Time  `json:"check_started_at,omitzero"`
+	Result         string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
+	Notice         string     `json:"notice,omitempty"`
+	Observed       time.Time  `json:"observed,omitzero"`
+	RetryAt        *time.Time `json:"retry_at,omitempty"`
+	Findings       []Finding  `json:"findings,omitempty"`
+	Body           string     `json:"body,omitempty"`
+	URL            string     `json:"url,omitempty"`
 }
 
 type Resolution struct {
@@ -167,6 +188,7 @@ type Round struct {
 	Priority          uint64
 	ConfirmationAfter time.Time
 	confirmationSeq   uint64
+	confirmPending    bool
 	repeatedDismissal bool
 	reviewed          bool
 	attempts          map[string]attempt
@@ -187,10 +209,16 @@ type reviewUpdate struct {
 	result string
 	github bool
 	// Checks and editable summaries must also start after the request.
-	since time.Time
+	since        time.Time
+	datedSummary bool
 }
 
 func (u reviewUpdate) after(cutoff time.Time) bool {
+	if u.datedSummary && !cutoff.IsZero() {
+		// GitHub publishes command times in whole seconds. A summary
+		// can be created after the run began, so require its actual start.
+		return u.since.Truncate(time.Second).After(cutoff) && u.at.Truncate(time.Second).After(cutoff)
+	}
 	return u.at.After(cutoff) && (u.since.IsZero() || u.since.After(cutoff))
 }
 
@@ -352,11 +380,12 @@ func (j *Job) recorded(r Review) bool {
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
 	e := Event{Pull: &p, Version: JournalVersion}
-	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) && reflect.DeepEqual(reviews, j.observed)
+	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
+		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) {
 		return Event{}, false
 	}
-	if !sameEvidence || s.Imported != nil && s.Imported.FenceID != "" {
+	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
 		e.Reviews, e.Snapshot = reviews, true
 	}
 	return e, true
@@ -448,7 +477,11 @@ func (s *State) validatePolicy(p Policy) error {
 	return nil
 }
 
-func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool) error {
+func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
+		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
+		return fmt.Errorf("invalid dated review summary")
+	}
 	if !r.CheckStartedAt.IsZero() && (!snapshot || r.CommentID != 0 || r.CheckStartedAt.After(r.Observed) ||
 		(r.Result != "clean" && r.Result != "unavailable" && r.Result != "failed")) {
 		return fmt.Errorf("invalid start time for completed review check")
@@ -635,14 +668,26 @@ func (s *State) Check(e Event) error {
 				}
 			}
 		}
+		for _, c := range p.PriorSummaries {
+			if _, known := s.Policy.Reviewers[c.Reviewer]; !known || !nameRE.MatchString(c.Head) || c.Head == p.Head ||
+				e.Version < 3 || !e.Snapshot || c.CommentID < 1 || c.CreatedAt.IsZero() ||
+				c.Completed.Before(c.CreatedAt) || c.Completed.After(e.At) {
+				return fmt.Errorf("invalid prior summary for %s", c.Reviewer)
+			}
+		}
 		for _, r := range e.Reviews {
-			if err := s.validateReview(r, e.At, p, e.Snapshot); err != nil {
+			if err := s.validateReview(r, e.At, p, e.Snapshot, e.Version); err != nil {
 				return err
 			}
 		}
 		for key := range p.Threads {
 			if !strings.HasPrefix(key, "thread:") || key == "thread:" {
 				return fmt.Errorf("invalid GitHub thread key")
+			}
+		}
+		for id, reviewer := range p.PriorResolutions {
+			if e.Version < 3 || !e.Snapshot || !p.Threads[id] || p.Prior[reviewer].Head == "" {
+				return fmt.Errorf("prior thread resolution requires a resolved thread and earlier review")
 			}
 		}
 	case e.Prioritize != nil:
@@ -663,7 +708,7 @@ func (s *State) Check(e Event) error {
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			return fmt.Errorf("live reviews require an authenticated GitHub observation")
 		}
-		return s.validateReview(*e.Review, e.At, nil, false)
+		return s.validateReview(*e.Review, e.At, nil, false, e.Version)
 	case e.Resolve != nil:
 		r := e.Resolve
 		j := s.Jobs[r.Key()]
@@ -757,6 +802,7 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		sameHead := p.Head == j.Pull.Head
 		settledThread := sameHead && j.resolvedBetweenReads(e)
+		var settledPrior bool
 		if !sameHead {
 			if old := j.Rounds[j.Pull.Head]; old != nil && old.Started.After(s.Now) {
 				old.Started = time.Time{}
@@ -783,19 +829,23 @@ func (s *State) Accept(e Event) uint64 {
 		for id, resolved := range p.Threads {
 			// Omitting a known thread never relinquishes GitHub ownership.
 			j.threads[id] = resolved
+			k := findingKey{id: id}
+			_, open := j.open[k]
 			if e.Snapshot {
 				// The current reply, if still disputed, is restored from the
 				// same complete observation before considering confirmation.
 				reply := findingKey{id: "thread-reply:" + strings.TrimPrefix(id, "thread:")}
-				if _, open := j.open[reply]; open {
-					settledThread = settledThread || resolved
-					delete(j.open, reply)
-				}
+				_, disputed := j.open[reply]
+				open = open || disputed
+				delete(j.open, reply)
 			}
-			k := findingKey{id: id}
 			if resolved {
-				if _, open := j.open[k]; open {
-					settledThread = true
+				if open {
+					if p.PriorResolutions[id] != "" {
+						settledPrior = true
+					} else {
+						settledThread = true
+					}
 				}
 				delete(j.open, k)
 				j.settled[k] = s.Now
@@ -804,10 +854,7 @@ func (s *State) Accept(e Event) uint64 {
 			}
 		}
 		if j.Rounds[p.Head] == nil {
-			j.Rounds[p.Head] = &Round{
-				Sequence: s.Seq, attempts: map[string]attempt{},
-			}
-			s.importRound(j, p)
+			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
 		s.activate(j)
 		round := j.Rounds[p.Head]
@@ -830,7 +877,7 @@ func (s *State) Accept(e Event) uint64 {
 				round.attempts[name] = a
 			}
 		}
-		if sameHead && settledThread {
+		if sameHead && (settledThread || settledPrior && round.confirmPending) {
 			s.confirm(j)
 		}
 	case e.Prioritize != nil:
@@ -894,15 +941,19 @@ func (s *State) confirm(j *Job) {
 	if s.legacy {
 		return
 	}
+	r := j.Rounds[j.Pull.Head]
+	// A current-head dismissal still needs confirmation if the last
+	// remaining item turns out to be a thread carried across a push.
+	r.confirmPending = false
 	for k := range j.open {
 		if k.head == "" || k.head == j.Pull.Head {
+			r.confirmPending = true
 			return
 		}
 	}
 	if s.Policy.resolve(j.Pull, s.Now).onePass {
 		return
 	}
-	r := j.Rounds[j.Pull.Head]
 	if r.confirmationSeq != 0 {
 		r.repeatedDismissal = true
 		return
@@ -924,25 +975,44 @@ func (s *State) confirm(j *Job) {
 	}
 }
 
+// An edit is not a new answer. A bot can reuse its status comment if we
+// saw another run on that exact comment and commit.
+func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
+	observed = r.Observed
+	// A verified run can precede publication of the comment. Earlier
+	// writers recorded edits, so never treat those as dated starts.
+	if !r.DatedSummary {
+		since = r.CommentCreatedAt
+	}
+	seen := j.seen[r.evidenceKey()]
+	for _, i := range seen {
+		prev := j.History[i]
+		if prev.Result == "running" && (!r.DatedSummary || prev.DatedSummary) && prev.Observed.After(since) && !prev.Observed.After(observed) {
+			since = prev.Observed
+		}
+	}
+	for _, i := range seen {
+		prev := j.History[i]
+		if prev.Result == r.Result && !prev.Observed.Before(since) && prev.Observed.Before(observed) {
+			observed = prev.Observed
+		}
+	}
+	return since, observed
+}
+
+func (j *Job) datedUpdate(c ReviewSummary) reviewUpdate {
+	target := j.Pull.Target
+	target.Head = c.Head
+	since, at := j.summaryTimes(Review{Request: Request{target, c.Reviewer}, Result: "clean", DatedSummary: true,
+		CommentID: c.CommentID, CommentCreatedAt: c.CreatedAt, Observed: c.Completed})
+	return reviewUpdate{at: at, since: since, datedSummary: true}
+}
+
 func (s *State) acceptReview(r Review, external bool) {
 	j := s.Jobs[r.Key()]
 	since := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt)
 	if external && r.CommentID != 0 && (r.Result == "clean" || r.Result == "unavailable") {
-		// An edit (including new text) is not a new answer. A bot can
-		// reuse its status comment if we actually saw another run.
-		seen := j.seen[r.evidenceKey()]
-		for _, i := range seen {
-			prev := j.History[i]
-			if prev.Result == "running" && prev.Observed.After(since) && !prev.Observed.After(r.Observed) {
-				since = prev.Observed
-			}
-		}
-		for _, i := range seen {
-			prev := j.History[i]
-			if prev.Result == r.Result && !prev.Observed.Before(since) && prev.Observed.Before(r.Observed) {
-				r.Observed = prev.Observed
-			}
-		}
+		since, r.Observed = j.summaryTimes(r)
 	}
 	duplicate := j.recorded(r)
 	if r.Handoff != 0 && duplicate {
@@ -1003,11 +1073,12 @@ func (s *State) acceptReview(r Review, external bool) {
 	}
 	// A same-second GitHub response may predate a live comment. It can
 	// surface findings but cannot certify or settle this command.
-	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since}
+	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since,
+		datedSummary: r.DatedSummary && r.Result == "clean"}
 	if c, ok := s.commands[a.handoff]; external && ok && !c.Unconfirmed() && !u.after(c.Outcome.CreatedAt) {
 		return
 	}
-	if r.Observed.Before(a.requested) {
+	if r.Observed.Before(a.requested) || u.datedSummary && !u.after(a.requested) {
 		return
 	}
 	a.updates = append(a.updates, u)

@@ -121,6 +121,8 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "codex/clean-summary-legacy.md", codexClean: true, noAction: true, nonActionable: true, author: "chatgpt-codex-connector[bot]", wantKind: EvCoClean},
 		{file: "codex/clean-summary-tada.md", codexClean: true, noAction: true, nonActionable: true, reviewedSHA: "4d9e8bca82", author: "chatgpt-codex-connector[bot]", wantKind: EvCoClean},
 		{file: "codex/review-summary-running.md", codexSummary: true, nonActionable: true, inProgressSHA: "15d9ec9", author: CodexBotLogin, wantKind: EvCoInProgress},
+		{file: "codex/review-summary-running-v1.md", codexSummary: true, nonActionable: true, inProgressSHA: "4d9e8bc", author: CodexBotLogin, wantKind: EvCoInProgress},
+		{file: "codex/review-summary-completed.md", codexSummary: true, nonActionable: true, author: CodexBotLogin, wantKind: EvCoNotice},
 		{file: "codex/usage-limit.md", codexUsageLimit: true, nonActionable: true, author: "chatgpt-codex-connector[bot]", wantKind: EvCoUnable},
 		{file: "codex/clean-summary-tada.md", codexClean: true, noAction: true, nonActionable: true, reviewedSHA: "4d9e8bca82",
 			author: "chatgpt-codex-connector[bot]", wantKind: EvNoAction, registryPrimary: true},

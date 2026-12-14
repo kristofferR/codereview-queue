@@ -32,6 +32,7 @@ type Job struct {
 	BaseHead, Actor, Mode string
 	ReservedAt            time.Time
 	Spent                 func(commentID int64) bool
+	SummaryAllowed        func(v3.ReviewSummary, time.Time) bool
 	// A reissued request may only reuse evidence after its latest
 	// retry/confirmation cutoff. StartedAt anchors self-healing.
 	After, ConfirmationAfter, StartedAt time.Time

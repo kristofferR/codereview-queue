@@ -112,12 +112,27 @@ func (j Job) eligible(v github.DispatchView, now time.Time) Result {
 	return Result{}
 }
 
+func (j Job) countsSummary(c v3.ReviewSummary) bool {
+	cutoff := j.ConfirmationAfter
+	if j.After.After(cutoff) {
+		cutoff = j.After
+	}
+	if j.SummaryAllowed == nil {
+		return cutoff.IsZero()
+	}
+	return j.SummaryAllowed(c, cutoff)
+}
+
 func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time) Result {
 	switch {
 	case v.Running:
 		return blocked("reviewer already active or answered on this head")
-	case j.Once && j.ConfirmationAfter.IsZero() && v.Prior[j.Reviewer].Head != "":
-		return blocked("reviewer already answered this PR")
+	case j.Once && j.ConfirmationAfter.IsZero():
+		if v.Prior[j.Reviewer].Head != "" || slices.ContainsFunc(v.PriorSummaries, func(c v3.ReviewSummary) bool {
+			return c.Reviewer == j.Reviewer && j.countsSummary(c)
+		}) {
+			return blocked("reviewer already answered this PR")
+		}
 	}
 	// The last read can see a new failed run after the writer reserved
 	// this request. Its cutoff applies to older issue replies as well.
@@ -135,7 +150,11 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 			}
 			continue
 		}
-		if start := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt); !start.IsZero() && !start.After(j.ConfirmationAfter) {
+		if r.DatedSummary {
+			if !j.countsSummary(r.Summary()) {
+				continue
+			}
+		} else if start := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt); !start.IsZero() && !start.After(j.ConfirmationAfter) {
 			if start.After(previous) {
 				previous = start
 			}

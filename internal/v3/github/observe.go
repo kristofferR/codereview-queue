@@ -230,9 +230,12 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			// A clean review can leave only an editable summary. Rebuild the
 			// once-per-PR witness from the still-visible full commit each time.
 			if result.Result == "clean" && target.Head != p.Head {
-				// A later edit of a superseded summary cannot prove that the
-				// bot ran again. Only its creation is independently dated.
-				prior(result.Reviewer, target.Head, c.CreatedAt)
+				if result.DatedSummary {
+					p.PriorSummaries = append(p.PriorSummaries, result.Summary())
+				} else {
+					// Edits to a legacy summary cannot prove another run.
+					prior(result.Reviewer, target.Head, c.CreatedAt)
+				}
 				continue
 			}
 			if result.Result == "clean" && sha != "" && sha != p.Head {
@@ -273,8 +276,14 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 		}
 		if t.IsOutdated || cmp.Or(root.OriginalCommit.OID, root.PullRequestReview.Commit.OID) != p.Head ||
 			root.PullRequestReview.Commit.OID != "" && root.PullRequestReview.Commit.OID != p.Head {
-			if bound && parent.head == cmp.Or(root.OriginalCommit.OID, root.PullRequestReview.Commit.OID) {
+			if bound && parent.head != p.Head && parent.head == cmp.Or(root.OriginalCommit.OID, root.PullRequestReview.Commit.OID) {
 				prior(name, parent.head, parent.at)
+				if t.IsResolved {
+					if p.PriorResolutions == nil {
+						p.PriorResolutions = make(map[string]string)
+					}
+					p.PriorResolutions[finding.ID] = name
+				}
 			}
 			if !t.IsResolved {
 				finding.Title = "Earlier head · " + finding.Title

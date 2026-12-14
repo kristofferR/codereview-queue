@@ -199,6 +199,55 @@ func TestDispatchFences(t *testing.T) {
 	}
 }
 
+func TestDatedSummaryAtDispatch(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/codex/review-summary-completed.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		start time.Duration
+		want  string
+	}{
+		{"unsolicited", 0, Blocked}, {"confirmation", 0, Posted}, {"retry", 0, Posted},
+		{"same second", 250 * time.Millisecond, Posted}, {"witnessed", 2 * time.Second, Blocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, f := fixture("codex")
+			cutoff := j.StartedAt.Add(time.Minute)
+			switch tc.name {
+			case "confirmation", "same second", "witnessed":
+				j.ConfirmationAfter = cutoff
+			case "retry":
+				j.After = cutoff
+			}
+			completed := cutoff.Add(time.Minute)
+			s := v3.New()
+			if _, err := s.Apply(v3.Event{At: j.StartedAt, Policy: &v3.Policy{Reviewers: catalog.Reviewers()}}); err != nil {
+				t.Fatal(err)
+			}
+			p := v3.Pull{Target: j.Target}
+			e := v3.Event{At: completed, Version: v3.JournalVersion, Pull: &p, Snapshot: true}
+			if tc.start != 0 {
+				e.Reviews = []v3.Review{{Request: j.Request, CommentID: 812, DatedSummary: true, Result: "running", Observed: cutoff.Add(tc.start)}}
+			}
+			if _, err := s.Apply(e); err != nil {
+				t.Fatal(err)
+			}
+			j.SummaryAllowed = func(c v3.ReviewSummary, after time.Time) bool { return s.SummaryAllowed(j.Key(), c, after) }
+			report := strings.NewReplacer("4d9e8bca82123456789012345678901234567890", j.Head, "4d9e8bc", j.Head[:7],
+				"2026-12-14T19:49:04.458235Z", completed.Format(time.RFC3339)).Replace(string(body))
+			c := comment(report, cutoff.Add(time.Second))
+			c["author"] = data{"__typename": "Bot", "login": dialect.NormalizeBotName(j.ReviewerConfig.Login)}
+			c["updatedAt"], c["viewerDidAuthor"] = completed, false
+			f.pull["comments"] = page(c)
+			if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != tc.want || (tc.want == Posted) != (f.sends == 1) {
+				t.Fatalf("unexpected decision on a dated reply: %+v, %v", r, err)
+			}
+		})
+	}
+}
+
 func TestPriorCommandsAndRetry(t *testing.T) {
 	j, f := fixture("codex")
 	co, _ := dialect.CoReviewerByName("codex")

@@ -132,7 +132,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			continue
 		}
 		a := j.Rounds[p.Head].attempts[name]
-		active := slices.Contains(m.Jobs[p.Key()].KnownActive, name) || j.priorAnswer(name).Head != ""
+		active := slices.Contains(m.Jobs[p.Key()].KnownActive, name) || s.priorAnswer(j, name).Head != ""
 		if !active {
 			for _, r := range j.History {
 				if r.Reviewer == name && !r.Unbound && (r.Result == "clean" || r.Result == "findings" || r.Result == "running") {
@@ -266,17 +266,17 @@ func (s *State) acceptDelivery(r *Delivery) {
 // A reply can arrive after the PR advances, or while a lost POST is being
 // recovered. Only retire a command with a later witness for its exact head.
 func (s *State) settlePrior(j *Job) {
-	settle := func(name, head string, observed time.Time) {
+	settle := func(name, head string, u reviewUpdate) {
 		round := j.Rounds[head]
 		if round == nil {
 			return
 		}
 		a := round.attempts[name]
 		c, ok := s.commands[a.handoff]
-		if a.handoff != 0 && (!ok || c.Unconfirmed() || !observed.After(c.Outcome.CreatedAt)) {
+		if a.handoff != 0 && (!ok || c.Unconfirmed() || !u.after(c.Outcome.CreatedAt)) {
 			return
 		}
-		if !observed.After(a.current.observed) {
+		if !u.at.After(a.current.observed) || !u.since.IsZero() && a.current.result == "running" && a.current.observed.After(u.since) {
 			return
 		}
 		if ok {
@@ -290,9 +290,12 @@ func (s *State) settlePrior(j *Job) {
 		}
 	}
 	for name, witness := range j.Pull.Prior {
-		settle(name, witness.Head, witness.Observed)
+		settle(name, witness.Head, reviewUpdate{at: witness.Observed})
 		for head, at := range witness.OtherHeads {
-			settle(name, head, at)
+			settle(name, head, reviewUpdate{at: at})
 		}
+	}
+	for _, summary := range j.Pull.PriorSummaries {
+		settle(summary.Reviewer, summary.Head, j.datedUpdate(summary))
 	}
 }

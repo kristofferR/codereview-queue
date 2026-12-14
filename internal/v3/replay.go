@@ -8,9 +8,9 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 2 detects current-head reviews whose threads were opened and
-// resolved between reads. Older records retain their original admission rules.
-const JournalVersion = 2
+// Version 3 distinguishes resolved threads on earlier heads from same-head
+// dismissals. Older records retain their original confirmation decisions.
+const JournalVersion = 3
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

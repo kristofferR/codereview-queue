@@ -7,7 +7,10 @@ import (
 )
 
 const MaxRecordSize = 16 << 20
-const JournalVersion = 1
+
+// Version 2 detects current-head reviews whose threads were opened and
+// resolved between reads. Older records retain their original admission rules.
+const JournalVersion = 2
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.
@@ -24,7 +27,6 @@ func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 	// Both projections share immutable event data, never mutable attempts.
 	var original *State
 	view := s
-	var version uint8
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 16<<10), MaxRecordSize+1)
 	for scan.Scan() {
@@ -32,15 +34,14 @@ func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 		if err := Decode(scan.Bytes(), &event); err != nil {
 			return nil, fmt.Errorf("record %d: %w", s.Seq+1, err)
 		}
-		if event.Version < version {
+		if event.Version < s.version {
 			return nil, fmt.Errorf("record %d: journal version went backwards", s.Seq+1)
 		}
-		version = event.Version
-		if version == 0 && s.Seq == 0 {
+		if event.Version == 0 && s.Seq == 0 {
 			original = New()
 			original.legacy = true
 		}
-		if original != nil && (version != 0 || event.Request != nil && original.Check(event) != nil) {
+		if original != nil && (event.Version != 0 || event.Request != nil && original.Check(event) != nil) {
 			// Some unversioned previews already issued confirmations.
 			// Switch once, keeping the actual leases of earlier receipts.
 			s, original = view, nil

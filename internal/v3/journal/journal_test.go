@@ -151,11 +151,14 @@ func TestRestoreLegacyStackHandoff(t *testing.T) {
 	if err := s.Apply(v3.Event{Tick: true}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.Apply(v3.Event{Version: 1, Tick: true}); err == nil {
+		t.Fatal("accepted a version downgrade that would prevent reopening")
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || !bytes.HasPrefix(data, []byte(prefix+take)) || !bytes.Contains(data, []byte(`"version":1`)) {
+	if err != nil || !bytes.HasPrefix(data, []byte(prefix+take)) || !bytes.Contains(data, []byte(`"version":2`)) {
 		t.Fatal("new append rewrote history or omitted its version", string(data), err)
 	}
 	openStore(t, dir)

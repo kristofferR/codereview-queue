@@ -124,9 +124,10 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 		e.At = now
 	}
 
-	if e.Version == 0 {
-		e.Version = v3.JournalVersion
+	if e.Version != 0 && e.Version != v3.JournalVersion {
+		return 0, errors.New("new journal records require the current version")
 	}
+	e.Version = v3.JournalVersion
 	data, err := json.Marshal(e)
 	if err != nil {
 		return 0, err

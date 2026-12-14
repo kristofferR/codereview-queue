@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strings"
@@ -124,18 +125,29 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 		j.After = v.FailedAt
 	}
 	answered := v.AnsweredAt
-	var running time.Time
+	var running, previous time.Time
 	for _, r := range v.Reviews {
-		// ReadDispatch handles checks and submissions separately, even
-		// ones which are incomplete as review evidence.
+		// A late check or summary may end activity in its original
+		// pass, but cannot cancel a newer run or answer confirmation.
+		if r.Result == "running" {
+			if r.Observed.After(running) {
+				running = r.Observed
+			}
+			continue
+		}
+		if start := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt); !start.IsZero() && !start.After(j.ConfirmationAfter) {
+			if start.After(previous) {
+				previous = start
+			}
+			continue
+		}
+		// ReadDispatch handles current checks and submissions separately.
 		if r.CommentID == 0 {
 			continue
 		}
 		switch {
 		case r.Result == "retry" && r.RetryAt != nil && now.Before(*r.RetryAt):
 			return Result{Status: Blocked, RetryAt: r.RetryAt, Reason: "reviewer cooldown"}
-		case r.Result == "running":
-			running = r.Observed
 		case !r.Unbound && r.Observed.After(answered):
 			answered = r.Observed
 		case r.Result == "notice" && j.fresh(r.Observed) && !r.Observed.Before(v.CommittedAt):
@@ -145,6 +157,9 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	terminal := answered
 	if v.FailedAt.After(terminal) {
 		terminal = v.FailedAt
+	}
+	if previous.After(terminal) {
+		terminal = previous
 	}
 	// A failure and an answer in the same GitHub second are unordered,
 	// even if the writer supplied the failure as the retry cutoff.

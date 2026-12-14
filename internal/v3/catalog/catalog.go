@@ -156,6 +156,9 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 	default:
 		return v3.Review{}, false
 	}
+	if r.Result != "running" {
+		r.CheckStartedAt = run.StartedAt
+	}
 	return r, !r.Observed.IsZero()
 }
 

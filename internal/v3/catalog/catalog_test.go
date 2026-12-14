@@ -94,8 +94,8 @@ func TestFailedChecksSeparateRetryableRunsFromRefusals(t *testing.T) {
 	} {
 		run.Conclusion = tc.conclusion
 		r, ok := Check(p, target, run)
-		if !ok || r.Result != tc.result || r.Unbound || r.RetryAt != nil || !r.Observed.Equal(run.CompletedAt) {
-			t.Fatalf("conclusion %q got %q", tc.conclusion, r.Result)
+		if !ok || r.Result != tc.result || r.Unbound || r.RetryAt != nil || !r.Observed.Equal(run.CompletedAt) || !r.CheckStartedAt.Equal(run.StartedAt) {
+			t.Fatalf("conclusion %q got %q from %v to %v", tc.conclusion, r.Result, r.CheckStartedAt, r.Observed)
 		}
 	}
 	run.Conclusion = "failure"

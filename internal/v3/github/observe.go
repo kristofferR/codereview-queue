@@ -402,7 +402,9 @@ func (c check) run() gh.CheckRun {
 		Name: c.Name, Status: strings.ToLower(c.Status), Conclusion: strings.ToLower(c.Conclusion),
 		HeadSHA: c.CheckSuite.Commit.OID, HTMLURL: c.URL, StartedAt: c.StartedAt, CompletedAt: c.CompletedAt,
 	}
-	if r.StartedAt.IsZero() {
+	// A queued check can lack a start. The suite can establish activity,
+	// but its creation is never the start of a completed review.
+	if r.StartedAt.IsZero() && r.Status != "completed" {
 		r.StartedAt = c.CheckSuite.CreatedAt
 	}
 	r.App.Slug, r.Output.Title, r.Output.Summary = c.CheckSuite.App.Slug, c.Title, c.Summary

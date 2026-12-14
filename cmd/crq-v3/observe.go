@@ -152,7 +152,8 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	if c.active != nil {
 		skip = c.active.skip
 	}
-	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, time.Now().UTC(), skip)
+	started := time.Now().UTC()
+	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip)
 	if err != nil {
 		return failed(err)
 	}
@@ -170,6 +171,9 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		event, changed := s.Observation(pull, reviews)
 		if !changed {
 			return v3.Event{}, errUnchanged
+		}
+		if event.Snapshot {
+			event.ReadStartedAt = started
 		}
 		return event, nil
 	})

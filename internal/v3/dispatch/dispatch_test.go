@@ -295,6 +295,75 @@ func TestConfirmationPreservesOnlyLiveReviewerActivity(t *testing.T) {
 	}
 }
 
+func TestConfirmationUsesCheckStart(t *testing.T) {
+	for _, tc := range []struct {
+		start time.Duration
+		want  string
+	}{{-time.Second, Posted}, {0, Posted}, {time.Second, Blocked}} {
+		j, f := fixture("bugbot")
+		j.ConfirmationAfter = j.StartedAt.Add(time.Minute)
+		run := reviewerCheck(j, "SUCCESS", j.ConfirmationAfter.Add(time.Minute))
+		run["startedAt"], run["title"] = j.ConfirmationAfter.Add(tc.start), "No issues found"
+		f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(run)}
+		if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != tc.want || (f.sends == 1) != (tc.want == Posted) {
+			t.Fatalf("start relative to confirmation %s: %+v, %v", tc.start, r, err)
+		}
+	}
+}
+
+func TestConfirmationPreservesOverlappingChecks(t *testing.T) {
+	j, f := fixture("bugbot")
+	j.ConfirmationAfter = j.StartedAt.Add(time.Minute)
+	done := reviewerCheck(j, "SUCCESS", j.ConfirmationAfter.Add(time.Minute))
+	done["title"] = "No issues found"
+	live := reviewerCheck(j, "", time.Time{})
+	live["id"], live["status"], live["startedAt"] = "newer", "IN_PROGRESS", j.ConfirmationAfter.Add(-time.Second)
+	f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(live, done)}
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+		t.Fatalf("overlapping check: %+v, %v", r, err)
+	}
+}
+
+func TestMissingCheckStartUsesCompletionInsteadOfSuite(t *testing.T) {
+	j, f := fixture("bugbot")
+	j.ConfirmationAfter = j.StartedAt.Add(time.Minute)
+	done := reviewerCheck(j, "SUCCESS", j.ConfirmationAfter.Add(time.Minute))
+	done["title"], done["startedAt"] = "No issues found", nil
+	done["checkSuite"].(data)["createdAt"] = j.StartedAt
+	f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(done)}
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+		t.Fatalf("check without its own start: %+v, %v", r, err)
+	}
+}
+
+func TestLateSummaryOnlySettlesEarlierActivity(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/greptile/summary-clean.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, f := fixture("greptile")
+	j.ConfirmationAfter = j.StartedAt.Add(time.Minute)
+	check := reviewerCheck(j, "", time.Time{})
+	check["status"] = "IN_PROGRESS"
+	f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(check)}
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+		t.Fatalf("unanswered check: %+v, %v", r, err)
+	}
+	old := dialect.V3ReviewedCommit(j.ReviewerConfig.Login, string(body))
+	c := comment(strings.ReplaceAll(string(body), old, j.Head), j.StartedAt)
+	c["author"], c["viewerDidAuthor"] = data{"login": dialect.NormalizeBotName(j.ReviewerConfig.Login), "__typename": "Bot"}, false
+	c["updatedAt"] = j.ConfirmationAfter.Add(time.Minute)
+	f.pull["comments"] = page(c)
+	check["startedAt"] = j.ConfirmationAfter.Add(time.Second)
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+		t.Fatalf("newer check: %+v, %v", r, err)
+	}
+	check["startedAt"] = j.StartedAt
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Posted || f.sends != 1 {
+		t.Fatalf("completed earlier check: %+v, %v", r, err)
+	}
+}
+
 func TestDispatchFreshCheckAndCooldown(t *testing.T) {
 	j, f := fixture("greptile")
 	j.Mode = "selfheal"

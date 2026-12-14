@@ -1,10 +1,12 @@
 package github
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -22,12 +24,14 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
   $Labels:String, $Reviews:String, $Comments:String, $Threads:String, $Checks:String,
   $skipLabels:Boolean = false, $skipReviews:Boolean = false, $skipComments:Boolean = false,
   $skipThreads:Boolean = false, $skipChecks:Boolean = false) {
+  viewer { login }
   repository(owner:$owner, name:$name) {
     nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
     pullRequest(number:$number) {
-      number headRefOid headRefName baseRefOid baseRefName state title isDraft updatedAt
+      number headRefOid headRefName baseRefOid baseRefName state title body isDraft updatedAt
       headRepository { nameWithOwner }
-      mergeable mergeStateStatus reviewDecision author { login } stack { number }
+      commits(last:1) { nodes { commit { oid committedDate } } }
+      mergeable mergeStateStatus reviewDecision author { login __typename } stack { number baseRefName }
       labels(first:100, after:$Labels) @skip(if:$skipLabels) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes { name }
@@ -38,7 +42,7 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
       }
       comments(first:100, after:$Comments) @skip(if:$skipComments) {
         totalCount pageInfo { hasNextPage endCursor }
-        nodes { fullDatabaseId author { login __typename } body url createdAt updatedAt }
+        nodes { fullDatabaseId author { login __typename } viewerDidAuthor authorAssociation body url createdAt updatedAt }
       }
       reviewThreads(first:100, after:$Threads) @skip(if:$skipThreads) {
         totalCount pageInfo { hasNextPage endCursor }
@@ -81,6 +85,7 @@ type message struct {
 	FullDatabaseID         json.Number
 	Author                 actor
 	ViewerDidAuthor        bool
+	AuthorAssociation      string
 	Body, URL              string
 	Path                   string
 	Line, OriginalLine     int
@@ -123,7 +128,18 @@ type connection[T any] struct {
 }
 
 type label struct{ Name string }
-type stack struct{ Number int }
+type stack struct {
+	Number      int
+	BaseRefName string
+}
+type commits struct {
+	Nodes []struct {
+		Commit struct {
+			OID           string
+			CommittedDate time.Time
+		}
+	}
+}
 type rollup struct {
 	Commit   oid
 	Contexts connection[check]
@@ -133,12 +149,14 @@ type pullInfo struct {
 	Number                                           int
 	HeadRefOID, HeadRefName, BaseRefOID, BaseRefName string
 	State, Title                                     string
-	IsDraft                                          bool
+	draft                                            bool
+	body                                             string
 	UpdatedAt                                        time.Time
-	Mergeable, MergeStateStatus, ReviewDecision      string
+	Mergeable, MergeStateStatus, reviewDecision      string
 	Author                                           actor
 	HeadRepository                                   struct{ NameWithOwner string }
 	StackNumber                                      int
+	StackBase                                        string
 }
 
 type repository struct {
@@ -146,20 +164,25 @@ type repository struct {
 	ViewerPermission          string
 	DefaultBranchRef          struct{ Name string }
 	StargazerCount            int
-	IsArchived                bool
+	archived                  bool
 	LicenseInfo               struct{ SPDXID string }
 }
 
 type response struct {
+	Viewer     struct{ Login string }
 	Repository struct {
 		repository
+		IsArchived  *bool
 		PullRequest struct {
 			pullInfo
-			Stack             *stack
-			Labels            connection[label]
-			Reviews, Comments connection[message]
-			ReviewThreads     connection[thread]
-			StatusCheckRollup *rollup
+			Body, ReviewDecision *string
+			IsDraft              *bool
+			Commits              commits
+			Stack                *stack
+			Labels               connection[label]
+			Reviews, Comments    connection[message]
+			ReviewThreads        connection[thread]
+			StatusCheckRollup    *rollup
 		}
 	}
 }
@@ -167,6 +190,8 @@ type response struct {
 type snapshot struct {
 	repository
 	pullInfo
+	viewer            string
+	Commits           commits
 	stackUnavailable  bool
 	labels            connection[label]
 	reviews, comments connection[message]
@@ -208,9 +233,10 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 	q := query
 	for {
 		var result response
-		// Explicit null means this head has no statuses or the PR is not
-		// stacked. A missing field must not pass the merge or policy gates.
+		// A missing field must not pass the merge or policy gates. Explicit
+		// null is valid for no statuses, no required review and no stack.
 		result.Repository.PullRequest.StatusCheckRollup = &rollup{}
+		result.Repository.PullRequest.ReviewDecision = new(string)
 		if q == query {
 			result.Repository.PullRequest.Stack = &stack{}
 		}
@@ -218,7 +244,7 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 			// Older GitHub installations lack stacks. Never fall back when a
 			// rule might depend on this field to select the right reviewers.
 			if !needsStack && s.Number == 0 && q == query && strings.Contains(err.Error(), "Field 'stack' doesn't exist on type 'PullRequest'") {
-				q = strings.Replace(query, "stack { number }", "", 1)
+				q = strings.Replace(query, "stack { number baseRefName }", "", 1)
 				s.stackUnavailable = true
 				continue
 			}
@@ -226,20 +252,30 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 		}
 		r := result.Repository
 		p := r.PullRequest
-		if !strings.EqualFold(r.NameWithOwner, repo) || p.Number != pr || !objectID.MatchString(p.HeadRefOID) ||
+		if r.IsArchived == nil || p.Body == nil || p.IsDraft == nil ||
+			!strings.EqualFold(r.NameWithOwner, repo) || p.Number != pr || !objectID.MatchString(p.HeadRefOID) ||
 			!objectID.MatchString(p.BaseRefOID) || p.HeadRefName == "" || p.BaseRefName == "" || p.UpdatedAt.IsZero() {
 			return snapshot{}, fmt.Errorf("incomplete or mismatched pull request")
+		}
+		r.archived, p.draft, p.body = *r.IsArchived, *p.IsDraft, *p.Body
+		if p.ReviewDecision != nil {
+			p.reviewDecision = cmp.Or(*p.ReviewDecision, "UNKNOWN")
+		}
+		if tip := p.Commits.Nodes; len(tip) != 0 && (len(tip) != 1 || tip[0].Commit.OID != p.HeadRefOID) {
+			return snapshot{}, fmt.Errorf("commit tip does not match the observed head")
 		}
 		if p.Stack != nil {
 			if p.Stack.Number <= 0 {
 				return snapshot{}, fmt.Errorf("missing pull request stack number")
 			}
-			p.StackNumber = p.Stack.Number
+			p.StackNumber, p.StackBase = p.Stack.Number, p.Stack.BaseRefName
 		}
-		if s.Number != 0 && (s.pullInfo != p.pullInfo || s.repository != r.repository) {
+		if s.Number != 0 && (s.pullInfo != p.pullInfo || s.repository != r.repository ||
+			s.viewer != result.Viewer.Login || !slices.Equal(s.Commits.Nodes, p.Commits.Nodes)) {
 			return snapshot{}, fmt.Errorf("pull request changed during observation")
 		}
 		s.repository, s.pullInfo = r.repository, p.pullInfo
+		s.viewer, s.Commits = result.Viewer.Login, p.Commits
 		if p.State != "OPEN" && p.State != "CLOSED" && p.State != "MERGED" {
 			return snapshot{}, fmt.Errorf("unknown pull request state %q", p.State)
 		}

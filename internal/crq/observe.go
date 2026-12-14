@@ -16,6 +16,7 @@ import (
 // a single fetch serves both the daemon (Pump: DecideFire/Progress) and the
 // loop (Feedback: engine.Completion + finding parsing) without a second path.
 type observation struct {
+	repo     string
 	eng      engine.Observation
 	pull     ghapi.Pull
 	reviews  []ghapi.Review
@@ -46,7 +47,7 @@ func (s *Service) observe(ctx context.Context, cfg Config, repo string, pr int, 
 	if err != nil {
 		return observation{}, err
 	}
-	o := observation{pull: pull}
+	o := observation{repo: NormalizeRepo(repo), pull: pull}
 	o.eng.Open = pull.State == "open" && !pull.Merged
 	if o.eng.Open && len(pull.Head.SHA) >= 9 {
 		o.eng.Head = pull.Head.SHA[:9]

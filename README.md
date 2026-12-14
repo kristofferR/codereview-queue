@@ -18,8 +18,9 @@ so a fleet of parallel agents never stampedes CodeRabbit's shared review limit.
 
 ---
 
-The [experimental v3 queue](docs/v3.md) has a separate binary and journal.
-Run the offline traces or try the local dashboard without changing a v2 fleet.
+The [v3 queue](docs/v3.md) has a separate binary and journal.
+Try the offline traces or compare live observations in shadow mode.
+The [rollout guide](docs/v3-rollout.md) covers ownership, the pilot and rollback.
 
 ## Two jobs, one tool
 

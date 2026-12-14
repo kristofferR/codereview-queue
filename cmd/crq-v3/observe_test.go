@@ -62,14 +62,15 @@ func pullResponse(withdrawn bool) string {
 	if withdrawn {
 		review = empty
 	}
-	return fmt.Sprintf(`{"repository":{"nameWithOwner":"o/r","viewerPermission":"ADMIN","pullRequest":{
+	return fmt.Sprintf(`{"repository":{"nameWithOwner":"o/r","viewerPermission":"ADMIN","isArchived":false,"pullRequest":{
 		"number":1,"state":"OPEN","headRefName":"feature","baseRefName":"main","headRefOid":"%s","baseRefOid":"%s","updatedAt":"2025-10-02T10:00:00Z",
+		"isDraft":false,"body":"","author":{"login":"member","__typename":"User"},"reviewDecision":null,"headRepository":{"nameWithOwner":"o/r"},
 		"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","stack":null,"statusCheckRollup":null,
 		"reviews":%s,"labels":%s,"reviewThreads":%s,"comments":%s}}}`, head, strings.Repeat("a", 40), review, empty, empty, empty)
 }
 
 func TestObservationThroughConfiguredGateway(t *testing.T) {
-	var failed, withdrawn, override atomic.Bool
+	var failed, withdrawn, override, skipped atomic.Bool
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct{ Query string }
 		want := "Bearer fixture-token"
@@ -86,7 +87,11 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 			fmt.Fprint(w, `{"errors":[{"message":"partial snapshot"}]}`)
 			return
 		}
-		fmt.Fprintf(w, `{"data":%s}`, pullResponse(withdrawn.Load()))
+		response := pullResponse(withdrawn.Load())
+		if skipped.Load() {
+			response = strings.Replace(response, `"body":""`, `"body":"<!-- private-skip -->"`, 1)
+		}
+		fmt.Fprintf(w, `{"data":%s}`, response)
 	}))
 	defer gateway.Close()
 	dir := t.TempDir()
@@ -95,6 +100,7 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CRQ_CONFIG", cfg)
+	t.Setenv("CRQ_AUTOREVIEW_SKIP_MARKER", "<!-- private-skip -->")
 	// An explicitly empty URL selects the default gateway, even when a
 	// config file is present. Exercise only the isolated fixture here.
 	for _, key := range []string{"CRQ_SERVER_URL", "CRQ_SERVER_TOKEN"} {
@@ -107,8 +113,18 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _ := start(t, dir)
-	cli(t, dir, "rule", "set", "required", "o/r", "--require", "codex")
+	store, err := journal.Open(filepath.Join(dir, "private"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c := newControl(store)
+	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.policy(v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "required", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}); err != nil {
+		t.Fatal(err)
+	}
 	observe := func(want string) uint64 {
 		t.Helper()
 		err := c.observe(t.Context(), client, "o/r", 1)
@@ -127,6 +143,10 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 	if observe("done") != rev {
 		t.Fatal("unchanged poll wrote another copy")
 	}
+	skipped.Store(true)
+	observe("blocked")
+	skipped.Store(false)
+	observe("done")
 	failed.Store(true)
 	observe("wait")
 	failed.Store(false)

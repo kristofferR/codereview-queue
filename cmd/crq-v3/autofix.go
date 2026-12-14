@@ -20,9 +20,10 @@ import (
 // The coordinator owns the socket and the receipt. The model only gets a
 // local checkout and the prompt. Restarting the coordinator never runs start.
 type coordinator struct {
-	socket   string
-	checkout autofix.Checkout
-	owner    v3.Work
+	socket    string
+	checkout  autofix.Checkout
+	owner     v3.Work
+	automatic bool
 }
 
 func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
@@ -97,7 +98,9 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		receipt = c.owner.Receipt
 		c.checkout, err = autofix.Local(dir, receipt)
 		if err == nil {
-			d, err = c.launch(ctx, *source, m, string(instructions))
+			d, err = c.launch(ctx, func(ctx context.Context) error {
+				return c.checkout.Prepare(ctx, *source, c.owner.Head)
+			}, m, string(instructions))
 		}
 	} else {
 		_, path, _, _ := command("why", args[:2], nil)
@@ -154,6 +157,9 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 	if e.Action != "claim" {
 		e.Target, e.Host, e.Receipt = c.owner.Target, c.owner.Host, c.owner.Receipt
 	}
+	if c.automatic && (e.Action == "claim" || e.Action == "start") {
+		e.Action = "auto_" + e.Action
+	}
 	body, err := json.Marshal(e)
 	if err != nil {
 		return v3.Decision{}, err
@@ -170,7 +176,7 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 	return d, nil
 }
 
-func (c coordinator) launch(ctx context.Context, source string, m autofix.Model, prompt string) (v3.Decision, error) {
+func (c coordinator) launch(ctx context.Context, prepare func(context.Context) error, m autofix.Model, prompt string) (v3.Decision, error) {
 	preparing, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
@@ -190,7 +196,7 @@ func (c coordinator) launch(ctx context.Context, source string, m autofix.Model,
 			}
 		}
 	}()
-	err := c.checkout.Prepare(preparing, source, c.owner.Head)
+	err := prepare(preparing)
 	var project string
 	if err == nil {
 		project, err = c.checkout.Project(preparing, c.owner)
@@ -212,6 +218,9 @@ func (c coordinator) launch(ctx context.Context, source string, m autofix.Model,
 	}
 	// After this point a missing acknowledgement is ambiguous. Keep the
 	// starting record so resume can find a thread, never issue a second start.
+	if c.automatic && !sameFix(d, c.owner) {
+		return v3.Decision{}, errors.New("automatic launch no longer authorized")
+	}
 	id, err := c.checkout.Start(ctx, d, m, prompt)
 	if err != nil {
 		return v3.Decision{}, err
@@ -227,11 +236,17 @@ func (c coordinator) follow(ctx context.Context, d v3.Decision) (v3.Decision, er
 		if err != nil {
 			return v3.Decision{}, err
 		}
+		if action == w.Phase && (action == "question" || action == "recovery") {
+			return d, nil
+		}
 		e := v3.WorkEvent{Action: action}
 		if action == "finished" || action == "failed" || action == "canceled" {
 			if busy, err := c.checkout.Busy(ctx); err != nil {
 				return v3.Decision{}, err
 			} else if busy {
+				if w.Phase == "draining" {
+					return d, nil
+				}
 				return c.send(ctx, v3.WorkEvent{Action: "draining"})
 			}
 			result, err := c.checkout.Inspect(ctx, w.Head)

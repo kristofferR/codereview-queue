@@ -198,6 +198,7 @@ func (s *Service) feedback(ctx context.Context, repo string, pr int, persist boo
 
 func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int, persist bool) (FeedbackReport, error) {
 	repo = NormalizeRepo(repo)
+	persist = persist && !v3Fenced(&st, repo)
 	now := s.clock()
 	round := st.Round(repo, pr)
 	// Retirement removes the persisted round, but this observation still belongs

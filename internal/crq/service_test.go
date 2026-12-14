@@ -3623,7 +3623,13 @@ func TestRotateCalibrationPersistsNewIssue(t *testing.T) {
 	store := NewMemoryStore(cfg)
 	svc := NewService(cfg, gh, store, nil)
 
-	n, err := svc.rotateCalibration(ctx, 1)
+	if _, err := store.Update(ctx, func(st *State) error {
+		svc.rememberWrite(st, "probe", pendingWrite{Repo: cfg.GateRepo, PR: 1, Action: "calibration"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := svc.rotateCalibration(ctx, 1, "probe")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3633,6 +3639,9 @@ func TestRotateCalibrationPersistsNewIssue(t *testing.T) {
 	st, _, _ := store.Load(ctx)
 	if st.CalibrationIssue != n {
 		t.Fatalf("expected state.CalibrationIssue=%d, got %d", n, st.CalibrationIssue)
+	}
+	if st.V2PendingWrites["probe"].PR != n {
+		t.Fatal("interrupted probe would be reconciled against the wrong issue")
 	}
 	if svc.calibrationIssue(st) != n {
 		t.Fatalf("calibrationIssue should return the rotated issue %d, got %d", n, svc.calibrationIssue(st))

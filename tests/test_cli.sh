@@ -16,6 +16,7 @@ if ./crq help | grep -q 'crq wait <repo> <pr>'; then
   echo "unexpected legacy wait command in help" >&2
   exit 1
 fi
+./crq help wait | grep -Fq 'crq wait [<repo> <pr>]'
 if ./crq help | grep -q 'crq enqueue <repo> <pr>'; then
   echo "unexpected legacy enqueue command in help" >&2
   exit 1
@@ -31,6 +32,7 @@ fi
 ./crq help doctor | grep -q 'JSON readiness report'
 
 install_log="$(
+  CRQ_INSTALL_V3=1 \
   CRQ_INSTALL_SOURCE_DIR="$DIR" \
   CRQ_BIN_DIR="$install_tmp/bin" \
   CRQ_SKILL_DIR="$install_tmp/skills/codereview-queue" \
@@ -38,6 +40,8 @@ install_log="$(
 )"
 printf '%s' "$install_log" | grep -q 'installed Codex skill'
 [ -x "$install_tmp/bin/crq" ]
+[ -x "$install_tmp/bin/crq-v3" ]
+"$install_tmp/bin/crq-v3" catalog | jq -e '.reviewers.codex.login' >/dev/null
 [ -f "$install_tmp/skills/codereview-queue/SKILL.md" ]
 grep -q 'crq preflight --type uncommitted' "$install_tmp/skills/codereview-queue/SKILL.md"
 

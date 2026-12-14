@@ -14,9 +14,14 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
-// During the parallel rollout, v3 observes via the existing gateway. It never
-// opens the shared git state or competes with the installed review daemon.
+// All modes observe through the existing gateway. Ordinary shadow observation
+// needs no access to the v2 state repository.
 func (c *control) startIntake(opts intake.Config) error {
+	cfg, err := crq.LoadGatewayConfig()
+	if err != nil {
+		return err
+	}
+	c.shadowSkip = cfg.ReviewExclusion
 	client, err := crq.NewGatewayClient()
 	if err != nil {
 		return err
@@ -33,6 +38,12 @@ func (c *control) startIntake(opts intake.Config) error {
 			for key, j := range s.Jobs {
 				if (!j.Pull.Closed || j.Unverified) && slices.Contains(repos, j.Pull.Repo) {
 					outstanding[key] = j.Pull.Target
+				}
+			}
+			// A final reply may arrive after the first closed snapshot.
+			for _, review := range s.PendingReviews() {
+				if j := s.Jobs[review.Key()]; j != nil && j.Pull.Closed && slices.Contains(repos, j.Pull.Repo) {
+					outstanding[review.Key()] = j.Pull.Target
 				}
 			}
 		})
@@ -133,7 +144,11 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	failed := func(err error) error {
 		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
 	}
-	pull, reviews, err := github.Observe(ctx, client, policy, repo, pr, time.Now().UTC())
+	skip := c.shadowSkip
+	if c.active != nil {
+		skip = c.active.skip
+	}
+	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, time.Now().UTC(), skip)
 	if err != nil {
 		return failed(err)
 	}
@@ -148,7 +163,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 			}
 			return v3.Event{}, errors.New("observation overtaken by a newer policy or job")
 		}
-		event, changed := job.Observation(pull, reviews)
+		event, changed := s.Observation(pull, reviews)
 		if !changed {
 			return v3.Event{}, errUnchanged
 		}

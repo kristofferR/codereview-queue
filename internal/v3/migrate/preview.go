@@ -1,5 +1,5 @@
-// Package migrate previews a cutover from an exported v2 snapshot. It neither
-// opens the v2 store (whose loader can migrate old schemas) nor creates jobs.
+// Package migrate builds a cutover from a frozen v2 export. It never opens
+// the live v2 store, whose loader can migrate old schemas.
 package migrate
 
 import (
@@ -49,24 +49,117 @@ type Queued struct {
 // hostPrimary is the host's CRQ_BOT login; empty uses the v2 CodeRabbit default.
 // A fleet CRQ_BOT override takes precedence over hostPrimary.
 func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time) (Report, error) {
+	old, err := decodeExport(data)
+	if err != nil {
+		return Report{}, err
+	}
+	return preview(old, baseline, hostPrimary, now)
+}
+
+// Keep the v2 field declarations as the schema while bypassing tolerant
+// unmarshal methods for records that can confer ownership or allow a post.
+type round state.Round
+type dispatch state.DispatchClaim
+type coBot state.CoBotRound
+
+type exportedRound struct {
+	round
+	CoBots   map[string]coBot `json:"cobots"`
+	Dispatch *dispatch        `json:"dispatch"`
+}
+
+func (r exportedRound) restore() state.Round {
+	result := state.Round(r.round)
+	result.Dispatch = (*state.DispatchClaim)(r.Dispatch)
+	if len(r.CoBots) > 0 {
+		result.CoBots = make(map[string]state.CoBotRound, len(r.CoBots))
+		for name, co := range r.CoBots {
+			result.CoBots[name] = state.CoBotRound(co)
+		}
+	}
+	return result
+}
+
+func decodeExport(data []byte) (state.State, error) {
 	// Bypass v2's tolerant decoders for policy-bearing records. They preserve
 	// unknown settings on write, but here those settings would disappear.
 	type snapshot state.State
 	type defaults state.FleetDefaults
 	type override state.RepoReviewers
 	type quota state.AccountQuota
+	type solver state.SolverSettings
+	type autofix state.RepoAutofixSwitch
+	type enrollment state.RepoEnrollment
+	type slot state.FireSlot
+	type claim state.WorkClaim
 	var source struct {
 		snapshot
-		Account *quota              `json:"account"`
-		Fleet   defaults            `json:"fleet"`
-		Repos   map[string]override `json:"repos"`
+		Rounds     map[string]exportedRound `json:"rounds"`
+		Archive    []exportedRound          `json:"archive"`
+		FireSlot   *slot                    `json:"fire_slot"`
+		WorkClaims map[string]claim         `json:"work_claims"`
+		Dispatches map[string]dispatch      `json:"dispatches"`
+		Account    *quota                   `json:"account"`
+		Fleet      struct {
+			defaults
+			Solver solver `json:"solver"`
+		} `json:"fleet"`
+		Repos       map[string]override   `json:"repos"`
+		RepoSolver  map[string]solver     `json:"repo_solver"`
+		RepoAutofix map[string]autofix    `json:"repo_autofix"`
+		Enrolled    map[string]enrollment `json:"enrolled"`
+		// Older installations carried these names across the drain → autofix
+		// rename. V2 no longer reads them. In particular, a stale repo_drain
+		// switch cannot overrule a current repo_autofix decision.
+		Drain     *state.AutofixHealth           `json:"drain"`
+		Drains    map[string]state.AutofixHealth `json:"drains"`
+		RepoDrain map[string]autofix             `json:"repo_drain"`
 	}
-	if v3.Decode(data, &source) != nil || source.Version != 7 || source.Account == nil ||
-		source.Rounds == nil || source.Rev < 0 {
-		return Report{}, errors.New("expected a complete v2 schema 7 export from crq debug state")
+	if err := v3.Decode(data, &source); err != nil {
+		return state.State{}, fmt.Errorf("decode v2 export: %w", err)
+	}
+	if source.Version != 7 || source.Account == nil || source.Rounds == nil || source.Rev < 0 {
+		return state.State{}, errors.New("expected a complete v2 schema 7 export from crq debug state")
 	}
 	old := state.State(source.snapshot)
-	old.Account, old.Fleet = state.AccountQuota(*source.Account), state.FleetDefaults(source.Fleet)
+	old.FireSlot = (*state.FireSlot)(source.FireSlot)
+	old.Rounds = make(map[string]state.Round, len(source.Rounds))
+	for key, r := range source.Rounds {
+		old.Rounds[key] = r.restore()
+	}
+	for _, r := range source.Archive {
+		old.Archive = append(old.Archive, r.restore())
+	}
+	old.WorkClaims = make(map[string]state.WorkClaim, len(source.WorkClaims))
+	for key, c := range source.WorkClaims {
+		old.WorkClaims[key] = state.WorkClaim(c)
+	}
+	old.Dispatches = make(map[string]state.DispatchClaim, len(source.Dispatches))
+	for key, c := range source.Dispatches {
+		old.Dispatches[key] = state.DispatchClaim(c)
+	}
+	old.Account, old.Fleet = state.AccountQuota(*source.Account), state.FleetDefaults(source.Fleet.defaults)
+	old.Fleet.Solver = state.SolverSettings(source.Fleet.Solver)
+	old.Repos = make(map[string]state.RepoReviewers, len(source.Repos))
+	for repo, settings := range source.Repos {
+		old.Repos[repo] = state.RepoReviewers(settings)
+	}
+	old.RepoSolver = make(map[string]state.SolverSettings, len(source.RepoSolver))
+	for repo, settings := range source.RepoSolver {
+		old.RepoSolver[repo] = state.SolverSettings(settings)
+	}
+	old.RepoAutofix = make(map[string]state.RepoAutofixSwitch, len(source.RepoAutofix))
+	for repo, settings := range source.RepoAutofix {
+		old.RepoAutofix[repo] = state.RepoAutofixSwitch(settings)
+	}
+	old.Enrolled = make(map[string]state.RepoEnrollment, len(source.Enrolled))
+	for repo, settings := range source.Enrolled {
+		old.Enrolled[repo] = state.RepoEnrollment(settings)
+	}
+	return old, nil
+}
+
+func preview(old state.State, baseline v3.Policy, hostPrimary string, now time.Time) (Report, error) {
 	if err := baseline.Validate(); err != nil {
 		return Report{}, fmt.Errorf("invalid baseline: %w", err)
 	}
@@ -105,10 +198,39 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 	if primary == "" || inherited[primary].Mode == "" || inherited[primary].Mode == "off" {
 		return Report{}, errors.New("baseline must include the active v2 primary reviewer")
 	}
+	// A repository can enable a reviewer that the host baseline never
+	// mentioned. Such reviewers still inherit their v2 review-once default.
+	onceDefault := map[string]bool{}
+	for name, cfg := range baseline.Reviewers {
+		co, _ := dialect.CoReviewerByName(cfg.Login)
+		onceDefault[name] = co.DefaultOnce
+	}
+	onceList, onceSet := f.Env["CRQ_REVIEW_ONCE"]
+	if onceSet {
+		clear(onceDefault)
+		for _, raw := range strings.Split(onceList, ",") {
+			bot := strings.TrimSpace(raw)
+			if bot == "" {
+				continue
+			}
+			if co, known := dialect.CoReviewerByName(strings.ToLower(bot)); known {
+				bot = co.Login
+			}
+			id := names[login(bot)]
+			if id == "" {
+				return Report{}, errors.New("review-once setting names a reviewer missing from the baseline catalog")
+			}
+			onceDefault[id] = true
+		}
+	}
 	out := Report{Revision: old.Rev, Primary: primary, Policy: baseline, Blockers: []string{}}
 	out.Policy.Rules = slices.Clone(baseline.Rules)
-	if f.MinInterval != "" {
-		interval, err := time.ParseDuration(strings.TrimSpace(f.MinInterval))
+	interval := f.MinInterval
+	if interval == "" {
+		interval = f.Env["CRQ_MIN_INTERVAL"]
+	}
+	if interval != "" {
+		interval, err := time.ParseDuration(strings.TrimSpace(interval))
 		if err != nil || interval < 0 {
 			return Report{}, errors.New("invalid v2 metered review interval")
 		}
@@ -124,7 +246,7 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 		if ov.SetOnce {
 			out.Blockers = append(out.Blockers, repo+" has a review-once override")
 		}
-		if !ov.SetRequired && !ov.SetCoBots && !ov.PrimaryOff && !ov.SetOnce {
+		if !ov.SetRequired && !ov.SetCoBots && !ov.PrimaryOff && !ov.SetOnce && !(repo == "" && onceSet) {
 			return nil
 		}
 		enabled, required := map[string]bool{}, map[string]bool{}
@@ -177,6 +299,8 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 			}
 			if ov.SetOnce {
 				sel.Once = once[name] && sel.Mode != "off"
+			} else if sel.Mode != "off" && (onceSet || inherited[name].Mode == "" || inherited[name].Mode == "off") {
+				sel.Once = onceDefault[name]
 			}
 			next[name] = sel
 		}
@@ -198,11 +322,11 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 		out.Policy.Rules = append(out.Policy.Rules, v3.Rule{ID: "v2-head-limit", MaxReviewRounds: limit})
 	}
 	repoStart := len(out.Policy.Rules)
-	for i, repo := range slices.Sorted(maps.Keys(source.Repos)) {
+	for i, repo := range slices.Sorted(maps.Keys(old.Repos)) {
 		if !v3.ValidRepo(repo) {
 			return Report{}, errors.New("invalid v2 repository override")
 		}
-		if err := layer(fmt.Sprintf("v2-repo-%d", i+1), repo, state.RepoReviewers(source.Repos[repo])); err != nil {
+		if err := layer(fmt.Sprintf("v2-repo-%d", i+1), repo, old.Repos[repo]); err != nil {
 			return Report{}, err
 		}
 	}
@@ -257,6 +381,13 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	r.Queue = map[string]Queued{}
 	r.ReviewedHeads = map[string]int{}
 	r.WeeklyFires, r.WeeklyLimit = s.WeeklyFires(now), s.Fleet.WeeklyLimit
+	if raw, ok := s.Fleet.Env["CRQ_WEEKLY_LIMIT"]; ok && r.WeeklyLimit == nil {
+		limit, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || limit < 0 {
+			return errors.New("invalid v2 weekly review allowance")
+		}
+		r.WeeklyLimit = &limit
+	}
 	for key, heads := range s.ReviewedHeads {
 		r.ReviewedHeads[key] = len(heads)
 	}
@@ -308,6 +439,9 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	if held && s.FireSlot != nil {
 		r.SlotUntil = s.FireSlot.HoldUntil
 	}
+	if t := s.FireSlotHoldUntil; s.V3PrimaryOwner == "" && t != nil && t.After(now) && t.After(stamp(r.SlotUntil)) {
+		r.SlotUntil = t
+	}
 	s.ClearSlotHold()
 	if s.LastFired != nil {
 		until := s.LastFired.Add(time.Duration(r.Policy.Reviewers[primary].Interval))
@@ -321,7 +455,8 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 		}
 	}
 	add(s.Leader != nil && s.Leader.ExpiresAt.After(now), "v2 autoreview leader is still active")
-	add(held, "v2 still holds the metered review slot")
+	add(held && s.V3PrimaryOwner == "", "v2 still holds the metered review slot")
+	add(s.V3PrimaryOwner != "", "return the v3 metered account reservation before restoring v2")
 	add(r.BlockedUntil != nil, "wait for the v2 account quota window")
 	add(r.PacedUntil != nil, "wait for the v2 metered pacing window")
 	add(len(r.Held) > 0, "preserve held PRs before enabling review")
@@ -332,7 +467,7 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	add(len(s.Enrolled)+len(s.MissingRepos)+len(s.RepoAliases) > 0, "review repository enrollment, exclusions and renames separately")
 	add(len(s.RepoSolver)+len(s.RepoAutofix)+len(s.OnePass)+len(s.OnePassEvidence) > 0 ||
 		!s.Fleet.Solver.Empty() || s.Fleet.AutofixDefault != nil, "autofix, solver and campaign settings require manual review")
-	add(s.Fleet.WeeklyLimit != nil, "the weekly fair-use threshold has no direct equivalent")
+	add(r.WeeklyLimit != nil && *r.WeeklyLimit > 0, "the v2 weekly forecast becomes a rolling limit on imported primary handoffs")
 	_, recordedPrimary := s.Fleet.Env["CRQ_BOT"]
 	add(len(s.Fleet.Env) > 1 || len(s.Fleet.Env) == 1 && !recordedPrimary,
 		"additional fleet environment settings require manual review")

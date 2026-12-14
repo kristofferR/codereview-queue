@@ -589,7 +589,7 @@ func (s *Service) reopenForChangedReviewers(st *State, repo string, before, afte
 		default:
 			continue
 		}
-		if !open[round.PR] {
+		if !open[round.PR] || v3Fenced(st, repo) {
 			if !round.ReviewersChanged || !sameLogins(round.ForceCoReviewers, forced) ||
 				primaryChanged && (round.PrimarySettled || round.CoOnly) {
 				marked := round

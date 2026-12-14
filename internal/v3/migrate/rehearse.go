@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -47,6 +48,10 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 	}
 	if s.Now.IsZero() {
 		return Rehearsal{}, errors.New("rehearsal requires a nonempty v3 journal")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(export))
+	if s.Imported != nil && !strings.EqualFold(s.Imported.SHA256, digest) {
+		return Rehearsal{}, errors.New("rollback requires the exact frozen export used to seed this journal")
 	}
 	frozen, err := Preview(export, baseline, primary, s.Now)
 	if err != nil {
@@ -114,6 +119,6 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 	add(true, "verify both writers are stopped and compare the frozen checksums before restoring one writer")
 	return Rehearsal{
 		At: s.Now, Sequence: s.Seq, Frozen: frozen, Rollback: g,
-		ExportSHA256: fmt.Sprintf("%x", sha256.Sum256(export)), JournalSHA256: fmt.Sprintf("%x", hash.Sum(nil)),
+		ExportSHA256: digest, JournalSHA256: fmt.Sprintf("%x", hash.Sum(nil)),
 	}, nil
 }

@@ -113,6 +113,7 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "coderabbit/review-skipped-auto-reviews-disabled.md", reviewSkipped: false, summaryOnly: true},
 		{file: "coderabbit/already-reviewed.md", alreadyDone: true, autoReply: true},
 		{file: "coderabbit/completion-reply.md", completionReply: true, autoReply: true},
+		{file: "coderabbit/failed-pre-merge.md"},
 		// The standalone trailer is an ack; a real finding CARRYING the trailer
 		// must stay actionable (a substring match dropped four real findings).
 		{file: "coderabbit/thread-ack-also-applies.md", nonActionable: true},
@@ -325,6 +326,52 @@ func TestCodeRabbitSubmittedFindings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubmittedCheckFailureRequiresMatchingRange(t *testing.T) {
+	head := strings.Repeat("b", 40)
+	review := ReviewMeta{ID: 12, CommitID: head, HTMLURL: "https://example.org/review/12"}
+	heading := readGolden(t, "coderabbit/failed-pre-merge.md")
+	rangeLine := "Reviewing files that changed from the base of the PR and between " + strings.Repeat("a", 40) + " and " + head + "."
+	commits := "\n<details>\n<summary>📥 Commits</summary>\n\n" + rangeLine + "\n\n</details>\n"
+	body := "---\n<!-- checks:start -->\n" + heading + commits
+	got := ParseCodeRabbitSubmittedFindings(body, review)
+	if len(got) != 1 || got[0].Title != "Failed pre-merge checks (1)" || got[0].Body != body ||
+		got[0].URL != review.HTMLURL || got[0].ReviewID != review.ID {
+		t.Fatalf("missing check failure and its evidence: %+v", got)
+	}
+	wrapped := "\n<details>\n<summary><picture><img alt=\"\"></picture> Commits</summary>\n" +
+		"<dl>\n<dd>\n<br>\n\n" + rangeLine + "\n\n</dd>\n</dl>\n</details>\n"
+	example := "\n```md\n<!--\n" + commits + "```\n"
+	for _, valid := range []string{
+		strings.ReplaceAll(heading+example+wrapped, "\n", "\r\n"),
+		"<!--checks:start-->\n" + heading + commits,
+		heading + "Escape `<!--` before rendering.\n" + commits,
+		heading + "<!--\n```\n-->\n" + commits,
+		heading + "<pre>\n<!-- </pre> -->" + commits + "</pre>\n" + commits,
+	} {
+		if got := ParseCodeRabbitSubmittedFindings(valid, review); len(got) != 1 {
+			t.Errorf("lost the report's commit section in %q", valid)
+		}
+	}
+	for _, other := range []string{
+		heading, "> " + heading + commits, "Example:\n" + body, body + commits,
+		heading + "\n" + rangeLine, heading + "\n```" + commits + "```\n", heading + "\n<!--" + commits + "-->",
+		heading + "\n~~~~\n~~~\n" + commits + "~~~~\n",
+		"    " + heading + commits, "\t" + heading + commits, heading + "<pre>" + commits + "</pre>",
+		heading + "<code>" + commits + "</code>", heading + "<pre>\n<!-- </pre> -->" + commits + "</pre>",
+		heading + "<pre><code>\n</code>\n" + commits + "</pre>",
+		heading + strings.Replace(commits, rangeLine, "<pre>\n<code>\n"+rangeLine+"\n</code>\n</pre>", 1),
+		strings.Replace(body, rangeLine, "> "+rangeLine, 1),
+		strings.Replace(body, head, head+"0", 1),
+		strings.Replace(body, strings.Repeat("a", 40), strings.Repeat("a", 41), 1),
+		strings.Replace(body, head, strings.Repeat("c", 40), 1),
+		strings.Replace(body, "(1)", "(0)", 1),
+	} {
+		if got := ParseCodeRabbitSubmittedFindings(other, review); len(got) != 0 {
+			t.Errorf("unverified pre-merge report yielded %+v", got)
+		}
 	}
 }
 

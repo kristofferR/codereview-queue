@@ -178,7 +178,7 @@ func (s *Service) mergeDone(ctx context.Context, report NextReport, pull ghapi.P
 		return false, false, "", err
 	}
 	cfg := s.cfgFor(st, report.Repo)
-	if cfg.MergeMethod == "" || cfg.OnePass {
+	if v3Fenced(&st, report.Repo) || cfg.MergeMethod == "" || cfg.OnePass {
 		return false, false, "", nil
 	}
 	switch {
@@ -205,7 +205,7 @@ func (s *Service) mergeDone(ctx context.Context, report NextReport, pull ghapi.P
 	if s.cfg.DryRun {
 		return true, false, "dry run: would merge with " + cfg.MergeMethod, nil
 	}
-	result, err := s.gh.MergePull(ctx, report.Repo, report.PR, report.HeadOID, cfg.MergeMethod)
+	result, err := s.mergeWithClaim(ctx, st.Rev, report.Repo, report.PR, report.HeadOID, cfg.MergeMethod)
 	if err != nil {
 		return true, false, "", err
 	}
@@ -217,4 +217,24 @@ func (s *Service) mergeDone(ctx context.Context, report NextReport, pull ghapi.P
 		return true, false, reason, nil
 	}
 	return true, true, "merged with " + cfg.MergeMethod, s.retireMerged(ctx, report.Repo, report.PR)
+}
+
+// A merge can claim only the revision whose policy authorized it.
+func (s *Service) mergeWithClaim(ctx context.Context, rev int64, repo string, pr int, head, method string) (ghapi.MergeResult, error) {
+	w := pendingWrite{Action: "merge", Repo: repo, PR: pr, Head: head}
+	mergeCtx, finish, err := s.claimV2Write(ctx, w, func(st *State) error {
+		if _, busy := st.LiveDispatchUntil(repo, pr, s.clock()); busy || st.Rev != rev {
+			return ErrNoChange
+		}
+		return nil
+	})
+	if err != nil {
+		return ghapi.MergeResult{}, err
+	}
+	if finish == nil {
+		return ghapi.MergeResult{Message: "merge deferred because shared state or ownership changed"}, nil
+	}
+	result, err := s.gh.MergePull(mergeCtx, repo, pr, head, method)
+	finish(definiteWrite(err))
+	return result, err
 }

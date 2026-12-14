@@ -547,12 +547,14 @@ func TestArchivedTriggerClaimClearsWhenItsPostFinishes(t *testing.T) {
 	svc := NewService(cfg, newFakeGitHub(), store, nil)
 	now := time.Now()
 	var claimed Round
+	token := randomToken()
 	if _, err := store.Update(ctx, func(st *State) error {
 		round, err := st.NewRound("o/stopped", 7, "abcdef123", now)
 		if err != nil {
 			return err
 		}
 		round.ClaimCo("cursor[bot]", now)
+		svc.rememberCoWrite(st, *round, token, "cursor[bot]")
 		st.PutRound(*round)
 		claimed = *round
 		_, err = st.Supersede("o/stopped", 7, "fedcba987", now.Add(time.Second))
@@ -561,7 +563,7 @@ func TestArchivedTriggerClaimClearsWhenItsPostFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	svc.fireCoTrigger(ctx, cfg, claimed, "cursor[bot]")
+	svc.fireCoTrigger(ctx, cfg, claimed, token, "cursor[bot]")
 	if _, err := svc.SetEnrollment(ctx, "o/stopped", false, "stop reviewing this"); err != nil {
 		t.Fatalf("turning the repository off after the archived poster finished: %v", err)
 	}

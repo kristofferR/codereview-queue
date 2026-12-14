@@ -7,6 +7,7 @@ REPO="${CRQ_INSTALL_REPO:-kristofferR/codereview-queue}"
 REF="${CRQ_INSTALL_REF:-main}"
 BIN_DIR="${CRQ_BIN_DIR:-$HOME/.local/bin}"
 NAME="crq"
+install_v3="${CRQ_INSTALL_V3:-0}"
 SKILL_NAME="codereview-queue"
 SKILL_DEST="${CRQ_SKILL_DIR:-${CODEX_HOME:-$HOME/.codex}/skills/$SKILL_NAME}"
 
@@ -139,7 +140,7 @@ install_skill() {
 
 asset="crq_${os}_${arch}.tar.gz"
 release_url="https://github.com/${REPO}/releases/latest/download/${asset}"
-if [ -z "${CRQ_INSTALL_REF:-}" ] && [ -z "${CRQ_INSTALL_SOURCE_DIR:-}" ]; then
+if [ "$install_v3" != 1 ] && [ -z "${CRQ_INSTALL_REF:-}" ] && [ -z "${CRQ_INSTALL_SOURCE_DIR:-}" ]; then
   say "trying release asset $release_url"
   if download "$release_url" "$rel/crq.tgz" 2>/dev/null \
     && tar -xzf "$rel/crq.tgz" -C "$rel" 2>/dev/null \
@@ -162,6 +163,12 @@ ensure_source_dir
 
 say "building crq"
 ( cd "$src_dir" && go build -trimpath -ldflags "-s -w" -o "$tmp/crq" ./cmd/crq )
+if [ "$install_v3" = 1 ]; then
+  # Use matching builds for the gateway, agent router and private writer.
+  ( cd "$src_dir" && go build -trimpath -ldflags "-s -w" -o "$tmp/crq-v3" ./cmd/crq-v3 )
+  install_binary "$tmp/crq-v3" "$BIN_DIR/crq-v3"
+  say "installed to $BIN_DIR/crq-v3"
+fi
 install_binary "$tmp/crq" "$BIN_DIR/$NAME"
 say "installed to $BIN_DIR/$NAME"
 install_skill

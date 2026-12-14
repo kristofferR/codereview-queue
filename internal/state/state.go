@@ -551,6 +551,16 @@ type State struct {
 	Account               AccountQuota `json:"account"`
 	Leader                *LeaderLease `json:"leader,omitempty"`
 
+	// V3PrimaryEpoch survives release. A stale rollback must never revoke
+	// the next holder of the metered account, even if the rollout ID recurs.
+	V3PrimaryEpoch int64      `json:"v3_primary_epoch,omitempty"`
+	V3PrimaryOwner string     `json:"v3_primary_owner,omitempty"`
+	V3PrimaryRepos []string   `json:"v3_primary_repos,omitempty"`
+	V3PrimarySince *time.Time `json:"v3_primary_since,omitempty"`
+	// Requests whose outcome the sender has not yet confirmed. Unlike a
+	// lease, an unanswered remote write cannot expire into a safe transfer.
+	V2PendingWrites map[string]V2PendingWrite `json:"v2_pending_writes,omitempty"`
+
 	// LeaderCapabilities is outside Leader so old binaries' tolerant state
 	// writer carries it across lease renewals and unrelated state mutations.
 	LeaderCapabilities *LeaderCapabilityLease `json:"leader_capabilities,omitempty"`
@@ -708,7 +718,11 @@ const SchemaVersion = 7
 
 // WriterCaps is what THIS binary understands. Bump it when a state field starts
 // changing decisions, so a fleet running two versions can tell.
-const WriterCaps = 20
+const WriterCaps = 21
+
+// CapsV3Fence protects a repository handed to v3 from v2 manual work,
+// confirmation rounds and re-enrollment while the handoff is in force.
+const CapsV3Fence = 21
 
 // CapsRepoReconcile is the capability autoreview and autofix hosts need to
 // honour RepoAliases and MissingRepos. An older watcher still named for a
@@ -1685,6 +1699,9 @@ func (s *State) SlotRound() *Round {
 // round that converged without its primary would free the slot for a second
 // concurrent metered command.
 func (s *State) SlotHeld(now time.Time) bool {
+	if s.V3PrimaryOwner != "" {
+		return true
+	}
 	if s.FireSlot != nil && s.SlotRound() != nil {
 		return true
 	}

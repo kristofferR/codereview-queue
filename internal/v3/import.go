@@ -1,0 +1,371 @@
+package v3
+
+import (
+	"cmp"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Import is a one-time seed for a fresh journal. It records restrictions
+// and prior spend. Only a new observation can supply a job or verdict.
+type Import struct {
+	SHA256          string                 `json:"sha256"`
+	FenceID         string                 `json:"fence_id,omitempty"`
+	WriterHost      string                 `json:"writer_host,omitempty"`
+	PrimaryEpoch    int64                  `json:"primary_epoch,omitempty"`
+	InflightTimeout Duration               `json:"inflight_timeout,omitempty"`
+	Revision        int64                  `json:"revision"`
+	Repos           []string               `json:"repos"`
+	AutofixDisabled []string               `json:"autofix_disabled,omitempty"`
+	Policy          Policy                 `json:"policy"`
+	Primary         string                 `json:"primary"`
+	Last            time.Time              `json:"last,omitzero"`
+	Until           time.Time              `json:"until,omitzero"`
+	WeeklyLimit     *int                   `json:"weekly_limit,omitempty"`
+	Fires           []time.Time            `json:"fires,omitempty"`
+	Jobs            map[string]ImportedJob `json:"jobs,omitempty"`
+}
+
+type ImportedJob struct {
+	Hold              bool              `json:"hold,omitempty"`
+	HoldSHA256        string            `json:"hold_sha256,omitempty"`
+	Uncertain         bool              `json:"uncertain,omitempty"`
+	ReviewedHeads     []string          `json:"reviewed_heads,omitempty"`
+	KnownActive       []string          `json:"known_active,omitempty"`
+	Head              string            `json:"head,omitempty"`
+	Finalized         bool              `json:"finalized,omitempty"`
+	Queued            bool              `json:"queued,omitempty"`
+	Sequence          int64             `json:"sequence,omitempty"`
+	LastAttemptAt     time.Time         `json:"last_attempt_at,omitzero"`
+	RetryAt           time.Time         `json:"retry_at,omitzero"`
+	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`
+	Commands          []ImportedCommand `json:"commands,omitempty"`
+}
+
+// A v2 command may have outlived the bounded archive that named its head.
+// Keep such IDs as historical tombstones, never as answers.
+type ImportedCommand struct {
+	Reviewer string    `json:"reviewer"`
+	Head     string    `json:"head,omitempty"`
+	ID       int64     `json:"id"`
+	At       time.Time `json:"at,omitzero"`
+}
+
+func (j ImportedJob) HasCommand(id int64) bool {
+	_, found := slices.BinarySearchFunc(j.Commands, id, func(c ImportedCommand, id int64) int {
+		return cmp.Compare(c.ID, id)
+	})
+	return found
+}
+
+// Never adopt a trigger that predates a v2 retry, even if its head
+// binding was evicted from the archive or its comment was edited.
+func (j ImportedJob) AfterCommand(reviewer string, after time.Time) time.Time {
+	if j.LastAttemptAt.After(after) {
+		after = j.LastAttemptAt
+	}
+	for _, c := range j.Commands {
+		if c.Reviewer == reviewer && c.At.After(after) {
+			after = c.At
+		}
+	}
+	return after
+}
+
+func (m *Import) Contains(repo string) bool {
+	_, found := slices.BinarySearch(m.Repos, repo)
+	return found
+}
+
+// A rollback needs exact receipts for the distinct-head budget, including
+// a review that was withdrawn after delivery.
+func (j *Job) ReviewedCommits() []string {
+	var heads []string
+	for head, r := range j.Rounds {
+		if r.reviewed {
+			heads = append(heads, head)
+		}
+	}
+	slices.Sort(heads)
+	return heads
+}
+
+func (j *Job) VerifiedHead() bool {
+	return !j.Unverified && j.Pull.Head != "" && j.observedHead == j.Pull.Head
+}
+
+func (s *State) checkImport(m *Import, at time.Time) error {
+	if s.Imported != nil || len(s.Jobs) != 0 || s.Seq != 0 && (s.Seq != 1 || s.PolicyRevision != 1 || len(s.Policy.Rules) > 0) {
+		return errors.New("v2 import needs a fresh journal")
+	}
+	if digest, err := hex.DecodeString(m.SHA256); err != nil || len(digest) != 32 || m.Revision < 0 || m.PrimaryEpoch < 0 || m.InflightTimeout < 0 {
+		return errors.New("invalid v2 export fingerprint or revision")
+	}
+	if (m.FenceID != "" || m.WriterHost != "") && (!nameRE.MatchString(m.FenceID) || !nameRE.MatchString(m.WriterHost)) {
+		return errors.New("expected both a valid v2 fence ID and writer host")
+	}
+	if len(m.Repos) == 0 || !slices.IsSorted(m.Repos) {
+		return errors.New("v2 import needs a sorted explicit repository list")
+	}
+	for i, repo := range m.AutofixDisabled {
+		if !m.Contains(repo) || i > 0 && repo <= m.AutofixDisabled[i-1] {
+			return errors.New("invalid imported autofix exclusion")
+		}
+	}
+	if err := s.validatePolicy(m.Policy); err != nil {
+		return err
+	}
+	for _, rule := range m.Policy.Rules {
+		if !m.Contains(rule.Scope.Repo) {
+			return errors.New("v2 import rules must be scoped to the selected repositories")
+		}
+	}
+	for i, repo := range m.Repos {
+		if !ValidRepo(repo) || i > 0 && repo == m.Repos[i-1] {
+			return errors.New("invalid or repeated v2 import repository")
+		}
+		gate := false
+		for _, sel := range m.Policy.resolve(Pull{Target: Target{Repo: repo}}, at).reviewers {
+			gate = gate || sel.Mode == "required"
+		}
+		if !gate {
+			return fmt.Errorf("v2 import leaves %s without a required reviewer", repo)
+		}
+	}
+	if _, known := m.Policy.Reviewers[m.Primary]; !known || m.Last.After(at) || m.WeeklyLimit != nil && *m.WeeklyLimit < 0 {
+		return errors.New("invalid imported metered reviewer or allowance")
+	}
+	for i, t := range m.Fires {
+		if t.IsZero() || t.After(at) || i > 0 && t.Before(m.Fires[i-1]) {
+			return errors.New("invalid imported review history")
+		}
+	}
+	ids := map[int64]bool{}
+	for key, j := range m.Jobs {
+		repo, num, _ := strings.Cut(key, "#")
+		n, err := strconv.Atoi(num)
+		if err != nil || n <= 0 || key != Key(repo, n) || !m.Contains(repo) {
+			return errors.New("invalid or out-of-scope v2 import key")
+		}
+		if j.HoldSHA256 != "" {
+			if digest, err := hex.DecodeString(j.HoldSHA256); !j.Hold || err != nil || len(digest) != 32 {
+				return fmt.Errorf("invalid imported hold identity for %s", key)
+			}
+		}
+		if j.Head != "" && !nameRE.MatchString(j.Head) || j.Head == "" && (j.Queued || j.Finalized || !j.ConfirmationAfter.IsZero()) || j.Finalized && j.Queued ||
+			j.LastAttemptAt.After(at) || j.ConfirmationAfter.After(at) || !j.Queued && (j.Sequence != 0 || !j.RetryAt.IsZero()) {
+			return fmt.Errorf("invalid imported round for %s", key)
+		}
+		for i, h := range j.ReviewedHeads {
+			if !nameRE.MatchString(h) || i > 0 && h <= j.ReviewedHeads[i-1] {
+				return fmt.Errorf("invalid imported reviewed heads for %s", key)
+			}
+		}
+		for i, name := range j.KnownActive {
+			if _, known := m.Policy.Reviewers[name]; !known || i > 0 && name <= j.KnownActive[i-1] {
+				return fmt.Errorf("invalid imported reviewer activity for %s", key)
+			}
+		}
+		for i, c := range j.Commands {
+			_, known := m.Policy.Reviewers[c.Reviewer]
+			if !known || c.ID <= 0 || ids[c.ID] || i > 0 && c.ID <= j.Commands[i-1].ID || c.At.After(at) || c.Head != "" && !nameRE.MatchString(c.Head) {
+				return fmt.Errorf("invalid imported command for %s", key)
+			}
+			ids[c.ID] = true
+		}
+	}
+	return nil
+}
+
+func (s *State) acceptImport(m *Import) {
+	s.Imported = m
+	s.Policy, s.PolicyRevision = m.Policy, s.Seq
+	if !m.Last.IsZero() {
+		s.Last[m.Primary] = m.Last
+	}
+	if !m.Until.IsZero() {
+		s.Until[m.Primary] = m.Until
+	}
+	s.weeklyFires = slices.Clone(m.Fires)
+}
+
+func (s *State) importJob(j *Job, p Pull) {
+	if s.Imported == nil {
+		return
+	}
+	j.Unverified = true
+	old := s.Imported.Jobs[p.Key()]
+	j.ReviewedHeads = len(old.ReviewedHeads)
+	if old.Hold {
+		j.Hold = "preserved v2 hold, inspect the frozen export before releasing"
+	}
+	if old.Uncertain {
+		j.Hold = "verify outstanding v2 commands before releasing"
+	}
+}
+
+// V2 retained abbreviated commit IDs. A prefix can withhold a duplicate
+// request or mark prior spend, but never identify an answer.
+func sameImportedHead(old, head string) bool {
+	return old != "" && (old == head || len(old) >= 7 && strings.HasPrefix(head, old))
+}
+
+func (old ImportedJob) reviewed(head string, rounds map[string]*Round) bool {
+	if slices.Contains(old.ReviewedHeads, head) {
+		return true
+	}
+receipts:
+	for _, prefix := range old.ReviewedHeads {
+		if !sameImportedHead(prefix, head) {
+			continue
+		}
+		// A prefix covers one distinct SHA. An exact receipt from a
+		// previous rollback already covers its own SHA separately.
+		for other := range rounds {
+			if other != head && sameImportedHead(prefix, other) && !slices.Contains(old.ReviewedHeads, other) {
+				continue receipts
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (s *State) importRound(j *Job, p Pull) {
+	if s.Imported == nil {
+		return
+	}
+	old := s.Imported.Jobs[p.Key()]
+	r := j.Rounds[p.Head]
+	r.reviewed = old.reviewed(p.Head, j.Rounds)
+	current := sameImportedHead(old.Head, p.Head)
+	if current && !old.ConfirmationAfter.IsZero() {
+		r.ConfirmationAfter, r.confirmationSeq = old.ConfirmationAfter, s.Seq
+	}
+	for _, c := range old.Commands {
+		if !sameImportedHead(c.Head, p.Head) || current && c.Reviewer == s.Imported.Primary && !old.RetryAt.IsZero() {
+			continue
+		}
+		at := c.At
+		if at.IsZero() {
+			at = s.Now
+		}
+		if !at.Before(r.ConfirmationAfter) && at.After(r.attempts[c.Reviewer].requested) {
+			r.attempts[c.Reviewer] = attempt{requested: at}
+		}
+	}
+}
+
+// A new explicit priority overrides old queue order. Otherwise the old
+// signed sequence (including negative manual priorities) precedes new work.
+func (s *State) ahead(j *Job, selected Target) bool {
+	p := j.Pull
+	a, b := j.Rounds[p.Head], s.Jobs[selected.Key()].Rounds[selected.Head]
+	if a.Priority != b.Priority {
+		return a.Priority > b.Priority
+	}
+	if s.Imported != nil {
+		x, y := s.Imported.Jobs[p.Key()], s.Imported.Jobs[selected.Key()]
+		first := x.Queued && sameImportedHead(x.Head, p.Head)
+		next := y.Queued && sameImportedHead(y.Head, selected.Head)
+		if first != next {
+			return first
+		}
+		if first && x.Sequence != y.Sequence {
+			return x.Sequence < y.Sequence
+		}
+	}
+	return a.Sequence < b.Sequence
+}
+
+const fireWindow = 7 * 24 * time.Hour
+
+// A v2 retry can be farther away than the v3 response deadline. Start
+// the clock when the first required reviewer actually becomes eligible.
+func (s *State) importStart(j *Job, at time.Time, e effective) time.Time {
+	m := s.Imported
+	if m == nil || !m.Contains(j.Pull.Repo) {
+		return at
+	}
+	old := m.Jobs[j.Pull.Key()]
+	if sameImportedHead(old.Head, j.Pull.Head) && old.RetryAt.After(at) {
+		at = old.RetryAt
+	}
+	metered := e.reviewers[m.Primary]
+	if metered.Mode != "required" {
+		return at
+	}
+	for name, sel := range e.reviewers {
+		if name != m.Primary && sel.Mode == "required" && sel.Stage <= metered.Stage {
+			return at
+		}
+	}
+	for _, until := range []time.Time{s.availableAt(m.Primary), m.weeklyReset(s.weeklyFires)} {
+		if until.After(at) {
+			at = until
+		}
+	}
+	return at
+}
+
+func (m *Import) weeklyReset(fires []time.Time) time.Time {
+	if n := m.WeeklyLimit; n != nil && *n > 0 && len(fires) >= *n {
+		// V2 counts the boundary timestamp inclusively.
+		return fires[len(fires)-*n].Add(fireWindow + time.Nanosecond)
+	}
+	return time.Time{}
+}
+
+func (s *State) noteImportedFire(req Request) {
+	if s.Imported == nil || req.Reviewer != s.Imported.Primary || s.Imported.WeeklyLimit == nil || *s.Imported.WeeklyLimit == 0 {
+		return
+	}
+	for len(s.weeklyFires) > 0 && s.weeklyFires[0].Before(s.Now.Add(-fireWindow)) {
+		s.weeklyFires = s.weeklyFires[1:]
+	}
+	s.weeklyFires = append(s.weeklyFires, s.Now)
+}
+
+func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool {
+	m := s.Imported
+	if m == nil {
+		return false
+	}
+	if !m.Contains(d.Pull.Repo) {
+		r.Status, r.Reason = "observing", "outside the imported repository scope"
+		return true
+	}
+	if m.FenceID != "" && m.PrimaryEpoch == 0 && r.Name == m.Primary {
+		r.Status, r.Reason = "observing", "v2 still owns the metered reviewer"
+		return true
+	}
+	j := m.Jobs[d.Pull.Key()]
+	var until time.Time
+	if sameImportedHead(j.Head, d.Pull.Head) {
+		round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
+		if j.Finalized && !round.ConfirmationAfter.After(j.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
+			if prev := m.Policy.resolve(d.Pull, now).reviewers[r.Name]; prev.Mode != "" && prev.Mode != "off" {
+				r.Status, r.Reason = "observing", "v2 round closed, verify surviving evidence before requesting another"
+				return true
+			}
+		}
+		if j.RetryAt.After(now) {
+			until, r.Window = j.RetryAt, "v2 retry"
+		}
+	}
+	if end := m.weeklyReset(s.weeklyFires); r.Name == m.Primary && end.After(now) && end.After(until) {
+		until, r.Window = end, "rolling weekly allowance"
+	}
+	if until.IsZero() {
+		return false
+	}
+	r.Status, r.RetryAfter = "cooldown", until
+	r.Reason = r.Window + ", recheck at " + until.UTC().Format(time.RFC3339)
+	d.recheck(until, now)
+	return true
+}

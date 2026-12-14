@@ -113,6 +113,16 @@ func (s *Service) reconcileRepos(ctx context.Context, st State, seen map[string]
 			}
 		}
 		for _, r := range renames {
+			// A destination record normally wins on rename. Never let it
+			// silently discard an active transfer of ownership.
+			if _, exists := st.Enrollment(r.to); v3Fenced(st, r.from) && (exists || st.V3PrimaryOwner != "") {
+				holdOff[r.from], holdOff[r.to] = true, true
+				if _, marked := st.NoteRepoMissing(r.from, now, false); marked {
+					changed = true
+					notes = append(notes, r.from+" was renamed to "+r.to+" during v3 takeover; reconcile before resuming")
+				}
+				continue
+			}
 			// A fix session or an interactive loop holds the old name in its own
 			// memory. Moving its claim out from under it reads to the watcher
 			// as "nobody is fixing this", and a second session starts.
@@ -125,7 +135,7 @@ func (s *Service) reconcileRepos(ctx context.Context, st State, seen map[string]
 				// fire for a pull request somebody is in the middle of.
 				for _, pr := range busy {
 					round := st.Round(r.to, pr)
-					if round == nil || (round.Phase != PhaseQueued && round.Phase != PhaseAwaitingRetry) {
+					if v3Fenced(st, r.to) || round == nil || (round.Phase != PhaseQueued && round.Phase != PhaseAwaitingRetry) {
 						continue
 					}
 					st.EndRound(r.to, pr, "busy under the repository's old name")
@@ -140,7 +150,7 @@ func (s *Service) reconcileRepos(ctx context.Context, st State, seen map[string]
 			// this very rename. Where the new name is listed outright, that
 			// listing is the later and more deliberate statement, so the off
 			// record is dropped instead of being carried over to switch it off.
-			if recorded && !record.Enabled && listed[r.to] {
+			if recorded && !record.Enabled && listed[r.to] && !v3Fenced(st, r.from) {
 				st.ClearEnrollment(r.from)
 				recorded, changed = false, true
 			}
@@ -161,7 +171,7 @@ func (s *Service) reconcileRepos(ctx context.Context, st State, seen map[string]
 			// Rounds that arrived under a name the fleet has switched off must
 			// not fire there. Only a record decides that: this host's own env
 			// says nothing about what another host still reviews.
-			if record, ok := st.Enrollment(r.to); ok && !record.Enabled && s.abandonPendingRounds(st, r.to) {
+			if record, ok := st.Enrollment(r.to); ok && !record.Enabled && !v3Fenced(st, r.to) && s.abandonPendingRounds(st, r.to) {
 				changed = true
 			}
 		}
@@ -181,6 +191,9 @@ func (s *Service) reconcileRepos(ctx context.Context, st State, seen map[string]
 			}
 			changed = true
 			switch {
+			case v3Fenced(st, repo):
+				// Stop v3 through RepoMissing but retain the fence and
+				// frozen work until an explicit handback.
 			case !already:
 				s.endRoundsOfMissingRepo(st, repo, now)
 				notes = append(notes, repo+" is not on GitHub any more (deleted, or not visible to crq); it is skipped, and forgotten if it stays that way")
@@ -383,7 +396,7 @@ func (s *Service) sweepMergedRecords(ctx context.Context, st State) error {
 	leftovers := map[string]map[int]bool{}
 	note := func(key string) {
 		repo, pr, ok := parseHoldKey(key)
-		if !ok || st.Round(repo, pr) != nil {
+		if !ok || st.Round(repo, pr) != nil || v3Fenced(&st, repo) {
 			return
 		}
 		if leftovers[repo] == nil {
@@ -467,6 +480,9 @@ func (s *Service) sweepMergedRecords(ctx context.Context, st State) error {
 		retired := 0
 		_, err = s.store.Update(ctx, func(st *State) error {
 			retired = 0
+			if v3Fenced(st, repo) {
+				return ErrNoChange
+			}
 			for _, pr := range prs {
 				// Rechecked on the state the write lands on: a round may have
 				// appeared since, and then its own retirement owns the merge.

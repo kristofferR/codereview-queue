@@ -27,6 +27,7 @@ func serve(ctx context.Context, dir string, args []string) error {
 	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
 	repos := fs.String("watch", "", "comma-separated owner/repo list to observe through the GitHub gateway")
 	allowed := fs.String("allow-autofix", "", "permit explicit T3 checkouts for watched owner/repo@host pairs")
+	active := fs.String("active", "", "enable dispatch on the exact imported ownership ID")
 	var opts intake.Config
 	fs.DurationVar(&opts.SweepInterval, "sweep", 15*time.Minute, "fallback discovery interval")
 	fs.IntVar(&opts.WebhookPerHour, "webhook-budget", 240, "maximum webhook observations per hour")
@@ -65,6 +66,9 @@ func serve(ctx context.Context, dir string, args []string) error {
 			}
 			c.fixHosts[repo] = host
 		}
+	}
+	if err := c.activate(ctx, dir, *active, opts.Repos, openFleet); err != nil {
+		return err
 	}
 	local, err := listenLocal(dir)
 	if err != nil {
@@ -159,6 +163,9 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	}
 	if c.intake != nil {
 		group.Go(func() { c.intake.Run(ctx) })
+	}
+	if c.active != nil {
+		group.Go(func() { c.sendCommands(ctx) })
 	}
 	var err error
 	select {

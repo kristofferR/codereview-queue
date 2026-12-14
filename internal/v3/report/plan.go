@@ -84,11 +84,18 @@ func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
 	}
 	latest := map[int64]*v3.Review{}
 	current := map[int64]bool{}
+	once := map[string]string{}
+	for _, r := range d.Reviewers {
+		if r.Once {
+			once[r.Name] = r.AnsweredHead
+		}
+	}
 	for i := range job.History {
 		r := &job.History[i]
 		// An archive cannot replace live evidence on the next GitHub read.
-		// A bot may reuse an issue comment across heads.
-		if r.Head == live.Head {
+		// A bot may reuse an issue comment across heads. A once-per-PR
+		// gate can also depend on a summary from a previous head.
+		if r.Head == live.Head || r.Head == once[r.Reviewer] {
 			current[r.CommentID] = true
 		}
 		if old := latest[r.CommentID]; old == nil || !r.Observed.Before(old.Observed) {

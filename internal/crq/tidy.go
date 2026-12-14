@@ -3,6 +3,7 @@ package crq
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -66,6 +67,10 @@ func (s *Service) Tidy(ctx context.Context, repo string, pr int, dryRun bool) (T
 	st, _, err := s.store.Load(ctx)
 	if err != nil {
 		return result, err
+	}
+	if !dryRun && !s.cfg.DryRun && v3Fenced(&st, repo) {
+		result.Kept = append(result.Kept, "repository reserved for crq-v3")
+		return result, nil
 	}
 	// Which comments count as a trigger depends on who reviews, so the whole
 	// path takes a configuration value rather than reading the Service's. That
@@ -188,9 +193,26 @@ func (s *Service) Tidy(ctx context.Context, repo string, pr int, dryRun bool) (T
 	// If this process dies after the state write, the still-present GitHub
 	// comment suppresses the synthetic event; if it dies after the delete, the
 	// tombstone already exists.
-	if err := s.recordTidyState(ctx, repo, pr, cursor, tombstones); err != nil {
+	selectedRound := st.Round(repo, pr)
+	w := pendingWrite{Action: "tidy", Repo: repo, PR: pr, CommentIDs: stale}
+	writeCtx, finish, err := s.claimV2Write(ctx, w, func(st *State) error {
+		// An adoption during the reaction reads can make a stale command
+		// live again. Re-evaluate it on the next pass.
+		if !reflect.DeepEqual(selectedRound, st.Round(repo, pr)) {
+			return ErrNoChange
+		}
+		markTidied(st, repo, pr, cursor, tombstones)
+		return nil
+	})
+	if err != nil {
 		return result, err
 	}
+	if finish == nil {
+		result.Kept = append(result.Kept, "the round or its ownership changed before cleanup")
+		return result, nil
+	}
+	confirmed := true
+	defer func() { finish(confirmed) }()
 
 	var (
 		forget      []int64
@@ -199,7 +221,7 @@ func (s *Service) Tidy(ctx context.Context, repo string, pr int, dryRun bool) (T
 deleteLoop:
 	for i, id := range stale {
 		snapshot := present[id]
-		latest, err := s.gh.GetIssueComment(ctx, repo, id)
+		latest, err := s.gh.GetIssueComment(writeCtx, repo, id)
 		switch {
 		case errors.Is(err, ghapi.ErrNotFound):
 			// It disappeared after the observation. Keep its tombstone: a
@@ -224,7 +246,8 @@ deleteLoop:
 			continue
 		}
 
-		err = s.gh.DeleteIssueComment(ctx, repo, id)
+		err = s.gh.DeleteIssueComment(writeCtx, repo, id)
+		confirmed = confirmed && definiteWrite(err)
 		switch {
 		case err == nil, errors.Is(err, ghapi.ErrNotFound):
 			// Already gone is the outcome we wanted. A recorded command can
@@ -241,8 +264,7 @@ deleteLoop:
 			// A transport failure may arrive after GitHub applied the DELETE.
 			// Keep the prewritten tombstone unless an API response proves the
 			// comment remained on GitHub.
-			var apiErr *ghapi.APIError
-			if errors.As(err, &apiErr) {
+			if definiteWrite(err) {
 				forget = append(forget, id)
 			}
 			// One write failing must not abandon the rest — but it is reported,
@@ -591,27 +613,41 @@ func (s *Service) answered(ctx context.Context, repo string, pr int, obs observa
 // recordTidyState advances the bounded reaction scan and writes command
 // tombstones in one CAS update. It avoids a state commit when neither changed.
 func (s *Service) recordTidyState(ctx context.Context, repo string, pr int, cursor int64, commands []PostedCommand) error {
-	key := QueueKey(repo, pr)
 	_, err := s.store.Update(ctx, func(st *State) error {
-		changed := false
-		if cursor != 0 && st.TidyReactionCursors[key] != cursor {
-			if st.TidyReactionCursors == nil {
-				st.TidyReactionCursors = map[string]int64{}
-			}
-			st.TidyReactionCursors[key] = cursor
-			changed = true
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
 		}
-		before := len(st.TidiedCommands[key])
-		st.RecordTidied(repo, pr, commands...)
-		if len(st.TidiedCommands[key]) != before {
-			changed = true
-		}
-		if !changed {
+		if !markTidied(st, repo, pr, cursor, commands) {
 			return ErrNoChange
 		}
 		return nil
 	})
 	return err
+}
+
+func markTidied(st *State, repo string, pr int, cursor int64, commands []PostedCommand) bool {
+	key := QueueKey(repo, pr)
+	changed := cursor != 0 && st.TidyReactionCursors[key] != cursor
+	if changed {
+		if st.TidyReactionCursors == nil {
+			st.TidyReactionCursors = map[string]int64{}
+		}
+		st.TidyReactionCursors[key] = cursor
+	}
+	before := len(st.TidiedCommands[key])
+	st.RecordTidied(repo, pr, commands...)
+	return changed || len(st.TidiedCommands[key]) != before
+}
+
+// Check inside the adoption CAS as well: cleanup may have won after the
+// caller observed this still-visible command.
+func commandRetired(st *State, r *Round, id int64) bool {
+	for _, cmd := range st.TidiedCommands[QueueKey(r.Repo, r.PR)] {
+		if cmd.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // answeredSince reports whether cmd's bot has demonstrably acted since cmd was
@@ -718,7 +754,7 @@ func (s *Service) tidyAfterPump(ctx context.Context, st State, res PumpResult) e
 // the startup value made saving it in the dashboard change nothing on any daemon
 // while the page reported fleet-wide tidying as on.
 func (s *Service) tidyProgressed(ctx context.Context, st State, repo string, pr int) error {
-	if !s.cfgFor(st, repo).Tidy {
+	if v3Fenced(&st, repo) || !s.cfgFor(st, repo).Tidy {
 		return nil
 	}
 	if _, err := s.Tidy(ctx, repo, pr, false); err != nil {

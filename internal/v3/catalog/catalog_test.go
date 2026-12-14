@@ -80,6 +80,31 @@ func TestChecksMatchAppNameAndCommit(t *testing.T) {
 	}
 }
 
+func TestFailedChecksSeparateRetryableRunsFromRefusals(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	var run gh.CheckRun
+	if err := json.Unmarshal(corpus(t, "greptile/check-clean.json"), &run); err != nil {
+		t.Fatal(err)
+	}
+	target := v3.Target{Head: run.HeadSHA}
+	for _, tc := range []struct{ conclusion, result string }{
+		{"failure", "failed"}, {"timed_out", "failed"}, {"CANCELLED", "failed"},
+		{"skipped", "unavailable"}, {"action_required", "unavailable"}, {"", "unavailable"},
+		{"unrecognized", "unavailable"}, {"success", "clean"},
+	} {
+		run.Conclusion = tc.conclusion
+		r, ok := Check(p, target, run)
+		if !ok || r.Result != tc.result || r.Unbound || r.RetryAt != nil || !r.Observed.Equal(run.CompletedAt) {
+			t.Fatalf("conclusion %q got %q", tc.conclusion, r.Result)
+		}
+	}
+	run.Conclusion = "failure"
+	run.CompletedAt = time.Time{}
+	if FailedCheck(run) {
+		t.Fatal("a missing completion time authorized a retry")
+	}
+}
+
 func TestIssueNoticeUsesEditTimeAndVerifiedLogin(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	at := time.Unix(1000, 0)
@@ -139,6 +164,15 @@ func TestSubmittedOutsideDiffAndShell(t *testing.T) {
 	if _, ok := Submitted(p, target, review); ok {
 		t.Error("accepted another head")
 	}
+	target.Head = strings.Repeat("b", 40)
+	review.CommitID = target.Head
+	if got, ok := Submitted(p, target, review); !ok || !got.Unbound || got.Result != "notice" || len(got.Findings) != 0 || got.Body != review.Body {
+		t.Error("a conflicting blob reference should be visible only as a notice")
+	}
+	review.Body = string(corpus(t, "codex/clean-summary-tada.md"))
+	if _, ok := Submitted(p, target, review); ok {
+		t.Error("a conflicting clean summary answered for this head")
+	}
 }
 
 func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
@@ -156,6 +190,19 @@ func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
 	f := r.Findings[0]
 	if f.ID == "" || f.Title != "Add the missing install warning." || f.URL != review.HTMLURL || f.Head != target.Head {
 		t.Fatalf("prompt finding lost its identity or source: %+v", f)
+	}
+}
+
+func TestSubmittedCoverageCannotContradictTheGitHubCommit(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Head: strings.Repeat("a", 40)}
+	review := gh.Review{
+		ID: 83, SubmittedAt: time.Unix(1001, 0), State: "COMMENTED", CommitID: target.Head,
+		Body: string(corpus(t, "coderabbit/no-actionable-comments.md")) + "\n" + string(corpus(t, "v3/coderabbit-coverage.md")),
+	}
+	review.User.Login, review.User.Type = p.Reviewers["coderabbit"].Login, "Bot"
+	if _, ok := Submitted(p, target, review); ok {
+		t.Error("stale coverage answered for another commit")
 	}
 }
 
@@ -274,6 +321,9 @@ func TestNoticesExplainRecoveryWithoutAuthorizingAnotherHandoff(t *testing.T) {
 		{"codex", "review-error.md", "notice", "Review failed"},
 		{"codex", "usage-limit.md", "notice", "usage limit"},
 		{"coderabbit", "summary-only-free-plan.md", "notice", "Summary-only"},
+		{"coderabbit", "completion-reply.md", "notice", "no commit witness"},
+		{"coderabbit", "no-actionable-comments.md", "notice", "no commit witness"},
+		{"coderabbit", "already-reviewed.md", "notice", "no commit witness"},
 		{"coderabbit", "rate-limit-fair-usage.md", "retry", "cooldown"},
 	} {
 		t.Run(tc.file, func(t *testing.T) {

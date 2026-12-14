@@ -1,5 +1,5 @@
-// Package autofix runs an explicitly requested T3 fix in an isolated local
-// checkout. Only the coordinator communicates with the queue writer.
+// Package autofix runs T3 fixes in isolated local checkouts. Only the
+// coordinator communicates with the queue writer.
 package autofix
 
 import (
@@ -50,21 +50,26 @@ func Local(dir string, receipt uint64) (Checkout, error) {
 
 // Keep GitHub, queue, SSH and provider tokens out of both commands. The
 // T3 CLI talks to its local signed-in service. No shell evaluates arguments.
-func run(ctx context.Context, dir string, input io.Reader, bin string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
+func command(ctx context.Context, dir string, input io.Reader, bin string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir, cmd.Stdin, cmd.WaitDelay = dir, input, 2*time.Second
 	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PWD=" + dir}
 	if bin == "git" {
-		cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_REPLACE_OBJECTS=1")
+		cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_ALLOW_PROTOCOL=file", "GIT_NO_REPLACE_OBJECTS=1")
+		return cmd
 	}
 	for _, k := range []string{"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "T3CODE_HOME"} {
 		if value, ok := os.LookupEnv(k); ok {
 			cmd.Env = append(cmd.Env, k+"="+value)
 		}
 	}
-	out, err := cmd.Output()
+	return cmd
+}
+
+func run(ctx context.Context, dir string, input io.Reader, bin string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	out, err := command(ctx, dir, input, bin, args...).Output()
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -90,17 +95,28 @@ func (c Checkout) Prepare(ctx context.Context, source, head string) error {
 	if st, err := os.Stat(path); err != nil || !st.IsDir() {
 		return errors.New("source must be a local Git repository")
 	}
+	return c.prepare(ctx, head, func() error {
+		_, err := run(ctx, c.root, nil, "git", "--git-dir=objects.git", "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--update-shallow", "--", path, head+":refs/crq/base")
+		return err
+	})
+}
+
+func (c Checkout) prepare(ctx context.Context, head string, fetch func() error) error {
 	if err := os.Mkdir(c.root, 0700); err != nil {
 		return err
 	}
-	for _, args := range [][]string{
-		{"init", "--bare", "--template=", "-q", "objects.git"},
-		{"--git-dir=objects.git", "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--", path, head + ":refs/crq/base"},
-		{"--git-dir=objects.git", "worktree", "add", "-q", "--detach", c.Path, head},
-	} {
-		if _, err := run(ctx, c.root, nil, "git", args...); err != nil {
-			return fmt.Errorf("prepare detached checkout: %w", err)
-		}
+	if _, err := run(ctx, c.root, nil, "git", "init", "--bare", "--template=", "-q", "objects.git"); err != nil {
+		return err
+	}
+	if err := fetch(); err != nil {
+		return fmt.Errorf("fetch detached checkout: %w", err)
+	}
+	got, err := run(ctx, c.root, nil, "git", "--git-dir=objects.git", "rev-parse", "--verify", "refs/crq/base^{commit}")
+	if err != nil || got != head {
+		return errors.New("fetched branch no longer matches the assigned head")
+	}
+	if _, err := run(ctx, c.root, nil, "git", "--git-dir=objects.git", "worktree", "add", "-q", "--detach", c.Path, head); err != nil {
+		return fmt.Errorf("prepare detached checkout: %w", err)
 	}
 	return c.Ready(ctx, head)
 }

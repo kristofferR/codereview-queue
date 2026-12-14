@@ -220,6 +220,9 @@ func (s *Service) hold(
 	}
 	token := randomToken()
 	state, err := s.store.Update(ctx, func(st *State) error {
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		if owner != nil {
 			round := st.Round(repo, pr)
 			if round == nil || round.Head != owner.head ||
@@ -335,6 +338,9 @@ func (s *Service) Unhold(ctx context.Context, repo string, pr int) (HoldResult, 
 	released := false
 	state, err := s.store.Update(ctx, func(st *State) error {
 		released = false
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		hold, held := st.HeldPR(repo, pr)
 		if held && strings.HasPrefix(hold.Reason, reviewBudgetHoldPrefix) {
 			// Releasing an automatic circuit breaker is the operator's explicit
@@ -416,6 +422,9 @@ func (s *Service) Prioritize(ctx context.Context, repo string, pr int) error {
 		return fmt.Errorf("dry run: would move %s#%d to the top of the queue", repo, pr)
 	}
 	updated, err := s.store.Update(ctx, func(st *State) error {
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		if !st.MoveToFront(repo, pr) {
 			return fmt.Errorf("%s#%d is not currently queued", repo, pr)
 		}
@@ -493,6 +502,13 @@ func (s *Service) postPRComment(ctx context.Context, repo string, pr int, body s
 	if !administered {
 		return ghapi.IssueComment{}, errNotAdministered
 	}
+	st, _, err := s.store.Load(ctx)
+	if err != nil {
+		return ghapi.IssueComment{}, err
+	}
+	if err := requireV2Owner(&st, repo); err != nil {
+		return ghapi.IssueComment{}, err
+	}
 	return s.gh.PostIssueComment(ctx, repo, pr, body)
 }
 
@@ -524,6 +540,10 @@ func (s *Service) Enqueue(ctx context.Context, repo string, pr int) (EnqueueResu
 	result.Head = head
 	state, err := s.store.Update(ctx, func(st *State) error {
 		now := s.clock()
+		if err := requireV2Owner(st, repo); err != nil {
+			result.Held, result.Reason = true, err.Error()
+			return ErrNoChange
+		}
 		if h, held := st.HeldPR(repo, pr); held {
 			// Enqueueing a held PR would queue a round nothing may fire, which
 			// reads on the dashboard as work waiting its turn.
@@ -1047,7 +1067,8 @@ func (s *Service) recordObservedBlock(ctx context.Context, cfg Config, obs obser
 		return nil, nil
 	}
 	updated, err := s.store.Update(ctx, func(w *State) error {
-		if !observedAccountBlockChanges(w.Account, blk) {
+		if v3Fenced(w, obs.repo) || w.V3PrimaryOwner != "" || w.V3PrimaryEpoch != st.V3PrimaryEpoch ||
+			!observedAccountBlockChanges(w.Account, blk) {
 			return ErrNoChange
 		}
 		applyAccountBlock(w, blk, now)
@@ -1144,6 +1165,9 @@ func (s *Service) postDismissNotice(ctx context.Context, out DismissResult, curr
 // newer round and point the queue back at the stale head.
 func (s *Service) recordDismissal(ctx context.Context, repo string, pr int, head string, ids []string, reason string, allowCreate bool, seenSeq int64) (dismissed, already []string, err error) {
 	mutate := func(st *State) error {
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		round := st.Round(repo, pr)
 		switch {
 		case round != nil && round.Head != head && round.Seq != seenSeq:
@@ -1485,7 +1509,7 @@ func archivedRound(st *State, want Round) *Round {
 // decided. Re-reading it here is what makes `crq hold` mean something the moment
 // it returns, rather than from the next pass onward.
 func firable(st *State, r *Round, now time.Time) bool {
-	if r == nil || !r.FireEligible(now) {
+	if r == nil || !r.FireEligible(now) || v3Fenced(st, r.Repo) {
 		return false
 	}
 	_, held := st.HeldPR(r.Repo, r.PR)
@@ -1745,7 +1769,7 @@ func (s *Service) enforceReviewBudget(
 			len(st.LaggingRoleWriters(CapsReviewRoundBudget, now, "autoreview", "autofix")) > 0 {
 			return ErrNoChange
 		}
-		if _, exists := st.HeldPR(round.Repo, round.PR); exists {
+		if _, exists := st.HeldPR(round.Repo, round.PR); exists || v3Fenced(st, round.Repo) {
 			return ErrNoChange
 		}
 		count = st.ReviewRoundCount(round.Repo, round.PR)
@@ -1806,7 +1830,8 @@ func (s *Service) abandonRound(ctx context.Context, round Round, reason, action 
 	}
 	ended := false
 	updated, err := s.store.Update(ctx, func(st *State) error {
-		if !sameRound(st.Round(round.Repo, round.PR), round) {
+		ended = false
+		if v3Fenced(st, round.Repo) || !sameRound(st.Round(round.Repo, round.PR), round) {
 			return ErrNoChange
 		}
 		st.EndRound(round.Repo, round.PR, reason)
@@ -1889,7 +1914,7 @@ func (s *Service) supersedeRound(ctx context.Context, round Round, head string, 
 		return result, nil
 	}
 	updated, err := s.store.Update(ctx, func(st *State) error {
-		if !sameRound(st.Round(round.Repo, round.PR), round) {
+		if v3Fenced(st, round.Repo) || !sameRound(st.Round(round.Repo, round.PR), round) {
 			return ErrNoChange
 		}
 		_, err := st.Supersede(round.Repo, round.PR, head, now)
@@ -1900,6 +1925,13 @@ func (s *Service) supersedeRound(ctx context.Context, round Round, head string, 
 	}
 	s.sync(ctx, updated)
 	return result, nil
+}
+
+// A complete takeover and handback may land between DecideFire and its CAS.
+// The slot is free again in that case, but v3 may have spent the allowance.
+func meteredFireBlocked(st *State, now time.Time, interval time.Duration) bool {
+	return st.SlotHeld(now) || st.Account.BlockedUntil != nil && st.Account.BlockedUntil.After(now) ||
+		st.LastFired != nil && now.Sub(*st.LastFired) < interval
 }
 
 // fireRound posts (or adopts) the review command and records the fire on the
@@ -1923,13 +1955,13 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 		recorded := false
 		updated, err := s.store.Update(ctx, func(st *State) error {
 			recorded = false
-			if st.SlotHeld(now) {
+			if meteredFireBlocked(st, now, cfg.MinInterval) {
 				return ErrNoChange
 			}
 			r := st.Round(round.Repo, round.PR)
 			// postCo below was chosen by cfg's reviewers; a change since means the
 			// claims written here are for a set the operator has replaced.
-			if !sameRound(r, round) || !firable(st, r, now) || reviewersChanged(st, round.Repo, cfg) {
+			if !sameRound(r, round) || !firable(st, r, now) || reviewersChanged(st, round.Repo, cfg) || commandRetired(st, r, adoptID) {
 				return ErrNoChange
 			}
 			if err := r.Reserve(token, s.cfg.WriterID(), now); err != nil {
@@ -1952,6 +1984,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 			// daemon can self-heal-post in the gap before fireCoTrigger below runs.
 			for _, login := range postCo {
 				r.ClaimCo(login, now)
+				s.rememberCoWrite(st, round, token, login)
 			}
 			// For bots crq is NOT posting because a live trigger already answers
 			// this head — record its id now. The self-heal scan anchors on FiredAt
@@ -1964,7 +1997,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 					continue
 				}
 				cmds := obs.CoSeenFor(cp.Login).Commands
-				if id := newestCommandID(cmds); id != 0 {
+				if id := newestCommandID(cmds); id != 0 && !commandRetired(st, r, id) {
 					r.SetCoCommand(cp.Login, id, commandCreatedAt(cmds, id, now))
 				}
 			}
@@ -1983,7 +2016,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 			s.log.Printf("fire %s@%s (adopted existing review command)", key, round.Head)
 		}
 		for _, login := range postCo {
-			s.fireCoTrigger(ctx, cfg, round, login)
+			s.fireCoTrigger(ctx, cfg, round, token, login)
 		}
 		return PumpResult{Action: "fired", Repo: round.Repo, PR: round.PR, Head: round.Head, Reason: reason}, nil
 	}
@@ -1992,7 +2025,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 	// commit point — nothing is posted before it — so it is where the reviewer
 	// configuration the decision used is revalidated.
 	reserved, err := s.store.Update(ctx, func(st *State) error {
-		if st.SlotHeld(now) {
+		if meteredFireBlocked(st, now, cfg.MinInterval) {
 			return ErrNoChange
 		}
 		r := st.Round(round.Repo, round.PR)
@@ -2003,6 +2036,10 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 			return err
 		}
 		st.FireSlot = &FireSlot{Key: key, Token: token, Since: now}
+		s.rememberWrite(st, token, pendingWrite{Action: "primary", Repo: round.Repo, PR: round.PR, Head: round.Head})
+		for _, login := range postCo {
+			s.rememberCoWrite(st, round, token, login)
+		}
 		st.PutRound(*r)
 		return nil
 	})
@@ -2026,8 +2063,18 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 	comment, err := s.gh.PostIssueComment(ctx, round.Repo, round.PR, command)
 	if err != nil {
 		updated, uerr := s.store.Update(ctx, func(st *State) error {
+			// The primary failed before any co-reviewer request was sent.
+			for _, login := range postCo {
+				delete(st.V2PendingWrites, coWriteID(token, login))
+			}
+			if definiteWrite(err) {
+				delete(st.V2PendingWrites, token)
+			}
 			r := st.Round(round.Repo, round.PR)
 			if r == nil || r.Token != token {
+				if definiteWrite(err) || len(postCo) != 0 {
+					return nil
+				}
 				return ErrNoChange
 			}
 			if rerr := r.AwaitRetry(now.Add(postFailureBackoff), "failed to post review command: "+err.Error(), now); rerr != nil {
@@ -2055,7 +2102,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 	// retries.
 	var coPosts []coPost
 	for _, login := range postCo {
-		if id, at := s.postCoTrigger(ctx, cfg, round, login); id != 0 {
+		if id, at := s.postCoTrigger(ctx, cfg, round, token, login); id != 0 {
 			coPosts = append(coPosts, coPost{login: login, id: id, at: at})
 		}
 	}
@@ -2111,6 +2158,7 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 		return PumpResult{Action: "dry_run", Repo: round.Repo, PR: round.PR, Head: round.Head, Reason: reason}, nil
 	}
 	var claimed []string
+	token := randomToken()
 	updated, err := s.store.Update(ctx, func(st *State) error {
 		claimed = claimed[:0]
 		r := st.Round(round.Repo, round.PR)
@@ -2128,6 +2176,7 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 				continue
 			}
 			r.ClaimCo(login, now)
+			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
 		}
 		if len(claimed) == 0 {
@@ -2146,7 +2195,7 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 
 	var posts []coPost
 	for _, login := range claimed {
-		if id, at := s.postCoTrigger(ctx, cfg, round, login); id != 0 {
+		if id, at := s.postCoTrigger(ctx, cfg, round, token, login); id != 0 {
 			posts = append(posts, coPost{login: login, id: id, at: at})
 		}
 	}
@@ -2197,6 +2246,9 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 	recorded := false
 	updated, err = s.store.Update(ctx, func(st *State) error {
 		recorded = false
+		for _, p := range posts {
+			delete(st.V2PendingWrites, coWriteID(token, p.login))
+		}
 		r := st.Round(round.Repo, round.PR)
 		if !sameRound(r, round) {
 			r = archivedRound(st, round)
@@ -2402,6 +2454,9 @@ func (s *Service) fireCoReviewWait(ctx context.Context, cfg Config, round Round,
 		// so the self-heal path (which anchors on the round's fire time, later
 		// than a pre-existing command) does not re-post them.
 		for _, a := range adopts {
+			if commandRetired(st, r, a.id) {
+				return ErrNoChange
+			}
 			if r.Co(a.login).CommandID == 0 {
 				r.SetCoCommand(a.login, a.id, a.at)
 			}
@@ -2440,11 +2495,13 @@ func (s *Service) recordFire(ctx context.Context, cfg Config, round Round, token
 			if err := r.Fire(commandID, firedAt); err != nil {
 				return err
 			}
+			delete(st.V2PendingWrites, token)
 			// Recorded as crq's own whatever the round then does with it: the
 			// comment is on the PR either way, and the record is the only proof
 			// crq (rather than a person) wrote it.
 			r.RecordPosted(cfg.Bot, commandID, firedAt)
 			for _, p := range coPosts {
+				delete(st.V2PendingWrites, coWriteID(token, p.login))
 				r.RecordPosted(p.login, p.id, p.at)
 				if r.Co(p.login).CommandID == 0 {
 					r.SetCoCommand(p.login, p.id, p.at)
@@ -2483,13 +2540,17 @@ func (s *Service) recordFire(ctx context.Context, cfg Config, round Round, token
 // 0 on failure. A failed post is non-fatal: it logs and leaves the round's
 // command unset so a later pump's self-heal retries. The fresh-fire path
 // folds the returned id into recordFire's write.
-func (s *Service) postCoTrigger(ctx context.Context, cfg Config, round Round, login string) (int64, time.Time) {
+func (s *Service) postCoTrigger(ctx context.Context, cfg Config, round Round, token, login string) (int64, time.Time) {
 	command := strings.TrimSpace(cfg.coCommandFor(login))
 	if command == "" {
+		s.finishWrite(ctx, coWriteID(token, login))
 		return 0, time.Time{}
 	}
 	comment, err := s.gh.PostIssueComment(ctx, round.Repo, round.PR, command)
 	if err != nil {
+		if definiteWrite(err) {
+			s.finishWrite(ctx, coWriteID(token, login))
+		}
 		if s.log != nil {
 			s.log.Printf("warning: %s trigger post failed for %s@%s: %v (will retry on a later pump)", dialect.NormalizeBotName(login), QueueKey(round.Repo, round.PR), round.Head, err)
 		}
@@ -2513,8 +2574,8 @@ func (s *Service) postCoTrigger(ctx context.Context, cfg Config, round Round, lo
 // self-heal retry (the fresh-post path records the id inside recordFire
 // instead). The CAS guard (same head, command still the one this post was
 // decided against) makes a concurrent post benign.
-func (s *Service) fireCoTrigger(ctx context.Context, cfg Config, round Round, login string) {
-	id, at := s.postCoTrigger(ctx, cfg, round, login)
+func (s *Service) fireCoTrigger(ctx context.Context, cfg Config, round Round, token, login string) {
+	id, at := s.postCoTrigger(ctx, cfg, round, token, login)
 	if id == 0 {
 		// Failed post: KEEP the claim — its TTL is the retry backoff. Clearing it
 		// here would let the very next pump repost, bypassing triggerClaimTTL.
@@ -2546,6 +2607,7 @@ func (s *Service) fireCoTrigger(ctx context.Context, cfg Config, round Round, lo
 				return ErrNoChange
 			}
 		}
+		delete(st.V2PendingWrites, coWriteID(token, login))
 		r.RecordPosted(login, id, at)
 		// Replace only the command this post was decided against: none, or a
 		// retry's failed one. Anything else was recorded concurrently and wins.
@@ -2598,6 +2660,7 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 	}
 
 	adopted, claimed := 0, []string{}
+	token := randomToken()
 	updated, err := s.store.Update(ctx, func(st *State) error {
 		adopted, claimed = 0, claimed[:0]
 		r := st.Round(round.Repo, round.PR)
@@ -2607,13 +2670,13 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 			reviewersChanged(st, round.Repo, cfg) {
 			return ErrNoChange
 		}
-		if _, held := st.HeldPR(round.Repo, round.PR); held {
+		if _, held := st.HeldPR(round.Repo, round.PR); held || v3Fenced(st, round.Repo) {
 			return ErrNoChange
 		}
 		changed := false
 		for login, cmd := range d.AdoptCo {
 			c := r.Co(login)
-			if c.CommandID != 0 {
+			if c.CommandID != 0 || commandRetired(st, r, cmd.ID) {
 				continue
 			}
 			// A concurrent worker may already be posting the command represented
@@ -2642,6 +2705,7 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 				continue
 			}
 			r.ClaimCo(login, now)
+			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
 			changed = true
 		}
@@ -2662,7 +2726,7 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 	}
 	s.sync(ctx, updated)
 	for _, login := range claimed {
-		s.fireCoTrigger(ctx, cfg, round, login)
+		s.fireCoTrigger(ctx, cfg, round, token, login)
 	}
 	if len(claimed) == 0 {
 		result.Action = action("adopted")
@@ -2712,18 +2776,21 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 		// one the bot failed — or another sweep already posted for this round.
 		login := cp.Login
 		claimed := false
+		token := randomToken()
 		updated, err := s.store.Update(ctx, func(st *State) error {
+			claimed = false
 			r := st.Round(round.Repo, round.PR)
 			if !sameRound(r, round) || r.Co(login).CommandID != round.Co(login).CommandID || reviewersChanged(st, round.Repo, cfg) {
 				return ErrNoChange
 			}
-			if _, held := st.HeldPR(round.Repo, round.PR); held {
+			if _, held := st.HeldPR(round.Repo, round.PR); held || v3Fenced(st, round.Repo) {
 				return ErrNoChange
 			}
 			if c := r.Co(login); c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				return ErrNoChange
 			}
 			r.ClaimCo(login, now)
+			s.rememberCoWrite(st, round, token, login)
 			st.PutRound(*r)
 			claimed = true
 			return nil
@@ -2732,7 +2799,7 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 			continue
 		}
 		s.sync(ctx, updated)
-		s.fireCoTrigger(ctx, cfg, round, login)
+		s.fireCoTrigger(ctx, cfg, round, token, login)
 	}
 }
 
@@ -2743,6 +2810,9 @@ const triggerClaimTTL = 2 * time.Minute
 func (s *Service) Cancel(ctx context.Context, repo string, pr int) error {
 	repo = NormalizeRepo(repo)
 	state, err := s.store.Update(ctx, func(st *State) error {
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		round := st.Round(repo, pr)
 		if round == nil {
 			return ErrNoChange
@@ -2775,7 +2845,7 @@ func (s *Service) RefreshQuota(ctx context.Context) (State, error) {
 	}
 	// Dry-run is a local process safety promise. A shared fleet setting must not
 	// turn it off and let a direct `debug refresh` post or mutate quota state.
-	if s.cfg.DryRun {
+	if s.cfg.DryRun || state.V3PrimaryOwner != "" {
 		return state, nil
 	}
 	quotaService := *s
@@ -2791,14 +2861,19 @@ func (s *Service) RefreshQuota(ctx context.Context) (State, error) {
 		return state, nil
 	}
 	quota, evidenceAt, err := quotaService.readQuota(
-		ctx, quotaService.calibrationIssue(state), now, state.Account.CalibAskedAt,
+		ctx, quotaService.calibrationIssue(state), now, state.Account.CalibAskedAt, state.V3PrimaryEpoch,
 	)
+	if errors.Is(err, ErrNoChange) {
+		latest, _, loadErr := s.store.Load(ctx)
+		return latest, loadErr
+	}
 	if err != nil {
 		return state, err
 	}
 	updated, err := s.store.Update(ctx, func(st *State) error {
 		currentCfg := s.cfg.WithFleet(st.Fleet)
-		if stampChanged(st.Fleet.UpdatedAt, quotaService.cfg.FleetAt) {
+		if st.V3PrimaryOwner != "" || st.V3PrimaryEpoch != state.V3PrimaryEpoch ||
+			stampChanged(st.Fleet.UpdatedAt, quotaService.cfg.FleetAt) {
 			return ErrNoChange
 		}
 		if evidenceAt != nil && !evidenceAt.After(now.Add(-currentCfg.CalibrationTTL)) {
@@ -2885,7 +2960,7 @@ const calibrationIssueBody = "crq probes CodeRabbit's account-wide review quota 
 // rotateCalibration creates a fresh calibration issue and records its number in
 // the shared state so the whole fleet abandons a thread that hit GitHub's hard
 // 2500-comment cap.
-func (s *Service) rotateCalibration(ctx context.Context, oldIssue int) (int, error) {
+func (s *Service) rotateCalibration(ctx context.Context, oldIssue int, writeID string) (int, error) {
 	issue, err := s.gh.CreateIssue(ctx, s.cfg.GateRepo, "crq account-quota calibration", calibrationIssueBody)
 	if err != nil {
 		return 0, err
@@ -2894,9 +2969,12 @@ func (s *Service) rotateCalibration(ctx context.Context, oldIssue int) (int, err
 		return 0, fmt.Errorf("calibration rotation: created issue has no number")
 	}
 	if _, err := s.store.Update(ctx, func(st *State) error {
-		if st.CalibrationIssue == issue.Number {
-			return ErrNoChange
+		w := st.V2PendingWrites[writeID]
+		if w.Action != "calibration" || w.PR != oldIssue || st.V3PrimaryOwner != "" {
+			return errors.New("calibration reservation changed before rotation")
 		}
+		w.PR = issue.Number
+		st.V2PendingWrites[writeID] = w
 		st.CalibrationIssue = issue.Number
 		return nil
 	}); err != nil && !errors.Is(err, ErrNoChange) {
@@ -2909,7 +2987,7 @@ func (s *Service) rotateCalibration(ctx context.Context, oldIssue int) (int, err
 }
 
 func (s *Service) readQuota(
-	ctx context.Context, issue int, now time.Time, pendingAsked *time.Time,
+	ctx context.Context, issue int, now time.Time, pendingAsked *time.Time, epoch int64,
 ) (AccountQuota, *time.Time, error) {
 	quota := AccountQuota{Scope: strings.Join(s.cfg.Scope, ","), Source: "calibrate", CheckedAt: &now}
 	cutoff := now.Add(-s.cfg.CalibrationTTL)
@@ -2930,6 +3008,27 @@ func (s *Service) readQuota(
 		quota.CalibAskedAt = pendingAsked
 		return quota, nil, nil
 	}
+	// The initial read could predate a takeover. Reserve only when a probe
+	// must actually be posted, covering retries and issue rotation as well.
+	id := randomToken()
+	reserved, err := s.store.Update(ctx, func(st *State) error {
+		if st.V3PrimaryOwner != "" || st.V3PrimaryEpoch != epoch {
+			return ErrNoChange
+		}
+		s.rememberWrite(st, id, pendingWrite{Action: "calibration", Repo: s.cfg.GateRepo, PR: issue})
+		return nil
+	})
+	if err != nil {
+		return quota, nil, err
+	}
+	if _, ok := reserved.V2PendingWrites[id]; !ok {
+		return quota, nil, ErrNoChange
+	}
+	defer func() {
+		if definiteWrite(err) {
+			s.finishWrite(ctx, id)
+		}
+	}()
 	asked, err := s.gh.PostIssueComment(ctx, s.cfg.GateRepo, issue, s.cfg.RateLimitCommand)
 	if err != nil {
 		// The calibration thread hit GitHub's 2500-comment cap. Prune old probe
@@ -2940,7 +3039,7 @@ func (s *Service) readQuota(
 				asked, err = s.gh.PostIssueComment(ctx, s.cfg.GateRepo, issue, s.cfg.RateLimitCommand)
 			}
 			if err != nil && isCommentCapError(err) {
-				if newIssue, rerr := s.rotateCalibration(ctx, issue); rerr == nil {
+				if newIssue, rerr := s.rotateCalibration(ctx, issue, id); rerr == nil {
 					issue = newIssue
 					asked, err = s.gh.PostIssueComment(ctx, s.cfg.GateRepo, issue, s.cfg.RateLimitCommand)
 				} else if s.log != nil {
@@ -3229,7 +3328,7 @@ func (s *Service) Wait(ctx context.Context, repo string, pr int) (PumpResult, in
 				// replacement review.
 				updated, err := s.store.Update(ctx, func(st *State) error {
 					r := st.Round(repo, pr)
-					if r == nil || r.Head != result.Head || r.Phase != PhaseCompleted {
+					if v3Fenced(st, repo) || r == nil || r.Head != result.Head || r.Phase != PhaseCompleted {
 						return ErrNoChange
 					}
 					st.EndRound(repo, pr, "repair: completed head lacked a real review")
@@ -3384,7 +3483,7 @@ func (s *Service) sweepMergedHold(ctx context.Context, st State) (State, PumpRes
 	}
 	keys := make([]string, 0, len(st.Holds))
 	for key := range st.Holds {
-		if _, _, ok := parseHoldKey(key); ok {
+		if repo, _, ok := parseHoldKey(key); ok && !v3Fenced(&st, repo) {
 			keys = append(keys, key)
 		}
 	}
@@ -3426,7 +3525,7 @@ func (s *Service) sweepMergedHold(ctx context.Context, st State) (State, PumpRes
 	updated, err := s.store.Update(ctx, func(current *State) error {
 		removed = false
 		got, held := current.HeldPR(repo, pr)
-		if !held || current.HoldToken(repo, pr) != token || got.Reason != hold.Reason || got.By != hold.By || !got.At.Equal(hold.At) {
+		if v3Fenced(current, repo) || !held || current.HoldToken(repo, pr) != token || got.Reason != hold.Reason || got.By != hold.By || !got.At.Equal(hold.At) {
 			return ErrNoChange
 		}
 		current.Unhold(repo, pr)
@@ -3635,6 +3734,9 @@ func (s *Service) noteCoAnswers(ctx context.Context, cfg Config, round Round, ob
 	newSettledCommand := false
 	updated, err := s.store.Update(ctx, func(st *State) error {
 		newSettledCommand = false
+		if v3Fenced(st, round.Repo) {
+			return ErrNoChange
+		}
 		budgetChanged := reviewed && st.NoteReviewedHead(round.Repo, round.PR, round.Head)
 		// Pull-request and fleet indexes that change nothing about a round.
 		indexChanged := false

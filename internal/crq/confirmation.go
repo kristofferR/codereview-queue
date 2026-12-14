@@ -85,7 +85,7 @@ func (s *Service) queueConfirmation(ctx context.Context, feedback FeedbackReport
 			reviewersChanged(st, feedback.Repo, feedback.config) || s.cfgFor(*st, feedback.Repo).OnePass {
 			return ErrNoChange
 		}
-		if _, held := st.HeldPR(feedback.Repo, feedback.PR); held {
+		if _, held := st.HeldPR(feedback.Repo, feedback.PR); held || v3Fenced(st, feedback.Repo) {
 			return ErrNoChange
 		}
 		// Retire only this observed round's acknowledged fire, in the same CAS

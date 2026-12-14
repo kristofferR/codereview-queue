@@ -118,6 +118,9 @@ func (s *Service) enrollmentDecided(st State, repo string) EnrollmentView {
 		// no lagging host at all. Autoreview needs no naming here: it scans only
 		// as leader, which is an identity LaggingWriters already covers.
 		view.Lagging = st.LaggingRoleWriters(CapsEnrollment, s.clock().UTC(), "autofix")
+		if v3Fenced(&st, repo) {
+			view.Lagging = v3LaggingWriters(&st, s.clock().UTC())
+		}
 		return view
 	}
 	switch {
@@ -194,6 +197,12 @@ func (s *Service) SetEnrollmentAt(ctx context.Context, repo string, enabled bool
 		}
 		if cfg := s.cfg.WithFleet(st.Fleet); enabled && (cfg.ExcludeRepos[repo] || excludedByOldName(*st, cfg, repo)) {
 			return fmt.Errorf("%s is in the fleet CRQ_EXCLUDE policy — shared enrollment does not override it", repo)
+		}
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
+		if strings.HasPrefix(reason, v3FencePrefix) || strings.HasPrefix(reason, "crq-v2:") {
+			return errors.New("rollout markers are reserved for crq-v3 cutover and rollback")
 		}
 		if cur, ok := st.Enrollment(repo); ok && cur.Enabled == enabled && cur.Reason == reason {
 			return ErrNoChange
@@ -324,6 +333,9 @@ func (s *Service) ClearEnrollmentAt(ctx context.Context, repo string, expectedRe
 		if expectedRev != nil && st.Rev != *expectedRev {
 			return fmt.Errorf("fleet state moved from revision %d to %d; preview enrollment again", *expectedRev, st.Rev)
 		}
+		if err := requireV2Owner(st, repo); err != nil {
+			return err
+		}
 		if !st.ClearEnrollment(repo) {
 			return ErrNoChange
 		}
@@ -392,7 +404,7 @@ func (s *Service) Enrollments(ctx context.Context) ([]EnrollmentView, error) {
 // work for repo? Sharing it is what keeps autoreview, watch and autofix from
 // each growing their own slightly different answer.
 func (s *Service) reviewsRepo(st State, repo string) bool {
-	return s.enrollmentOf(st, repo).Enabled
+	return !v3Fenced(&st, repo) && s.enrollmentOf(st, repo).Enabled
 }
 
 // scanTargets is the list a pass should search: every repository enrolled by

@@ -106,29 +106,36 @@ func (s *Service) SkipBlockedPreflight(ctx context.Context, opts PreflightOption
 	if err != nil {
 		return nil, err
 	}
-	if !s.cfg.WithFleet(state.Fleet).PreflightSkipBlocked {
-		return nil, nil
-	}
 	now := s.clock()
-	if state.Account.BlockedUntil == nil || !state.Account.BlockedUntil.After(now) {
-		return nil, nil
+	cfg := s.cfg.WithFleet(state.Fleet)
+	reason := "shared CodeRabbit account quota is blocked"
+	until := state.Account.BlockedUntil
+	if state.V3PrimaryOwner != "" {
+		// A takeover is an ownership decision, independent of the optional
+		// optimization that skips preflight when quota is exhausted.
+		if cliOrg != nil {
+			if org := cliOrg(); org != "" && !cliOrgMatches(cfg, org) {
+				return nil, nil
+			}
+		}
+		reason, until = "crq-v3 owns the shared review account", nil
+	} else {
+		if !cfg.PreflightSkipBlocked || until == nil || !until.After(now) || cliOrg == nil || !cliOrgMatches(cfg, cliOrg()) {
+			return nil, nil
+		}
+		now = s.clock()
+		if !until.After(now) {
+			return nil, nil
+		}
 	}
-	if cliOrg == nil || !cliOrgMatches(s.cfg.WithFleet(state.Fleet), cliOrg()) {
-		return nil, nil
-	}
-	now = s.clock()
-	if state.Account.BlockedUntil == nil || !state.Account.BlockedUntil.After(now) {
-		return nil, nil
-	}
-	until := state.Account.BlockedUntil.UTC()
 	return &PreflightReport{
 		Status:       "skipped",
 		Tool:         "coderabbit-cli",
 		Command:      redactSecrets(append([]string{"coderabbit-cli"}, coderabbitArgs(opts)...)),
 		Statuses:     []PreflightStatus{},
 		Findings:     []PreflightFinding{},
-		SkipReason:   "shared CodeRabbit account quota is blocked",
-		BlockedUntil: &until,
+		SkipReason:   reason,
+		BlockedUntil: until,
 		ExitCode:     0,
 		CheckedAt:    now,
 		DurationMS:   time.Since(start).Milliseconds(),

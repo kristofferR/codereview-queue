@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,11 +29,16 @@ type WorkEvent struct {
 	ProjectID string `json:"project_id,omitempty"`
 	ThreadID  string `json:"thread_id,omitempty"`
 	Commit    string `json:"commit,omitempty"`
-	Dirty     *bool  `json:"dirty,omitempty"` // absent means no new checkout inspection
+	FixBase   string `json:"fix_base,omitempty"` // checkout HEAD when presenting manual feedback
+	Dirty     *bool  `json:"dirty,omitempty"`    // absent means no new checkout inspection
 	Reason    string `json:"reason,omitempty"`
 }
 
 const WorkLease = 2 * time.Minute
+
+// The publisher must finish its single conditional push inside this window.
+// Expiry permits operator intervention, never a second grant.
+const PublishLease = 6 * time.Minute
 
 type Work struct {
 	Target
@@ -46,19 +52,27 @@ type Work struct {
 	Commit          string    `json:"commit,omitempty"`
 	Stack           string    `json:"stack,omitempty"`
 	BaseHead        string    `json:"base_head,omitempty"`
+	Branch          string    `json:"branch,omitempty"`
+	BaseBranch      string    `json:"base_branch,omitempty"`
+	PolicyRevision  uint64    `json:"policy_revision"`
 	Dirty           bool      `json:"dirty,omitempty"`
 	Pushed          bool      `json:"pushed,omitempty"`
+	PublishUntil    time.Time `json:"publish_until,omitzero"`
 	CancelRequested bool      `json:"cancel_requested,omitempty"`
 	Acknowledged    bool      `json:"acknowledged,omitempty"`
 	Attempts        int       `json:"attempts"`
+	assignment      *manualAssignment
+	coveredCommit   string
 }
 
 type WorkStatus struct {
 	Work
-	MayStart   bool      `json:"may_start,omitempty"`
-	LeaseUntil time.Time `json:"lease_until,omitzero"`
-	Expired    bool      `json:"expired,omitempty"`
-	Next       string    `json:"next"`
+	MayStart       bool      `json:"may_start,omitempty"`
+	LeaseUntil     time.Time `json:"lease_until,omitzero"`
+	Expired        bool      `json:"expired,omitempty"`
+	Next           string    `json:"next"`
+	Assigned       bool      `json:"-"`
+	CoversFindings bool      `json:"covers_findings,omitempty"`
 }
 
 func (w Work) terminal() bool {
@@ -67,6 +81,10 @@ func (w Work) terminal() bool {
 
 func (w Work) expired(now time.Time) bool {
 	return !w.terminal() && !now.Before(w.Updated.Add(WorkLease))
+}
+
+func (w Work) publishing(now time.Time) bool {
+	return !w.Pushed && now.Before(w.PublishUntil)
 }
 
 func (w Work) needsAttention(now time.Time) bool {
@@ -107,6 +125,9 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			st.Next = "result acknowledged"
 		case w.Pushed && !w.Dirty:
 			st.Next = "commit observed on GitHub, reconcile the worker and acknowledge"
+		case w.publishing(now):
+			st.Next = "publication in progress, wait for the exact commit on GitHub"
+			d.recheck(w.PublishUntil, now)
 		case w.terminal() && (w.Dirty || w.Commit != ""):
 			st.Next = "inspect the retained checkout and reconcile unpublished work"
 		case w.terminal():
@@ -162,10 +183,28 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 		return errors.New("fix unavailable, " + d.Reason)
 	}
 	if runner == "t3" {
+		if s.Imported != nil && s.Imported.FenceID != "" {
+			if slices.Contains(s.Imported.AutofixDisabled, target.Repo) || !s.Imported.Contains(target.Repo) ||
+				d.Pull.HeadRepo != target.Repo || d.Pull.Branch == "" || d.Pull.BaseBranch == "" ||
+				d.Pull.DefaultBranch == "" || !commitRE.MatchString(d.Pull.BaseHead) || s.busyCommand(target) {
+				return errors.New("autofix needs a verified and enabled repository, branch and base")
+			}
+			for _, r := range d.Reviewers {
+				if r.Mode == "required" && r.AnsweredHead == "" {
+					return fmt.Errorf("wait for the required %s review", r.Name)
+				}
+			}
+		}
+		for _, f := range d.Findings {
+			if strings.HasPrefix(f.ID, "thread-reply:") {
+				return errors.New("a disputed finding needs manual review")
+			}
+		}
 		if d.roundLimit() {
 			return errors.New("reviewed-head limit reached, inspect the PR before starting another fix")
 		}
-		if j.observedHead != target.Head || d.Pull.ObservationOnly || !d.Pull.ManagedHead || !commitRE.MatchString(target.Head) || (d.Pull.Merge != "ready" && d.Pull.Merge != "fix") {
+		if j.observedHead != target.Head || d.Pull.ObservationOnly || d.Pull.ReviewBlocked || d.Pull.SkipReason != "" ||
+			!d.Pull.ManagedHead || !commitRE.MatchString(target.Head) || (d.Pull.Merge != "ready" && d.Pull.Merge != "fix") {
 			return errors.New("T3 needs an administered same-repository head with a complete merge check")
 		}
 		for _, check := range d.Pull.Checks {
@@ -174,28 +213,49 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 			}
 		}
 	}
-	required := false
-	for _, r := range d.Reviewers {
-		if r.Mode != "required" {
-			continue
-		}
-		required = true
-		if s.legacy && !r.InFlight && r.Status != "running" && r.Status != "requested" {
-			continue // an old fix could start when the deadline masked an active reviewer
-		}
-		if r.InFlight || j.Rounds[target.Head].attempts[r.Name].current.result == "running" || r.Status == "requested" {
-			return fmt.Errorf("wait for the active %s review before fixing", r.Name)
-		}
-		for _, req := range s.pending {
-			if req.Target == target && req.Reviewer == r.Name {
-				return fmt.Errorf("reconcile outstanding %s receipts before fixing", r.Name)
-			}
-		}
+	required, err := s.reviewActivity(j, d, target)
+	if err != nil {
+		return err
 	}
 	if runner == "t3" && !required {
 		return errors.New("no required reviewer selected for this head")
 	}
 	return nil
+}
+
+// VerifyPublish is a read, never a grant stored for reuse. A post-push
+// verification can acknowledge the exact new head while its CI is pending.
+func (s *State) VerifyPublish(e WorkEvent, now time.Time) (Decision, error) {
+	d, err := s.Why(e.Repo, e.PR, now)
+	if err != nil {
+		return Decision{}, err
+	}
+	j, p, w := s.Jobs[e.Key()], d.Pull, d.Work
+	if e.Action != "verify_publish" && e.Action != "begin_publish" || !commitRE.MatchString(e.Commit) || w == nil || w.Receipt != e.Receipt ||
+		w.Target != e.Target || w.Host != e.Host || w.Runner != "t3" || w.ThreadID == "" ||
+		w.Phase != "finished" || w.Commit != e.Commit || w.Dirty || w.Acknowledged || w.CancelRequested {
+		return Decision{}, errors.New("publication needs the clean finished T3 receipt and its saved commit")
+	}
+	if j.Hold != "" || j.Unverified || p.Closed || p.Draft || p.ObservationOnly || !p.ManagedHead ||
+		p.HeadRepo != p.Repo || j.observedHead != p.Head || p.Branch == "" || p.BaseBranch == "" || p.DefaultBranch == "" ||
+		!commitRE.MatchString(p.BaseHead) || w.Branch != p.Branch || w.BaseBranch != p.BaseBranch ||
+		w.BaseHead != p.BaseHead || w.Stack != p.Stack || w.PolicyRevision != s.PolicyRevision ||
+		p.SkipReason != "" || p.ReviewBlocked || p.Behind {
+		return Decision{}, errors.New("ownership, policy or pull request changed before publication")
+	}
+	if _, stale := s.StackParents(p); stale {
+		return Decision{}, errors.New("stack must be verified before publication")
+	}
+	if w.Pushed {
+		if p.Head != w.Commit {
+			return Decision{}, errors.New("published commit is no longer the GitHub head")
+		}
+		return d, nil
+	}
+	if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner); err != nil {
+		return Decision{}, err
+	}
+	return d, nil
 }
 
 func (s *State) checkWork(e WorkEvent, now time.Time) error {
@@ -204,9 +264,16 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		return errors.New("work requires a known PR and host")
 	}
 	w := j.Work
+	if e.FixBase != "" {
+		manual := e.Action == "claim" && e.Runner == "manual" ||
+			w != nil && w.Runner == "manual" && (e.Action == "heartbeat" || e.Action == "checkpoint" && e.Commit == e.FixBase)
+		if !manual || !commitRE.MatchString(e.FixBase) {
+			return errors.New("a manual assignment needs its exact checkout commit")
+		}
+	}
 	if e.Action != "claim" && (e.Runner != "" || e.Retry) ||
 		e.Action != "start" && e.ProjectID != "" || e.Action != "bind" && e.ThreadID != "" ||
-		e.Action != "checkpoint" && e.Action != "finished" && e.Action != "failed" && e.Action != "canceled" && (e.Commit != "" || e.Dirty != nil) ||
+		e.Action != "checkpoint" && e.Action != "finished" && e.Action != "failed" && e.Action != "canceled" && (e.Action != "begin_publish" && e.Commit != "" || e.Dirty != nil) ||
 		e.Action != "ack" && e.Action != "abandon" && e.Reason != "" {
 		return errors.New("unexpected fields for this work action")
 	}
@@ -228,7 +295,17 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 	if e.Commit != "" && (!commitRE.MatchString(e.Commit) || e.Commit == w.Head) {
 		return errors.New("expected a new full commit SHA")
 	}
+	if e.Action == "begin_publish" {
+		if s.Imported == nil || s.Imported.FenceID == "" || !w.PublishUntil.IsZero() || w.Pushed {
+			return errors.New("publication requires a fenced receipt with no previous push attempt")
+		}
+		_, err := s.VerifyPublish(e, now)
+		return err
+	}
 	if w.terminal() {
+		if w.publishing(now) {
+			return errors.New("publication in progress, check GitHub before releasing ownership")
+		}
 		if e.Action != "ack" || (!w.Pushed && w.Commit != "" || w.Dirty) && strings.TrimSpace(e.Reason) == "" {
 			return errors.New("acknowledge the result with a disposition for any retained work")
 		}
@@ -243,8 +320,9 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		if w.Runner != "t3" || w.Phase != "claimed" || w.expired(now) || !nameRE.MatchString(e.ProjectID) {
 			return errors.New("launch needs a fresh T3 claim and its detached project")
 		}
-		if w.Stack != j.Pull.Stack || w.BaseHead != j.Pull.BaseHead {
-			return errors.New("stack or base changed while preparing the checkout")
+		if w.Stack != j.Pull.Stack || w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch ||
+			w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+			return errors.New("stack or base changed while preparing the checkout, or the branch or policy changed")
 		}
 		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner)
 	case "bind":
@@ -284,14 +362,19 @@ func (s *State) acceptWork(e WorkEvent) {
 			attempts = j.Work.Attempts
 		}
 		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
+			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyRevision,
 			Phase: "claimed", Updated: s.Now, Attempts: attempts}
+		j.recordAssignment(e)
 		return
 	}
 	w := j.Work
+	j.recordAssignment(e)
 	if e.Action != "cancel" {
 		w.Updated = s.Now
 	}
 	switch e.Action {
+	case "begin_publish":
+		w.PublishUntil = s.Now.Add(PublishLease)
 	case "start":
 		w.Phase, w.ProjectID = "starting", e.ProjectID
 	case "bind":

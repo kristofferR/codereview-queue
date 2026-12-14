@@ -337,6 +337,19 @@ func TestParentInvalidationBlocksAllDescendants(t *testing.T) {
 	pulls[2].BaseHead = "restacked"
 	apply(t, s, Event{Pull: &pulls[2]})
 	why(t, s, pulls[2].Target, s.Now, "done")
+	// Switching the stack to another branch needs a matching root witness
+	// and consistent observations through all its dependent PRs.
+	pulls[0].BaseBranch = "release"
+	apply(t, s, Event{Pull: &pulls[0]})
+	why(t, s, pulls[2].Target, s.Now, "wait")
+	for i := range pulls {
+		pulls[i].StackBase = "release"
+		apply(t, s, Event{Pull: &pulls[i]})
+	}
+	why(t, s, pulls[2].Target, s.Now, "done")
+	pulls[1].StackBase = "another-release"
+	apply(t, s, Event{Pull: &pulls[1]})
+	why(t, s, pulls[2].Target, s.Now, "wait")
 }
 
 func TestEditedCommentNeedsFreshConfirmation(t *testing.T) {

@@ -79,6 +79,9 @@ func run(ctx context.Context, args []string) int {
 		commandHelp(args[0])
 		return 0
 	}
+	if code, routed := routeV3Agent(ctx, args, direct); routed {
+		return code
+	}
 	switch args[0] {
 	case "help", "-h", "--help":
 		if len(args) > 1 {
@@ -227,7 +230,7 @@ func run(ctx context.Context, args []string) int {
 		printJSON(report)
 		return 0
 	case "feedback":
-		repo, pr, err := target(ctx, service, args[1:], "crq feedback [<repo> <pr>]")
+		repo, pr, err := legacyAgentTarget(ctx, service, args[1:], "crq feedback [<repo> <pr>]")
 		if err != nil {
 			fatal(err)
 			return 1
@@ -248,7 +251,7 @@ func run(ctx context.Context, args []string) int {
 			fatal(err)
 			return 1
 		}
-		repo, pr, err := target(ctx, service, positional(args[1:]), "crq next [<repo> <pr>] [--wait]")
+		repo, pr, err := legacyAgentTarget(ctx, service, positional(args[1:]), "crq next [<repo> <pr>] [--wait]")
 		if err != nil {
 			fatal(err)
 			return 1
@@ -272,7 +275,7 @@ func run(ctx context.Context, args []string) int {
 			fatal(err)
 			return 1
 		}
-		repo, pr, err := target(ctx, service, args[1:], "crq wait [<repo> <pr>]")
+		repo, pr, err := legacyAgentTarget(ctx, service, args[1:], "crq wait [<repo> <pr>]")
 		if err != nil {
 			fatal(err)
 			return 1
@@ -307,7 +310,7 @@ func run(ctx context.Context, args []string) int {
 			fatal(err)
 			return 1
 		}
-		repo, pr, err := target(ctx, service, args[1:], "crq unclaim [<repo> <pr>]")
+		repo, pr, err := legacyAgentTarget(ctx, service, args[1:], "crq unclaim [<repo> <pr>]")
 		if err != nil {
 			fatal(err)
 			return 1
@@ -864,6 +867,7 @@ func run(ctx context.Context, args []string) int {
 			LookupToken:    ghapi.LookupToken,
 			Gateway:        githubGateway{client: gh},
 			GatewayToken:   cfg.ServerToken,
+			V3AgentDir:     sharedV3AgentDir,
 			Requests:       func(window time.Duration) any { return gh.Requests(window) },
 			WriteLock:      writeLock,
 			Observer:       prObserver{svc: service, readOnly: dashboardReadOnly},
@@ -1002,7 +1006,7 @@ func watchDispatchOption(dispatch, noDispatch bool) *bool {
 
 func debug(ctx context.Context, service *crq.Service, store crq.StateStore, cfg crq.Config, args []string) int {
 	if len(args) == 0 {
-		fatal(errors.New("usage: crq debug <enqueue|forget-host|merge-ready|pump|refresh|retire-merged|state>"))
+		fatal(errors.New("usage: crq debug <enqueue|forget-host|merge-ready|pump|recover-v2-write|refresh|retire-merged|state>"))
 		return 1
 	}
 	if err := cfg.RequireState(); err != nil {
@@ -1023,6 +1027,8 @@ func debug(ctx context.Context, service *crq.Service, store crq.StateStore, cfg 
 		}
 		printJSON(result)
 		return 0
+	case "recover-v2-write":
+		return recoverV2Write(ctx, service, args[1:])
 	case "forget-host":
 		if len(args) != 2 {
 			fatal(errors.New("usage: crq debug forget-host <host>"))
@@ -1144,7 +1150,7 @@ USAGE
   crq next [<repo> <pr>] [--wait]  emit the single next action as JSON (--wait blocks)
                                    omit the target inside a checkout: crq reads the
                                    remote and branch to find the pull request
-  crq wait <repo> <pr>             block until actionable, then emit that action as JSON
+  crq wait [<repo> <pr>]           block until actionable, then emit that action as JSON
   crq loop [<repo> <pr>]           coordinated trigger -> wait -> JSON feedback/convergence
   crq unclaim [<repo> <pr>]        release an abandoned interactive work claim
   crq feedback [<repo> <pr>]       emit normalized actionable review findings as JSON
@@ -1243,7 +1249,7 @@ instruction. It shares one code path with the non-blocking form.
 Never post @coderabbitai review directly; crq is the only trigger.
 `)
 	case "wait":
-		fmt.Print(`crq wait <repo> <pr>
+		fmt.Print(`crq wait [<repo> <pr>]
 
 Block until there is something to DO about this PR, then print that instruction
 (the same JSON as crq next) and exit 0.
@@ -1885,9 +1891,11 @@ Move a tracked pull request to the top of both the review and autofix queues.
 Inside a pull request checkout, the target can be omitted.
 `)
 	case "debug":
-		fmt.Print(`crq debug <enqueue|forget-host|merge-ready|pump|refresh|retire-merged|state>
+		fmt.Print(`crq debug <enqueue|forget-host|merge-ready|pump|recover-v2-write|refresh|retire-merged|state>
 
 Maintenance tools for diagnosis only. Human and agent review loops should use crq loop.
+
+  recover-v2-write <id>  inspect a pending remote write before a v3 transfer
 
   forget-host <host>  drop one host's self-report. Reports are otherwise kept
                       for ever and shown stale, which is right for a host that

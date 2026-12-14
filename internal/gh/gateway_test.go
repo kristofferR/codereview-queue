@@ -18,6 +18,9 @@ func TestServerClientRoutesRESTGraphQLAndPagination(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.RequestURI())
+		if got := r.Header.Get("X-CRQ-Caller"); got != "crq-v3-shadow@host" {
+			t.Errorf("gateway caller = %q", got)
+		}
 		if r.Header.Get("X-CRQ-Client") != "1" || r.Header.Get("Authorization") != "Bearer gateway-secret" {
 			t.Errorf("gateway headers = client %q auth %q", r.Header.Get("X-CRQ-Client"), r.Header.Get("Authorization"))
 		}
@@ -43,6 +46,7 @@ func TestServerClientRoutesRESTGraphQLAndPagination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.EnableRequestLog("crq-v3-shadow@host")
 	pull, err := client.GetPull(t.Context(), "o/r", 7)
 	if err != nil || pull.Number != 7 {
 		t.Fatalf("pull = %+v, err = %v", pull, err)

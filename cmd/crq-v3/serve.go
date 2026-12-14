@@ -53,7 +53,7 @@ func serve(ctx context.Context, dir string, args []string) error {
 	if *repos != "" {
 		opts.Repos = strings.Split(*repos, ",")
 		opts.Secret = []byte(os.Getenv("CRQ_V3_WEBHOOK_SECRET"))
-		if err := c.startIntake(opts); err != nil {
+		if err := c.startIntake(opts, *active != ""); err != nil {
 			return err
 		}
 	}

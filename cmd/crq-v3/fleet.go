@@ -46,7 +46,7 @@ func openFleet() (*fleet, error) {
 	if err != nil {
 		return nil, err
 	}
-	client.EnableRequestLog("crq-v3")
+	client.EnableRequestLog("crq-v3@" + cfg.Host)
 	store := crq.NewGitStateStore(cfg, client, nil)
 	return &fleet{client, crq.NewService(cfg, client, store, nil), store}, nil
 }

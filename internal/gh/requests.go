@@ -36,7 +36,8 @@ func WithCaller(ctx context.Context, caller string) context.Context {
 }
 
 // Caller identifies this process to the gateway ("autoreview@host"). The crq
-// command sets it at startup; empty sends nothing.
+// command sets it at startup. Otherwise a client with request accounting
+// sends its own label, so the gateway can distinguish concurrent observers.
 var Caller string
 
 // Outcomes that never reached GitHub. Everything else is the HTTP status.

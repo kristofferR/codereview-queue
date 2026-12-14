@@ -59,6 +59,10 @@ unverified PRs. A historical completion may prevent another post without
 proving the current head is clean. The shadow cannot spend a review on
 its own. Keep all agent routes on v2 during this observation.
 
+Use `crq requests --window 1h` on the shared gateway to measure traffic.
+Shadow reads appear under `crq-v3-shadow@host`. Active writer and
+ownership requests appear under `crq-v3@host`.
+
 ## Transfer a pilot
 
 Use the exact lowercase repository list for this writer. Start with a

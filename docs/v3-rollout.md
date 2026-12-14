@@ -2,7 +2,12 @@
 
 Keep the v2 gateway running throughout the transfer. Upgrade every v2
 `serve`, `autoreview` and `autofix` process to a build with writer capability
-21 before taking ownership. Verify the actual processes on both hosts.
+21 or later before taking ownership. Before relying on automatic accounting
+for reviews that race a merge, upgrade every v2 command, watcher and worker
+that can post, adopt or retire a review to capability 22 or later. During a
+rolling upgrade an earlier adopter may have charged a command without tagging
+the pending request. A merge alone cannot settle it. Verify the actual
+processes on both hosts.
 Wait for their capability reports and any active reviews, claims, merges
 or cleanup to settle. A missing report alone cannot prove an old process
 has stopped. Do not delete leases or force an enrollment through.

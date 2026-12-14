@@ -16,9 +16,12 @@ func TestV2PendingWriteSurvivesNormalizationAndRewrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if st.RetireMerged("o/pilot", 5) || !st.RetireMerged("o/pilot", 4) || st.RetireMerged("o/pilot", 4) {
+		t.Fatal("retirement must record a merge exactly once on the matching receipt")
+	}
 	st.Normalize(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
 	st = Clone(st)
-	if w := st.V2PendingWrites["receipt"]; !w.Metered() || w.PR != 4 {
+	if w := st.V2PendingWrites["receipt"]; !w.Metered() || w.PR != 4 || !w.Merged {
 		t.Fatalf("old pending write was lost: %+v", w)
 	}
 	out, err := json.Marshal(st)

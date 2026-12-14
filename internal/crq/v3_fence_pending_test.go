@@ -153,6 +153,236 @@ func TestV3PrimaryWaitsForCancelledPostPastExpiry(t *testing.T) {
 	}
 }
 
+func TestV3PrimaryPostReturnsAfterMerge(t *testing.T) {
+	const repo, pr = "o/other", 4
+	f, grant := v2PrimaryFixture(t)
+	f.openPull(repo, pr, "abcdef123")
+	f.enqueue(repo, pr)
+	round := *f.round(repo, pr)
+	var token string
+	f.svc.gh = v2PostProbe{f.gh, func() error {
+		if err := f.svc.RetireMergedVerified(f.ctx, repo, pr); err != nil {
+			t.Fatal(err)
+		}
+		// An unrelated legacy writer is harmless when no charge was added.
+		if _, err := f.store.Update(f.ctx, func(st *State) error {
+			st.NoteWriter("older-client", 21, f.clk.now().Add(-time.Minute))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, token = pendingV2Write(t, f, "primary")
+		if err := grant(); err == nil || !strings.Contains(err.Error(), token) {
+			t.Fatalf("transfer during POST: %v", err)
+		}
+		return nil
+	}}
+	now := f.clk.now()
+	res, err := f.svc.fireRound(f.ctx, f.cfg, round, engine.Observation{}, true, 0, time.Time{}, "review", nil, now)
+	if err != nil || res.Action != "lost_race" || len(f.gh.posted) != 1 {
+		t.Fatalf("fire after merge: %+v %v", res, err)
+	}
+	// Retrying a lost state-write response must not charge a second time.
+	if _, err := f.svc.recordFire(f.ctx, f.cfg, round, token, f.gh.commentID, nil, now, nil); !errors.Is(err, ErrNoChange) {
+		t.Fatalf("duplicate receipt: %v", err)
+	}
+	got, _, err := f.store.Load(f.ctx)
+	if err != nil || len(got.V2PendingWrites) != 0 || got.Round(repo, pr) != nil || got.FireSlot != nil || len(got.WrittenCommands[QueueKey(repo, pr)]) != 0 {
+		t.Fatalf("merged PR retained a pending operation or live state: %v", err)
+	}
+	if len(got.Account.Fires) != 1 || got.LastFired == nil || !got.LastFired.Equal(now) {
+		t.Fatal("lost or duplicated the confirmed charge")
+	}
+	if err := grant(); err == nil {
+		t.Fatal("retirement bypassed the archived reservation window")
+	}
+	f.clk.advance(triggerClaimTTL)
+	if err := grant(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV3LateChargeKeepsPacing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	st := State{FireSlot: &FireSlot{}}
+	until := now.Add(time.Minute)
+	st.HoldSlotUntil(until)
+	noteLateFire(&st, now)
+	if !st.LastFired.Equal(until) {
+		t.Fatal("charge shortened an active slot hold")
+	}
+	st.ClearSlotHold()
+	noteLateFire(&st, now.Add(-time.Minute))
+	if st.LastFired == nil || !st.LastFired.Equal(now) || len(st.Account.Fires) != 2 {
+		t.Fatal("clearing a hold or recording an older charge lost the newer pacing anchor")
+	}
+}
+
+func TestV3MergedReceiptSurvivesReplacementAndArchiveEviction(t *testing.T) {
+	const repo, pr = "o/other", 4
+	f, _ := v2PrimaryFixture(t)
+	f.openPull(repo, pr, "abcdef123")
+	f.enqueue(repo, pr)
+	round := *f.round(repo, pr)
+	var replacement Round
+	f.svc.gh = v2PostProbe{f.gh, func() error {
+		if err := f.svc.RetireMergedVerified(f.ctx, repo, pr); err != nil {
+			t.Fatal(err)
+		}
+		// An enqueue begun before the merge can finish afterwards.
+		f.enqueue(repo, pr)
+		replacement = *f.round(repo, pr)
+		_, err := f.store.Update(f.ctx, func(st *State) error {
+			st.Archive = nil
+			return nil
+		})
+		return err
+	}}
+	if _, err := f.svc.fireRound(f.ctx, f.cfg, round, engine.Observation{}, true, 0, time.Time{}, "review", nil, f.clk.now()); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := f.store.Load(f.ctx)
+	if err != nil || len(got.V2PendingWrites) != 0 || len(got.Account.Fires) != 1 {
+		t.Fatalf("forgot confirmed post after eviction: %v", err)
+	}
+	if r := got.Round(repo, pr); !sameRound(r, replacement) || r.Phase != PhaseQueued || r.CommandID != 0 {
+		t.Fatal("late response changed the replacement round")
+	}
+	// A stale open-PR read can reach the adoption CAS after settlement.
+	at := f.clk.now()
+	f.clk.advance(f.cfg.MinInterval + time.Second)
+	if _, err := f.svc.fireRound(f.ctx, f.cfg, replacement, engine.Observation{}, false, f.gh.commentID, at, "adopt", nil, f.clk.now()); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err = f.store.Load(f.ctx)
+	if err != nil || len(got.Account.Fires) != 1 {
+		t.Fatalf("adoption after settlement charged %d times: %v", len(got.Account.Fires), err)
+	}
+}
+
+func TestV3MergedFireWithOlderOneShotWriter(t *testing.T) {
+	for _, skew := range []time.Duration{0, -3 * time.Second} {
+		t.Run(skew.String(), func(t *testing.T) {
+			f, _ := v2PrimaryFixture(t)
+			at := f.clk.now()
+			round := Round{Repo: "o/other", PR: 4, Head: "abcdef123"}
+			st := State{}
+			f.svc.rememberWrite(&st, "pending", pendingWrite{Action: "primary", Repo: round.Repo, PR: round.PR, Head: round.Head})
+			f.svc.rememberCoWrite(&st, round, "pending", "posted")
+			f.svc.rememberCoWrite(&st, round, "pending", "uncertain")
+			st.NoteObservedFire(at, at)
+			st.NoteWriter("one-shot", 21, at.Add(skew))
+			st.RetireMerged(round.Repo, round.PR)
+			posted := []coPost{{login: "posted", id: 8, at: at}}
+			if err := f.svc.finishMergedFire(&st, round, "pending", 7, posted, at, nil); err != nil {
+				t.Errorf("confirmed co-review not committed: %v", err)
+			}
+			if len(st.Account.Fires) != 1 || st.V2PendingWrites["pending"].Action != "primary" {
+				t.Errorf("primary must remain fenced after one charge, got %d charges", len(st.Account.Fires))
+			}
+			if _, ok := st.V2PendingWrites[coWriteID("pending", "posted")]; ok || st.V2PendingWrites[coWriteID("pending", "uncertain")].Action != "co-review" {
+				t.Error("only the confirmed co-review should settle")
+			}
+		})
+	}
+}
+
+func TestV3MergedFireMatchesExactAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		idOffset  int64
+		adoptions int
+		legacy    bool
+		charges   int
+	}{
+		{"same command", 1, 1, false, 1},
+		{"different command in same second", 2, 1, false, 2},
+		{"adopted twice", 1, 2, false, 1},
+		{"capability 21 adoption", 1, 1, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const repo, pr = "o/other", 4
+			f, _ := v2PrimaryFixture(t)
+			f.openPull(repo, pr, "abcdef123")
+			f.enqueue(repo, pr)
+			now := f.clk.now()
+			f.svc.gh = v2PostProbe{f.gh, func() error {
+				// The new round sees a comment before the original sender
+				// gets its response. The fake POST returns commentID + 1.
+				id := f.gh.commentID + tc.idOffset
+				for range tc.adoptions {
+					if err := f.svc.Cancel(f.ctx, repo, pr); err != nil {
+						t.Fatal(err)
+					}
+					f.clk.advance(f.cfg.MinInterval + time.Second)
+					f.enqueue(repo, pr)
+					adopted, err := f.svc.fireRound(f.ctx, f.cfg, *f.round(repo, pr), engine.Observation{}, false, id, now, "adopt", nil, f.clk.now())
+					if err != nil || adopted.Action != "fired" {
+						t.Fatalf("adoption: %+v %v", adopted, err)
+					}
+				}
+				if tc.legacy {
+					if _, err := f.store.Update(f.ctx, func(st *State) error {
+						st.SetHostReport(HostReport{Host: "old", Roles: []string{"autofix"}, Caps: 21}, f.clk.now())
+						st.V2PrimaryCharges = nil
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return f.svc.RetireMergedVerified(f.ctx, repo, pr)
+			}}
+			if _, err := f.svc.fireRound(f.ctx, f.cfg, *f.round(repo, pr), engine.Observation{}, true, 0, time.Time{}, "review", nil, now); err != nil {
+				t.Fatal(err)
+			}
+			got, _, err := f.store.Load(f.ctx)
+			if err != nil || len(f.gh.posted) != 1 || len(got.V2PendingWrites) != 0 || len(got.Account.Fires) != tc.charges {
+				t.Fatalf("posts=%d pending=%d charges=%d want %d: %v", len(f.gh.posted), len(got.V2PendingWrites), len(got.Account.Fires), tc.charges, err)
+			}
+		})
+	}
+}
+
+type timeoutWriteStore struct {
+	StateStore
+	timeout bool
+}
+
+func (s *timeoutWriteStore) Update(ctx context.Context, mutate func(*State) error) (State, error) {
+	if s.timeout {
+		s.timeout = false
+		return State{}, context.DeadlineExceeded
+	}
+	if err := ctx.Err(); err != nil {
+		return State{}, err
+	}
+	return s.StateStore.Update(ctx, mutate)
+}
+
+func TestV3ConfirmedWriteRetriesOnlyRelease(t *testing.T) {
+	f, grant := v2PrimaryFixture(t)
+	f.svc.cfg.GateRepo, f.svc.cfg.CalibrationPR = "o/gate", 1
+	f.svc.cfg.RateLimitCommand = "probe"
+	store := &timeoutWriteStore{StateStore: f.store}
+	f.svc.store = store
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	f.svc.gh = v2PostProbe{f.gh, func() error {
+		store.timeout = true
+		cancel() // The probe lands, but its caller stops waiting for a reply.
+		return nil
+	}}
+	if _, err := f.svc.RefreshQuota(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("probe wait: %v", err)
+	}
+	if len(f.gh.posted) != 1 {
+		t.Fatalf("got %d probe requests, want one", len(f.gh.posted))
+	}
+	if err := grant(); err != nil {
+		t.Fatalf("definitive response still fenced the account: %v", err)
+	}
+}
+
 func pendingV2Write(t *testing.T, f *replayFixture, action string) (State, string) {
 	t.Helper()
 	st, _, err := f.store.Load(f.ctx)

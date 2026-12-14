@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1970,11 +1971,11 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 			if err := r.Fire(adoptID, firedAt); err != nil {
 				return err
 			}
-			lf := firedAt
-			st.LastFired = &lf
-			// The rolling fair-use log. Written in the same CAS as the fire it
-			// records, so a count can never include a fire that did not land.
-			st.NoteObservedFire(firedAt, now)
+			if st.RecordPrimaryCharge(adoptID) {
+				lf := firedAt
+				st.LastFired = &lf
+				st.NoteObservedFire(firedAt, now)
+			}
 			dl := firedAt.Add(s.feedbackWait(*st))
 			r.WaitDeadline = &dl
 			st.Warn = ""
@@ -2106,7 +2107,7 @@ func (s *Service) fireRound(ctx context.Context, cfg Config, round Round, obs en
 			coPosts = append(coPosts, coPost{login: login, id: id, at: at})
 		}
 	}
-	updated, err := s.recordFire(ctx, cfg, round, token, comment.ID, coPosts, firedAt, now)
+	updated, err := s.recordFire(ctx, cfg, round, token, comment.ID, coPosts, firedAt, reserved.Account.Fires)
 	if err != nil {
 		if errors.Is(err, ErrNoChange) {
 			return PumpResult{Action: "lost_race"}, nil
@@ -2483,14 +2484,14 @@ func (s *Service) fireCoReviewWait(ctx context.Context, cfg Config, round Round,
 // cfg is the configuration the fire was decided and posted from: the command is
 // attributed to the primary that configuration names, not to whichever one this
 // process happened to start with.
-func (s *Service) recordFire(ctx context.Context, cfg Config, round Round, token string, commandID int64, coPosts []coPost, firedAt, now time.Time) (State, error) {
+func (s *Service) recordFire(ctx context.Context, cfg Config, round Round, token string, commandID int64, coPosts []coPost, firedAt time.Time, before []time.Time) (State, error) {
 	record := func(c context.Context) (State, bool, error) {
 		recorded := false
 		st, err := s.store.Update(c, func(st *State) error {
 			recorded = false
 			r := st.Round(round.Repo, round.PR)
 			if !sameRound(r, round) || st.FireSlot == nil || st.FireSlot.Token != token || r.Token != token {
-				return ErrNoChange
+				return s.finishMergedFire(st, round, token, commandID, coPosts, firedAt, before)
 			}
 			if err := r.Fire(commandID, firedAt); err != nil {
 				return err
@@ -2507,11 +2508,11 @@ func (s *Service) recordFire(ctx context.Context, cfg Config, round Round, token
 					r.SetCoCommand(p.login, p.id, p.at)
 				}
 			}
-			lf := firedAt
-			st.LastFired = &lf
-			// The rolling fair-use log. Written in the same CAS as the fire it
-			// records, so a count can never include a fire that did not land.
-			st.NoteFire(firedAt)
+			if st.RecordPrimaryCharge(commandID) {
+				lf := firedAt
+				st.LastFired = &lf
+				st.NoteFire(firedAt)
+			}
 			dl := firedAt.Add(s.feedbackWait(*st))
 			r.WaitDeadline = &dl
 			st.Warn = ""
@@ -3585,6 +3586,8 @@ func (s *Service) reconcileMergedHoldNotice(
 // without sharing any mutable maps with the loaded snapshot.
 func withoutMergedHold(st State, repo string, pr int) State {
 	updated := st
+	updated.V2PendingWrites = maps.Clone(st.V2PendingWrites)
+	updated.V2PrimaryCharges = slices.Clone(st.V2PrimaryCharges)
 	updated.Holds = make(map[string]Hold, len(st.Holds))
 	for key, hold := range st.Holds {
 		updated.Holds[key] = hold

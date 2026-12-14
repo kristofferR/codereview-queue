@@ -21,10 +21,43 @@ type V2PendingWrite struct {
 	Head       string    `json:"head,omitempty"`
 	Bot        string    `json:"bot,omitempty"`
 	CommentIDs []int64   `json:"comment_ids,omitempty"`
-	unknown    unknownFields
+	// Retirement survives archive eviction. It does not prove a POST landed.
+	Merged  bool `json:"merged,omitempty"`
+	unknown unknownFields
 }
 
 var pendingWriteFields = jsonFieldNames(reflect.TypeOf(V2PendingWrite{}))
+
+// RecordPrimaryCharge returns true only for the first accounting of a GitHub
+// command. A late POST and a replacement round's adoption can arrive in either
+// order, even after the pending receipt and archive entry have gone.
+func (s *State) RecordPrimaryCharge(commandID int64) bool {
+	if commandID <= 0 {
+		return true // A missing ID cannot establish a duplicate.
+	}
+	if slices.Contains(s.V2PrimaryCharges, commandID) {
+		return false
+	}
+	s.V2PrimaryCharges = append(s.V2PrimaryCharges, commandID)
+	if len(s.V2PrimaryCharges) > FireLogMax {
+		s.V2PrimaryCharges = s.V2PrimaryCharges[len(s.V2PrimaryCharges)-FireLogMax:]
+	}
+	return true
+}
+
+// An older one-shot process can finish and release its slot before settlement.
+// The writer history is bounded, so absence beyond that window proves nothing.
+func (s *State) MayHaveLegacyCharge(since, now time.Time) bool {
+	if now.Sub(since) >= writerHistory || len(s.LaggingRoleWriters(CapsPrimaryAdoption, now, "autoreview", "autofix")) > 0 {
+		return true
+	}
+	for _, seen := range s.Writers {
+		if seen.Caps < CapsPrimaryAdoption {
+			return true
+		}
+	}
+	return false
+}
 
 func (w *V2PendingWrite) UnmarshalJSON(raw []byte) error {
 	type plain V2PendingWrite

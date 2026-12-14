@@ -58,6 +58,15 @@ func pilotPull(pr int) v3.Pull {
 	return v3.Pull{Target: v3.Target{Repo: "o/r", PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: "o/r", ManagedHead: true, Merge: "ready"}
 }
 
+func TestRollbackReportsCooldownsInReviewerOrder(t *testing.T) {
+	s, st, _ := rollbackPilot(t)
+	s.Until["other"] = s.Now.Add(time.Hour)
+	s.Until["assistant"] = s.Now.Add(2 * time.Hour)
+	if err := Rollback(s, st, s.Now); err == nil || !strings.Contains(err.Error(), "assistant cooldown") {
+		t.Fatalf("expected the first reviewer by name, got %v", err)
+	}
+}
+
 func TestRollbackParksRealCommandsAndRetainsAuthorship(t *testing.T) {
 	s, st, _ := rollbackPilot(t)
 	for i, status := range []string{"posted", "adopted"} {

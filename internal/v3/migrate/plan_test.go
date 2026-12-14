@@ -240,6 +240,25 @@ func TestPlanDiscountsOnlyTheVerifiedPrimaryReservation(t *testing.T) {
 	if err != nil || m.PrimaryEpoch != 9 || !m.Until.Equal(until) || m.FenceID != "" || m.WriterHost != "" {
 		t.Fatalf("missing epoch, lost quota or invented authority: %+v, %v", m, err)
 	}
+	export, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.FenceID, m.WriterHost = "pilot", "worker"
+	drill := func() (Rehearsal, error) {
+		trace, err := json.Marshal(v3.Event{At: now, Version: v3.JournalVersion, Import: &m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Rehearse(export, baseline(), "", bytes.NewReader(trace))
+	}
+	if r, err := drill(); err != nil || !r.Rollback.Metered || !r.Rollback.Windows["v2/metered"].Equal(until) {
+		t.Fatalf("frozen account cooldown missing from rehearsal: %v", err)
+	}
+	m.PrimaryEpoch++
+	if _, err := drill(); err == nil {
+		t.Fatal("rehearsed a different account grant")
+	}
 	for _, mutate := range []func(*state.State){
 		func(old *state.State) { old.V3PrimaryRepos = []string{"o/r", "o/web"} },
 		func(old *state.State) { old.V3PrimaryOwner = "someone-else" },

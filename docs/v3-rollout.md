@@ -166,6 +166,20 @@ crq-v3 --dir "$pilot" cutover rollback-check
 crq-v3 --dir "$pilot" cutover rollback
 ```
 
+For a fenced journal, `rehearse` keeps full fleet history under
+`frozen_v2`. Read `rollback.repos` for the transfer scope. The rehearsal
+tries the PR and receipt transfer on a private copy of the export. When
+`rollback.holds_projected` is true, `rollback.held` includes any PR that
+would be parked on return. If the transfer fails, the list includes only
+holds recorded in the export and journal. Inspect `rollback.blockers` for
+the reason.
+
+Rehearsal always uses the last journal timestamp. For a cooldown, wait
+until the relevant time in `rollback.recheck_after`, then run the live
+`cutover rollback-check` with the v3 writer stopped. Replaying the same
+files cannot advance the clock. A primary-off pilot leaves the metered
+account and work on other repositories with v2. Keep that gateway running.
+
 The live check requires the exclusive journal lock. Rollback restores
 enrollments and transfers spend, holds and command history in one v2
 transaction. It can park a PR for reconciliation instead of inventing a

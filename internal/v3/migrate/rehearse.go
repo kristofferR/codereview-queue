@@ -25,16 +25,19 @@ type Rehearsal struct {
 }
 
 type Guards struct {
-	Held          []string             `json:"held"`
-	Claimed       []string             `json:"claimed"`
-	Unverified    []string             `json:"unverified,omitempty"`
-	ReviewedHeads map[string]int       `json:"v3_reviewed_head_counts,omitempty"`
-	Pending       []v3.PendingReview   `json:"pending_v3_reviews,omitempty"`
-	Fixes         map[string]uint64    `json:"unacknowledged_v3_fixes,omitempty"`
-	Spent         map[string]int64     `json:"v3_spent_cents,omitempty"`
-	Limits        map[string]int64     `json:"v3_budget_cents,omitempty"`
-	Windows       map[string]time.Time `json:"recheck_after,omitempty"`
-	Blockers      []string             `json:"blockers"`
+	Repos          []string             `json:"repos,omitempty"`
+	Metered        bool                 `json:"metered,omitempty"`
+	Held           []string             `json:"held"`
+	HoldsProjected bool                 `json:"holds_projected,omitempty"`
+	Claimed        []string             `json:"claimed"`
+	Unverified     []string             `json:"unverified,omitempty"`
+	ReviewedHeads  map[string]int       `json:"v3_reviewed_head_counts,omitempty"`
+	Pending        []v3.PendingReview   `json:"pending_v3_reviews,omitempty"`
+	Fixes          map[string]uint64    `json:"unacknowledged_v3_fixes,omitempty"`
+	Spent          map[string]int64     `json:"v3_spent_cents,omitempty"`
+	Limits         map[string]int64     `json:"v3_budget_cents,omitempty"`
+	Windows        map[string]time.Time `json:"recheck_after,omitempty"`
+	Blockers       []string             `json:"blockers"`
 }
 
 // Rehearse evaluates both sides at the last recorded v3 time so a drill
@@ -53,7 +56,11 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 	if s.Imported != nil && !strings.EqualFold(s.Imported.SHA256, digest) {
 		return Rehearsal{}, errors.New("rollback requires the exact frozen export used to seed this journal")
 	}
-	frozen, err := Preview(export, baseline, primary, s.Now)
+	old, err := decodeExport(export)
+	if err != nil {
+		return Rehearsal{}, err
+	}
+	frozen, err := preview(old, baseline, primary, s.Now)
 	if err != nil {
 		return Rehearsal{}, err
 	}
@@ -64,19 +71,52 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 		Spent: maps.Clone(s.Usage), Limits: map[string]int64{}, Windows: map[string]time.Time{},
 		Blockers: slices.Clone(frozen.Blockers),
 	}
+	m := s.Imported
+	fenced := m != nil && m.FenceID != ""
+	if fenced {
+		// Keep the original fleet report intact. Only the transferred
+		// repositories participate in the stopped writer's handback.
+		g.Repos, g.Metered = m.Repos, m.PrimaryEpoch != 0
+		if g.Metered && !old.HasV3PrimaryGrant(m.FenceID, m.PrimaryEpoch, m.Repos, s.Now) ||
+			!g.Metered && old.V3PrimaryOwner == m.FenceID {
+			return Rehearsal{}, errors.New("frozen account grant does not match this transfer")
+		}
+		g.Blockers = nil
+		if err := Rollback(s, &old, s.Now); err != nil {
+			g.Blockers = append(g.Blockers, fmt.Sprintf("frozen rollback check failed (%v)", err))
+		} else {
+			g.HoldsProjected = true
+		}
+		outside := func(key string) bool {
+			repo, _, _ := strings.Cut(key, "#")
+			return !m.Contains(repo)
+		}
+		g.Held = slices.DeleteFunc(slices.Sorted(maps.Keys(old.Holds)), outside)
+		g.Claimed = slices.DeleteFunc(g.Claimed, outside)
+	}
 	window := func(id string, until time.Time) {
 		if until.After(s.Now) && until.After(g.Windows[id]) {
 			g.Windows[id] = until
 		}
 	}
-	for _, t := range []*time.Time{frozen.BlockedUntil, frozen.PacedUntil, frozen.SlotUntil} {
-		if t != nil {
-			window("v2/"+frozen.Primary, *t)
+	if !fenced || g.Metered {
+		for _, t := range []*time.Time{frozen.BlockedUntil, frozen.PacedUntil, frozen.SlotUntil} {
+			if t != nil {
+				window("v2/"+frozen.Primary, *t)
+			}
 		}
 	}
 	for name, cfg := range s.Policy.Reviewers {
+		if fenced && !g.Metered && name == m.Primary {
+			continue
+		}
 		window("v3/"+name, s.Until[name])
 		window("v3/"+name, s.Last[name].Add(time.Duration(cfg.Interval)))
+	}
+	for _, c := range s.Commands() {
+		if c.Outcome != nil && c.Outcome.RetryAt != nil {
+			window("v3/"+c.Reviewer, *c.Outcome.RetryAt)
+		}
 	}
 	for _, rule := range s.Policy.Rules {
 		if rule.BudgetCents != nil {
@@ -88,7 +128,7 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 		if j.ReviewedHeads > 0 {
 			g.ReviewedHeads[key] = j.ReviewedHeads
 		}
-		if j.Hold != "" {
+		if !g.HoldsProjected && j.Hold != "" {
 			g.Held = append(g.Held, key)
 		}
 		if w := j.Work; w != nil && !w.Acknowledged {
@@ -108,15 +148,28 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 			g.Blockers = append(g.Blockers, message)
 		}
 	}
-	add(len(g.Held) > len(frozen.Held), "restore additional v3 holds before resuming v2")
+	if fenced {
+		if g.HoldsProjected {
+			add(len(g.Held) > 0, "inspect the projected holds before releasing individual pull requests")
+		} else {
+			add(true, "only recorded holds are listed until the rollback check succeeds")
+		}
+		add(g.Metered, "verify the transferred account usage and cooldown at handback")
+	} else {
+		add(len(g.Held) > len(frozen.Held), "restore additional v3 holds before resuming v2")
+	}
 	add(len(g.ReviewedHeads) > 0, "reconcile distinct reviewed heads across both queues before resuming")
 	add(len(g.Pending) > 0, "verify every outstanding v3 reviewer, including superseded heads")
 	add(len(g.Fixes) > 0, "reconcile v3 fix receipts and saved commits, including overdue workers")
 	add(len(g.Unverified) > 0, "refresh invalidated pull requests")
 	add(len(g.Windows) > 0, "respect both writers' cooldown and pacing windows")
 	add(len(g.Spent)+len(g.Limits) > 0, "reconcile v3 budget limits and spend separately from the v2 weekly allowance")
-	add(len(s.Last) > 0, "reconcile v3 handoffs with the v2 command history before allowing another request")
-	add(true, "verify both writers are stopped and compare the frozen checksums before restoring one writer")
+	if fenced {
+		add(true, "stop this v3 writer and run cutover rollback-check against the current v2 state")
+	} else {
+		add(len(s.Last) > 0, "reconcile v3 handoffs with the v2 command history before allowing another request")
+		add(true, "verify both writers are stopped and compare the frozen checksums before restoring one writer")
+	}
 	return Rehearsal{
 		At: s.Now, Sequence: s.Seq, Frozen: frozen, Rollback: g,
 		ExportSHA256: digest, JournalSHA256: fmt.Sprintf("%x", hash.Sum(nil)),

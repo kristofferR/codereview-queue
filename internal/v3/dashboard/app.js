@@ -7,7 +7,7 @@ const groups = {attention: "Needs attention", progress: "In progress", done: "Re
 const byAction = {review: "progress", wait: "progress", fix: "attention", blocked: "attention", advance: "attention", done: "done", closed: "closed"};
 const colors = {
   review: "purple", wait: "blue", fix: "orange", blocked: "red", advance: "orange", done: "green",
-  clean: "green", findings: "orange", running: "blue", requested: "blue", timed_out: "red",
+  clean: "green", answered_once: "green", findings: "orange", running: "blue", requested: "blue", timed_out: "red",
   unavailable: "red", budget: "red", cooldown: "orange", capacity: "purple", ready: "purple",
   pass: "green", fail: "red", pending: "blue",
 };
@@ -53,7 +53,6 @@ function remaining(deadline) {
 
 function statusLabel(job, status) {
   if (status === "ready") return job.action === "review" ? "proposed" : "available";
-  if (status === "requested") return "assigned";
   return status.replaceAll("_", " ");
 }
 
@@ -106,6 +105,13 @@ function detail(job) {
       Priority: job.priority && `Event ${job.priority}`,
       Deadline: job.deadline && date(job.deadline),
       "Deadline rule": job.deadline_rule,
+      "Confirm after": job.confirmation_after && date(job.confirmation_after),
+      "One pass": job.one_pass ? "Yes" : null,
+      "Reviewed heads": job.reviewed_heads == null ? null : `${job.reviewed_heads} / ${job.max_review_rounds || "unlimited"}`,
+      Hold: job.hold && (p.closed ? `Dormant · ${job.hold}` : job.hold),
+      "Fix host": job.autofix_host ?? snapshot.autofix_hosts?.[p.repo] ?? "Disabled",
+      "GitHub access": p.observation_only ? "Observation only" : null,
+      "Fix paused": job.autofix_blocked,
       Recheck: job.recheck_at && date(job.recheck_at),
       "Matched rules": job.matched_rules?.join(" → ") || "None",
       Disabled: job.disabled && Object.entries(job.disabled).map(([name, rule]) => `${name} (${rule})`).join(", "),
@@ -113,6 +119,19 @@ function detail(job) {
     }),
   );
   if (job.unverified) body.append(el("p", "orange", "Waiting for a complete GitHub observation."));
+  const work = job.work;
+  if (work) {
+    body.append(el("h3", "", work.acknowledged ? "Last fix" : "Fix session"),
+      el("p", work.expired || work.cancel_requested ? "orange" : "", work.next),
+      facts({
+        Owner: `${work.host} · ${work.runner}`, Receipt: work.receipt,
+        Phase: work.phase, "Last update": date(work.updated),
+        Heartbeat: work.lease_until && (work.expired ? "Overdue" : `Due by ${date(work.lease_until)}`),
+        "T3 thread": work.thread_id, "Assigned head": commit(work),
+        "Saved commit": work.commit && (work.pushed ? commit({...work, head: work.commit}) : `${work.commit} · local`),
+        Checkout: work.dirty ? "Edits retained" : null,
+      }));
+  }
   if (parent) body.append(el("p", "", "Suggested restack onto ", link(pullURL(parent), key(parent)), " at ", commit(parent)));
   if (p.checks?.length) {
     const checks = p.checks.map(c => el("li", "", badge(c.state, c.state), " · ", [c.app_slug, c.name].filter(Boolean).join(" / ")));
@@ -129,10 +148,15 @@ function detail(job) {
     });
     body.append(el("h3", "orange", `Open findings (${items.length})`), el("ul", "", ...items));
   }
+  if (job.resolutions?.length) {
+    body.append(el("h3", "", "Dismissals"), el("ul", "", ...job.resolutions.map(r =>
+      el("li", "", commit(r), ` · ${r.id} · ${r.reason}`))));
+  }
   if (job.reviewers.length) body.append(el("h3", "", "Reviewers"));
   for (const r of job.reviewers) {
     const times = [];
-    if (r.requested_at) times.push(small(`Assigned ${date(r.requested_at)}`));
+    if (r.requested_at) times.push(small(`Receipt ${r.handoff} · ${date(r.requested_at)}`));
+    if (r.in_flight) times.push(small("Worker holds a slot"));
     if (r.observed_at) times.push(small(`Observed ${date(r.observed_at)}`));
     body.append(el("div", "reviewer",
       el("div", "", el("strong", "", r.name), small(`Stage ${r.stage ?? 0} · ${r.mode}`)),
@@ -140,6 +164,7 @@ function detail(job) {
       el("div", "", `Rule · ${r.rule}`, r.must_answer && job.deadline ? small("Must answer by deadline") : null),
       el("div", "", `Estimate ${money(r.estimate_cents)}`, ...times),
     ));
+    if (r.notice) body.append(el("p", "orange", `${r.name} · Unconfirmed notice at ${date(r.notice.observed)} · ${r.notice.message}`));
   }
   if (job.suggestions?.length) {
     body.append(el("h3", "", "Eligible open-source reviewers"), el("p", "", job.suggestions.join(", ")));
@@ -178,7 +203,8 @@ function jobRow(job) {
   node.ontoggle = () => {
     if (node.open && node.childElementCount === 1) node.append(detail(job));
   };
-  const text = [key(p), title, p.author, p.branch, p.stack, ...job.reviewers.map(r => r.name)].join(" ").toLowerCase();
+  const text = [key(p), title, p.author, p.branch, p.stack, job.reason, job.work?.host, job.work?.thread_id,
+    ...job.reviewers.flatMap(r => [r.name, r.notice?.message])].join(" ").toLowerCase();
   return {node, time, text, repo: p.repo, action: job.action};
 }
 
@@ -303,7 +329,7 @@ function metrics(jobs) {
   for (const [name, statuses] of activity) {
     const until = snapshot.until?.[name];
     const paused = Date.parse(until) > Date.parse(snapshot.now);
-    const label = ["running", "assigned", "timed out", "proposed", "waiting"].find(s => statuses.has(s)) ?? statuses.keys().next().value;
+    const label = ["running", "requested", "timed out", "proposed", "waiting"].find(s => statuses.has(s)) ?? statuses.keys().next().value;
     const color = paused || label === "timed out" ? "orange" : label === "complete" ? "green" : colors[label] ?? "blue";
     const value = el("small", color, paused ? `Paused · ${remaining(until)}` : `${statuses.get(label)} ${label}`);
     value.title = [...statuses].map(([status, count]) => `${count} ${status}`).join(" · ");
@@ -373,11 +399,13 @@ function rule(r) {
   const budget = r.budget_cents == null ? null : `${money(snapshot.usage?.[r.id] ?? 0)} of ${money(r.budget_cents)}`;
   const scope = Object.entries(r.scope).map(([k,v]) => `${k} = ${v}`).join(" · ");
   const selections = Object.entries(r.reviewers ?? {}).map(([name, sel]) =>
-    `${name} (${sel.mode}${sel.mode === "off" ? "" : ` · stage ${sel.stage ?? 0}`}${sel.must_answer ? " · must answer" : ""})`);
+    `${name} (${sel.mode}${sel.mode === "off" ? "" : ` · stage ${sel.stage ?? 0}`}${sel.must_answer ? " · must answer" : ""}${sel.once ? " · once per PR" : ""})`);
   return el("article", "",
     el("h2", "", r.id, expired ? small("Expired") : null),
     facts({ Scope: scope || "All pull requests", Budget: budget,
       Deadline: r.deadline === "0s" ? "No deadline" : r.deadline,
+      "Reviewed head limit": r.max_review_rounds === 0 ? "Unlimited" : r.max_review_rounds,
+      Confirmation: r.one_pass == null ? null : r.one_pass ? "One pass" : "Required after dismissal",
       Expires: r.expires && date(r.expires),
       "Suggested retries": r.retry_checks?.map(c => `${c.app_slug} / ${c.name}`).join(", ") }),
     el("p", "", selections.join(" · ")),
@@ -388,11 +416,26 @@ function intake(status) {
   $("#intake").hidden = !status;
   if (!status) return;
   const parts = [`${status.webhook_pending} webhook updates pending`, `${status.poll_pending} polls pending`];
-  if (status.last_failure) parts.push(`Last error · ${status.last_failure} at ${date(status.failed_at)}`);
+  const repos = Object.entries(status.repositories ?? {});
+  const failures = Object.entries(status.read_failures ?? {});
+  const failed = repos.filter(([, r]) => r.issue).length;
+  if (failed) parts.unshift(`${failed} repository scans failed`);
+  if (failures.length) parts.unshift(`${failures.length} PR reads failed`);
+  if (status.next_sweep) parts.push(`Next scan ${remaining(status.next_sweep)}`);
   const limit = status.blocked_until || status.low_until;
   const label = status.blocked_until ? "GitHub reads paused" : "GitHub reads slowed";
-  $("#intake").className = limit ? "orange" : "muted";
-  $("#intake").textContent = [limit ? `${label} until ${date(limit)}` : "GitHub", ...parts].join(" · ");
+  $("#intake").className = limit || failed || failures.length ? "orange" : "muted";
+  $("#intake summary").textContent = [limit ? `${label} until ${date(limit)}` : "GitHub", ...parts].join(" · ");
+  const lines = [];
+  if (status.blocked_by) lines.push(el("p", "orange", status.blocked_by));
+  if (status.last_failure) lines.push(el("p", "", `Last error · ${status.last_failure} at ${date(status.failed_at)}`));
+  for (const [pr, problem] of failures) lines.push(el("p", "orange", `${pr} · ${problem}`));
+  lines.push(facts(Object.fromEntries(repos.map(([name, r]) => [name, el("div", "",
+    r.issue ? el("span", "orange", r.issue) : r.archived ? "Archived" : r.complete_at ? `${r.open} open` : "Awaiting first scan",
+    small(r.complete_at ? `Last complete scan · ${date(r.complete_at)}` : "No complete scan"),
+    r.observed_at && small(`Last PR read · ${date(r.observed_at)}`),
+  )]))));
+  $("#intake .panel").replaceChildren(...lines);
 }
 
 function render() {
@@ -416,7 +459,7 @@ function render() {
       : Object.entries(snapshot.policy.reviewers ?? {}).map(reviewer);
     $("#settings").replaceChildren(...(content.length ? content : [el("p", "empty", "No configuration yet.")]));
   }
-  $("#stamp").textContent = `Read only · Event ${snapshot.sequence} · Updated ${date(snapshot.now)}`;
+  $("#stamp").textContent = `Read only · Event ${snapshot.sequence} · Policy ${snapshot.policy_revision} · Updated ${date(snapshot.now)}`;
 }
 
 async function refresh() {
@@ -431,8 +474,11 @@ async function refresh() {
     if (!data.now || !data.policy || !Array.isArray(data.jobs ?? [])) throw new Error("invalid overview");
     snapshot = data;
     render();
-    $("#connection").textContent = "Live";
-    $("#connection").className = "dot green";
+    const degraded = data.intake && (data.intake.blocked_until || Object.keys(data.intake.read_failures ?? {}).length ||
+      Object.values(data.intake.repositories ?? {}).some(r => r.issue));
+    const scanning = Object.values(data.intake?.repositories ?? {}).some(r => !r.complete_at);
+    $("#connection").textContent = degraded ? "Degraded" : scanning ? "Scanning" : data.intake ? "Live" : "Local";
+    $("#connection").className = degraded ? "dot orange" : "dot green";
     $("#updated").textContent = new Date(snapshot.now).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
     $("#updated").dateTime = snapshot.now;
     $("#error").hidden = true;

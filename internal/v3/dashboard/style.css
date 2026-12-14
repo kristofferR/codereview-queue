@@ -111,6 +111,12 @@ main { width: min(100%, calc(1376px + 2 * var(--pad))); margin-inline: auto; pad
 .title, .banner { justify-content: space-between; }
 #error, #intake { font-size: .94rem; margin: .7rem 0; overflow-wrap: anywhere; }
 #error { color: var(--red); }
+#intake summary { display: block; padding: .45rem 0; }
+#intake summary::before { content: "›"; display: inline-block; margin-right: .55rem; font-weight: 700; }
+#intake[open] summary::before { transform: rotate(90deg); }
+#intake .panel { padding: .7rem 1rem; color: var(--sub); }
+#intake dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); }
+#intake dt { color: var(--ink); }
 .panel, .search, #action { background: var(--surface); border: 1px solid var(--hair); border-radius: .75rem; box-shadow: 0 2px 4px #26437905; }
 .banner { border-left: .36rem solid #37ae80; padding: 1.35rem 1.55rem; }
 .banner small { color: var(--green); font-weight: 550; }

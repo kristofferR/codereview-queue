@@ -73,8 +73,18 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 		return r, true
 	}
 	r.Result, r.RetryAt = dialect.V3Comment(login, c.Body, target.Head, at)
-	if r.Result == "" {
-		return v3.Review{}, false
+	switch r.Result {
+	case "retry":
+		// An account-wide notice can delay other handoffs but cannot
+		// establish which (if any) specific request was rejected.
+		r.Unbound = true
+		r.Notice = "Account cooldown. Verify the affected request before retrying it."
+	case "":
+		r.Notice = dialect.V3Notice(login, c.Body)
+		if r.Notice == "" {
+			return v3.Review{}, false
+		}
+		r.Result, r.Unbound = "notice", true
 	}
 	return r, true
 }
@@ -157,7 +167,7 @@ func Submitted(policy v3.Policy, target v3.Target, review gh.Review) (v3.Review,
 		}
 		hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", item.Path, item.Line, item.Body)))
 		r.Findings = append(r.Findings, v3.Finding{
-			ID: fmt.Sprintf("review:%d:%x", review.ID, hash[:12]), Title: title, URL: item.URL, Head: target.Head,
+			ID: fmt.Sprintf("review:%d:%x", review.ID, hash[:12]), Title: title, URL: item.URL, Head: target.Head, Path: item.Path, Line: item.Line,
 		})
 	}
 	switch {

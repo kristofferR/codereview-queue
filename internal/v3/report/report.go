@@ -42,7 +42,13 @@ func stamp(key, body string) string {
 func render(d v3.Decision, job *v3.Job) (string, bool) {
 	p := d.Pull
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Review status · %s\n\n**%s** · %s\n", commit(p.Target), inline(d.Action), inline(d.Reason))
+	reason := d.Reason
+	if d.Hold != "" {
+		reason = "review on hold"
+	} else if d.Work != nil && !d.Work.Acknowledged {
+		reason = "local fix " + d.Work.Phase + ", waiting for reconciliation"
+	}
+	fmt.Fprintf(&b, "## Review status · %s\n\n**%s** · %s\n", commit(p.Target), inline(d.Action), inline(reason))
 	fmt.Fprintf(&b, "\nMerge gate · %s", inline(cmp.Or(p.Merge, "unknown")))
 	if p.Reason != "" && p.Reason != d.Reason {
 		fmt.Fprintf(&b, " · %s", inline(p.Reason))
@@ -77,6 +83,9 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 	if d.Deadline != nil {
 		fmt.Fprintf(&b, "\n\nRound deadline · %s", d.Deadline.UTC().Format(time.RFC3339))
 	}
+	if !d.ConfirmationAfter.IsZero() {
+		fmt.Fprintf(&b, "\n\nConfirmation requires fresh answers after %s.", d.ConfirmationAfter.UTC().Format(time.RFC3339))
+	}
 	if len(d.Reviewers) > 0 {
 		b.WriteString("\n\nReviewer | Stage | Policy | Status | Rule\n--- | --- | --- | --- | ---\n")
 		for _, r := range d.Reviewers {
@@ -86,6 +95,9 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 			}
 			if r.Reason != "" {
 				status += " · " + r.Reason
+			}
+			if r.Notice != nil {
+				status += " · Unconfirmed notice · " + r.Notice.Message
 			}
 			fmt.Fprintf(&b, "%s | %d | %s | %s | %s\n", inline(r.Name), r.Stage, inline(mode), inline(status), inline(r.Rule))
 			if b.Len() > bodyLimit {
@@ -105,6 +117,15 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 		fmt.Fprintf(&b, "- **%s** · %s%s\n", inline(authors[f]), inline(f.Title), source(p.Target, f.URL))
 		if b.Len() > bodyLimit {
 			break
+		}
+	}
+	if len(d.Resolutions) > 0 {
+		b.WriteString("\n### Dismissals\n")
+		for _, r := range d.Resolutions {
+			fmt.Fprintf(&b, "\n- %s · %s · %s", commit(r.Target), inline(r.ID), inline(r.Reason))
+			if b.Len() > bodyLimit {
+				break
+			}
 		}
 	}
 	if b.Len() > bodyLimit {

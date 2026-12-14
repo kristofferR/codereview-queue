@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,5 +224,97 @@ func TestCustomCleanReviewRequiresExactSubmission(t *testing.T) {
 	check.App.Slug, check.Output.Summary = "extra", body
 	if _, ok := Check(p, target, check); ok {
 		t.Error("accepted an unconfigured status as a review")
+	}
+}
+
+func TestCodexActivityCannotBecomeAnAnswerDuringAnotherReviewersCooldown(t *testing.T) {
+	at := time.Date(2026, 8, 29, 13, 5, 0, 0, time.UTC)
+	for _, primary := range []string{"off", "required"} {
+		t.Run(primary, func(t *testing.T) {
+			p := v3.Policy{Reviewers: Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}, "coderabbit": {Mode: primary}}}}}
+			pull := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: "15d9ec9" + strings.Repeat("0", 33)}, Merge: "ready"}
+			read := func(name, file string) v3.Review {
+				t.Helper()
+				c := gh.IssueComment{ID: 7, CreatedAt: at, Body: string(corpus(t, name+"/"+file))}
+				c.User.Login = p.Reviewers[name].Login
+				result, ok := Comment(p, pull.Target, c)
+				if !ok {
+					t.Fatal("missing observation", file)
+				}
+				return result
+			}
+			run := read("codex", "review-summary-running.md")
+			block := read("coderabbit", "rate-limit-fair-usage.md")
+			if run.Result != "running" || block.RetryAt == nil {
+				t.Fatal("expected running and cooldown")
+			}
+			s := v3.New()
+			for _, e := range []v3.Event{{At: at, Policy: &p}, {At: at, Pull: &pull, Snapshot: true, Reviews: []v3.Review{run, block}}} {
+				if _, err := s.Apply(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, err := s.Why("o/r", 1, at)
+			if err != nil || d.Action != "wait" || s.Next("codex", at) != nil {
+				t.Fatalf("running became ready: %+v %v", d, err)
+			}
+			for _, r := range d.Reviewers {
+				if r.Name == "codex" && (r.Status != "running" || r.AnsweredHead != "") {
+					t.Fatal(r)
+				}
+			}
+		})
+	}
+}
+
+func TestNoticesExplainRecoveryWithoutAuthorizingAnotherHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		bot, file, result, message string
+	}{
+		{"codex", "review-error.md", "notice", "Review failed"},
+		{"codex", "usage-limit.md", "notice", "usage limit"},
+		{"coderabbit", "summary-only-free-plan.md", "notice", "Summary-only"},
+		{"coderabbit", "rate-limit-fair-usage.md", "retry", "cooldown"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			p := v3.Policy{Reviewers: Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{tc.bot: {Mode: "required"}}}}}
+			pull := v3.Pull{Target: v3.Target{Repo: "example/app", PR: 2, Head: "4d9e8bca82123456789012345678901234567890"}, Merge: "ready"}
+			s := v3.New()
+			at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+			record := func(e v3.Event) uint64 {
+				at = at.Add(time.Second)
+				e.At = at
+				seq, err := s.Apply(e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return seq
+			}
+			record(v3.Event{Policy: &p})
+			record(v3.Event{Pull: &pull})
+			req := s.Next(tc.bot, at).Request
+			id := record(v3.Event{Request: &req})
+			c := gh.IssueComment{ID: 7, CreatedAt: at.Add(time.Second), Body: string(corpus(t, tc.bot+"/"+tc.file))}
+			c.User.Login = p.Reviewers[tc.bot].Login
+			r, ok := Comment(p, pull.Target, c)
+			if !ok || r.Result != tc.result || !r.Unbound || !strings.Contains(r.Notice, tc.message) {
+				t.Fatalf("missing recovery: %+v", r)
+			}
+			record(v3.Event{Pull: &pull, Snapshot: true, Reviews: []v3.Review{r}})
+			d, _ := s.Why(pull.Repo, pull.PR, at)
+			if d.Action != "wait" || d.Reviewers[0].Status != "requested" || d.Reviewers[0].Notice == nil || s.Next(tc.bot, at) != nil {
+				t.Fatalf("unbound notice altered admission: %+v", d)
+			}
+			if r.RetryAt != nil {
+				if !s.Until[tc.bot].Equal(*r.RetryAt) {
+					t.Fatal("lost the shared reset")
+				}
+				record(v3.Event{Review: &v3.Review{Request: req, Result: "retry", Handoff: id, RetryAt: r.RetryAt}})
+			}
+			record(v3.Event{Pull: &pull, Snapshot: true})
+			if d, _ := s.Why(pull.Repo, pull.PR, at); d.Reviewers[0].Notice != nil {
+				t.Fatal("withdrew comment but kept stale notice")
+			}
+		})
 	}
 }

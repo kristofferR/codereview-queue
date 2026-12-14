@@ -63,6 +63,31 @@ func V3UnboundFinding(login, body string) string {
 	return title
 }
 
+// V3Notice describes a reply that cannot be tied to a particular head.
+// It is safe to explain the recovery, never to infer a new review from it.
+func V3Notice(login, body string) string {
+	if login == CodeRabbitLogin {
+		cr := CodeRabbit{RateLimitMarker: DefaultRateLimitMarker}
+		switch {
+		case cr.IsSummaryOnlyPlan(body):
+			return "Summary-only plan. Select a reviewer that can review this repository."
+		case cr.IsReviewsPaused(body):
+			return "Reviews paused. Resume reviews or change the policy."
+		case cr.IsReviewFailure(body):
+			return "Review failed. Verify the request before reporting a retry."
+		}
+	}
+	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyComment != nil {
+		switch co.ClassifyComment(body).Kind {
+		case EvCoFailed:
+			return "Review failed. Verify the request before reporting a retry."
+		case EvCoUnable:
+			return "Reviewer unavailable (" + co.UnableMeans + "). Check the allowance or change the policy."
+		}
+	}
+	return ""
+}
+
 // V3Comment requires a commit witness for PR-local verdicts. Account
 // exhaustion is the exception, as the allowance applies across heads.
 func V3Comment(login, body, head string, at time.Time) (string, *time.Time) {

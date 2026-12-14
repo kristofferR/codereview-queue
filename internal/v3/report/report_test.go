@@ -16,7 +16,7 @@ var target = v3.Target{Repo: "o/r", PR: 19, Head: "abc123abc123abcdef"}
 func record(t *testing.T, s *v3.State, e v3.Event) {
 	t.Helper()
 	e.At = s.Now.Add(time.Second)
-	if err := s.Apply(e); err != nil {
+	if _, err := s.Apply(e); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -180,16 +180,21 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 			{Name: "Build", AppSlug: "trusted", ID: "good", State: "pass"},
 		}}
 	record(t, s, v3.Event{Pull: &child})
+	if _, err := Plan(s, live, s.Now); err == nil {
+		t.Fatal("unknown parent was treated as the root")
+	}
+	parent := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 14, Head: child.BaseHead}, Branch: "parent", Stack: "5", BaseBranch: "main", DefaultBranch: "main", BaseHead: "root"}
+	record(t, s, v3.Event{Pull: &parent})
 	plan, err := Plan(s, live, s.Now)
 	if err != nil || len(plan.RetryChecks) != 1 || plan.RetryChecks[0].ID != "run" || !strings.Contains(plan.Body, "Checks (1/5 passed)") {
 		t.Fatalf("wrong check suggestions: %+v %v", plan, err)
 	}
 	child.Behind = true
 	record(t, s, v3.Event{Pull: &child})
-	parent := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 14, Head: "stale"}, Branch: "parent", Stack: "5"}
+	parent.Head = "stale"
 	record(t, s, v3.Event{Pull: &parent})
 	plan, err = Plan(s, live, s.Now)
-	if err != nil || plan.RestackOnto != nil || len(plan.RetryChecks) != 0 {
+	if err == nil || plan.RestackOnto != nil || len(plan.RetryChecks) != 0 {
 		t.Fatal("stale parent or check was proposed")
 	}
 	parent.Head = child.BaseHead

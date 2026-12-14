@@ -48,7 +48,10 @@ func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
 	if err != nil {
 		return Proposal{}, err
 	}
-	if d.Unverified || d.Pull.Closed || d.Pull.Target != live.Target || !live.Complete || strings.TrimSpace(live.Actor) == "" {
+	if d.Pull.ObservationOnly {
+		return Proposal{}, fmt.Errorf("no changes proposed without repository admin permission")
+	}
+	if d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Hold != "" || d.Pull.Target != live.Target || !live.Complete || strings.TrimSpace(live.Actor) == "" {
 		return Proposal{}, fmt.Errorf("need a verified open head, posting identity and complete issue comments")
 	}
 	job := s.Jobs[live.Key()]

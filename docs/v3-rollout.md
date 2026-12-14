@@ -95,6 +95,12 @@ A failed or interrupted takeover may have fenced the repositories. Inspect
 the saved handover and current enrollment before proceeding. Keep the
 directory for recovery.
 
+The migration preview and rollback rehearsal retain v2's seven-day usage
+count and fair-use forecast. New transfers enforce the account cooldown,
+slot, pacing and configured spending budgets. Exceeding the forecast alone
+does not delay a review. Existing journals with a recorded weekly cap keep
+enforcing that cap on replay and restart.
+
 The sender reserves a command in the journal, verifies current GitHub evidence
 and v2 ownership again and sends through the single-attempt gateway. GitHub
 cannot atomically condition a comment on a branch head. A matching comment

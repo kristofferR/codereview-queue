@@ -63,6 +63,38 @@ func TestPlanLegacyDrainAndScopedOverrides(t *testing.T) {
 	}
 }
 
+func TestPlanPreservesAccountCooldownWithoutEnforcingWeeklyForecast(t *testing.T) {
+	now := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	old := state.New()
+	old.Fleet.WeeklyLimit = new(1)
+	old.Account.Fires = []time.Time{now.Add(-time.Hour), now.Add(-time.Minute)}
+	old.Account.BlockedUntil = &reset
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := baseline()
+	policy.Reviewers["metered"] = v3.Reviewer{Login: dialect.CodeRabbitLogin, Command: "review"}
+	report, err := Preview(data, policy, "", now)
+	if err != nil || report.WeeklyFires != 2 || report.WeeklyLimit == nil || *report.WeeklyLimit != 1 {
+		t.Fatalf("lost the v2 weekly forecast: %+v, %v", report, err)
+	}
+	m, err := Plan(data, policy, "", now, []string{"o/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: now, Import: &m}); err != nil {
+		t.Fatal(err)
+	}
+	p := pilotPull(1)
+	record(t, s, v3.Event{Snapshot: true, Pull: &p})
+	if s.Next("metered", reset.Add(-time.Second)) != nil || s.Next("metered", reset) == nil {
+		t.Fatal("only the actual account cooldown should delay this request")
+	}
+}
+
 func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	const private = "private-metadata"
 	now := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
@@ -106,7 +138,7 @@ func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	}
 	j := m.Jobs["o/app#7"]
 	if len(m.Jobs) != 1 || m.Revision != s.Rev || !m.Until.Equal(reset.Add(time.Minute)) || !m.Last.Equal(fired) ||
-		len(m.Fires) != 2 || !m.Fires[0].Equal(queued) || m.WeeklyLimit == nil || *m.WeeklyLimit != weekly {
+		len(m.Fires) != 2 || !m.Fires[0].Equal(queued) || m.WeeklyLimit != nil {
 		t.Fatalf("wrong pacing, spend or scope: %+v", m)
 	}
 	if !j.Hold || !j.Queued || j.Sequence != -5 || !j.RetryAt.Equal(reset) || !j.ConfirmationAfter.Equal(queued) ||

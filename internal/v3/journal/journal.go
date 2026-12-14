@@ -92,20 +92,22 @@ func (s *Store) Read(fn func(*v3.State)) {
 
 // Apply records an event, using the writer clock when At is absent.
 func (s *Store) Apply(e v3.Event) error {
-	return s.update(e, nil)
+	_, err := s.update(e, nil)
+	return err
 }
 
-// Update selects and records one event atomically. fn borrows the state on
+// Update selects and records one event atomically and returns its durable
+// sequence number, or zero on failure. fn borrows the state on
 // the same terms as Read. Returning an error aborts without writing.
-func (s *Store) Update(fn func(*v3.State, time.Time) (v3.Event, error)) error {
+func (s *Store) Update(fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
 	return s.update(v3.Event{}, fn)
 }
 
-func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, error)) error {
+func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
-		return s.err
+		return 0, s.err
 	}
 	if e.At.IsZero() {
 		now := time.Now().UTC()
@@ -116,27 +118,30 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 			var err error
 			e, err = fn(s.state, now)
 			if err != nil {
-				return err
+				return 0, err
 			}
 		}
 		e.At = now
 	}
 
+	if e.Version == 0 {
+		e.Version = v3.JournalVersion
+	}
 	data, err := json.Marshal(e)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(data) > v3.MaxRecordSize {
-		return errors.New("oversized journal event")
+		return 0, errors.New("oversized journal event")
 	}
 	// Validate the exact representation replay will see. This also detaches
 	// maps, slices and pointers the caller may reuse after Apply returns.
 	var record v3.Event
 	if err := v3.Decode(data, &record); err != nil {
-		return err
+		return 0, err
 	}
 	if err := s.state.Check(record); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err = s.file.Write(append(data, '\n')); err == nil {
 		err = s.file.Sync()
@@ -145,10 +150,9 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 		// Commit status is uncertain. A later append could turn a recoverable
 		// partial tail into corruption or grant the same handoff twice.
 		s.err = fmt.Errorf("journal write failed, reopen before continuing: %w", err)
-		return s.err
+		return 0, s.err
 	}
-	s.state.Accept(record)
-	return nil
+	return s.state.Accept(record), nil
 }
 
 func (s *Store) Close() error {

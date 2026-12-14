@@ -20,14 +20,28 @@ import (
 // Report contains a candidate policy, never a certification that a live fleet
 // can be switched. A snapshot cannot tell us whether another writer started.
 type Report struct {
-	Revision     int64                  `json:"revision"`
-	Policy       v3.Policy              `json:"policy"`
-	Blockers     []string               `json:"blockers"`
-	Held         []string               `json:"held,omitempty"`
-	Active       map[string]state.Phase `json:"active,omitempty"`
-	Claimed      []string               `json:"claimed,omitempty"`
-	BlockedUntil *time.Time             `json:"blocked_until,omitempty"`
-	PacedUntil   *time.Time             `json:"paced_until,omitempty"`
+	Revision      int64                  `json:"revision"`
+	Primary       string                 `json:"primary"`
+	Policy        v3.Policy              `json:"policy"`
+	Blockers      []string               `json:"blockers"`
+	Held          []string               `json:"held,omitempty"`
+	Active        map[string]state.Phase `json:"active,omitempty"`
+	Claimed       []string               `json:"claimed,omitempty"`
+	BlockedUntil  *time.Time             `json:"blocked_until,omitempty"`
+	PacedUntil    *time.Time             `json:"paced_until,omitempty"`
+	SlotHeld      bool                   `json:"slot_held,omitempty"`
+	SlotUntil     *time.Time             `json:"slot_until,omitempty"`
+	Queue         map[string]Queued      `json:"queue,omitempty"`
+	WeeklyFires   int                    `json:"weekly_fires"`
+	WeeklyLimit   *int                   `json:"weekly_limit,omitempty"`
+	ReviewedHeads map[string]int         `json:"reviewed_head_counts,omitempty"`
+}
+
+type Queued struct {
+	Head     string     `json:"head"`
+	Sequence int64      `json:"sequence"`
+	Attempts int        `json:"attempts"`
+	RetryAt  *time.Time `json:"retry_at,omitempty"`
 }
 
 // Preview takes the JSON emitted by v2's debug state command. The baseline
@@ -91,7 +105,7 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 	if primary == "" || inherited[primary].Mode == "" || inherited[primary].Mode == "off" {
 		return Report{}, errors.New("baseline must include the active v2 primary reviewer")
 	}
-	out := Report{Revision: old.Rev, Policy: baseline, Blockers: []string{}}
+	out := Report{Revision: old.Rev, Primary: primary, Policy: baseline, Blockers: []string{}}
 	out.Policy.Rules = slices.Clone(baseline.Rules)
 	if f.MinInterval != "" {
 		interval, err := time.ParseDuration(strings.TrimSpace(f.MinInterval))
@@ -110,7 +124,7 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 		if ov.SetOnce {
 			out.Blockers = append(out.Blockers, repo+" has a review-once override")
 		}
-		if !ov.SetRequired && !ov.SetCoBots && !ov.PrimaryOff {
+		if !ov.SetRequired && !ov.SetCoBots && !ov.PrimaryOff && !ov.SetOnce {
 			return nil
 		}
 		enabled, required := map[string]bool{}, map[string]bool{}
@@ -133,7 +147,13 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 				required[names[login(bot)]] = true
 			}
 		}
-		if enabled[""] || required[""] {
+		once := map[string]bool{}
+		if ov.SetOnce {
+			for _, bot := range ov.Once {
+				once[names[login(bot)]] = true
+			}
+		}
+		if enabled[""] || required[""] || once[""] {
 			return fmt.Errorf("%s names a reviewer missing from the baseline catalog", id)
 		}
 		enabled[primary] = !ov.PrimaryOff
@@ -155,6 +175,9 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 			default:
 				continue
 			}
+			if ov.SetOnce {
+				sel.Once = once[name] && sel.Mode != "off"
+			}
 			next[name] = sel
 		}
 		if !hasGate(next) {
@@ -171,6 +194,9 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 	}); err != nil {
 		return Report{}, err
 	}
+	if limit := f.Solver.MaxReviewRounds; limit != nil {
+		out.Policy.Rules = append(out.Policy.Rules, v3.Rule{ID: "v2-head-limit", MaxReviewRounds: limit})
+	}
 	repoStart := len(out.Policy.Rules)
 	for i, repo := range slices.Sorted(maps.Keys(source.Repos)) {
 		if !v3.ValidRepo(repo) {
@@ -178,6 +204,14 @@ func Preview(data []byte, baseline v3.Policy, hostPrimary string, now time.Time)
 		}
 		if err := layer(fmt.Sprintf("v2-repo-%d", i+1), repo, state.RepoReviewers(source.Repos[repo])); err != nil {
 			return Report{}, err
+		}
+	}
+	for i, repo := range slices.Sorted(maps.Keys(old.RepoSolver)) {
+		if limit := old.RepoSolver[repo].MaxReviewRounds; limit != nil {
+			if !v3.ValidRepo(repo) {
+				return Report{}, errors.New("invalid v2 repository solver override")
+			}
+			out.Policy.Rules = append(out.Policy.Rules, v3.Rule{ID: fmt.Sprintf("v2-head-limit-%d", i+1), Scope: v3.Scope{Repo: repo}, MaxReviewRounds: limit})
 		}
 	}
 	if err := out.Policy.Validate(); err != nil {
@@ -220,11 +254,18 @@ func hasGate(choices map[string]v3.Selection) bool {
 func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	r.Held = slices.Sorted(maps.Keys(s.Holds))
 	r.Active = map[string]state.Phase{}
+	r.Queue = map[string]Queued{}
+	r.ReviewedHeads = map[string]int{}
+	r.WeeklyFires, r.WeeklyLimit = s.WeeklyFires(now), s.Fleet.WeeklyLimit
+	for key, heads := range s.ReviewedHeads {
+		r.ReviewedHeads[key] = len(heads)
+	}
 	claims := map[string]bool{}
 	for key, round := range s.Rounds {
 		switch {
 		case round.Active():
 			r.Active[key] = round.Phase
+			r.Queue[key] = Queued{round.Head, round.Seq, round.Attempts, round.RetryAt}
 		case round.Phase != state.PhaseCompleted && round.Phase != state.PhaseExpired && round.Phase != state.PhaseAbandoned:
 			return errors.New("unknown v2 round phase")
 		}
@@ -248,7 +289,7 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 		}
 	}
 	r.Claimed = slices.Sorted(maps.Keys(claims))
-	for _, keys := range [][]string{r.Held, r.Claimed, slices.Collect(maps.Keys(r.Active))} {
+	for _, keys := range [][]string{r.Held, r.Claimed, slices.Collect(maps.Keys(r.Active)), slices.Collect(maps.Keys(r.ReviewedHeads))} {
 		for _, key := range keys {
 			repo, number, _ := strings.Cut(key, "#")
 			pr, err := strconv.Atoi(number)
@@ -263,6 +304,10 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	// Restore the true pacing anchor on this local copy. V2 also uses
 	// LastFired as a temporary mirror of the slot hold for older readers.
 	held := s.SlotHeld(now)
+	r.SlotHeld = held
+	if held && s.FireSlot != nil {
+		r.SlotUntil = s.FireSlot.HoldUntil
+	}
 	s.ClearSlotHold()
 	if s.LastFired != nil {
 		until := s.LastFired.Add(time.Duration(r.Policy.Reviewers[primary].Interval))

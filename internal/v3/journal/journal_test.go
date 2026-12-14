@@ -27,6 +27,23 @@ func openStore(t *testing.T, dir string) *Store {
 	return store
 }
 
+func TestJournalRequiresPrivateDirectory(t *testing.T) {
+	for _, mode := range []os.FileMode{0755, 0750, 0711, 0707} {
+		dir := t.TempDir()
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if store, err := Open(dir); err == nil {
+			store.Close()
+			t.Fatalf("accepted directory with mode %04o", mode)
+		}
+		if err := os.Chmod(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		openStore(t, dir)
+	}
+}
+
 func TestOneHandoffSurvivesRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private", "journal")
 	s := openStore(t, dir)
@@ -59,13 +76,17 @@ func TestOneHandoffSurvivesRestart(t *testing.T) {
 	errs := make(chan error, workers)
 	for range workers {
 		go func() {
-			errs <- s.Update(func(st *v3.State, now time.Time) (v3.Event, error) {
+			id, err := s.Update(func(st *v3.State, now time.Time) (v3.Event, error) {
 				next := st.Next("local", now)
 				if next == nil {
 					return v3.Event{}, noWork
 				}
 				return v3.Event{Request: &next.Request}, nil
 			})
+			if err == nil && id != 3 || err != nil && id != 0 {
+				t.Errorf("receipt %d for update: %v", id, err)
+			}
+			errs <- err
 		}()
 	}
 	granted := 0
@@ -105,6 +126,48 @@ func TestOneHandoffSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestRestoreLegacyStackHandoff(t *testing.T) {
+	const prefix = `{"at":"2026-01-01T00:00:00Z","policy":{"reviewers":{"bot":{"model":"m","estimate_cents":5}},"rules":[{"id":"all","budget_cents":20,"reviewers":{"bot":{"mode":"required"}}}]}}
+{"at":"2026-01-01T00:01:00Z","pull":{"repo":"o/r","pr":1,"head":"abc","stack":"7","base_branch":"main","base_head":"base"}}
+`
+	const take = `{"at":"2026-01-01T00:02:00Z","request":{"repo":"o/r","pr":1,"head":"abc","reviewer":"bot"}}
+`
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "events.jsonl")
+	if err := os.WriteFile(path, []byte(prefix+take), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := openStore(t, dir)
+	s.Read(func(st *v3.State) {
+		d, err := st.Why("o/r", 1, st.Now)
+		pending := st.PendingReviews()
+		if err != nil || !d.Unverified || len(pending) != 1 || pending[0].Handoff != 3 || st.Usage["all"] != 5 {
+			t.Fatal("lost legacy receipt or trusted the missing root", d, pending, err)
+		}
+	})
+	if err := s.Apply(v3.Event{Tick: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.HasPrefix(data, []byte(prefix+take)) || !bytes.Contains(data, []byte(`"version":1`)) {
+		t.Fatal("new append rewrote history or omitted its version", string(data), err)
+	}
+	openStore(t, dir)
+	strict := bytes.Replace([]byte(prefix+take), []byte(`"request":`), []byte(`"version":1,"request":`), 1)
+	if _, err := v3.Replay(bytes.NewReader(strict)); err == nil {
+		t.Fatal("new-format handoff bypassed stack verification")
+	}
+	if _, err := v3.Replay(bytes.NewReader(append(data, []byte(`{"at":"2099-01-01T00:00:00Z","tick":true}`)...))); err == nil {
+		t.Fatal("accepted a journal downgrade")
+	}
+}
+
 func TestFailedSyncStopsHandoffs(t *testing.T) {
 	// A pipe accepts bytes but cannot sync them. The outcome of the write is
 	// uncertain, so neither a live claim nor another selection is safe.
@@ -119,7 +182,7 @@ func TestFailedSyncStopsHandoffs(t *testing.T) {
 	if failure == nil || s.state.Seq != 0 {
 		t.Fatal("unsynced event reached the projection")
 	}
-	err = s.Update(func(*v3.State, time.Time) (v3.Event, error) {
+	_, err = s.Update(func(*v3.State, time.Time) (v3.Event, error) {
 		t.Fatal("selection ran before recovery")
 		return v3.Event{}, nil
 	})
@@ -167,6 +230,9 @@ func TestRecoveryOnlyRepairsAnInterruptedAppend(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
 			path := filepath.Join(dir, "events.jsonl")
 			if err := os.WriteFile(path, []byte(first+tc.tail), 0600); err != nil {
 				t.Fatal(err)

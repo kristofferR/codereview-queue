@@ -23,8 +23,8 @@ func openLocked(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0022 != 0 {
-		return nil, fmt.Errorf("%s must be a directory writable only by its owner", dir)
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("%s must be an owner-only directory (0700)", dir)
 	}
 	path := filepath.Join(dir, "events.jsonl")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)

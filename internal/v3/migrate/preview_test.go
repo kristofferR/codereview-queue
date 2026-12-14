@@ -56,7 +56,7 @@ func TestPreviewReviewerInheritance(t *testing.T) {
 	}
 
 	view := v3.New()
-	if err := view.Apply(v3.Event{At: now, Policy: &report.Policy}); err != nil {
+	if _, err := view.Apply(v3.Event{At: now, Policy: &report.Policy}); err != nil {
 		t.Fatal(err)
 	}
 	for repo, want := range map[string]map[string]string{
@@ -65,7 +65,7 @@ func TestPreviewReviewerInheritance(t *testing.T) {
 		"o/other":   {"metered": "optional", "assistant": "optional", "other": "required"},
 	} {
 		target := v3.Target{Repo: repo, PR: 1, Head: "aabbccdde"}
-		if err := view.Apply(v3.Event{At: now, Pull: &v3.Pull{Target: target}}); err != nil {
+		if _, err := view.Apply(v3.Event{At: now, Pull: &v3.Pull{Target: target}}); err != nil {
 			t.Fatal(err)
 		}
 		d, err := view.Why(repo, 1, now)
@@ -81,6 +81,40 @@ func TestPreviewReviewerInheritance(t *testing.T) {
 		}
 		if expired, err := view.Why(repo, 1, now.Add(time.Minute)); err != nil || expired.Action != "blocked" {
 			t.Errorf("%s: deadline bypassed a required reviewer: %v, %v", repo, expired, err)
+		}
+	}
+}
+
+func TestPreviewPreservesExplicitOnce(t *testing.T) {
+	export := []byte(`{"v":7,"rounds":{},"account":{},"repos":{"o/r":{"set_once":true,"once":["coderabbitai[bot]"]}}}`)
+	r, err := Preview(export, baseline(), "", time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	choices := r.Policy.Rules[len(r.Policy.Rules)-1].Reviewers
+	if !choices["metered"].Once || choices["other"].Once || choices["metered"].Mode != "required" {
+		t.Fatal(choices)
+	}
+}
+
+func TestPreviewPreservesReviewRoundLimits(t *testing.T) {
+	data := []byte(`{"v":7,"rounds":{},"account":{},"fleet":{"solver":{"max_review_rounds":4}},"repo_solver":{"o/r":{"max_review_rounds":0}}}`)
+	now := time.Unix(1, 0)
+	r, err := Preview(data, baseline(), "", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: now, Policy: &r.Policy}); err != nil {
+		t.Fatal(err)
+	}
+	for repo, want := range map[string]int{"o/r": 0, "o/other": 4} {
+		p := v3.Pull{Target: v3.Target{Repo: repo, PR: 1, Head: "a"}}
+		if _, err := s.Apply(v3.Event{At: now, Pull: &p}); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := s.Why(repo, 1, now); err != nil || d.MaxReviewRounds != want {
+			t.Fatalf("limit on %s = %d, want %d, %v", repo, d.MaxReviewRounds, want, err)
 		}
 	}
 }

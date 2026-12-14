@@ -1,0 +1,119 @@
+package migrate
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+// Rehearsal preserves the frozen v2 plan and the additional obligations
+// that restoring its bytes alone would lose. Neither side is a live lease.
+type Rehearsal struct {
+	At            time.Time `json:"at"`
+	ExportSHA256  string    `json:"export_sha256"`
+	JournalSHA256 string    `json:"journal_sha256"`
+	Sequence      uint64    `json:"sequence"`
+	Frozen        Report    `json:"frozen_v2"`
+	Rollback      Guards    `json:"rollback"`
+}
+
+type Guards struct {
+	Held          []string             `json:"held"`
+	Claimed       []string             `json:"claimed"`
+	Unverified    []string             `json:"unverified,omitempty"`
+	ReviewedHeads map[string]int       `json:"v3_reviewed_head_counts,omitempty"`
+	Pending       []v3.PendingReview   `json:"pending_v3_reviews,omitempty"`
+	Fixes         map[string]uint64    `json:"unacknowledged_v3_fixes,omitempty"`
+	Spent         map[string]int64     `json:"v3_spent_cents,omitempty"`
+	Limits        map[string]int64     `json:"v3_budget_cents,omitempty"`
+	Windows       map[string]time.Time `json:"recheck_after,omitempty"`
+	Blockers      []string             `json:"blockers"`
+}
+
+// Rehearse evaluates both sides at the last recorded v3 time so a drill
+// remains reproducible. A new receipt is a reconciliation obligation even
+// if a reviewer answered it after the original v2 snapshot was frozen.
+func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader) (Rehearsal, error) {
+	hash := sha256.New()
+	s, err := v3.Replay(io.TeeReader(trace, hash))
+	if err != nil {
+		return Rehearsal{}, err
+	}
+	if s.Now.IsZero() {
+		return Rehearsal{}, errors.New("rehearsal requires a nonempty v3 journal")
+	}
+	frozen, err := Preview(export, baseline, primary, s.Now)
+	if err != nil {
+		return Rehearsal{}, err
+	}
+	g := Guards{
+		Held: slices.Clone(frozen.Held), Claimed: slices.Clone(frozen.Claimed),
+		ReviewedHeads: map[string]int{},
+		Pending:       s.PendingReviews(), Fixes: map[string]uint64{},
+		Spent: maps.Clone(s.Usage), Limits: map[string]int64{}, Windows: map[string]time.Time{},
+		Blockers: slices.Clone(frozen.Blockers),
+	}
+	window := func(id string, until time.Time) {
+		if until.After(s.Now) && until.After(g.Windows[id]) {
+			g.Windows[id] = until
+		}
+	}
+	for _, t := range []*time.Time{frozen.BlockedUntil, frozen.PacedUntil, frozen.SlotUntil} {
+		if t != nil {
+			window("v2/"+frozen.Primary, *t)
+		}
+	}
+	for name, cfg := range s.Policy.Reviewers {
+		window("v3/"+name, s.Until[name])
+		window("v3/"+name, s.Last[name].Add(time.Duration(cfg.Interval)))
+	}
+	for _, rule := range s.Policy.Rules {
+		if rule.BudgetCents != nil {
+			g.Limits[rule.ID] = *rule.BudgetCents
+		}
+	}
+	for _, key := range s.Keys() {
+		j := s.Jobs[key]
+		if j.ReviewedHeads > 0 {
+			g.ReviewedHeads[key] = j.ReviewedHeads
+		}
+		if j.Hold != "" {
+			g.Held = append(g.Held, key)
+		}
+		if w := j.Work; w != nil && !w.Acknowledged {
+			g.Fixes[key] = w.Receipt
+			g.Claimed = append(g.Claimed, key)
+		}
+		if j.Unverified {
+			g.Unverified = append(g.Unverified, key)
+		}
+	}
+	slices.Sort(g.Held)
+	g.Held = slices.Compact(g.Held)
+	slices.Sort(g.Claimed)
+	g.Claimed = slices.Compact(g.Claimed)
+	add := func(condition bool, message string) {
+		if condition {
+			g.Blockers = append(g.Blockers, message)
+		}
+	}
+	add(len(g.Held) > len(frozen.Held), "restore additional v3 holds before resuming v2")
+	add(len(g.ReviewedHeads) > 0, "reconcile distinct reviewed heads across both queues before resuming")
+	add(len(g.Pending) > 0, "verify every outstanding v3 reviewer, including superseded heads")
+	add(len(g.Fixes) > 0, "reconcile v3 fix receipts and saved commits, including overdue workers")
+	add(len(g.Unverified) > 0, "refresh invalidated pull requests")
+	add(len(g.Windows) > 0, "respect both writers' cooldown and pacing windows")
+	add(len(g.Spent)+len(g.Limits) > 0, "reconcile v3 budget limits and spend separately from the v2 weekly allowance")
+	add(len(s.Last) > 0, "reconcile v3 handoffs with the v2 command history before allowing another request")
+	add(true, "verify both writers are stopped and compare the frozen checksums before restoring one writer")
+	return Rehearsal{
+		At: s.Now, Sequence: s.Seq, Frozen: frozen, Rollback: g,
+		ExportSHA256: fmt.Sprintf("%x", sha256.Sum256(export)), JournalSHA256: fmt.Sprintf("%x", hash.Sum(nil)),
+	}, nil
+}

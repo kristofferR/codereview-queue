@@ -188,6 +188,7 @@ type Round struct {
 	Priority          uint64
 	ConfirmationAfter time.Time
 	confirmationSeq   uint64
+	legacyPass        *carriedPass
 	confirmPending    bool
 	repeatedDismissal bool
 	reviewed          bool
@@ -325,6 +326,7 @@ type Job struct {
 	Work          *Work
 	observedHead  string
 	readStartedAt time.Time
+	readTimed     bool
 	ReviewedHeads int
 	Updated       time.Time
 	Revision      uint64
@@ -382,7 +384,7 @@ func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	e := Event{Pull: &p, Version: JournalVersion}
 	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
 		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
-	if sameEvidence && reflect.DeepEqual(p, j.Pull) {
+	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
 	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
@@ -394,25 +396,42 @@ func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 // A thread can be submitted and resolved between two complete reads. Only
 // count a new, head-bound submission. A first scan can contain years of
 // resolved threads, and a refresh can repeat the same review indefinitely.
-func (j *Job) resolvedBetweenReads(e Event) bool {
-	if e.Version < 2 || !e.Snapshot || j.observedHead != e.Pull.Head || j.Pull.Closed || e.Pull.Closed {
-		return false
+func (j *Job) resolvedBetweenReads(e Event) (settled, ambiguous bool) {
+	if !e.Snapshot || j.observedHead != e.Pull.Head || j.Pull.Closed || e.Pull.Closed {
+		return false, false
 	}
-	cutoff := j.Rounds[e.Pull.Head].ConfirmationAfter
+	round := j.Rounds[e.Pull.Head]
+	repair := e.Version >= 4 && round.carriedOnly(*e.Pull)
 	// GitHub truncates submission timestamps to seconds. A thread absent
 	// from the previous complete read may have appeared in that second.
 	start := j.readStartedAt.Truncate(time.Second)
 	for _, r := range e.Reviews {
-		if r.Unbound || r.Observed.Before(start) || !r.Observed.After(cutoff) {
+		if r.Unbound || j.readTimed && r.Observed.Before(start) {
 			continue
 		}
 		for _, f := range r.Findings {
 			if _, seen := j.threads[f.ID]; !seen && e.Pull.Threads[f.ID] {
-				return true
+				after := r.Observed.After(round.ConfirmationAfter)
+				if e.Version >= 2 && !r.Observed.Before(start) && (after || repair) {
+					return true, false
+				}
+				// With no read start, a submission in the cutoff second
+				// can still be newer. Only repair uses this wider window.
+				if round.legacyPass != nil && round.confirmationSeq != 0 &&
+					!r.Observed.Before(round.ConfirmationAfter.Truncate(time.Second)) {
+					round.legacyPass.dismissed = true
+					continue
+				}
+				// An old writer could miss a dismissal before the
+				// cutoff, especially when only the save time is known.
+				ambiguous = true
 			}
 		}
 	}
-	return false
+	if repair && round.legacyPass.dismissed {
+		return true, false
+	}
+	return false, ambiguous
 }
 
 // State is a projection. Only accepted events change it. The journal is the
@@ -801,7 +820,19 @@ func (s *State) Accept(e Event) uint64 {
 			s.importJob(j, p)
 		}
 		sameHead := p.Head == j.Pull.Head
-		settledThread := sameHead && j.resolvedBetweenReads(e)
+		var settledThread, ambiguous bool
+		if sameHead {
+			settledThread, ambiguous = j.resolvedBetweenReads(e)
+		}
+		if ambiguous {
+			j.Rounds[p.Head].legacyPass = nil
+		} else if e.Version >= 4 && e.Snapshot {
+			j.restoreCarried(p)
+		}
+		var legacyPass *carriedPass
+		if e.Version < 3 && sameHead && e.Snapshot && !settledThread && !ambiguous {
+			legacyPass = j.carriedPass(p)
+		}
 		var settledPrior bool
 		if !sameHead {
 			if old := j.Rounds[j.Pull.Head]; old != nil && old.Started.After(s.Now) {
@@ -817,7 +848,8 @@ func (s *State) Accept(e Event) uint64 {
 		if e.Snapshot {
 			j.observedHead = p.Head
 			j.readStartedAt = e.ReadStartedAt
-			if j.readStartedAt.IsZero() {
+			j.readTimed = !e.ReadStartedAt.IsZero()
+			if !j.readTimed {
 				j.readStartedAt = s.Now
 			}
 			if w := j.Work; w != nil && w.Commit == p.Head {
@@ -856,8 +888,8 @@ func (s *State) Accept(e Event) uint64 {
 		if j.Rounds[p.Head] == nil {
 			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
-		s.activate(j)
 		round := j.Rounds[p.Head]
+		s.activate(j)
 		if e.Snapshot {
 			j.observed = e.Reviews
 			s.settlePrior(j)
@@ -878,6 +910,9 @@ func (s *State) Accept(e Event) uint64 {
 			}
 		}
 		if sameHead && (settledThread || settledPrior && round.confirmPending) {
+			if settledThread {
+				round.legacyPass = legacyPass
+			}
 			s.confirm(j)
 		}
 	case e.Prioritize != nil:
@@ -929,6 +964,7 @@ func (s *State) Accept(e Event) uint64 {
 		delete(j.open, k)
 		j.settled[k] = s.Now
 		j.Resolutions = append(j.Resolutions, *e.Resolve)
+		j.Rounds[e.Resolve.Head].legacyPass = nil
 		s.confirm(j)
 	}
 	return s.Seq
@@ -952,11 +988,15 @@ func (s *State) confirm(j *Job) {
 		}
 	}
 	if s.Policy.resolve(j.Pull, s.Now).onePass {
+		r.legacyPass = nil
 		return
 	}
 	if r.confirmationSeq != 0 {
 		r.repeatedDismissal = true
 		return
+	}
+	if r.legacyPass != nil {
+		r.legacyPass.save(r)
 	}
 	r.ConfirmationAfter, r.confirmationSeq = s.Now, s.Seq
 	r.Started = time.Time{}
@@ -1060,6 +1100,15 @@ func (s *State) acceptReview(r Review, external bool) {
 	}
 	a := round.attempts[r.Reviewer]
 	if r.Handoff != 0 && (r.Handoff != a.handoff || r.Handoff <= round.confirmationSeq) {
+		// Keep late worker results with their original request, in
+		// case a later read disproves this legacy confirmation.
+		if pass := round.legacyPass; pass != nil && r.Handoff == a.handoff {
+			old := pass.attempts[r.Reviewer]
+			if !r.Observed.Before(old.requested) {
+				old.updates = append(old.updates, reviewUpdate{at: r.Observed, result: r.Result})
+				pass.attempts[r.Reviewer] = old
+			}
+		}
 		if r.Result != "running" {
 			delete(s.pending, r.Handoff)
 			if a.handoff == r.Handoff {
@@ -1078,7 +1127,7 @@ func (s *State) acceptReview(r Review, external bool) {
 	if c, ok := s.commands[a.handoff]; external && ok && !c.Unconfirmed() && !u.after(c.Outcome.CreatedAt) {
 		return
 	}
-	if r.Observed.Before(a.requested) || u.datedSummary && !u.after(a.requested) {
+	if r.Observed.Before(a.requested) || (u.datedSummary || s.version >= 4 && !u.since.IsZero()) && !u.after(a.requested) {
 		return
 	}
 	a.updates = append(a.updates, u)

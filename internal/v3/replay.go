@@ -8,9 +8,9 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 3 distinguishes resolved threads on earlier heads from same-head
-// dismissals. Older records retain their original confirmation decisions.
-const JournalVersion = 3
+// Version 4 can repair a pre-v3 confirmation on a fresh observation.
+// Keep the original admission decisions when replaying the older prefix.
+const JournalVersion = 4
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

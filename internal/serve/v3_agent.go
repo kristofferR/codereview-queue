@@ -166,6 +166,18 @@ func agentIntentRepo(body []byte) string {
 			return ""
 		}
 		seen[name] = true
+		if name == "dismiss" {
+			var ids []string
+			if err := d.Decode(&ids); err != nil || len(ids) == 0 {
+				return ""
+			}
+			for _, id := range ids {
+				if strings.TrimSpace(id) == "" {
+					return ""
+				}
+			}
+			continue
+		}
 		value, err := d.Token()
 		if _, nested := value.(json.Delim); err != nil || nested {
 			return ""

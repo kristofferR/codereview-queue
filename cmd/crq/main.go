@@ -648,19 +648,14 @@ func run(ctx context.Context, args []string) int {
 		return 0
 	case "dismiss":
 		rest, reason, ok := parseDismissArgs(args[1:])
-		if !ok || strings.TrimSpace(reason) == "" {
-			fatal(errors.New(`usage: crq dismiss <repo> <pr> <finding-id> [<finding-id>...] --reason "<why>"`))
+		const usage = `crq dismiss <repo> <pr> <finding-id> [<finding-id>...] --reason "<why>"`
+		if !ok || len(rest) < 3 || strings.TrimSpace(reason) == "" {
+			fatal(errors.New("usage: " + usage))
 			return 1
 		}
-		if len(rest) < 3 {
-			fatal(errors.New(`usage: crq dismiss <repo> <pr> <finding-id> [<finding-id>...] --reason "<why>"`))
-			return 1
-		}
-		// Same target validation as every other command, so a non-numeric or
-		// non-positive PR fails the same way here as there.
-		repo, pr, ok := repoPR(rest[:2])
-		if !ok {
-			fatal(fmt.Errorf("bad target %q %q (usage: crq dismiss <repo> <pr> <finding-id>... --reason \"<why>\")", rest[0], rest[1]))
+		repo, pr, err := legacyAgentTarget(ctx, service, rest[:2], usage)
+		if err != nil {
+			fatal(err)
 			return 1
 		}
 		if err := cfg.RequireState(); err != nil {
@@ -1129,6 +1124,8 @@ QUEUE WORKFLOWS
 
 DRIVING A PR REVIEW
   Call crq next, do exactly what .action says, call it again. That is the whole loop.
+  If .policy_revision is present, follow the v3 instructions in crq help next.
+  The steps below apply to v2.
 
     fix      fix .findings[], validate, then crq resolve (or crq decline) each thread
              (no .thread_id? crq dismiss it once judged — at this head nothing else can)
@@ -1206,6 +1203,16 @@ func commandHelp(command string) {
 	switch command {
 	case "next":
 		fmt.Print(`crq next <repo> <pr> [--wait]
+
+V3 routes return .policy_revision, .pull and .enabled. During fix, validate
+and commit locally, then rerun next in the same checkout with the same
+receipt. Leave the fixed findings open until push. Only dismiss a threadless
+finding when it needs no change. Use --wait on wait or hold. On push, verify
+the clean local commit and exact remote head, then fast-forward if authorized
+and call next again. Stop at done or blocked. Check .work.lease_until before
+long edits. Expiry keeps ownership reserved.
+
+V2 repositories
 
 The agent loop, in one command: crq answers what to do next about this PR, you do
 exactly that, then you call it again. Non-blocking, idempotent, and it advances the
@@ -1761,7 +1768,11 @@ Finding IDs come from .findings[].id. They are content-derived, not GitHub node
 IDs, so the repo and PR are required. A dismissal covers the current head only:
 push, and the next reviewer has to report it again.
 
-Each call posts one PR comment naming the findings it dismissed and the reason,
+For a v3 route, run this in the checkout that claimed the fix with crq next.
+Use --receipt N if needed to resume that claim. The writer records the reason
+privately after checking the assigned findings. It posts no PR comment.
+
+On v2, each call posts one PR comment naming the findings it dismissed and the reason,
 so the PR shows they were judged. Pass every ID in one call to get one comment;
 a replay posts nothing. If the comment cannot be posted, the output carries a
 warning and the dismissal still stands.
@@ -2262,7 +2273,7 @@ func resolveRenamedRepos(ctx context.Context, service *crq.Service, args []strin
 		if out[i] == "--" {
 			break
 		}
-		if repoArg.MatchString(out[i]) {
+		if repoArg.MatchString(strings.TrimSpace(out[i])) {
 			out[i] = service.CurrentRepo(ctx, out[i])
 		}
 	}

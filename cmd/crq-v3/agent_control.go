@@ -25,6 +25,9 @@ type agentView struct {
 	Receipt uint64            `json:"receipt,omitempty"`
 	Now     time.Time         `json:"now"`
 	Logins  map[string]string `json:"reviewer_logins,omitempty"`
+
+	Dismissed []string `json:"dismissed,omitempty"`
+	Already   []string `json:"already_dismissed,omitempty"`
 }
 
 type agentIntent struct {
@@ -43,6 +46,9 @@ type agentIntent struct {
 	ValidUntil     time.Time `json:"valid_until,omitzero"`
 	Proof          string    `json:"proof,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
+	Dismiss        []string  `json:"dismiss,omitempty"`
+
+	dismissed, already []string
 }
 
 // A journal sequence is public. Bind it to this writer's fresh verification
@@ -94,6 +100,7 @@ func (c *control) agentRoutes(mux *http.ServeMux) {
 			if err == nil && a.Verified != 0 && (s.Seq != a.Verified || !a.matches(d.Decision)) {
 				return nil, errors.New("PR or policy changed during verification, rerun next")
 			}
+			d.Dismissed, d.Already = a.dismissed, a.already
 			return d, err
 		})
 	})
@@ -179,6 +186,51 @@ func (a agentIntent) matches(d v3.Decision) bool {
 		a.BaseBranch == p.BaseBranch && a.BaseHead == p.BaseHead && a.Stack == p.Stack
 }
 
+func (a agentIntent) resolution(id string, now time.Time) v3.Event {
+	return v3.Event{At: now, Resolve: &v3.Resolution{Target: a.Target, ID: id, Reason: a.Reason}}
+}
+
+// Validate the entire selection before writing. Retrying a lost response
+// cannot resolve a newly reopened finding using an old assignment.
+func (a *agentIntent) selectDismissals(s *v3.State, d v3.Decision, now time.Time) error {
+	already := map[string]bool{}
+	for _, r := range d.Resolutions {
+		if r.Target == a.Target && r.Reason == a.Reason {
+			already[r.ID] = true
+		}
+	}
+	open := map[string]int{}
+	for _, f := range d.Findings {
+		delete(already, f.ID)
+		open[f.ID]++
+	}
+	seen := map[string]bool{}
+	for _, id := range a.Dismiss {
+		if seen[id] {
+			return errors.New("duplicate finding ID")
+		}
+		seen[id] = true
+		if open[id] > 1 {
+			return errors.New("ambiguous finding ID, inspect feedback before dismissing")
+		}
+		if strings.HasPrefix(id, "thread-reply:") {
+			return errors.New("a thread reply needs an operator ruling")
+		}
+		if already[id] {
+			a.already = append(a.already, id)
+			continue
+		}
+		if err := s.Check(a.resolution(id, now)); err != nil {
+			return err
+		}
+		a.dismissed = append(a.dismissed, id)
+	}
+	if len(a.dismissed) == 0 {
+		return errUnchanged
+	}
+	return nil
+}
+
 func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 	if a.Host == "" || a.Branch == "" || len(a.LocalHead) != 40 {
 		return errors.New("agent work needs a verified checkout")
@@ -186,10 +238,13 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 	if !a.Release && (!c.agentEnabled(a.Repo) || a.Verified == 0) {
 		return errors.New("agent work needs an active, verified repository")
 	}
+	if a.Dismiss != nil && (a.Release || len(a.Dismiss) == 0 || a.Receipt == 0) {
+		return errors.New("dismiss needs an active manual receipt and finding IDs")
+	}
 
 	// Finishing and acknowledging are separate durable transitions. Repeat
 	// the ownership checks before the second write, including after restart.
-	for {
+	for dismissed := 0; ; {
 		var action string
 		seq, err := c.commit(func(s *v3.State, now time.Time) (v3.Event, error) {
 			if err := ctx.Err(); err != nil {
@@ -206,12 +261,25 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 				// A post-push refresh may be the first to see the commit
 				// checkpointed by this very receipt.
 				w := d.Work
-				if w != nil && w.Receipt == a.Receipt && w.Pushed && w.Commit == a.LocalHead && w.Commit == d.Pull.Head {
+				if a.Dismiss == nil && w != nil && w.Receipt == a.Receipt && w.Pushed && w.Commit == a.LocalHead && w.Commit == d.Pull.Head {
 					a.Head = d.Pull.Head
 				}
 				if !a.matches(d) {
 					return v3.Event{}, errors.New("PR or policy changed during verification, rerun next")
 				}
+			}
+			if a.Dismiss != nil {
+				if dismissed == 0 {
+					if err := a.selectDismissals(s, d, now); err != nil {
+						return v3.Event{}, err
+					}
+				}
+				if d.Action != "fix" || d.Work == nil || !d.Work.Assigned {
+					return v3.Event{}, errors.New("dismiss needs the current fix assignment, rerun next and review the findings")
+				}
+				// One ordinary resolution per record. Only our own sequence
+				// increment is allowed between consecutive writes.
+				return a.resolution(a.dismissed[dismissed], now), nil
 			}
 			e, err := a.work(d, now)
 			action = e.Action
@@ -221,10 +289,20 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 			return nil
 		}
 		if err != nil {
+			if dismissed != 0 {
+				return fmt.Errorf("recorded %d dismissals, recheck feedback before continuing: %w", dismissed, err)
+			}
 			return err
 		}
 		if a.Verified != 0 {
 			a.Verified = seq
+		}
+		if a.Dismiss != nil {
+			dismissed++
+			if dismissed < len(a.dismissed) {
+				continue
+			}
+			return nil
 		}
 		switch action {
 		case "claim":
@@ -241,6 +319,10 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 	}
 }
 
+func agentHeartbeat(w *v3.WorkStatus) time.Time {
+	return w.Updated.Add(w.LeaseUntil.Sub(w.Updated) / 2)
+}
+
 func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 	e := v3.WorkEvent{Target: a.Target, Host: a.Host, Receipt: a.Receipt}
 	w := d.Work
@@ -252,6 +334,7 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 			return e, errUnchanged
 		}
 		e.Action, e.Runner, e.FixBase = "claim", "manual", a.LocalHead
+		e.Lease = v3.Duration(v3.ManualLease)
 		return e, nil
 	}
 	if w == nil || w.Receipt != a.Receipt || w.Runner != "manual" || w.Host != a.Host || w.Acknowledged || w.Branch != a.Branch {
@@ -284,7 +367,7 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 	}
 	if a.LocalHead != w.Head && (a.LocalHead != w.Commit || a.Dirty != w.Dirty) {
 		e.Action, e.Commit, e.Dirty = "checkpoint", a.LocalHead, &a.Dirty
-	} else if e.FixBase != "" || now.Sub(w.Updated) >= v3.WorkLease/2 {
+	} else if e.FixBase != "" || !now.Before(agentHeartbeat(w)) {
 		e.Action = "heartbeat"
 	} else {
 		return e, errUnchanged

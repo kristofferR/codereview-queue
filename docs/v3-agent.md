@@ -25,6 +25,7 @@ Mapped commands return v3 JSON. The router forwards `wait` as `wait --agent`.
 crq next example/app 12 --wait
 crq wait example/app 12
 crq feedback example/app 12
+crq dismiss example/app 12 comment:123 --reason "This path is unreachable" --receipt 17
 crq unclaim example/app 12 --receipt 17
 ```
 
@@ -124,8 +125,23 @@ checkout commit. A later clean commit on that branch can reach `push`
 while those findings remain open. `work.covers_findings` records this
 match. The agent is responsible for checking that its fix addresses the
 feedback. A pre-existing commit, new finding or edited review needs a
-fresh fix. Do not dismiss feedback just to reach `push`. For rulings
-without a code change, follow the [resolution and confirmation rules](v3.md).
+fresh fix. Do not dismiss feedback just to reach `push`.
+
+For a threadless finding that needs no code change, run
+`crq-v3 dismiss OWNER/REPO PR ID... --reason "why"` from the same checkout.
+The writer verifies the current assignment, head and receipt. It checks
+all IDs before recording a private resolution for each finding. It never
+posts a PR comment. Live GitHub threads must be resolved on GitHub.
+For a `thread-reply:` rebuttal on a resolved thread, address it or ask
+the operator to record a ruling with `resolve` on the writer.
+Failed checks and merge conditions need fresh observations.
+
+The result lists `dismissed` and `already_dismissed` IDs when present.
+After an interruption, read `feedback` before retrying. Some resolutions
+may already be durable. Repeating the same IDs and reason on the same
+assignment leaves those resolutions intact. Run `next` again. Clearing
+the last finding on an unchanged head triggers the
+[confirmation rules](v3.md).
 
 `next` reserves interactive fixes on the current PR and stack. Continue
 from the same host, worktree and session. The client derives a private
@@ -136,7 +152,10 @@ release. A receipt does not transfer ownership to another checkout.
 The writer records the latest saved commit. Before recording a claim or
 checkpoint, the CLI rechecks the checkout after the GitHub read. If the
 checkout or writer revision changed, inspect the current state and rerun
-`next`. An expired heartbeat keeps ownership reserved. `next` cannot renew
+`next`. New interactive claims allow two hours between heartbeats. Check
+`work.lease_until` for the exact expiry, especially on older receipts.
+For a long edit, rerun `next` after the first hour and before expiry to
+renew the claim. An expired heartbeat keeps ownership reserved. `next` cannot renew
 it automatically. Verify the original owner and checkout before using the
 [explicit work recovery commands](v3.md) or releasing preserved work.
 

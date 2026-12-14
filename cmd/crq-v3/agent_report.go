@@ -175,7 +175,7 @@ func (v agentView) plan(local agentCheckout) agentReport {
 			wake = *v.RecheckAt
 		}
 		if v.Receipt != 0 && v.Work != nil {
-			if beat := v.Work.Updated.Add(v3.WorkLease / 2); beat.After(v.Now) && beat.Before(wake) {
+			if beat := agentHeartbeat(v.Work); beat.After(v.Now) && beat.Before(wake) {
 				wake = beat
 			}
 		}

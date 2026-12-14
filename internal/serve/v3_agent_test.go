@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const relayBody = `{"repo":"o/r","pr":7,"head":"abc","host":"mac","reason":"work saved"}`
+const relayBody = `{"repo":"o/r","pr":7,"head":"abc","host":"mac","dismiss":["one","two"],"reason":"expected"}`
 
 func relayRequest(method, suffix, body string) *http.Request {
 	r := httptest.NewRequest(method, "http://localhost/api/gateway/agent"+suffix, strings.NewReader(body))
@@ -91,6 +91,8 @@ func TestV3AgentDenials(t *testing.T) {
 	reject(opts, relayRequest("GET", get, relayBody))
 	for _, body := range []string{`{"repo":"o/r","Repo":"other/repo"}`, `{"repo":"other/repo","rep\u006f":"o/r"}`,
 		`{"repo":"o/r","pr":7,"pr":8}`, `{"repo":"O/R"}`, `{"target":{"repo":"o/r"}}`,
+		`{"repo":"o/r","dismiss":["one",{"repo":"other/repo"}]}`, `{"repo":"o/r","dismiss":[]}`,
+		`{"repo":"o/r","dismiss":["one",null]}`, `{"repo":"o/r","dismiss":["one"],"dismiss":["two"]}`,
 		relayBody + relayBody, relayBody + strings.Repeat(" ", maxAgentIntent)} {
 		reject(opts, relayRequest("POST", "", body))
 	}

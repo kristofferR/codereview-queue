@@ -32,9 +32,15 @@ type WorkEvent struct {
 	FixBase   string `json:"fix_base,omitempty"` // checkout HEAD when presenting manual feedback
 	Dirty     *bool  `json:"dirty,omitempty"`    // absent means no new checkout inspection
 	Reason    string `json:"reason,omitempty"`
+
+	// Older claims omit the lease and keep their original WorkLease.
+	Lease Duration `json:"lease,omitempty"`
 }
 
 const WorkLease = 2 * time.Minute
+
+// An interactive editor has no background heartbeat while fixing and testing.
+const ManualLease = 2 * time.Hour
 
 // The publisher must finish its single conditional push inside this window.
 // Expiry permits operator intervention, never a second grant.
@@ -61,6 +67,7 @@ type Work struct {
 	CancelRequested bool      `json:"cancel_requested,omitempty"`
 	Acknowledged    bool      `json:"acknowledged,omitempty"`
 	Attempts        int       `json:"attempts"`
+	lease           time.Duration
 	assignment      *manualAssignment
 	coveredCommit   string
 }
@@ -80,7 +87,14 @@ func (w Work) terminal() bool {
 }
 
 func (w Work) expired(now time.Time) bool {
-	return !w.terminal() && !now.Before(w.Updated.Add(WorkLease))
+	return !w.terminal() && !now.Before(w.leaseUntil())
+}
+
+func (w Work) leaseUntil() time.Time {
+	if w.lease == 0 {
+		return w.Updated.Add(WorkLease)
+	}
+	return w.Updated.Add(w.lease)
 }
 
 func (w Work) publishing(now time.Time) bool {
@@ -117,7 +131,7 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 		st.MayStart = w.Phase == "starting" && !st.Expired && !w.CancelRequested && w.Target == j.Pull.Target &&
 			w.BaseHead == j.Pull.BaseHead && w.Stack == j.Pull.Stack && d.Action == "fix" && d.AutofixBlocked == ""
 		if !w.terminal() {
-			st.LeaseUntil = w.Updated.Add(WorkLease)
+			st.LeaseUntil = w.leaseUntil()
 			d.recheck(st.LeaseUntil, now)
 		}
 		switch {
@@ -160,7 +174,7 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			if owner.needsAttention(now) {
 				d.Action = "blocked"
 			} else {
-				d.recheck(owner.Updated.Add(WorkLease), now)
+				d.recheck(owner.leaseUntil(), now)
 			}
 		}
 		return
@@ -264,6 +278,9 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		return errors.New("work requires a known PR and host")
 	}
 	w := j.Work
+	if e.Lease != 0 && (e.Action != "claim" || e.Runner != "manual" || time.Duration(e.Lease) != ManualLease) {
+		return errors.New("only a new manual claim may request the interactive lease")
+	}
 	if e.FixBase != "" {
 		manual := e.Action == "claim" && e.Runner == "manual" ||
 			w != nil && w.Runner == "manual" && (e.Action == "heartbeat" || e.Action == "checkpoint" && e.Commit == e.FixBase)
@@ -363,7 +380,7 @@ func (s *State) acceptWork(e WorkEvent) {
 		}
 		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
 			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyRevision,
-			Phase: "claimed", Updated: s.Now, Attempts: attempts}
+			Phase: "claimed", Updated: s.Now, Attempts: attempts, lease: time.Duration(e.Lease)}
 		j.recordAssignment(e)
 		return
 	}

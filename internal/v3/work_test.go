@@ -95,6 +95,7 @@ func TestFixOwnershipSurvivesLostHandoffs(t *testing.T) {
 			t.Fatalf("accepted %+v", e)
 		}
 	}
+	reject(WorkEvent{Target: p.Target, Action: "claim", Host: claim.Host, Runner: "t3", Lease: Duration(ManualLease)})
 	w := WorkEvent{Target: p.Target, Host: claim.Host, Receipt: send(claim)}
 	reject(WorkEvent{Target: q.Target, Action: "claim", Host: "other", Runner: "manual"})
 	reject(WorkEvent{Target: p.Target, Action: "heartbeat", Receipt: w.Receipt, Host: "other"})

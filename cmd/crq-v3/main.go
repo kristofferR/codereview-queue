@@ -54,6 +54,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   next [REPO PR] [--wait]      Verify the current checkout and return one agent action
   wait --agent [REPO PR]       Wait for an agent action on the checked out branch
   feedback [REPO PR]           Inspect findings without claiming a job
+  dismiss REPO PR ID... --reason TEXT   Record a ruling on assigned threadless findings
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
                                Run the bounded T3 fixer for an enabled repository

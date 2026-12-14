@@ -232,19 +232,106 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.report("push", "next")
 }
 
+func TestAgentCanFinishLongEditAfterRestart(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("Review", "one"))
+	r := f.report("fix", "next")
+	f.stop()
+	f.c, f.stop = start(t, f.dir)
+	f.c.store.Read(func(s *v3.State) {
+		now := r.Work.Updated.Add(30 * time.Minute)
+		d, err := s.ManualDecision("o/r", 1, now, r.Work.Host, r.Receipt)
+		if err != nil || d.Action != "fix" || !d.Work.Assigned || !d.Work.LeaseUntil.Equal(r.Work.Updated.Add(2*time.Hour)) {
+			t.Fatalf("ordinary edit lost its receipt after replay: %q (%v)", d.Action, err)
+		}
+		d, err = s.ManualDecision("o/r", 1, d.Work.LeaseUntil, r.Work.Host, r.Receipt)
+		if err != nil || d.Action != "blocked" || !d.Work.Expired || d.Work.Acknowledged {
+			t.Fatal("expiry must require recovery and retain ownership")
+		}
+	})
+}
+
 func TestAgentUnchangedDismissal(t *testing.T) {
 	f := newAgentFixture(t, true)
-	f.seed(f.findings("Feedback", "one"))
-	f.report("fix", "next")
-	resolve := v3.Event{Resolve: &v3.Resolution{Target: f.p.Target, ID: "one", Reason: "intentional behavior"}}
-	f.seed(resolve)
+	f.seed(f.findings("Feedback", "one", "two"))
+	dismiss := []string{"dismiss", "o/r", "1", "one", "two", "--reason", "intentional behavior"}
+	f.reject("receipt", dismiss...)
+	claim := f.report("fix", "next")
+	f.reject("open finding", "dismiss", "o/r", "1", "one", "missing", "--reason", "reviewed")
+	if r := f.report("", "feedback"); len(r.Findings) != 2 || len(r.Resolutions) != 0 {
+		t.Fatal("invalid selection partially dismissed feedback")
+	}
+	r := f.report("", dismiss...)
+	if r.Receipt != claim.Receipt || len(r.Dismissed) != 2 || len(r.Findings) != 0 || len(r.Resolutions) != 2 || r.Resolutions[1].Reason != "intentional behavior" {
+		t.Fatal("dismissal lost its receipt, findings or justification")
+	}
+	if retry := f.report("", dismiss...); retry.Sequence != r.Sequence || len(retry.Already) != 2 || len(retry.Dismissed) != 0 {
+		t.Fatal("replaying a dismissal changed the round")
+	}
 	if r := f.report("wait", "next"); r.ConfirmationAfter.IsZero() {
 		t.Fatal("missing confirmation")
 	}
 	f.seed(f.findings("Feedback", "one"))
+	f.reject("assignment", "dismiss", "o/r", "1", "one", "--reason", "old request")
 	f.report("fix", "next")
-	f.seed(resolve)
+	f.report("", "dismiss", "o/r", "1", "one", "--reason=still intentional")
 	f.report("blocked", "next")
+}
+
+func TestAgentCannotDismissALiveThread(t *testing.T) {
+	f := newAgentFixture(t, true)
+	e := f.findings("Review", "one", "thread:PRRT_open")
+	e.Pull.Threads = map[string]bool{"thread:PRRT_open": false}
+	e.Reviews[0].Findings[1].Head = ""
+	f.seed(e)
+	f.report("fix", "next")
+	f.reject("resolve the review thread", "dismiss", "o/r", "1", "one", "thread:PRRT_open", "--reason", "reviewed")
+	if r := f.report("", "feedback"); len(r.Findings) != 2 || len(r.Resolutions) != 0 {
+		t.Fatal("an invalid thread selection changed the round")
+	}
+	// A rebuttal after GitHub resolution still needs an operator ruling.
+	e = f.findings("Rebuttal", "thread-reply:PRRT_open")
+	e.Pull.Threads = map[string]bool{"thread:PRRT_open": true}
+	e.Reviews[0].Unbound = true
+	e.Reviews[0].Findings[0].Head = ""
+	f.seed(e)
+	f.report("fix", "next")
+	f.reject("thread reply", "dismiss", "o/r", "1", "thread-reply:PRRT_open", "--reason", "reviewed")
+}
+
+func TestAgentDismissalCannotClearReopenedFinding(t *testing.T) {
+	f := newAgentFixture(t, true)
+	e := f.findings("Same guidance", "one", "two")
+	e.Reviews[0].CommentID = 123
+	f.seed(e)
+	f.report("fix", "next")
+	args := []string{"dismiss", "o/r", "1", "one", "--reason", "already handled"}
+	f.report("", args...)
+	// The second finding kept the round open. A newer observation can
+	// reopen the first without changing its ID, body or comment.
+	e = f.findings("Same guidance", "one", "two")
+	e.Reviews[0].CommentID = 123
+	f.seed(e)
+	f.reject("assignment", args...)
+	if r := f.report("fix", "next"); len(r.Findings) != 2 || len(r.Resolutions) != 1 {
+		t.Fatal("lost a reopened finding to an earlier dismissal")
+	}
+}
+
+func TestAgentDismissalRechecksEvidenceAndOwner(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("Original text", "one"))
+	claim := f.report("fix", "next")
+	args := []string{"dismiss", "o/r", "1", "one", "--reason", "not applicable", "--receipt", strconv.FormatUint(claim.Receipt, 10)}
+	t.Setenv("CRQ_V3_AGENT_ID", "other")
+	f.reject("different checkout", args...)
+	t.Setenv("CRQ_V3_AGENT_ID", "first")
+	edited := f.findings("Different finding with the same ID", "one")
+	f.live.Store(&edited)
+	f.reject("assignment", args...)
+	if r := f.report("", "feedback"); len(r.Findings) != 1 || r.Findings[0].Body != edited.Reviews[0].Body || len(r.Resolutions) != 0 {
+		t.Fatal("dismissed an edit that the agent had never seen")
+	}
 }
 
 func (f *agentFixture) seed(e v3.Event) {

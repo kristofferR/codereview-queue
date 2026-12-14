@@ -20,7 +20,7 @@ import (
 // broken cutover must never send a second writer to the same repository.
 func routeV3Agent(ctx context.Context, args []string, direct bool) (int, bool) {
 	switch args[0] {
-	case "next", "wait", "feedback", "unclaim":
+	case "next", "wait", "feedback", "unclaim", "dismiss":
 	default:
 		return 0, false
 	}

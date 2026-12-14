@@ -20,6 +20,7 @@ type Options struct {
 	Wait    bool
 	Receipt uint64
 	Reason  string
+	Dismiss []string
 }
 
 func Parse(cmd string, args []string) (Options, error) {
@@ -39,13 +40,22 @@ func Parse(cmd string, args []string) (Options, error) {
 				return o, errors.New("expected a positive manual receipt")
 			}
 			o.Receipt, args = n, args[1:]
-		case arg == "--reason" && cmd == "unclaim" && len(args) > 0 && o.Reason == "":
+		case arg == "--reason" && (cmd == "unclaim" || cmd == "dismiss") && len(args) > 0 && o.Reason == "":
 			o.Reason, args = strings.TrimSpace(args[0]), args[1:]
+		case cmd == "dismiss" && strings.HasPrefix(arg, "--reason=") && o.Reason == "":
+			o.Reason = strings.TrimSpace(strings.TrimPrefix(arg, "--reason="))
 		case strings.HasPrefix(arg, "-"):
 			return o, errors.New("unknown or incomplete agent option: " + arg)
 		default:
 			positional = append(positional, arg)
 		}
+	}
+	if cmd == "dismiss" {
+		if len(positional) < 3 || o.Reason == "" {
+			return o, errors.New("dismiss needs owner/repo, PR number, finding IDs and --reason")
+		}
+		o.Dismiss, positional = positional[2:], positional[:2]
+		positional[0] = strings.TrimSuffix(strings.TrimSpace(positional[0]), ".git")
 	}
 	if len(positional) == 0 {
 		return o, nil

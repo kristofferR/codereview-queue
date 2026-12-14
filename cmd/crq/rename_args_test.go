@@ -22,6 +22,11 @@ func TestRenamedRepositoryArgumentsFollowTheRecords(t *testing.T) {
 	}
 	service := crq.NewService(cfg, nil, store, nil)
 
+	dismiss := resolveRenamedRepos(t.Context(), service, []string{"dismiss", " O/Old.git ", "7", "id", "--reason", "reviewed"})
+	if dismiss[1] != "o/new" {
+		t.Fatal("a padded alias escaped the canonical dismissal target check")
+	}
+
 	got := resolveRenamedRepos(context.Background(), service,
 		[]string{"unhold", "O/Old", "7", "--reason", "o/kept", "--", "o/old"})
 	want := []string{"unhold", "o/new", "7", "--reason", "o/kept", "--", "o/old"}

@@ -16,28 +16,51 @@ type ReviewerStatus struct {
 	EstimateCents *int64    `json:"estimate_cents,omitempty"`
 	RequestedAt   time.Time `json:"requested_at,omitzero"`
 	ObservedAt    time.Time `json:"observed_at,omitzero"`
+	Notice        *Notice   `json:"notice,omitempty"`
+	RetryAfter    time.Time `json:"retry_after,omitzero"`
+	Window        string    `json:"window,omitempty"`
+	AnsweredHead  string    `json:"answered_head,omitempty"`
 	Handoff       uint64    `json:"handoff,omitempty"`
+	InFlight      bool      `json:"in_flight,omitempty"`
+}
+
+type Notice struct {
+	Observed time.Time `json:"observed"`
+	Message  string    `json:"message"`
+	URL      string    `json:"url,omitempty"`
 }
 
 type Decision struct {
-	Pull          Pull              `json:"pull"`
-	Action        string            `json:"action"`
-	Reason        string            `json:"reason"`
-	StartedAt     time.Time         `json:"started_at,omitzero"`
-	PullUpdatedAt time.Time         `json:"pull_updated_at"`
-	Unverified    bool              `json:"unverified,omitempty"`
-	Priority      uint64            `json:"priority,omitempty"`
-	Deadline      *time.Time        `json:"deadline,omitempty"`
-	RecheckAt     *time.Time        `json:"recheck_at,omitempty"`
-	MatchedRules  []string          `json:"matched_rules"`
-	DeadlineRule  string            `json:"deadline_rule,omitempty"`
-	Disabled      map[string]string `json:"disabled,omitempty"`
-	Budgets       []Budget          `json:"budgets,omitempty"`
-	Reviewers     []ReviewerStatus  `json:"reviewers"`
-	Findings      []Finding         `json:"findings"`
-	Suggestions   []string          `json:"suggestions,omitempty"`
-	RetryChecks   []RetryCheck      `json:"retry_checks,omitempty"`
-	RestackOnto   *Target           `json:"restack_onto,omitempty"`
+	Sequence          uint64            `json:"sequence"`
+	PolicyRevision    uint64            `json:"policy_revision"`
+	Pull              Pull              `json:"pull"`
+	Action            string            `json:"action"`
+	Hold              string            `json:"hold,omitempty"`
+	Work              *WorkStatus       `json:"work,omitempty"`
+	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
+	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
+	Reason            string            `json:"reason"`
+	StartedAt         time.Time         `json:"started_at,omitzero"`
+	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`
+	OnePass           bool              `json:"one_pass,omitempty"`
+	ReviewedHeads     int               `json:"reviewed_heads"`
+	MaxReviewRounds   int               `json:"max_review_rounds"`
+	Resolutions       []Resolution      `json:"resolutions,omitempty"`
+	PullUpdatedAt     time.Time         `json:"pull_updated_at"`
+	Unverified        bool              `json:"unverified,omitempty"`
+	Priority          uint64            `json:"priority,omitempty"`
+	Deadline          *time.Time        `json:"deadline,omitempty"`
+	RecheckAt         *time.Time        `json:"recheck_at,omitempty"`
+	MatchedRules      []string          `json:"matched_rules"`
+	DeadlineRule      string            `json:"deadline_rule,omitempty"`
+	Disabled          map[string]string `json:"disabled,omitempty"`
+	Budgets           []Budget          `json:"budgets,omitempty"`
+	Reviewers         []ReviewerStatus  `json:"reviewers"`
+	Findings          []Finding         `json:"findings"`
+	FixEvidence       []Review          `json:"fix_evidence,omitempty"` // only on a private launch
+	Suggestions       []string          `json:"suggestions,omitempty"`
+	RetryChecks       []RetryCheck      `json:"retry_checks,omitempty"`
+	RestackOnto       *Target           `json:"restack_onto,omitempty"`
 }
 
 type Budget struct {
@@ -123,7 +146,8 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		round := j.Rounds[j.Pull.Head]
 		// Only an explicit retry makes a known attempt eligible again.
 		// Avoid resolving a whole policy for every already reviewed head.
-		if a, known := round.attempts[name]; known && a.current.result != "retry" {
+		a := round.attempts[name]
+		if (!s.legacy || round.confirmationSeq == 0) && a.current.result != "retry" && (a.current.result != "" || !a.requested.IsZero()) {
 			continue
 		}
 		if selected != nil && (round.Priority < selected.Priority ||
@@ -146,18 +170,40 @@ func (s *State) Next(name string, now time.Time) *Offer {
 }
 
 func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decision {
+	d := s.evaluate(j, now, used)
+	if d.Action == "fix" {
+		if err := s.canFix(j, d, j.Pull.Target, "t3"); err != nil {
+			d.AutofixBlocked = err.Error()
+		}
+	}
+	s.explainWork(j, &d, now)
+	return d
+}
+
+func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decision {
 	p := j.Pull
 	r := j.Rounds[p.Head]
 	e := s.Policy.resolve(p, now)
-	d := Decision{Pull: p, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
-		DeadlineRule: e.deadlineRule, MatchedRules: e.matched, RecheckAt: e.expires,
+	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
+		ConfirmationAfter: r.ConfirmationAfter, OnePass: e.onePass, Resolutions: j.Resolutions,
+		ReviewedHeads: j.ReviewedHeads,
+		DeadlineRule:  e.deadlineRule, MatchedRules: e.matched, RecheckAt: e.expires,
 		Reviewers: make([]ReviewerStatus, 0, len(e.reviewers)), Findings: []Finding{}}
 	for _, rule := range e.budgets {
 		d.Budgets = append(d.Budgets, Budget{Rule: rule.ID, LimitCents: *rule.BudgetCents, SpentCents: s.Usage[rule.ID]})
 	}
-	if !p.Closed && !p.Draft && !j.Unverified {
+	parents, stale := s.StackParents(p)
+	if e.maxReviewRounds != nil {
+		d.MaxReviewRounds = *e.maxReviewRounds
+	} else if !s.legacy {
+		d.MaxReviewRounds = 10
+	}
+	d.Unverified = d.Unverified || stale
+	if !p.Closed && !p.Draft && !d.Unverified && j.Hold == "" && !p.ObservationOnly {
 		if p.Behind {
-			d.RestackOnto = s.stackParent(p)
+			if len(parents) > 0 {
+				d.RestackOnto = &parents[0]
+			}
 		} else if p.Merge == "fix" {
 			for _, check := range p.Checks {
 				rule := e.retries[CheckRef{AppSlug: check.AppSlug, Name: check.Name}]
@@ -172,7 +218,6 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 		if e.deadline > 0 {
 			end := r.Started.Add(time.Duration(e.deadline))
 			d.Deadline = &end
-			d.recheck(end, now)
 		}
 	}
 	for _, f := range j.open {
@@ -198,9 +243,13 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 			continue
 		}
 		a := r.attempts[name]
+		if a.requested.IsZero() {
+			a.handoff = 0
+		}
+		_, live := s.activeSlot(Request{p.Target, name}, now)
 		d.Reviewers = append(d.Reviewers, ReviewerStatus{
 			Name: name, Selection: sel, Rule: e.source[name], EstimateCents: cfg.EstimateCents,
-			RequestedAt: a.requested, ObservedAt: a.current.observed, Handoff: a.handoff,
+			RequestedAt: a.requested, ObservedAt: a.current.observed, Handoff: a.handoff, InFlight: live,
 		})
 	}
 	slices.Sort(d.Suggestions)
@@ -214,11 +263,22 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 		status := &d.Reviewers[i]
 		a := r.attempts[status.Name]
 		review := a.current
+		if s.legacy && review.result == "running" && !review.observed.After(r.ConfirmationAfter) {
+			review = verdict{} // the previous writer dropped activity at confirmation
+		}
 		needs := status.Mode == "required"
 		required = required || needs
+		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && review.result == "" {
+			if prior := j.priorAnswer(status.Name); prior.Head != "" {
+				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
+				status.AnsweredHead, status.ObservedAt = prior.Head, prior.Observed
+				continue
+			}
+		}
 		switch {
 		case !review.answered.IsZero() && (d.Deadline == nil || review.answered.Before(*d.Deadline)):
 			status.Status = review.result
+			status.AnsweredHead = p.Head
 			continue
 		case d.Deadline != nil && !now.Before(*d.Deadline):
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
@@ -230,7 +290,7 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 		case review.result == "running":
 			status.Status = "running"
 		case !status.RequestedAt.IsZero() && review.result != "retry":
-			status.Status = "requested"
+			status.Status, status.Reason = "requested", "handoff recorded, awaiting acknowledgement"
 		case pendingStage >= 0 && pendingStage < status.Stage:
 			status.Status, status.Reason = "waiting", "earlier stage has not cleared"
 		default:
@@ -244,16 +304,33 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 				pendingStage = status.Stage
 			}
 		}
+		// Notices have no commit witness. Display them only while the
+		// reviewer still owes an answer, separate from its actual status.
+		for _, obs := range j.observed {
+			if obs.Reviewer == status.Name && obs.Notice != "" && !obs.Observed.Before(status.RequestedAt) &&
+				(status.Notice == nil || obs.Observed.After(status.Notice.Observed)) {
+				status.Notice = &Notice{obs.Observed, obs.Notice, obs.URL}
+			}
+		}
+	}
+	if pending && d.Deadline != nil {
+		d.recheck(*d.Deadline, now)
 	}
 	switch {
 	case j.Unverified:
 		d.Action, d.Reason = "wait", "waiting for a complete GitHub observation"
 	case p.Closed:
 		d.Action, d.Reason = "closed", "pull request closed"
+	case j.Hold != "":
+		d.Action, d.Reason = "blocked", "on hold: "+j.Hold
 	case p.Draft:
 		d.Action, d.Reason = "blocked", "pull request is a draft"
+	case stale:
+		d.Action, d.Reason = "wait", "stack base changed or is unverified, refresh the dependent PR"
 	case len(d.Findings) > 0:
 		d.Action, d.Reason = "fix", "unresolved reviewer findings"
+	case r.repeatedDismissal:
+		d.Action, d.Reason = "blocked", "confirmation findings were dismissed again, push a new head or request a ruling"
 	case p.Behind:
 		d.Action, d.Reason = "fix", "branch is behind its base"
 	case !required:
@@ -278,30 +355,65 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 	return d
 }
 
+// Use a still-published GitHub submission or a worker's own completed
+// receipt. Never promote reactions, commands, or an unavailable reviewer.
+func (j *Job) priorAnswer(name string) Witness {
+	best := j.Pull.Prior[name]
+	for head, r := range j.Rounds {
+		a := r.attempts[name]
+		if head == j.Pull.Head || a.handoff == 0 || a.current.answered.IsZero() {
+			continue
+		}
+		for _, u := range a.updates {
+			if u.github || u.result != "clean" && u.result != "findings" || u.at.Before(a.current.answered) {
+				continue
+			}
+			if u.at.After(best.Observed) || u.at.Equal(best.Observed) && head < best.Head {
+				best = Witness{Head: head, Observed: u.at}
+			}
+		}
+	}
+	return best
+}
+
 type RetryCheck struct {
 	Check
 	Rule string `json:"rule"`
 }
 
-// A branch name alone cannot prove parentage. Emit an advisory only
-// when one open layer agrees with both the observed stack and base SHA.
-func (s *State) stackParent(p Pull) *Target {
-	if p.Stack == "" || p.BaseBranch == "" || p.BaseHead == "" {
-		return nil
-	}
-	var parent *Target
-	for _, j := range s.Jobs {
-		q := j.Pull
-		if q.Repo != p.Repo || q.Stack != p.Stack || q.PR == p.PR || q.Branch != p.BaseBranch ||
-			q.Head != p.BaseHead || q.Closed || q.Draft || j.Unverified {
-			continue
+// StackParents returns direct parent first and whether the chain is stale.
+// A parent change invalidates every descendant before its own next poll.
+func (s *State) StackParents(p Pull) ([]Target, bool) {
+	var parents []Target
+	for p.Stack != "" {
+		if s.legacy && p.DefaultBranch == "" {
+			break
 		}
-		if parent != nil {
-			return nil
+		if p.BaseBranch == "" || p.BaseHead == "" {
+			return nil, true
 		}
-		parent = &q.Target
+		var parent *Job
+		for _, j := range s.Jobs {
+			q := j.Pull
+			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
+				continue
+			}
+			if parent != nil || j.Unverified || j.Hold != "" || q.Closed || q.Draft || q.Behind || q.Head != p.BaseHead ||
+				q.PR == p.PR || slices.Contains(parents, q.Target) {
+				return nil, true
+			}
+			parent = j
+		}
+		if parent == nil {
+			if p.BaseBranch != p.DefaultBranch {
+				return nil, true
+			}
+			break
+		}
+		p = parent.Pull
+		parents = append(parents, p.Target)
 	}
-	return parent
+	return parents, false
 }
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {
@@ -310,12 +422,23 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	// still owns this request. Spare slots are for other jobs.
 	if end, held := s.activeSlot(Request{d.Pull.Target, name}, now); held {
 		status.Status, status.Reason = "running", "the worker still owns this handoff"
+		if status.RequestedAt.IsZero() {
+			status.Status, status.Reason = "capacity", "a previous handoff is still outstanding"
+		}
 		d.recheck(end, now)
 		return
 	}
 	cfg := s.Policy.Reviewers[name]
+	if d.Pull.ObservationOnly && cfg.Command != "" {
+		status.Status, status.Reason = "observing", "command disabled, the gateway viewer lacks repository admin permission"
+		return
+	}
 	if cfg.Model == "" && cfg.Command == "" {
 		status.Status, status.Reason = "observing", "automatic review only"
+		return
+	}
+	if d.roundLimit() && !s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head].reviewed {
+		status.Status, status.Reason = "budget", "reviewed-head limit reached, inspect the PR before raising max_review_rounds"
 		return
 	}
 	for _, rule := range e.budgets {
@@ -326,7 +449,11 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	}
 	until := s.availableAt(name)
 	if now.Before(until) {
-		status.Status, status.Reason = "cooldown", "reviewer available at "+until.UTC().Format(time.RFC3339)
+		status.Status, status.Window, status.RetryAfter = "cooldown", "configured pacing", until
+		if until.Equal(s.Until[name]) {
+			status.Window = "reported cooldown"
+		}
+		status.Reason = status.Window + ", recheck at " + until.UTC().Format(time.RFC3339)
 		d.recheck(until, now)
 		return
 	}
@@ -336,6 +463,10 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 		return
 	}
 	status.Status = "ready"
+}
+
+func (d Decision) roundLimit() bool {
+	return d.MaxReviewRounds > 0 && d.ReviewedHeads >= d.MaxReviewRounds
 }
 
 func (s *State) availableAt(name string) time.Time {

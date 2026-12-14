@@ -63,6 +63,12 @@ func TestQuotaReplayRetainsPriorityAndBlocksOnlyOneReviewer(t *testing.T) {
 		t.Fatalf("lost priority over earlier queue entry: %+v", work)
 	}
 	apply(t, s, Event{At: until, Request: &work.Request})
+	retry := s.Jobs[p.Key()].History[0]
+	retry.Observed = time.Time{}
+	apply(t, s, Event{At: until, Review: &retry})
+	if len(s.Jobs[p.Key()].History) != 1 {
+		t.Fatal("redelivery after replacement duplicated an earlier retry")
+	}
 	if s.Next("metered", until.Add(time.Minute)) != nil {
 		t.Fatal("grant ignored the live slot")
 	}
@@ -119,7 +125,7 @@ func TestScopesExpirationAndBudgets(t *testing.T) {
 	})
 	s := New()
 	apply(t, s, Event{At: base, Policy: &policy})
-	p := Pull{Target: Target{"example/app", 12, "head1"}, Author: "sam", Labels: []string{"docs"}, Stack: "24", Branch: "release/v3"}
+	p := Pull{Target: Target{"example/app", 12, "head1"}, Author: "sam", Labels: []string{"docs"}, Stack: "24", Branch: "release/v3", BaseBranch: "main", DefaultBranch: "main", BaseHead: "base"}
 	apply(t, s, Event{Pull: &p})
 	d := why(t, s, p.Target, s.Now, "review")
 	if !slices.Equal(d.MatchedRules, []string{"default", "release", "stack-cap", "docs"}) ||
@@ -203,15 +209,15 @@ func TestInvalidInputFailsClosed(t *testing.T) {
 
 func TestStaleAndWithdrawnEvidenceReplay(t *testing.T) {
 	lines := bytes.SplitAfter(example(t, "stale.jsonl"), []byte("\n"))
-	for i, want := range []string{"fix", "review", "review", "wait", "fix", "done", "wait", "blocked", "fix"} {
+	for i, want := range []string{"fix", "review", "review", "wait", "fix", "review", "wait", "review", "fix"} {
 		s, err := Replay(bytes.NewReader(bytes.Join(lines[:i+2], nil)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		p := s.Jobs["example/app#12"]
 		d := why(t, s, p.Pull.Target, s.Now, want)
-		if i >= 3 && s.Next("first", s.Now) != nil {
-			t.Fatalf("duplicate after record %d", i+2)
+		if (s.Next("first", s.Now) != nil) != (want == "review") {
+			t.Fatalf("incorrect admission after record %d", i+2)
 		}
 		if i == 8 && (len(d.Findings) != 1 || d.Findings[0].ID != "thread:12" || len(p.History) != 4) {
 			t.Fatalf("reopened thread lost or archive duplicated: %v, %d", d.Findings, len(p.History))
@@ -246,7 +252,7 @@ func TestClockStartsOnEnrollmentAndKeepsTimelyAnswer(t *testing.T) {
 func TestReceiptReplay(t *testing.T) {
 	start := base.Add(2 * time.Hour)
 	end := start.Add(30 * time.Minute)
-	want := []string{"", "", "blocked", "blocked", "review", "wait", "fix", "fix", "done", "done", "fix"}
+	want := []string{"", "", "blocked", "blocked", "review", "wait", "fix", "fix", "review", "review", "fix"}
 	s, err := ReplayEach(bytes.NewReader(example(t, "receipts.jsonl")), func(s *State) error {
 		if s.Seq < 2 {
 			return nil

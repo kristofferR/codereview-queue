@@ -1,0 +1,6 @@
+{"at":"2026-01-01T00:00:00Z","policy":{"reviewers":{"metered":{"model":"review-a","slots":1},"extra":{"model":"review-b"}},"rules":[{"id":"gate","scope":{},"deadline":"30m","reviewers":{"metered":{"mode":"required"}}}]}}
+{"at":"2026-01-01T00:01:00Z","pull":{"repo":"example/app","pr":1,"head":"aa11111","branch":"base","stack":"7","merge":"ready"}}
+{"at":"2026-01-01T00:02:00Z","pull":{"repo":"example/app","pr":2,"head":"bb22222","merge":"ready","branch":"feature","stack":"7","base_branch":"base","base_head":"aa11111"}}
+{"at":"2026-01-01T00:03:00Z","review":{"repo":"example/app","pr":2,"head":"bb22222","reviewer":"metered","result":"clean"}}
+{"at":"2026-01-01T00:04:00Z","pull":{"repo":"example/app","pr":1,"head":"dd44444","branch":"base","stack":"7","merge":"ready"}}
+{"at":"2026-01-01T00:05:00Z","pull":{"repo":"example/app","pr":2,"head":"bb22222","merge":"fix","branch":"feature","stack":"7","base_branch":"base","base_head":"dd44444","behind":true}}

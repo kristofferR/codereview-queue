@@ -109,6 +109,7 @@ type Selection struct {
 	Mode       string `json:"mode"` // required, optional or off
 	Stage      int    `json:"stage,omitempty"`
 	MustAnswer bool   `json:"must_answer,omitempty"`
+	Once       bool   `json:"once,omitempty"`
 }
 
 type CheckRef struct {
@@ -117,13 +118,15 @@ type CheckRef struct {
 }
 
 type Rule struct {
-	ID          string               `json:"id"`
-	Scope       Scope                `json:"scope"`
-	Expires     *time.Time           `json:"expires,omitempty"`
-	Reviewers   map[string]Selection `json:"reviewers,omitempty"`
-	Deadline    *Duration            `json:"deadline,omitempty"`
-	BudgetCents *int64               `json:"budget_cents,omitempty"`
-	RetryChecks []CheckRef           `json:"retry_checks,omitempty"`
+	ID              string               `json:"id"`
+	Scope           Scope                `json:"scope"`
+	Expires         *time.Time           `json:"expires,omitempty"`
+	Reviewers       map[string]Selection `json:"reviewers,omitempty"`
+	Deadline        *Duration            `json:"deadline,omitempty"`
+	BudgetCents     *int64               `json:"budget_cents,omitempty"`
+	MaxReviewRounds *int                 `json:"max_review_rounds,omitempty"`
+	OnePass         *bool                `json:"one_pass,omitempty"`
+	RetryChecks     []CheckRef           `json:"retry_checks,omitempty"`
 }
 
 func (r *Rule) UnmarshalJSON(data []byte) error {
@@ -249,10 +252,10 @@ func (r Rule) validate(known map[string]Reviewer) error {
 			return fmt.Errorf("check retry suggestions need a repository, app slug and check name")
 		}
 	}
-	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && len(r.RetryChecks) == 0 {
+	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && r.MaxReviewRounds == nil && len(r.RetryChecks) == 0 && r.OnePass == nil {
 		return fmt.Errorf("empty rule")
 	}
-	if r.Deadline != nil && *r.Deadline < 0 || r.BudgetCents != nil && *r.BudgetCents < 0 {
+	if r.Deadline != nil && *r.Deadline < 0 || r.BudgetCents != nil && *r.BudgetCents < 0 || r.MaxReviewRounds != nil && *r.MaxReviewRounds < 0 {
 		return fmt.Errorf("negative deadline or budget")
 	}
 	for name, sel := range r.Reviewers {
@@ -260,14 +263,19 @@ func (r Rule) validate(known map[string]Reviewer) error {
 			return fmt.Errorf("unknown reviewer %q", name)
 		}
 		if sel.Mode != "required" && sel.Mode != "optional" && sel.Mode != "off" ||
-			sel.Stage < 0 || sel.MustAnswer && sel.Mode != "required" || sel.Mode == "off" && sel.Stage != 0 {
+			sel.Stage < 0 || sel.MustAnswer && sel.Mode != "required" || sel.Mode == "off" && (sel.Stage != 0 || sel.Once) {
 			return fmt.Errorf("invalid selection for %q", name)
 		}
 	}
 	return nil
 }
 
-func (s Scope) matches(p Pull) bool {
+// Matches is shared by scope previews and the live policy resolver.
+func (r Rule) Matches(p Pull, now time.Time) bool {
+	if r.Expires != nil && !now.Before(*r.Expires) {
+		return false
+	}
+	s := r.Scope
 	if s.Repo != "" && s.Repo != p.Repo || len(s.PRs) > 0 && !slices.Contains(s.PRs, p.PR) ||
 		s.Stack != "" && s.Stack != p.Stack || s.Author != "" && !strings.EqualFold(s.Author, p.Author) ||
 		s.Label != "" && !slices.ContainsFunc(p.Labels, func(l string) bool { return strings.EqualFold(l, s.Label) }) {
@@ -281,14 +289,16 @@ func (s Scope) matches(p Pull) bool {
 }
 
 type effective struct {
-	matched      []string
-	expires      *time.Time
-	deadline     Duration
-	deadlineRule string
-	reviewers    map[string]Selection
-	source       map[string]string
-	budgets      []Rule
-	retries      map[CheckRef]string
+	matched         []string
+	expires         *time.Time
+	deadline        Duration
+	deadlineRule    string
+	onePass         bool
+	maxReviewRounds *int
+	reviewers       map[string]Selection
+	source          map[string]string
+	budgets         []Rule
+	retries         map[CheckRef]string
 }
 
 // Order is part of the policy, so contradictory rules are inspectable.
@@ -297,7 +307,7 @@ type effective struct {
 func (p Policy) resolve(pr Pull, now time.Time) effective {
 	e := effective{deadline: Duration(30 * time.Minute), matched: []string{}, reviewers: map[string]Selection{}, source: map[string]string{}}
 	for _, rule := range p.Rules {
-		if !rule.Scope.matches(pr) || rule.Expires != nil && !now.Before(*rule.Expires) {
+		if !rule.Matches(pr, now) {
 			continue
 		}
 		e.matched = append(e.matched, rule.ID)
@@ -307,6 +317,12 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 		if rule.Deadline != nil {
 			e.deadline = *rule.Deadline
 			e.deadlineRule = rule.ID
+		}
+		if rule.OnePass != nil {
+			e.onePass = *rule.OnePass
+		}
+		if rule.MaxReviewRounds != nil {
+			e.maxReviewRounds = rule.MaxReviewRounds
 		}
 		if rule.BudgetCents != nil {
 			e.budgets = append(e.budgets, rule)

@@ -23,9 +23,10 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
   $skipLabels:Boolean = false, $skipReviews:Boolean = false, $skipComments:Boolean = false,
   $skipThreads:Boolean = false, $skipChecks:Boolean = false) {
   repository(owner:$owner, name:$name) {
-    nameWithOwner visibility stargazerCount isArchived licenseInfo { spdxId }
+    nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
     pullRequest(number:$number) {
       number headRefOid headRefName baseRefOid baseRefName state title isDraft updatedAt
+      headRepository { nameWithOwner }
       mergeable mergeStateStatus reviewDecision author { login } stack { number }
       labels(first:100, after:$Labels) @skip(if:$skipLabels) {
         totalCount pageInfo { hasNextPage endCursor }
@@ -44,7 +45,10 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
         nodes {
           id isResolved isOutdated
           comments(first:1) {
-            nodes { author { login __typename } body url createdAt originalCommit { oid } pullRequestReview { fullDatabaseId commit { oid } } }
+            nodes { author { login __typename } body url path line originalLine createdAt originalCommit { oid } pullRequestReview { fullDatabaseId commit { oid } } }
+          }
+          latest:comments(last:2) {
+            nodes { author { login __typename } viewerDidAuthor body url createdAt }
           }
         }
       }
@@ -76,7 +80,10 @@ type oid struct{ OID string }
 type message struct {
 	FullDatabaseID         json.Number
 	Author                 actor
+	ViewerDidAuthor        bool
 	Body, URL              string
+	Path                   string
+	Line, OriginalLine     int
 	CreatedAt, UpdatedAt   time.Time
 	State                  string
 	SubmittedAt            time.Time
@@ -90,7 +97,7 @@ type message struct {
 type thread struct {
 	ID                     string
 	IsResolved, IsOutdated bool
-	Comments               struct{ Nodes []message }
+	Comments, Latest       struct{ Nodes []message }
 }
 
 type check struct {
@@ -130,11 +137,14 @@ type pullInfo struct {
 	UpdatedAt                                        time.Time
 	Mergeable, MergeStateStatus, ReviewDecision      string
 	Author                                           actor
+	HeadRepository                                   struct{ NameWithOwner string }
 	StackNumber                                      int
 }
 
 type repository struct {
 	NameWithOwner, Visibility string
+	ViewerPermission          string
+	DefaultBranchRef          struct{ Name string }
 	StargazerCount            int
 	IsArchived                bool
 	LicenseInfo               struct{ SPDXID string }
@@ -157,6 +167,7 @@ type response struct {
 type snapshot struct {
 	repository
 	pullInfo
+	stackUnavailable  bool
 	labels            connection[label]
 	reviews, comments connection[message]
 	threads           connection[thread]
@@ -208,6 +219,7 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 			// rule might depend on this field to select the right reviewers.
 			if !needsStack && s.Number == 0 && q == query && strings.Contains(err.Error(), "Field 'stack' doesn't exist on type 'PullRequest'") {
 				q = strings.Replace(query, "stack { number }", "", 1)
+				s.stackUnavailable = true
 				continue
 			}
 			return snapshot{}, err

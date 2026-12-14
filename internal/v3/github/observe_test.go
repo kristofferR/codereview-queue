@@ -39,9 +39,10 @@ func pullPage() fields {
 }
 
 type fakeObserver struct {
-	pages    []fields
-	calls    int
-	noStacks bool
+	pages      []fields
+	calls      int
+	noStacks   bool
+	permission string
 }
 
 func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any, out any) error {
@@ -55,8 +56,8 @@ func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any,
 		return fmt.Errorf("unexpected cursor %v", vars)
 	}
 	data, err := json.Marshal(fields{"repository": fields{
-		"nameWithOwner": "Org/App", "visibility": "PUBLIC", "stargazerCount": 121,
-		"licenseInfo": fields{"spdxId": "MIT"}, "pullRequest": c.pages[c.calls],
+		"nameWithOwner": "Org/App", "visibility": "PUBLIC", "stargazerCount": 121, "viewerPermission": c.permission,
+		"licenseInfo": fields{"spdxId": "MIT"}, "defaultBranchRef": fields{"name": "feature/base"}, "pullRequest": c.pages[c.calls],
 	}})
 	c.calls++
 	if err != nil {
@@ -110,6 +111,57 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 	}
 }
 
+func TestOnceNeedsALivePriorSubmission(t *testing.T) {
+	p := pullPage()
+	prior := strings.Repeat("d", 40)
+	approval := fields{"fullDatabaseId": "456", "author": fields{"login": "example", "__typename": "Bot"}, "state": "APPROVED", "commit": fields{"oid": prior}, "submittedAt": at.Add(-time.Hour)}
+	p["reviews"] = connectionOf(approval)
+	cfg := v3.Policy{Reviewers: map[string]v3.Reviewer{"bot": {Login: "example[bot]", Command: "review"}}, Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{"bot": {Mode: "required", Once: true}}}}}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: at, Policy: &cfg}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ state, action string }{{"APPROVED", "done"}, {"DISMISSED", "review"}} {
+		approval["state"] = tc.state
+		pull, reviews, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, cfg, "org/app", 7, at)
+		if err != nil || len(reviews) != 0 {
+			t.Fatalf("old answer counted on current head: %v %v", reviews, err)
+		}
+		if _, err = s.Apply(v3.Event{At: at, Pull: &pull, Reviews: reviews, Snapshot: true}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := s.Why("org/app", 7, at)
+		if err != nil || d.Action != tc.action || d.Action == "done" && d.Reviewers[0].AnsweredHead != prior {
+			t.Fatalf("after %s: %+v %v", tc.state, d, err)
+		}
+	}
+}
+
+func TestWatchedCommandsRequireRepositoryAdministration(t *testing.T) {
+	for _, permission := range []string{"", "WRITE", "ADMIN"} {
+		t.Run(permission, func(t *testing.T) {
+			p := pullPage()
+			p["stack"] = nil
+			p["headRepository"] = fields{"nameWithOwner": "org/app"}
+			cfg := v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}
+			pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: permission}, cfg, "org/app", 7, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := v3.New()
+			for _, e := range []v3.Event{{At: at, Policy: &cfg}, {At: at, Pull: &pull, Snapshot: true}} {
+				if _, err := s.Apply(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			admin := permission == "ADMIN"
+			if (s.Next("codex", at) != nil) != admin || pull.ManagedHead != admin {
+				t.Fatalf("wrong dispatch permission %+v", pull)
+			}
+		})
+	}
+}
+
 func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 	p := pullPage()
 	p["mergeStateStatus"] = "BEHIND"
@@ -147,6 +199,7 @@ func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 		"nodes": []fields{{"id": "resolved", "isResolved": true}}}
 	root := fields{
 		"body": "Check this boundary", "author": fields{"__typename": "Bot", "login": "reviewer"},
+		"path": "pkg/boundary.go", "originalLine": 29,
 		"originalCommit": fields{"oid": head}, "createdAt": at,
 	}
 	second["reviewThreads"] = fields{"totalCount": 2, "pageInfo": fields{"hasNextPage": false}, "nodes": []fields{
@@ -171,8 +224,13 @@ func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 	first["reviewThreads"].(fields)["totalCount"] = 2
 	root["pullRequestReview"] = fields{"commit": fields{"oid": head}}
 	root["originalCommit"] = fields{"oid": strings.Repeat("b", 40)}
-	if pull, reviews, err := readPages(); err != nil || len(reviews) != 0 || pull.Merge != "fix" {
+	if pull, reviews, err := readPages(); err != nil || len(reviews) != 1 || !reviews[0].Unbound || pull.Merge != "ready" ||
+		reviews[0].Findings[0].Path != "pkg/boundary.go" || reviews[0].Findings[0].Line != 29 {
 		t.Fatalf("old thread answered for a new head, pull=%+v reviews=%+v err=%v", pull, reviews, err)
+	}
+	first["mergeStateStatus"], second["mergeStateStatus"] = "UNKNOWN", "UNKNOWN"
+	if p, rs, err := readPages(); err != nil || p.Merge != "wait" || len(rs) != 1 || !rs[0].Unbound {
+		t.Fatal("stale discussion replaced an unknown merge gate", p, rs, err)
 	}
 	second["headRefOid"] = strings.Repeat("a", 40)
 	if pull, reviews, err := readPages(); err == nil || len(reviews) != 0 || len(pull.Threads) != 0 {
@@ -187,7 +245,7 @@ func queueFor(t *testing.T, required string) *v3.State {
 	}}
 	cfg.Reviewers["audit"] = v3.Reviewer{Login: "reviewer[bot]"}
 	s := v3.New()
-	if err := s.Apply(v3.Event{At: at, Policy: &cfg}); err != nil {
+	if _, err := s.Apply(v3.Event{At: at, Policy: &cfg}); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -195,13 +253,13 @@ func queueFor(t *testing.T, required string) *v3.State {
 
 func refresh(t *testing.T, s *v3.State, page fields) v3.Decision {
 	t.Helper()
-	p, reviews, err := Observe(t.Context(), &fakeObserver{pages: []fields{page}}, s.Policy, "org/app", 7, at)
+	p, reviews, err := Observe(t.Context(), &fakeObserver{pages: []fields{page}, permission: "ADMIN"}, s.Policy, "org/app", 7, at)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if e, changed := s.Jobs[p.Key()].Observation(p, reviews); changed {
 		e.At = at
-		if err := s.Apply(e); err != nil {
+		if _, err := s.Apply(e); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -225,10 +283,11 @@ func TestResolvedThreadKeepsOnlyTheSubmittedAnswer(t *testing.T) {
 	for _, step := range []struct {
 		resolved bool
 		action   string
-	}{{false, "fix"}, {true, "done"}, {false, "fix"}} {
+	}{{false, "fix"}, {true, "wait"}, {false, "fix"}} {
 		thread["isResolved"] = step.resolved
 		d := refresh(t, s, p)
-		if d.Reviewers[0].Status != "findings" || d.Action != step.action {
+		history := s.Jobs[d.Pull.Key()].History
+		if len(history) != 1 || !history[0].Observed.Equal(at) || d.Action != step.action {
 			t.Fatalf("resolved=%t decision=%+v", step.resolved, d)
 		}
 	}
@@ -237,10 +296,10 @@ func TestResolvedThreadKeepsOnlyTheSubmittedAnswer(t *testing.T) {
 	// submitted afterwards. Only the submission can answer the gate.
 	late := v3.New()
 	start := at.Add(-40 * time.Minute)
-	if err := late.Apply(v3.Event{At: start, Policy: &s.Policy}); err != nil {
+	if _, err := late.Apply(v3.Event{At: start, Policy: &s.Policy}); err != nil {
 		t.Fatal(err)
 	}
-	if err := late.Apply(v3.Event{At: start, Pull: &v3.Pull{Target: s.Jobs["org/app#7"].Pull.Target}}); err != nil {
+	if _, err := late.Apply(v3.Event{At: start, Pull: &v3.Pull{Target: s.Jobs["org/app#7"].Pull.Target}}); err != nil {
 		t.Fatal(err)
 	}
 	if d := refresh(t, late, p); d.Action != "advance" || d.Reviewers[0].Status != "timed_out" {
@@ -273,14 +332,14 @@ func TestStandaloneCommentBlocksWithoutAnsweringForTheHead(t *testing.T) {
 		"fullDatabaseId": 23, "author": fields{"__typename": "User", "login": "greptile-apps"},
 		"createdAt": at, "body": string(body), "url": "https://github.com/org/app/pull/7#issuecomment-23",
 	})
-	for _, tc := range []struct{ required, afterResolution string }{{"audit", "done"}, {"greptile", "review"}} {
+	for _, tc := range []struct{ required, afterResolution string }{{"audit", "wait"}, {"greptile", "review"}} {
 		s := queueFor(t, tc.required)
 		d := refresh(t, s, p)
 		if d.Action != "fix" || len(d.Findings) != 1 || d.Findings[0].ID != "comment:22:body" {
 			t.Fatalf("required=%s decision=%+v", tc.required, d)
 		}
 		resolution := v3.Resolution{Target: d.Pull.Target, ID: d.Findings[0].ID, Reason: "handled"}
-		if err := s.Apply(v3.Event{At: at, Resolve: &resolution}); err != nil {
+		if _, err := s.Apply(v3.Event{At: at, Resolve: &resolution}); err != nil {
 			t.Fatal(err)
 		}
 		if d := refresh(t, s, p); d.Action != tc.afterResolution {
@@ -344,5 +403,50 @@ func TestObserveRequiresCompleteEvidence(t *testing.T) {
 				t.Fatalf("got merge=%q, err=%v", pull.Merge, err)
 			}
 		})
+	}
+}
+
+func TestDeclineReplyRequiresOurCommentAndTheOriginalBot(t *testing.T) {
+	for _, tc := range []struct {
+		file               string
+		ours, current, fix bool
+	}{
+		{"reply-accepted-tradeoff.md", true, true, false},
+		{"reply-acknowledged-follow-up.md", true, true, false},
+		{"reply-retained.md", true, true, true},
+		{"reply-retained.md", false, true, false},
+		{"reply-retained.md", true, false, false},
+	} {
+		p := pullPage()
+		body, err := os.ReadFile("../../dialect/testdata/coderabbit/" + tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bot := fields{"login": "coderabbitai", "__typename": "Bot"}
+		thread := fields{"id": "abc", "isResolved": true, "isOutdated": !tc.current,
+			"comments": connectionOf(fields{"author": bot, "createdAt": at.Add(-time.Hour), "originalCommit": fields{"oid": head}}),
+			"latest":   connectionOf(fields{"viewerDidAuthor": tc.ours}, fields{"author": bot, "body": string(body), "createdAt": at}),
+		}
+		p["reviewThreads"] = connectionOf(thread)
+		s := queueFor(t, "coderabbit")
+		d := refresh(t, s, p)
+		if (d.Action == "fix") != tc.fix || d.Action == "done" || len(d.Findings) > 1 {
+			t.Fatalf("%s: %+v", tc.file, d)
+		}
+		if tc.fix {
+			r := v3.Resolution{Target: d.Pull.Target, ID: d.Findings[0].ID, Reason: "rebuttal addressed"}
+			if _, err := s.Apply(v3.Event{At: at, Resolve: &r}); err != nil || refresh(t, s, p).Action != "review" {
+				t.Fatal("could not settle a rebuttal on a resolved thread", err)
+			}
+			s = queueFor(t, "coderabbit")
+			thread["isResolved"] = false
+			if d := refresh(t, s, p); len(d.Findings) != 1 || d.Findings[0].ID != "thread:abc" {
+				t.Fatalf("expected only the open thread: %+v", d)
+			}
+			thread["isResolved"] = true
+			if d := refresh(t, s, p); d.Action != "review" || len(d.Findings) != 0 || d.ConfirmationAfter.IsZero() {
+				t.Fatalf("old reply overrode a later GitHub resolution: %+v", d)
+			}
+		}
 	}
 }

@@ -32,8 +32,11 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 	p := v3.Pull{
 		Target: v3.Target{Repo: repo, PR: pr, Head: s.HeadRefOID},
 		Title:  s.Title, Author: s.Author.Login, Branch: s.HeadRefName,
-		BaseBranch: s.BaseRefName, BaseHead: s.BaseRefOID, Behind: s.MergeStateStatus == "BEHIND",
-		Public: s.Visibility == "PUBLIC", Stars: s.StargazerCount, License: s.LicenseInfo.SPDXID,
+		BaseBranch: s.BaseRefName, BaseHead: s.BaseRefOID, DefaultBranch: s.DefaultBranchRef.Name, Behind: s.MergeStateStatus == "BEHIND",
+		ManagedHead: s.ViewerPermission == "ADMIN" && !s.IsArchived && !s.stackUnavailable &&
+			strings.EqualFold(s.HeadRepository.NameWithOwner, repo) && (s.StackNumber == 0 || s.DefaultBranchRef.Name != ""),
+		ObservationOnly: s.ViewerPermission != "ADMIN",
+		Public:          s.Visibility == "PUBLIC", Stars: s.StargazerCount, License: s.LicenseInfo.SPDXID,
 		Closed: s.IsArchived || s.State != "OPEN", Draft: s.IsDraft,
 	}
 	if s.StackNumber > 0 {
@@ -91,9 +94,21 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 	decisions := map[string]string{}
 	type submission struct {
 		login string
+		head  string
 		at    time.Time
 	}
 	submitted := map[int64]submission{}
+	prior := func(name, head string, observed time.Time) {
+		if !objectID.MatchString(head) || head == p.Head || observed.IsZero() || observed.After(now) {
+			return
+		}
+		if p.Prior == nil {
+			p.Prior = map[string]v3.Witness{}
+		}
+		if previous := p.Prior[name]; observed.After(previous.Observed) || observed.Equal(previous.Observed) && head < previous.Head {
+			p.Prior[name] = v3.Witness{Head: head, Observed: observed}
+		}
+	}
 	slices.SortStableFunc(s.reviews.Nodes, func(a, b message) int { return a.SubmittedAt.Compare(b.SubmittedAt) })
 	for _, r := range s.reviews.Nodes {
 		if r.State == "" {
@@ -104,16 +119,22 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 			if err != nil || id < 1 {
 				return v3.Pull{}, nil, fmt.Errorf("missing bot review ID")
 			}
-			if r.Commit.OID == p.Head && !r.SubmittedAt.IsZero() && !r.SubmittedAt.After(now) {
+			if objectID.MatchString(r.Commit.OID) && !r.SubmittedAt.IsZero() && !r.SubmittedAt.After(now) {
 				switch r.State {
 				case "APPROVED", "COMMENTED", "CHANGES_REQUESTED":
-					submitted[id] = submission{login, r.SubmittedAt}
+					submitted[id] = submission{login, r.Commit.OID, r.SubmittedAt}
 				}
 			}
 			in := gh.Review{ID: id, CommitID: r.Commit.OID, Body: r.Body, HTMLURL: r.URL, State: r.State, SubmittedAt: r.SubmittedAt}
 			in.User.Login, in.User.Type = login, r.Author.Type
-			if result, ok := catalog.Submitted(policy, p.Target, in); ok {
-				reviews = append(reviews, result)
+			target := p.Target
+			target.Head = r.Commit.OID
+			if result, ok := catalog.Submitted(policy, target, in); ok {
+				if target.Head == p.Head {
+					reviews = append(reviews, result)
+				} else {
+					prior(result.Reviewer, target.Head, r.SubmittedAt)
+				}
 			}
 		} else if r.Author.Login != "" || r.State == "CHANGES_REQUESTED" {
 			// Neither a comment nor an approval by an unidentified author
@@ -163,18 +184,34 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 		}
 		// GitHub rebases a thread's position onto later heads. An unresolved
 		// older thread blocks readiness but cannot answer the new review.
+		id, err := root.PullRequestReview.FullDatabaseID.Int64()
+		parent := submitted[id]
+		bound := err == nil && parent.login == login && strings.TrimSpace(root.Body) != ""
+		finding := v3.Finding{
+			ID: "thread:" + t.ID, Title: cmp.Or(dialect.ReviewTitleFor(login, root.Body), "Unresolved review thread"),
+			URL: root.URL, Path: root.Path, Line: cmp.Or(root.Line, root.OriginalLine),
+		}
 		if t.IsOutdated || cmp.Or(root.OriginalCommit.OID, root.PullRequestReview.Commit.OID) != p.Head ||
 			root.PullRequestReview.Commit.OID != "" && root.PullRequestReview.Commit.OID != p.Head {
+			if bound && parent.head == cmp.Or(root.OriginalCommit.OID, root.PullRequestReview.Commit.OID) {
+				prior(name, parent.head, parent.at)
+			}
 			if !t.IsResolved {
-				p.Merge, p.Reason = "fix", "unresolved thread on an earlier head: "+root.URL
+				finding.Title = "Earlier head · " + finding.Title
+				reviews = append(reviews, v3.Review{
+					Request: v3.Request{Target: p.Target, Reviewer: name}, Unbound: true,
+					Result: "findings", Observed: root.CreatedAt, Body: root.Body, URL: root.URL, Findings: []v3.Finding{finding},
+				})
 			}
 			continue
 		}
 		// A draft comment can predate publication by hours. Only a live,
 		// matching submission can answer the review, even after resolution.
-		id, err := root.PullRequestReview.FullDatabaseID.Int64()
-		parent := submitted[id]
-		bound := err == nil && parent.login == login && strings.TrimSpace(root.Body) != ""
+		if reply, ok := followup(t, login, name, p.Target); ok {
+			reply.Findings[0].Path, reply.Findings[0].Line = finding.Path, finding.Line
+			reviews = append(reviews, reply)
+		}
+		bound = bound && parent.head == p.Head
 		if t.IsResolved && !bound {
 			continue
 		}
@@ -182,11 +219,10 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 		if bound {
 			observed = parent.at
 		}
-		title := cmp.Or(dialect.ReviewTitleFor(login, root.Body), "Unresolved review thread")
 		reviews = append(reviews, v3.Review{
 			Request: v3.Request{Target: p.Target, Reviewer: name},
 			Result:  "findings", Observed: observed, Unbound: !bound, Body: root.Body, URL: root.URL,
-			Findings: []v3.Finding{{ID: "thread:" + t.ID, Title: title, URL: root.URL}},
+			Findings: []v3.Finding{finding},
 		})
 	}
 	for _, r := range reviews {
@@ -197,10 +233,29 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 	slices.SortStableFunc(reviews, func(a, b v3.Review) int {
 		return cmp.Or(a.Observed.Compare(b.Observed), cmp.Compare(a.Reviewer, b.Reviewer), cmp.Compare(a.URL, b.URL))
 	})
-	if p.Merge == "" {
-		p.Merge, p.Reason = s.merge(gate)
-	}
+	p.Merge, p.Reason = s.merge(gate)
 	return p, reviews, nil
+}
+
+// Keep a rebuttal separate from GitHub's actual thread state. Observing
+// the reply while open proves that a subsequent resolution covers it.
+func followup(t thread, login, name string, target v3.Target) (v3.Review, bool) {
+	if len(t.Latest.Nodes) != 2 || !t.Latest.Nodes[0].ViewerDidAuthor {
+		return v3.Review{}, false
+	}
+	reply := t.Latest.Nodes[1]
+	if reply.Author.botLogin() != login || strings.TrimSpace(reply.Body) == "" {
+		return v3.Review{}, false
+	}
+	verdict := dialect.ClassifyDeclineReply(reply.Body)
+	if verdict == dialect.ReplyWithdrawn {
+		return v3.Review{}, false
+	}
+	return v3.Review{
+		Request: v3.Request{Target: target, Reviewer: name},
+		Result:  "findings", Observed: reply.CreatedAt, Unbound: true, Body: reply.Body, URL: reply.URL,
+		Findings: []v3.Finding{{ID: "thread-reply:" + t.ID, Title: verdict.TitlePrefix() + dialect.TitleOf(reply.Body), URL: reply.URL}},
+	}, true
 }
 
 func (a actor) botLogin() string {
@@ -254,6 +309,8 @@ func (c check) ci() engine.CISeen {
 func (s snapshot) merge(seen engine.MergeSeen) (string, string) {
 	g := engine.MergeGate(seen)
 	switch {
+	case s.Mergeable == "" || s.Mergeable == "UNKNOWN" || s.MergeStateStatus == "" || s.MergeStateStatus == "UNKNOWN":
+		return "wait", "GitHub has not confirmed merge readiness"
 	case len(g.Failed) > 0:
 		return "fix", "CI failed: " + g.Failed[0].Name
 	case g.Conflict || s.Mergeable == "CONFLICTING":

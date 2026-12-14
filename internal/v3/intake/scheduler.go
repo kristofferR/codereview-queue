@@ -6,6 +6,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,16 +28,89 @@ type Config struct {
 }
 
 type Status struct {
-	WebhookPending int       `json:"webhook_pending"`
-	PollPending    int       `json:"poll_pending"`
-	WebhookReads   uint64    `json:"webhook_reads"`
-	PollReads      uint64    `json:"poll_reads"`
-	Sweeps         uint64    `json:"sweeps"`
-	Errors         uint64    `json:"errors"`
-	LastFailure    string    `json:"last_failure,omitempty"`
-	FailedAt       time.Time `json:"failed_at,omitzero"`
-	BlockedUntil   time.Time `json:"blocked_until,omitzero"`
-	LowUntil       time.Time `json:"low_until,omitzero"`
+	Repositories   map[string]Coverage `json:"repositories,omitempty"`
+	ReadFailures   map[string]string   `json:"read_failures,omitempty"`
+	NextSweep      time.Time           `json:"next_sweep,omitzero"`
+	BlockedBy      string              `json:"blocked_by,omitempty"`
+	WebhookPending int                 `json:"webhook_pending"`
+	PollPending    int                 `json:"poll_pending"`
+	WebhookReads   uint64              `json:"webhook_reads"`
+	PollReads      uint64              `json:"poll_reads"`
+	Sweeps         uint64              `json:"sweeps"`
+	Errors         uint64              `json:"errors"`
+	LastFailure    string              `json:"last_failure,omitempty"`
+	FailedAt       time.Time           `json:"failed_at,omitzero"`
+	BlockedUntil   time.Time           `json:"blocked_until,omitzero"`
+	LowUntil       time.Time           `json:"low_until,omitzero"`
+}
+
+type Coverage struct {
+	ScannedAt  time.Time `json:"scanned_at,omitzero"`
+	CompleteAt time.Time `json:"complete_at,omitzero"`
+	ObservedAt time.Time `json:"observed_at,omitzero"`
+	Open       int       `json:"open"`
+	Issue      string    `json:"issue,omitempty"`
+	Archived   bool      `json:"archived,omitempty"`
+}
+
+// Only expose typed causes. Transport errors can contain request URLs and
+// private GitHub responses. Keep a successful scan distinct from a PR read.
+func problem(err error) string {
+	var api *gh.APIError
+	var quota *gh.RateLimitError
+	switch {
+	case err == nil:
+		return ""
+	case gh.IsServerUnreachable(err):
+		return "gateway unavailable"
+	case errors.As(err, &quota):
+		if quota.Kind == "graphql" {
+			return "GitHub GraphQL allowance exhausted"
+		}
+		return "GitHub request allowance exhausted"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "read timed out"
+	case errors.Is(err, gh.ErrNotFound):
+		return "missing or inaccessible"
+	case errors.As(err, &api) && (api.Status == 401 || api.Status == 403):
+		return "check gateway credentials and repository access"
+	case gh.IsUpstreamFailure(err):
+		return "upstream unavailable"
+	default:
+		return "incomplete GitHub read"
+	}
+}
+
+func (s *Scheduler) RecordScan(repo string, open int, archived bool, renamed string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.status.Repositories[repo]
+	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), open, archived
+	c.Issue = problem(err)
+	if renamed != "" {
+		c.Issue = "renamed to " + renamed + ", check allowlist and policy"
+	} else if err == nil {
+		c.CompleteAt = c.ScannedAt
+	}
+	s.status.Repositories[repo] = c
+}
+
+func (s *Scheduler) recordRead(t target, err error) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.reading; r != nil && r.target == t && r.superseded.Load() {
+		return false
+	}
+	key := v3.Key(t.repo, t.pr)
+	if err != nil {
+		s.status.ReadFailures[key] = problem(err)
+		return true
+	}
+	delete(s.status.ReadFailures, key)
+	c := s.status.Repositories[t.repo]
+	c.ObservedAt = time.Now().UTC()
+	s.status.Repositories[t.repo] = c
+	return true
 }
 
 type target struct {
@@ -76,6 +150,7 @@ type Scheduler struct {
 	status       Status
 	lastRead     time.Time
 	reading      *observation
+	checks       map[target]*verification
 
 	// Serialize admissions while their durable writes run without mu.
 	deliveryMu sync.Mutex
@@ -86,6 +161,11 @@ type Scheduler struct {
 type observation struct {
 	target
 	superseded atomic.Bool
+}
+
+type verification struct {
+	done chan struct{}
+	err  error
 }
 
 // BeginRead fences the serial observer's current read, including a first
@@ -132,10 +212,16 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 	}
 	c.Repos = repos
 	c.Secret = append([]byte(nil), c.Secret...)
+	status := Status{Repositories: map[string]Coverage{}, ReadFailures: map[string]string{}}
+	for _, repo := range repos {
+		status.Repositories[repo] = Coverage{}
+	}
 	return &Scheduler{
+		status: status,
 		config: c, allowed: allowed, discover: discover, observe: observe,
 		wake: make(chan struct{}, 1), space: make(chan struct{}, 1),
 		hooks: newQueue(c.WebhookPerHour), polls: newQueue(c.PollPerHour),
+		checks:     make(map[target]*verification),
 		deliveries: make(map[string]bool),
 	}, nil
 }
@@ -149,10 +235,13 @@ func (s *Scheduler) Status() Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.status
+	st.Repositories = maps.Clone(st.Repositories)
+	st.ReadFailures = maps.Clone(st.ReadFailures)
 	st.WebhookPending, st.PollPending = len(s.hooks.pending), len(s.polls.pending)
 	now := time.Now()
 	if !now.Before(st.BlockedUntil) {
 		st.BlockedUntil = time.Time{}
+		st.BlockedBy = ""
 	}
 	if !now.Before(st.LowUntil) {
 		st.LowUntil = time.Time{}
@@ -177,6 +266,9 @@ func (s *Scheduler) NoteQuota(quotas []gh.QuotaSeen) {
 		}
 		if q.Remaining <= q.Limit/20 && q.Reset.After(*until) {
 			*until = q.Reset.UTC()
+			if q.Remaining == 0 {
+				s.status.BlockedBy = q.Resource
+			}
 			signal(s.wake)
 		}
 	}
@@ -198,6 +290,29 @@ func (s *Scheduler) Hint(repo string, pr int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.enqueue(target{strings.ToLower(repo), pr}, true)
+}
+
+// Refresh must see a read that began after the request. It shares the
+// normal priority budget and never attaches to an in-flight observation.
+func (s *Scheduler) Refresh(ctx context.Context, repo string, pr int) error {
+	t := target{strings.ToLower(repo), pr}
+	s.mu.Lock()
+	if !s.allowed[t.repo] || t.pr <= 0 || time.Now().Before(s.status.BlockedUntil) || !s.enqueue(t, true) {
+		s.mu.Unlock()
+		return errors.New("live verification unavailable, check intake allowlist, quota and queue capacity")
+	}
+	check := s.checks[t]
+	if check == nil {
+		check = &verification{done: make(chan struct{})}
+		s.checks[t] = check
+	}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-check.done:
+		return check.err
+	}
 }
 
 // Called with mu held. A full queue must retain its current FIFO order.
@@ -265,6 +380,7 @@ func (s *Scheduler) failed(operation string, err error) bool {
 	}
 	if until.After(s.status.BlockedUntil) {
 		s.status.BlockedUntil = until
+		s.status.BlockedBy = problem(err)
 	}
 	s.status.LastFailure = operation + " throttled"
 	signal(s.wake)
@@ -305,6 +421,9 @@ func (s *Scheduler) sweep(ctx context.Context) {
 			}
 			continue
 		}
+		s.mu.Lock()
+		s.status.NextSweep = time.Time{}
+		s.mu.Unlock()
 		err := s.discover(gh.WithCaller(ctx, "v3-discovery"), s.config.Repos, func(repo string, pr int) { s.discovered(ctx, repo, pr) })
 		if ctx.Err() != nil {
 			return
@@ -315,6 +434,9 @@ func (s *Scheduler) sweep(ctx context.Context) {
 		if err != nil && s.failed("discovery", err) {
 			continue // use the reported reset instead of the normal interval
 		}
+		s.mu.Lock()
+		s.status.NextSweep = time.Now().UTC().Add(s.config.SweepInterval)
+		s.mu.Unlock()
 		if gh.SleepCtx(ctx, s.config.SweepInterval) != nil {
 			return
 		}
@@ -387,7 +509,20 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if hook {
 			caller = "v3-webhook"
 		}
+		s.mu.Lock()
+		check := s.checks[t]
+		delete(s.checks, t)
+		s.mu.Unlock()
 		err := s.observe(gh.WithCaller(ctx, caller), t.repo, t.pr)
+		current := s.recordRead(t, err)
+		if check != nil {
+			if !current {
+				check.err = errors.New("a newer GitHub delivery superseded this verification")
+			} else if err != nil {
+				check.err = errors.New(problem(err))
+			}
+			close(check.done)
+		}
 		if err != nil && ctx.Err() == nil {
 			throttled := s.failed("observation", err)
 			// Closed PRs cannot return through open-PR discovery. Retain

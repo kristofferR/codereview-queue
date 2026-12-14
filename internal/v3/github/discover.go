@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -17,15 +18,21 @@ type DiscoveryClient interface {
 	MoreOpenPRs(context.Context, string, string, bool) ([]gh.SearchPR, string, error)
 }
 
-// Discover traverses each repository's open pull connection. GitHub's search
-// API stops after 1,000 results, even when more pages exist. A broken listing
-// for one repository should not hide work in healthy repositories.
-func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit func(repo string, pr int)) error {
+type Listing struct {
+	Open      int
+	RenamedTo string
+	Archived  bool
+	Err       error
+}
+
+// Discover reports coverage separately for every requested repository. A
+// partial listing still contributes work. A shared throttle stops the sweep.
+func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit func(repo string, pr int)) (map[string]Listing, error) {
 	seen := map[string]bool{}
 	targets := make([]string, 0, len(repos))
 	for _, repo := range repos {
 		if !v3.ValidRepo(repo) {
-			return fmt.Errorf("invalid repository %q", repo)
+			return nil, fmt.Errorf("invalid repository %q", repo)
 		}
 		if !seen[repo] {
 			seen[repo] = true
@@ -33,65 +40,79 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 		}
 	}
 	if len(targets) == 0 || ctx.Err() != nil {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-	listed, err := client.LookupRepos(ctx, targets, nil, false)
+	// Bound each exchange, not the sweep: visiting a page can wait on queue space.
+	requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	listed, err := client.LookupRepos(requestCtx, targets, nil, false)
+	cancel()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	coverage := make(map[string]Listing, len(targets))
 	var errs []error
 	for _, repo := range targets {
 		found, ok := listed[repo]
+		var result Listing
 		switch {
 		case found.Err != nil:
-			errs = append(errs, fmt.Errorf("%s: %w", repo, found.Err))
-			continue
+			result.Err = found.Err
 		case !ok || found.Missing:
-			errs = append(errs, fmt.Errorf("%s: %w", repo, gh.ErrNotFound))
-			continue
+			result.Err = gh.ErrNotFound
+		case !strings.EqualFold(found.Name, repo):
+			if name := strings.ToLower(found.Name); v3.ValidRepo(name) {
+				result.RenamedTo = name
+			}
+			result.Err = fmt.Errorf("repository is now %q, check its allowlist and policy", result.RenamedTo)
 		case found.Archived:
-			continue
+			result.Archived = true
+		default:
+			result.Open, result.Err = visitPages(ctx, client, repo, found, visit)
 		}
-		name := strings.ToLower(found.Name)
-		if name != repo {
-			errs = append(errs, fmt.Errorf("%s: repository is now %q, check its allowlist and policy", repo, name))
-			continue
-		}
-		cursors := map[string]bool{}
-		visited := map[int]bool{}
-		page, cursor := found.PRs, found.Next
-		for {
-			for _, pr := range page {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				// A PR edited while paging can appear twice.
-				if pr.Number < 1 || pr.Repo != "" && !strings.EqualFold(pr.Repo, name) {
-					errs = append(errs, fmt.Errorf("%s: invalid or mismatched pull in listing", name))
-					continue
-				}
-				if !visited[pr.Number] {
-					visit(name, pr.Number)
-					visited[pr.Number] = true
-				}
-			}
-			if cursor == "" {
-				break
-			}
-			if cursors[cursor] {
-				errs = append(errs, fmt.Errorf("%s: repeated open pull cursor", name))
-				break
-			}
-			cursors[cursor] = true
-			page, cursor, err = client.MoreOpenPRs(ctx, name, cursor, false)
-			if err != nil {
-				if gh.IsThrottled(err) || gh.IsServerUnreachable(err) || ctx.Err() != nil {
-					return err
-				}
-				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		coverage[repo] = result
+		if result.Err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", repo, result.Err))
+			if gh.IsThrottled(result.Err) || gh.IsServerUnreachable(result.Err) || ctx.Err() != nil {
 				break
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return coverage, errors.Join(errs...)
+}
+
+func visitPages(ctx context.Context, client DiscoveryClient, repo string, found gh.RepoState, visit func(string, int)) (int, error) {
+	cursors := map[string]bool{}
+	visited := map[int]bool{}
+	page, cursor := found.PRs, found.Next
+	var invalid error
+	for {
+		for _, pr := range page {
+			if ctx.Err() != nil {
+				return len(visited), ctx.Err()
+			}
+			// A PR edited while paging can appear twice.
+			if pr.Number < 1 || pr.Repo != "" && !strings.EqualFold(pr.Repo, repo) {
+				invalid = errors.New("invalid or mismatched pull in listing")
+				continue
+			}
+			if !visited[pr.Number] {
+				visit(repo, pr.Number)
+				visited[pr.Number] = true
+			}
+		}
+		if cursor == "" {
+			return len(visited), invalid
+		}
+		if cursors[cursor] {
+			return len(visited), errors.New("repeated open pull cursor")
+		}
+		cursors[cursor] = true
+		requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		var err error
+		page, cursor, err = client.MoreOpenPRs(requestCtx, repo, cursor, false)
+		cancel()
+		if err != nil {
+			return len(visited), err
+		}
+	}
 }

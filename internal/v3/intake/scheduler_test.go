@@ -28,6 +28,63 @@ func scheduler(t *testing.T) *Scheduler {
 	return s
 }
 
+func TestRefreshUsesANewBudgetedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		first := make(chan struct{})
+		reads := 0
+		s.observe = func(ctx context.Context, repo string, pr int) error {
+			reads++
+			if reads == 1 {
+				<-first
+				return nil
+			}
+			return fmt.Errorf("private response for %s", repo)
+		}
+		s.Hint("acme/repo", 9)
+		go s.Run(ctx)
+		synctest.Wait()
+		result := make(chan error, 2)
+		for range 2 {
+			go func() { result <- s.Refresh(ctx, "acme/repo", 9) }()
+		}
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		if len(result) != 0 || s.Status().WebhookPending != 1 {
+			t.Fatal("an old read certified a new launch or verifications failed to coalesce")
+		}
+		for range 2 {
+			if err := <-result; err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatalf("fresh verification error: %v", err)
+			}
+		}
+		if reads != 2 || s.Status().WebhookReads != 2 {
+			t.Fatal("unexpected observation cost")
+		}
+	})
+}
+
+func TestHintDuringLaunchCheckCannotConfirmFreshness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		s := scheduler(t)
+		s.observe = func(ctx context.Context, repo string, pr int) error {
+			s.BeginRead(repo, pr)
+			s.delivery("newer", repo, []pullRef{{Number: pr}})
+			return nil
+		}
+		go s.Run(ctx)
+		err := s.Refresh(ctx, "acme/repo", 1)
+		if err == nil || !s.Status().Repositories["acme/repo"].ObservedAt.IsZero() {
+			t.Fatalf("stale observation certified launch: %v", err)
+		}
+	})
+}
+
 func TestSignedIntakeRequiresInvalidator(t *testing.T) {
 	for _, secret := range []string{"", "test"} {
 		_, err := New(Config{Repos: []string{"acme/repo"}, Secret: []byte(secret)},
@@ -350,4 +407,26 @@ func TestFullQueueBackpressuresDiscoveryInsteadOfLosingTail(t *testing.T) {
 			t.Fatalf("after = %+v", st)
 		}
 	})
+}
+
+func TestCoverageSeparatesListingFromIndividualReadHealth(t *testing.T) {
+	s := scheduler(t)
+	const repo = "acme/repo"
+	s.RecordScan(repo, 3, false, "", nil)
+	good := s.Status()
+	s.RecordScan(repo, 0, false, "acme/new", gh.ErrNotFound)
+	s.recordRead(target{repo, 7}, &gh.APIError{Status: 401, Body: "private response"})
+	s.recordRead(target{repo, 8}, nil)
+	st := s.Status()
+	key := repo + "#7"
+	if !st.Repositories[repo].CompleteAt.Equal(good.Repositories[repo].CompleteAt) || good.Repositories[repo].Issue != "" ||
+		!strings.Contains(st.Repositories[repo].Issue, "acme/new") || st.Repositories[repo].ObservedAt.IsZero() ||
+		!strings.Contains(st.ReadFailures[key], "credentials") || strings.Contains(st.ReadFailures[key], "private") {
+		t.Fatalf("missing or unsafe coverage: %+v", st)
+	}
+	s.recordRead(target{repo, 7}, nil)
+	s.RecordScan(repo, 4, false, "", nil)
+	if len(s.Status().ReadFailures) != 0 || s.Status().Repositories[repo].Issue != "" || st.ReadFailures[key] == "" {
+		t.Fatal("recovery lost or mutated prior snapshot")
+	}
 }

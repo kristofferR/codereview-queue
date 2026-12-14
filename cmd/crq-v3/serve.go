@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -22,8 +23,10 @@ import (
 
 func serve(ctx context.Context, dir string, args []string) error {
 	fs := flag.NewFlagSet("crq-v3 serve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
 	repos := fs.String("watch", "", "comma-separated owner/repo list to observe through the GitHub gateway")
+	allowed := fs.String("allow-autofix", "", "permit explicit T3 checkouts for watched owner/repo@host pairs")
 	var opts intake.Config
 	fs.DurationVar(&opts.SweepInterval, "sweep", 15*time.Minute, "fallback discovery interval")
 	fs.IntVar(&opts.WebhookPerHour, "webhook-budget", 240, "maximum webhook observations per hour")
@@ -51,6 +54,16 @@ func serve(ctx context.Context, dir string, args []string) error {
 		opts.Secret = []byte(os.Getenv("CRQ_V3_WEBHOOK_SECRET"))
 		if err := c.startIntake(opts); err != nil {
 			return err
+		}
+	}
+	if *allowed != "" {
+		c.fixHosts = map[string]string{}
+		for _, pair := range strings.Split(*allowed, ",") {
+			repo, host, ok := strings.Cut(strings.ToLower(pair), "@")
+			if !ok || host == "" || c.intake == nil || !c.intake.Watches(repo) || c.fixHosts[repo] != "" {
+				return errors.New("--allow-autofix needs exactly one owner/repo@host per permitted watched repository")
+			}
+			c.fixHosts[repo] = host
 		}
 	}
 	local, err := listenLocal(dir)
@@ -121,6 +134,13 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 		}
 		return v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}}, nil
 	}); err != nil && !errors.Is(err, errUnchanged) {
+		return err
+	}
+	// A missing watch flag after a restart must not convert an old GitHub
+	// snapshot into authoritative manual input.
+	if err := c.invalidate(func(j *v3.Job) bool {
+		return j.HasSnapshot() || c.intake != nil && c.intake.Watches(j.Pull.Repo)
+	}); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)

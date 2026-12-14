@@ -7,6 +7,16 @@ verdicts, stuck waits, quota windows, parser failures and manual workarounds.
 The sources overlap. A keyword hit alone does not establish a bug.
 The fixtures use fictitious repos, heads and reviewer names.
 
+The [audit replays](../../internal/v3/testdata/audit) check the decision
+after each event, including the first response after a handoff or push.
+Run `go test ./internal/v3 -run TestAuditHistories` or inspect one trace
+with `./crq-v3 replay internal/v3/testdata/audit/parent-moved.jsonl --why example/app 2`.
+That legacy trace has no verified stack root, so the child waits throughout.
+The [stack test](../../internal/v3/audit_test.go) starts with a verified
+chain, then moves the parent and checks each descendant until it catches up.
+[Worker recovery](../../cmd/crq-v3/autofix_test.go) uses
+a temporary Git repository, private writer and simulated T3 command.
+
 Replay a prefix to see the decision an agent would have received then.
 For example, these six lines end at a deadline.
 

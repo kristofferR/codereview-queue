@@ -20,10 +20,11 @@ import (
 )
 
 type control struct {
-	store   *journal.Store
-	intake  *intake.Scheduler
-	mu      sync.Mutex
-	changed chan struct{}
+	store    *journal.Store
+	intake   *intake.Scheduler
+	fixHosts map[string]string
+	mu       sync.Mutex
+	changed  chan struct{}
 }
 
 func newControl(store *journal.Store) *control {
@@ -31,30 +32,49 @@ func newControl(store *journal.Store) *control {
 }
 
 type snapshot struct {
-	Now      time.Time            `json:"now"`
-	Sequence uint64               `json:"sequence"`
-	Jobs     []v3.Decision        `json:"jobs"`
-	Policy   v3.Policy            `json:"policy"`
-	Usage    map[string]int64     `json:"usage"`
-	Until    map[string]time.Time `json:"until"`
-	Intake   *intake.Status       `json:"intake,omitempty"`
+	Now            time.Time            `json:"now"`
+	Sequence       uint64               `json:"sequence"`
+	PolicyRevision uint64               `json:"policy_revision"`
+	FixHosts       map[string]string    `json:"autofix_hosts,omitempty"`
+	Jobs           []v3.Decision        `json:"jobs"`
+	Pending        []v3.PendingReview   `json:"pending_reviews,omitempty"`
+	Policy         v3.Policy            `json:"policy"`
+	Usage          map[string]int64     `json:"usage"`
+	Until          map[string]time.Time `json:"until"`
+	Intake         *intake.Status       `json:"intake,omitempty"`
 }
 
 func overview(s *v3.State, now time.Time) snapshot {
-	return snapshot{Now: now, Sequence: s.Seq, Jobs: s.Decisions(now), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
+	return snapshot{Now: now, Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Jobs: s.Decisions(now), Pending: s.PendingReviews(), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
+}
+
+// The host allowlist belongs to this writer, independent of the journal.
+func (c *control) dispatchStatus(d *v3.Decision) {
+	d.AutofixHost = c.fixHosts[d.Pull.Repo]
+	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
+		d.AutofixBlocked = "no host enabled by the writer's --allow-autofix"
+	}
+	if w := d.Work; w != nil && w.Host != d.AutofixHost {
+		w.MayStart = false
+	}
 }
 
 var errUnchanged = errors.New("already current")
 
 func (c *control) write(fn func(*v3.State, time.Time) (v3.Event, error)) error {
-	err := c.store.Update(fn)
+	_, err := c.commit(fn)
+	return err
+}
+
+func (c *control) commit(fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
+	seq, err := c.store.Update(fn)
 	if err == nil {
 		c.mu.Lock()
 		close(c.changed)
 		c.changed = make(chan struct{})
 		c.mu.Unlock()
 	}
-	return err
+	return seq, err
 }
 
 // Register before reading. A write between these two operations must be
@@ -65,11 +85,7 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 		c.mu.Lock()
 		change := c.changed
 		c.mu.Unlock()
-		var d v3.Decision
-		var err error
-		c.store.Read(func(s *v3.State) {
-			d, err = s.Why(repo, pr, time.Now().UTC())
-		})
+		d, err := c.current(repo, pr, false)
 		if err != nil || !wait || d.Action != "wait" {
 			return d, err
 		}
@@ -86,24 +102,39 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 	}
 }
 
+func (c *control) current(repo string, pr int, launch bool) (d v3.Decision, err error) {
+	c.store.Read(func(s *v3.State) {
+		d, err = s.Why(repo, pr, time.Now().UTC())
+		c.dispatchStatus(&d)
+		if launch && d.Work != nil && d.Work.MayStart {
+			d.FixEvidence = fixEvidence(s.Jobs[d.Pull.Key()].History, d.Findings)
+		}
+	})
+	return d, err
+}
+
+func ruleChange(s *v3.State, now time.Time, id string, rule *v3.Rule) (v3.Event, error) {
+	p := s.Policy
+	p.Rules = slices.Clone(p.Rules)
+	i := slices.IndexFunc(p.Rules, func(r v3.Rule) bool { return r.ID == id })
+	switch {
+	case rule == nil && i < 0:
+		return v3.Event{}, fmt.Errorf("unknown rule %q", id)
+	case rule == nil:
+		p.Rules = slices.Delete(p.Rules, i, i+1)
+	case rule.Expires != nil && !rule.Expires.After(now):
+		return v3.Event{}, errors.New("rule already expired")
+	case i < 0:
+		p.Rules = append(p.Rules, *rule)
+	default:
+		p.Rules[i] = *rule
+	}
+	return v3.Event{Policy: &p}, nil
+}
+
 func (c *control) rule(id string, rule *v3.Rule) error {
 	err := c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
-		p := s.Policy
-		p.Rules = slices.Clone(p.Rules)
-		i := slices.IndexFunc(p.Rules, func(r v3.Rule) bool { return r.ID == id })
-		switch {
-		case rule == nil && i < 0:
-			return v3.Event{}, fmt.Errorf("unknown rule %q", id)
-		case rule == nil:
-			p.Rules = slices.Delete(p.Rules, i, i+1)
-		case rule.Expires != nil && !rule.Expires.After(now):
-			return v3.Event{}, errors.New("rule already expired")
-		case i < 0:
-			p.Rules = append(p.Rules, *rule)
-		default:
-			p.Rules[i] = *rule
-		}
-		return v3.Event{Policy: &p}, nil
+		return ruleChange(s, now, id, rule)
 	})
 	// A PR named by an agent may have just opened. Don't wait for the
 	// next discovery sweep. The scheduler enforces its allowlist and budget.
@@ -115,32 +146,44 @@ func (c *control) rule(id string, rule *v3.Rule) error {
 	return err
 }
 
-func (c *control) offer(name string, take bool) (*v3.Offer, error) {
+func (c *control) offer(name string, take bool, id string) (*v3.Receipt, error) {
+	if id != "" && !take {
+		return nil, errors.New("only take accepts a request id")
+	}
 	var offer *v3.Offer
+	var prior *v3.Receipt
 	choose := func(s *v3.State, now time.Time) (v3.Event, error) {
 		if _, ok := s.Policy.Reviewers[name]; !ok {
 			return v3.Event{}, fmt.Errorf("unknown reviewer %q", name)
+		}
+		if old, ok := s.Receipt(id); ok {
+			if old.Reviewer != name {
+				return v3.Event{}, errors.New("request id already used for another reviewer")
+			}
+			old.Replayed = true
+			prior = &old
+			return v3.Event{}, errUnchanged
 		}
 		offer = s.Next(name, now)
 		if offer == nil {
 			return v3.Event{}, errUnchanged
 		}
-		// A preview has no receipt and cannot be used as a worker claim.
-		if !take {
-			offer.Handoff = 0
-		}
-		return v3.Event{Request: &offer.Request}, nil
+		return v3.Event{Request: &offer.Request, RequestID: id}, nil
 	}
+	var receipt uint64
 	var err error
 	if take {
-		err = c.write(choose)
+		receipt, err = c.commit(choose)
 	} else {
 		c.store.Read(func(s *v3.State) { _, err = choose(s, time.Now().UTC()) })
 	}
 	if errors.Is(err, errUnchanged) {
-		return nil, nil
+		return prior, nil
 	}
-	return offer, err
+	if err != nil {
+		return nil, err
+	}
+	return &v3.Receipt{Offer: *offer, Handoff: receipt}, nil
 }
 
 func (c *control) policy(p v3.Policy) error {
@@ -159,6 +202,10 @@ func (c *control) reads(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)
+			view.FixHosts = c.fixHosts
+			for i := range view.Jobs {
+				c.dispatchStatus(&view.Jobs[i])
+			}
 			if c.intake != nil {
 				st := c.intake.Status()
 				view.Intake = &st
@@ -190,12 +237,16 @@ func (c *control) local() http.Handler {
 		mux.HandleFunc("GET /api/"+cmd, func(w http.ResponseWriter, r *http.Request) {
 			repo, pr := target(r)
 			d, err := c.decision(r.Context(), repo, pr, cmd == "wait")
+			if errors.Is(err, context.Canceled) {
+				http.Error(w, "writer shutting down", http.StatusServiceUnavailable)
+				return
+			}
 			respond(w, d, err)
 		})
 	}
 	for _, cmd := range []string{"GET /api/next", "POST /api/take"} {
 		mux.HandleFunc(cmd, func(w http.ResponseWriter, r *http.Request) {
-			offer, err := c.offer(r.URL.Query().Get("reviewer"), r.Method == http.MethodPost)
+			offer, err := c.offer(r.URL.Query().Get("reviewer"), r.Method == http.MethodPost, r.URL.Query().Get("id"))
 			respond(w, offer, err)
 		})
 	}
@@ -220,6 +271,13 @@ func (c *control) local() http.Handler {
 		}
 		ack(w, c.rule(rule.ID, &rule))
 	})
+	mux.HandleFunc("POST /api/rule/preview", func(w http.ResponseWriter, r *http.Request) {
+		var rule v3.Rule
+		if !decodeRequest(w, r, &rule) {
+			return
+		}
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return previewRule(s, now, rule) })
+	})
 	mux.HandleFunc("DELETE /api/rule", func(w http.ResponseWriter, r *http.Request) {
 		ack(w, c.rule(r.URL.Query().Get("id"), nil))
 	})
@@ -228,15 +286,33 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if !event.At.IsZero() || event.Request != nil || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Tick {
-			http.Error(w, "event accepts pull, review, resolve or prioritize without an envelope timestamp", http.StatusBadRequest)
+		if event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
+			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}
-		if event.Pull != nil && c.intake != nil && c.intake.Watches(event.Pull.Repo) {
-			http.Error(w, "watched pull metadata comes from GitHub", http.StatusBadRequest)
+		ack(w, c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
+			// A dropped watch must not let a manual update reopen a closed
+			// GitHub job or supply a verdict that survives the next refresh.
+			watched := func(t v3.Target) bool {
+				j := s.Jobs[t.Key()]
+				return j != nil && j.HasSnapshot() || c.intake != nil && c.intake.Watches(t.Repo)
+			}
+			if event.Pull != nil && watched(event.Pull.Target) {
+				return v3.Event{}, errors.New("watched pull metadata comes from GitHub, check --watch")
+			}
+			if event.Review != nil && event.Review.Handoff == 0 && watched(event.Review.Target) {
+				return v3.Event{}, errors.New("a watched job requires a worker receipt or an authenticated observation")
+			}
+			return event, nil
+		}))
+	})
+	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {
+		var e v3.WorkEvent
+		if !decodeRequest(w, r, &e) {
 			return
 		}
-		ack(w, c.write(func(*v3.State, time.Time) (v3.Event, error) { return event, nil }))
+		d, err := c.work(r.Context(), e)
+		respond(w, d, err)
 	})
 	return mux
 }

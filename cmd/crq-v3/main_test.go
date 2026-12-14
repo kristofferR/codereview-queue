@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -25,6 +26,11 @@ import (
 // Exercise the actual Unix transport and restart against the same journal.
 func start(t *testing.T, dir string) (*control, func()) {
 	t.Helper()
+	return startWith(t, dir, nil)
+}
+
+func startWith(t *testing.T, dir string, configure func(*control)) (*control, func()) {
+	t.Helper()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -38,6 +44,9 @@ func start(t *testing.T, dir string) (*control, func()) {
 		t.Fatal(err)
 	}
 	c := newControl(store)
+	if configure != nil {
+		configure(c)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- c.run(ctx, local, nil) }()
@@ -96,9 +105,9 @@ func TestWorkerReattachesToJournal(t *testing.T) {
 	if preview := cli(t, dir, "next", "codex"); strings.Contains(preview, "handoff") || !strings.Contains(preview, "abc") {
 		t.Fatal(preview)
 	}
-	var offers []v3.Offer
+	var offers []v3.Receipt
 	for _, name := range []string{"codex", "greptile"} {
-		var offer v3.Offer
+		var offer v3.Receipt
 		if err := json.Unmarshal([]byte(cli(t, dir, "take", name)), &offer); err != nil || offer.Handoff == 0 || offer.Reviewer != name {
 			t.Fatalf("handoff %+v, %v", offer, err)
 		}
@@ -148,6 +157,134 @@ func TestWorkerReattachesToJournal(t *testing.T) {
 	}
 }
 
+func TestRulePreviewBacklog(t *testing.T) {
+	dir := t.TempDir()
+	start(t, dir)
+	cli(t, dir, "rule", "set", "gate", "o/r", "--require", "codex")
+	for n := 1; n <= 3; n++ {
+		cli(t, dir, "event", fmt.Sprintf(`{"pull":{"repo":"o/r","pr":%d,"head":"a","closed":%t}}`, n, n == 2))
+		if n <= 2 {
+			cli(t, dir, "hold", "o/r", fmt.Sprint(n), "a", "--reason", "held")
+		}
+	}
+	before := cli(t, dir, "why", "o/r", "3")
+	var preview rulePreview
+	raw := cli(t, dir, "rule", "preview", "gate", "o/r", "--prs", "1,2,4", "--skip", "codex")
+	if json.Unmarshal([]byte(raw), &preview) != nil || preview.PolicyRevision == 0 ||
+		len(preview.Open) != 1 || preview.Open[0].PR != 1 || len(preview.Removed) != 1 || preview.Removed[0].PR != 3 ||
+		strings.Join(preview.ActiveHolds, ",") != "o/r#1" || strings.Join(preview.DormantHolds, ",") != "o/r#2" ||
+		len(preview.Unknown) != 1 || preview.Unknown[0] != 4 {
+		t.Fatal(raw)
+	}
+	if cli(t, dir, "status", "o/r", "3") != before {
+		t.Fatal("preview changed policy or journal")
+	}
+}
+
+func TestManualFixClaimAndHold(t *testing.T) {
+	dir := t.TempDir()
+	_, stop := start(t, dir)
+	cli(t, dir, "rule", "set", "gate", "o/r", "--require", "codex")
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"a","merge":"ready"}}`)
+	cli(t, dir, "event", `{"review":{"repo":"o/r","pr":1,"head":"a","reviewer":"codex","result":"findings","findings":[{"id":"x","title":"fix","head":"a"}]}}`)
+	claim := `{"repo":"o/r","pr":1,"head":"a","host":"dev","action":"claim","runner":"manual"}`
+	var d v3.Decision
+	if json.Unmarshal([]byte(cli(t, dir, "work", claim)), &d) != nil || d.Work == nil || d.Work.Receipt == 0 {
+		t.Fatal("missing claim")
+	}
+	stop()
+	start(t, dir)
+	if err := run(t.Context(), []string{"--dir", dir, "work", claim}, nil, io.Discard); err == nil {
+		t.Fatal("claim lost at restart")
+	}
+	for _, action := range []string{"finished", "ack"} {
+		cli(t, dir, "work", fmt.Sprintf(`{"repo":"o/r","pr":1,"head":"a","host":"dev","action":%q,"receipt":%d}`, action, d.Work.Receipt))
+	}
+	cli(t, dir, "hold", "o/r", "1", "a", "--reason", "manual campaign")
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"b","merge":"ready"}}`)
+	if cli(t, dir, "next", "codex") != "null" {
+		t.Fatal("hold lost on push")
+	}
+	if err := run(t.Context(), []string{"--dir", dir, "unhold", "o/r", "1", "a"}, nil, io.Discard); err == nil {
+		t.Fatal("lifted hold against stale head")
+	}
+	cli(t, dir, "unhold", "o/r", "1", "b")
+	if cli(t, dir, "next", "codex") == "null" {
+		t.Fatal("failed to restore review queue")
+	}
+}
+
+func TestLostTakeResponse(t *testing.T) {
+	dir := t.TempDir()
+	_, stop := start(t, dir)
+	cli(t, dir, "rule", "set", "review", "o/r", "--require", "codex")
+	for _, n := range []int{1, 2} {
+		cli(t, dir, "event", fmt.Sprintf(`{"pull":{"repo":"o/r","pr":%d,"head":"a"}}`, n))
+	}
+	var a, b v3.Receipt
+	take := []string{"take", "codex", "--id", "worker-1", "--json"}
+	if err := json.Unmarshal([]byte(cli(t, dir, take...)), &a); err != nil || a.PR != 1 || a.Replayed {
+		t.Fatalf("first handoff %+v, %v", a, err)
+	}
+	stop()
+	c, _ := start(t, dir)
+	if err := json.Unmarshal([]byte(cli(t, dir, take...)), &b); err != nil || !b.Replayed || a.Handoff != b.Handoff || a.Request != b.Request {
+		t.Fatalf("recovered handoff %+v, %v", b, err)
+	}
+	if _, err := c.offer("greptile", true, "worker-1"); err == nil {
+		t.Fatal("request id crossed reviewers")
+	}
+	if next := cli(t, dir, "next", "codex"); !strings.Contains(next, `"pr":2`) {
+		t.Fatal("retry consumed another PR", next)
+	}
+	if got := cli(t, dir, "status", "O/R", "1", "--json"); got != cli(t, dir, "why", "o/r", "1") {
+		t.Fatal("status and why disagree", got)
+	}
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (f testTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestInterruptedWriteHasNoPartialReceipt(t *testing.T) {
+	var out bytes.Buffer
+	calls := 0
+	tr := testTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"handoff":`))}, nil
+	})
+	err := exchange(t.Context(), tr, http.MethodPost, "/api/take?reviewer=bot&id=one", nil, &out)
+	if err == nil || !strings.Contains(err.Error(), "may have recorded") || out.Len() != 0 || calls != 1 {
+		t.Fatalf("ambiguous write: %v, body %q, calls %d", err, out.String(), calls)
+	}
+}
+
+func TestWaitRecoversAfterWriterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		tr := testTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			status, body := http.StatusOK, `{"action":"done"}`
+			switch calls {
+			case 1:
+				pr, pw := io.Pipe()
+				go func() {
+					fmt.Fprint(pw, `{"action":`)
+					pw.CloseWithError(io.ErrUnexpectedEOF)
+				}()
+				return &http.Response{StatusCode: status, Body: pr}, nil
+			case 2:
+				status, body = http.StatusServiceUnavailable, "restarting"
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		var out bytes.Buffer
+		if err := waitResponse(t.Context(), tr, "/api/wait?repo=o%2Fr&pr=1", &out); err != nil || calls != 3 || out.String() != `{"action":"done"}` {
+			t.Fatalf("after restart: %q, %d calls, %v", out.String(), calls, err)
+		}
+	})
+}
+
 func TestReplayDecisionTimeline(t *testing.T) {
 	output := cli(t, t.TempDir(), "replay", "../../examples/v3/receipts.jsonl", "--why", "Example/App", "1")
 	rows := strings.Split(output, "\n")
@@ -156,11 +293,10 @@ func TestReplayDecisionTimeline(t *testing.T) {
 	}
 	for i, line := range rows {
 		var d struct {
-			Sequence int
-			At       time.Time
+			At time.Time
 			v3.Decision
 		}
-		if json.Unmarshal([]byte(line), &d) != nil || d.Sequence != i+2 || d.At.IsZero() || d.Pull.PR != 1 || d.Action == "" {
+		if json.Unmarshal([]byte(line), &d) != nil || d.Sequence != uint64(i+2) || d.At.IsZero() || d.Pull.PR != 1 || d.Action == "" {
 			t.Fatalf("record %d: %s", i+2, line)
 		}
 	}

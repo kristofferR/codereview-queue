@@ -1,5 +1,5 @@
-// crq-v3 is an independent, proposal-only control plane. An optional
-// observer uses the installed crq gateway for read-only GitHub queries.
+// crq-v3 owns an independent journal. GitHub access is read-only.
+// Operators can explicitly enable local T3 fix sessions.
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,18 +28,30 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
 
-const usage = `crq-v3 [--dir PATH] COMMAND
+const usage = `crq-v3 [--dir PATH] [--json] COMMAND
 
-  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...]   Own the journal
-  status                       Jobs, review budgets and intake health
+  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--allow-autofix owner/repo@host]
+                               Own the journal, optionally permit local T3 fixes
+  status [REPO PR] [--line]    Fleet health or one PR's current decision
   policy [FILE]                Read or replace the ordered policy
   rule set ID REPO [flags]     Upsert a rule (use * for fleet scope)
+  rule preview ID REPO [flags] List affected jobs without applying the rule
   rule remove ID               Remove one rule
   event FILE                   Submit one pull, review, resolution or priority
+  hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
+  unhold REPO PR HEAD          Lift a PR hold at its current head
+  work FILE                    Claim, reconcile or acknowledge a local fix
+  autofix REPO PR --head SHA --source PATH --provider NAME --model NAME
+                               Start a local T3 fix with an optional --effort or --prompt FILE
+  autofix REPO PR --resume N   Reattach to receipt N, including pending questions
+  autofix REPO PR --cancel N   Request cancellation, keep ownership until confirmed
+  autofix REPO PR --ack N      Acknowledge the result (use --reason for local work)
+  autofix REPO PR --cleanup N  Remove a clean, reconciled checkout
+  autofix REPO PR --abandon N --reason TEXT   Record verified recovery of an expired receipt
   why REPO PR                  Explain the decision for a job
   wait REPO PR                 Attach until the decision leaves wait
   next REVIEWER                Preview the next eligible handoff
-  take REVIEWER                Record one handoff and return it to a worker
+  take REVIEWER [--id ID]      Record a handoff or recover its original receipt
   summary REPO PR              Render the proposed living comment
   plan FILE                    Propose summary and cleanup against a live snapshot
 
@@ -46,9 +59,11 @@ Offline commands need no server or GitHub credentials.
   catalog                      Starter reviewer catalog, no active rules
   replay TRACE [POLICY]        Replay JSONL, optionally preview a policy at the end
   replay TRACE --why REPO PR   Stream that PR's decisions at each journal record
-  migrate SNAPSHOT BASELINE    Preview a v2 export using an explicit host baseline
+  migrate SNAPSHOT BASELINE [--primary LOGIN] Preview a v2 export using an explicit host baseline
+  rehearse SNAPSHOT BASELINE TRACE [--primary LOGIN] Check rollback against a v3 journal
 
 Use - for stdin. event and plan also accept inline JSON.
+JSON is the default. --json also formats failures on stderr.
 The writer never executes reviewer commands or posts to GitHub.
 `
 
@@ -61,7 +76,11 @@ func main() {
 		if errors.Is(err, flag.ErrHelp) {
 			return
 		}
-		fmt.Fprintln(os.Stderr, "crq-v3:", err)
+		if slices.Contains(os.Args[1:], "--json") {
+			json.NewEncoder(os.Stderr).Encode(map[string]string{"error": err.Error()})
+		} else {
+			fmt.Fprintln(os.Stderr, "crq-v3:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -110,9 +129,13 @@ func defaultDir() string {
 
 func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("crq-v3", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Bool("json", false, "format errors as JSON")
 	dir := fs.String("dir", defaultDir(), "directory holding the local journal and control socket")
-	fs.Usage = func() { fmt.Fprint(out, usage) }
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(out, usage)
+		}
 		return err
 	}
 	args = fs.Args()
@@ -121,6 +144,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return nil
 	}
 	cmd, args := args[0], args[1:]
+	if len(args) > 0 && args[len(args)-1] == "--json" && cmd != "summary" && cmd != "serve" {
+		args = args[:len(args)-1]
+	}
 	switch cmd {
 	case "catalog":
 		if len(args) != 0 {
@@ -129,9 +155,17 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return printJSON(out, v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}})
 	case "replay":
 		return replay(args, in, out)
-	case "migrate":
-		if len(args) != 2 || args[0] == "-" && args[1] == "-" {
-			return errors.New("usage: crq-v3 migrate SNAPSHOT BASELINE")
+	case "migrate", "rehearse":
+		var primary string
+		count := 2
+		if cmd == "rehearse" {
+			count++
+		}
+		if len(args) == count+2 && args[count] == "--primary" && strings.TrimSpace(args[count+1]) != "" {
+			primary, args = args[count+1], args[:count]
+		}
+		if len(args) != count || args[0] == "-" && args[1] == "-" || count == 3 && args[2] == "-" && (args[0] == "-" || args[1] == "-") {
+			return errors.New("expected SNAPSHOT BASELINE and a TRACE for rehearse, using stdin only once")
 		}
 		baseline, err := readPolicy(args[1], in)
 		if err != nil {
@@ -144,7 +178,23 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		if baseline.Reviewers == nil {
 			baseline.Reviewers = catalog.Reviewers()
 		}
-		report, err := migrate.Preview(data, baseline, time.Now().UTC())
+		if cmd == "rehearse" {
+			trace := in
+			if args[2] != "-" {
+				f, err := os.Open(args[2])
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				trace = f
+			}
+			report, err := migrate.Rehearse(data, baseline, primary, trace)
+			if err != nil {
+				return err
+			}
+			return printJSON(out, report)
+		}
+		report, err := migrate.Preview(data, baseline, primary, time.Now().UTC())
 		if err != nil {
 			return err
 		}
@@ -155,6 +205,21 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "serve" {
 		return serve(ctx, *dir, args)
+	}
+	if cmd == "autofix" {
+		return fixCommand(ctx, *dir, args, in, out)
+	}
+	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
+		args = args[:len(args)-1]
+		method, path, _, err := command(cmd, args, nil)
+		if err != nil {
+			return err
+		}
+		var b bytes.Buffer
+		if err := request(ctx, filepath.Join(*dir, "control.sock"), method, path, nil, &b); err != nil {
+			return err
+		}
+		return statusLine(b.Bytes(), len(args) == 2, out)
 	}
 	method, path, body, err := command(cmd, args, in)
 	if err != nil {
@@ -254,7 +319,7 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 			return err
 		}
 		p = p.WithCatalog(s.Policy.Reviewers)
-		if err := s.Apply(v3.Event{At: s.Now, Policy: &p}); err != nil {
+		if _, err := s.Apply(v3.Event{At: s.Now, Policy: &p}); err != nil {
 			return err
 		}
 	}
@@ -271,6 +336,9 @@ func parseTarget(repo, number string) (string, int, error) {
 }
 
 func command(cmd string, args []string, in io.Reader) (string, string, []byte, error) {
+	if cmd == "status" && len(args) == 2 {
+		cmd = "why"
+	}
 	switch cmd {
 	case "status", "policy":
 		if len(args) == 0 {
@@ -287,7 +355,20 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			data, err := json.Marshal(p)
 			return "PUT", "/api/policy", data, err
 		}
-	case "event", "plan":
+	case "hold", "unhold":
+		if cmd == "hold" && len(args) == 5 && args[3] == "--reason" || cmd == "unhold" && len(args) == 3 {
+			repo, pr, err := parseTarget(args[0], args[1])
+			if err != nil {
+				return "", "", nil, err
+			}
+			h := v3.Hold{Target: v3.Target{Repo: repo, PR: pr, Head: args[2]}, Release: cmd == "unhold"}
+			if !h.Release {
+				h.Reason = args[4]
+			}
+			body, err := json.Marshal(v3.Event{Hold: &h})
+			return "POST", "/api/event", body, err
+		}
+	case "event", "plan", "work":
 		if len(args) == 1 {
 			data, err := readInput(args[0], in)
 			return "POST", "/api/" + cmd, data, err
@@ -296,12 +377,15 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 		if len(args) == 2 && args[0] == "remove" && args[1] != "" {
 			return "DELETE", "/api/rule?id=" + url.QueryEscape(args[1]), nil, nil
 		}
-		if len(args) > 0 && args[0] == "set" {
+		if len(args) > 0 && (args[0] == "set" || args[0] == "preview") {
 			rule, err := parseRule(args[1:])
 			if err != nil {
 				return "", "", nil, err
 			}
 			data, err := json.Marshal(rule)
+			if args[0] == "preview" {
+				return "POST", "/api/rule/preview", data, err
+			}
 			return "PUT", "/api/rule", data, err
 		}
 	case "why", "wait", "summary":
@@ -313,6 +397,9 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			return "GET", fmt.Sprintf("/api/%s?repo=%s&pr=%d", cmd, url.QueryEscape(repo), pr), nil, nil
 		}
 	case "next", "take":
+		if cmd == "take" && len(args) == 3 && args[0] != "" && args[1] == "--id" && args[2] != "" {
+			return "POST", "/api/take?reviewer=" + url.QueryEscape(args[0]) + "&id=" + url.QueryEscape(args[2]), nil, nil
+		}
 		if len(args) == 1 && args[0] != "" {
 			method := "GET"
 			if cmd == "take" {
@@ -331,19 +418,79 @@ func request(ctx context.Context, socket, method, path string, body []byte, out 
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 	}}
 	defer tr.CloseIdleConnections()
+	if method == http.MethodGet && strings.HasPrefix(path, "/api/wait?") {
+		if _, err := os.Stat(socket); err != nil {
+			return fmt.Errorf("contact v3 writer: %w", err)
+		}
+		return waitResponse(ctx, tr, path, out)
+	}
+	return exchange(ctx, tr, method, path, body, out)
+}
+
+var errRestart = errors.New("v3 writer restarting")
+
+// A wait observes durable state. Reattach after a dropped connection, but
+// never retry writes or concatenate a partial response with the new one.
+func waitResponse(ctx context.Context, tr http.RoundTripper, path string, out io.Writer) error {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
+		var b bytes.Buffer
+		err := exchange(ctx, tr, http.MethodGet, path, nil, &b)
+		if err == nil {
+			if !json.Valid(b.Bytes()) {
+				return errors.New("invalid wait response from v3 writer")
+			}
+			_, err = b.WriteTo(out)
+			return err
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) && !errors.Is(err, errRestart) &&
+			!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func exchange(ctx context.Context, tr http.RoundTripper, method, path string, body []byte, out io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, method, "http://crq"+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	write := method != http.MethodGet && path != "/api/rule/preview" && path != "/api/plan"
+	uncertain := func(err error) error {
+		return fmt.Errorf("writer may have recorded the operation, check status or reuse the same take ID before retrying: %w", err)
+	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
+		var op *net.OpError
+		if write && !(errors.As(err, &op) && op.Op == "dial") {
+			return uncertain(err)
+		}
 		return fmt.Errorf("contact v3 writer: %w", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return errRestart
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	if write {
+		reply, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return uncertain(err)
+		}
+		if !json.Valid(reply) {
+			return uncertain(errors.New("invalid acknowledgement"))
+		}
+		_, err = out.Write(reply)
+		return err
 	}
 	_, err = io.Copy(out, resp.Body)
 	return err

@@ -24,6 +24,37 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
 
+func TestRestartWithoutWatch(t *testing.T) {
+	dir := t.TempDir()
+	c, stop := start(t, dir)
+	cli(t, dir, "rule", "set", "gate", "o/r", "--require", "codex")
+	for n := 1; n <= 3; n++ {
+		p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: n, Head: "test"}, Closed: n == 3}
+		if err := c.store.Apply(v3.Event{Pull: &p, Snapshot: n != 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop()
+	c, _ = start(t, dir)
+	var d v3.Decision
+	if err := json.Unmarshal([]byte(cli(t, dir, "status", "o/r", "1")), &d); err != nil || !d.Unverified || d.Action != "wait" {
+		t.Fatal("stale GitHub job survived a missing watch flag", d, err)
+	}
+	for _, body := range []string{
+		`{"pull":{"repo":"o/r","pr":3,"head":"reopened"}}`,
+		`{"review":{"repo":"o/r","pr":3,"head":"test","reviewer":"codex","result":"clean"}}`,
+	} {
+		rec := httptest.NewRecorder()
+		c.local().ServeHTTP(rec, httptest.NewRequest("POST", "/api/event", strings.NewReader(body)))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "watched") {
+			t.Fatal("lost GitHub ownership of a closed job", rec.Code, rec.Body.String())
+		}
+	}
+	if offer, err := c.offer("codex", false, ""); err != nil || offer == nil || offer.PR != 2 {
+		t.Fatal("manual job lost on restart", offer, err)
+	}
+}
+
 func pullResponse(withdrawn bool) string {
 	const head = "1234567890123456789012345678901234567890"
 	const empty = `{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}`
@@ -31,7 +62,7 @@ func pullResponse(withdrawn bool) string {
 	if withdrawn {
 		review = empty
 	}
-	return fmt.Sprintf(`{"repository":{"nameWithOwner":"o/r","pullRequest":{
+	return fmt.Sprintf(`{"repository":{"nameWithOwner":"o/r","viewerPermission":"ADMIN","pullRequest":{
 		"number":1,"state":"OPEN","headRefName":"feature","baseRefName":"main","headRefOid":"%s","baseRefOid":"%s","updatedAt":"2025-10-02T10:00:00Z",
 		"mergeStateStatus":"CLEAN","mergeable":"MERGEABLE","stack":null,"statusCheckRollup":null,
 		"reviews":%s,"labels":%s,"reviewThreads":%s,"comments":%s}}}`, head, strings.Repeat("a", 40), review, empty, empty, empty)
@@ -64,10 +95,13 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CRQ_CONFIG", cfg)
-	t.Setenv("CRQ_SERVER_URL", "")
-	t.Setenv("CRQ_SERVER_TOKEN", "")
-	if err := os.Unsetenv("CRQ_SERVER_TOKEN"); err != nil {
-		t.Fatal(err)
+	// An explicitly empty URL selects the default gateway, even when a
+	// config file is present. Exercise only the isolated fixture here.
+	for _, key := range []string{"CRQ_SERVER_URL", "CRQ_SERVER_TOKEN"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
 	}
 	client, err := crq.NewGatewayClient()
 	if err != nil {
@@ -133,7 +167,7 @@ func TestFailedReadCannotInvalidateANewerHead(t *testing.T) {
 	if c.observe(t.Context(), change, "o/r", 1) == nil {
 		t.Fatal("missing read error")
 	}
-	offer, err := c.offer("codex", false)
+	offer, err := c.offer("codex", false, "")
 	if err != nil || offer == nil || offer.Head != "new" {
 		t.Fatalf("older read interfered with new job: %+v %v", offer, err)
 	}
@@ -211,7 +245,7 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	if err := store.Apply(v3.Event{Pull: &v3.Pull{Target: v3.Target{Repo: "o/r", PR: 2, Head: "pending"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if offer, err := c.offer("codex", false); err != nil || offer == nil || offer.PR != 2 {
+	if offer, err := c.offer("codex", false, ""); err != nil || offer == nil || offer.PR != 2 {
 		t.Fatalf("expected pending work: %+v, %v", offer, err)
 	}
 	deliver(2)
@@ -221,7 +255,7 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatal("manual pull superseded a watched job")
 	}
-	if offer, err := c.offer("codex", true); err != nil || offer != nil {
+	if offer, err := c.offer("codex", true, ""); err != nil || offer != nil {
 		t.Fatalf("stale handoff: %+v, %v", offer, err)
 	}
 	read(func() { deliver(3) })

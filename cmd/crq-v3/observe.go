@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
@@ -37,11 +36,20 @@ func (c *control) startIntake(opts intake.Config) error {
 				}
 			}
 		})
-		err := github.Discover(ctx, client, repos, func(repo string, pr int) {
+		coverage, err := github.Discover(ctx, client, repos, func(repo string, pr int) {
 			delete(outstanding, v3.Key(repo, pr))
 			visit(repo, pr)
 		})
-		if err != nil && ctx.Err() == nil {
+		for _, repo := range repos {
+			scan, ok := coverage[repo]
+			if !ok {
+				scan.Err = err
+			}
+			c.intake.RecordScan(repo, scan.Open, scan.Archived, scan.RenamedTo, scan.Err)
+		}
+		// A PR missing from the open list may have closed. Do not keep
+		// handing out the previous head while its final read is queued.
+		if len(outstanding) > 0 && ctx.Err() == nil {
 			err = errors.Join(err, c.invalidate(func(j *v3.Job) bool { return outstanding[j.Pull.Key()] == j.Pull.Target }))
 		}
 		if !gh.IsThrottled(err) && !gh.IsServerUnreachable(err) {
@@ -49,7 +57,10 @@ func (c *control) startIntake(opts intake.Config) error {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				visit(outstanding[k].Repo, outstanding[k].PR)
+				target := outstanding[k]
+				if scan := coverage[target.Repo]; scan.RenamedTo == "" && !errors.Is(scan.Err, gh.ErrNotFound) {
+					visit(target.Repo, target.PR)
+				}
 			}
 		}
 		return err
@@ -62,13 +73,7 @@ func (c *control) startIntake(opts intake.Config) error {
 	}
 	opts.Invalidate = c.invalidateHints
 	c.intake, err = intake.New(opts, discover, observe)
-	if err != nil {
-		return err
-	}
-	// A journal can be days old when a watched writer comes back online.
-	return c.invalidate(func(j *v3.Job) bool {
-		return slices.ContainsFunc(opts.Repos, func(repo string) bool { return strings.EqualFold(repo, j.Pull.Repo) })
-	})
+	return err
 }
 
 func (c *control) invalidateHints(repo string, prs []int) error {

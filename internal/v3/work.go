@@ -56,25 +56,27 @@ const PublishLease = 6 * time.Minute
 
 type Work struct {
 	Target
-	Host            string    `json:"host"`
-	Receipt         uint64    `json:"receipt"`
-	Runner          string    `json:"runner"`
-	Phase           string    `json:"phase"`
-	Updated         time.Time `json:"updated"`
-	ProjectID       string    `json:"project_id,omitempty"`
-	ThreadID        string    `json:"thread_id,omitempty"`
-	Commit          string    `json:"commit,omitempty"`
-	Stack           string    `json:"stack,omitempty"`
-	BaseHead        string    `json:"base_head,omitempty"`
-	Branch          string    `json:"branch,omitempty"`
-	BaseBranch      string    `json:"base_branch,omitempty"`
-	PolicyRevision  uint64    `json:"policy_revision"`
-	Dirty           bool      `json:"dirty,omitempty"`
-	Pushed          bool      `json:"pushed,omitempty"`
-	PublishUntil    time.Time `json:"publish_until,omitzero"`
-	CancelRequested bool      `json:"cancel_requested,omitempty"`
-	Acknowledged    bool      `json:"acknowledged,omitempty"`
-	Attempts        int       `json:"attempts"`
+	Host            string      `json:"host"`
+	Receipt         uint64      `json:"receipt"`
+	Runner          string      `json:"runner"`
+	Phase           string      `json:"phase"`
+	Updated         time.Time   `json:"updated"`
+	ProjectID       string      `json:"project_id,omitempty"`
+	ThreadID        string      `json:"thread_id,omitempty"`
+	Commit          string      `json:"commit,omitempty"`
+	Stack           string      `json:"stack,omitempty"`
+	BaseHead        string      `json:"base_head,omitempty"`
+	Branch          string      `json:"branch,omitempty"`
+	BaseBranch      string      `json:"base_branch,omitempty"`
+	PolicyRevision  uint64      `json:"policy_revision"`
+	Dirty           bool        `json:"dirty,omitempty"`
+	Pushed          bool        `json:"pushed,omitempty"`
+	PublishUntil    time.Time   `json:"publish_until,omitzero"`
+	CancelRequested bool        `json:"cancel_requested,omitempty"`
+	Acknowledged    bool        `json:"acknowledged,omitempty"`
+	Attempts        int         `json:"attempts"`
+	Propagation     *StackGrant `json:"propagation,omitempty"`
+	stackConfirmed  bool        // an operator disposition cannot authorize another layer
 	lease           time.Duration
 	assignment      *manualAssignment
 	coveredCommit   string
@@ -116,8 +118,12 @@ func (w Work) needsAttention(now time.Time) bool {
 // A heartbeat timeout means the coordinator is missing. The T3 thread
 // may still be working. Never grant a second lease based on time alone.
 func (s *State) workOwner(p Pull) *Work {
-	if w := s.Jobs[p.Key()].Work; w != nil && !w.Acknowledged {
+	job := s.Jobs[p.Key()]
+	if w := job.Work; w != nil && !w.Acknowledged {
 		return w
+	}
+	if job.childGrant != nil {
+		return job.childGrant
 	}
 	var first *Work
 	if p.Stack != "" {
@@ -146,6 +152,8 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 		switch {
 		case w.Acknowledged:
 			st.Next = "result acknowledged"
+		case w.Runner == "stack":
+			st.Next = "verify the exact parent and child before confirming stack propagation"
 		case w.Pushed && !w.Dirty:
 			st.Next = "commit observed on GitHub, reconcile the worker and acknowledge"
 		case w.publishing(now):
@@ -315,6 +323,9 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 		return errors.New("work requires a known PR and host")
 	}
 	w := j.Work
+	if w != nil && w.Runner == "stack" && !w.Acknowledged {
+		return errors.New("pending stack publication requires its own confirmation")
+	}
 	if e.Lease != 0 && (e.Action != "claim" || e.Runner != "manual" || time.Duration(e.Lease) != ManualLease) {
 		return errors.New("only a new manual claim may request the interactive lease")
 	}

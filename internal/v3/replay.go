@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 7 records report approvals and outcomes, including uncertain writes.
-const JournalVersion = 7
+// Version 8 adds one-shot grants for propagating an approved fix up a stack.
+const JournalVersion = 8
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

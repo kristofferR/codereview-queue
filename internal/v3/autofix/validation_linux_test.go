@@ -52,6 +52,9 @@ class Checks(unittest.TestCase):
         self.fail("reject this commit")
     def test_isolated(self):
         import calendar
+        import sys
+        self.assertNotIn("/work/src", sys.path)
+        self.assertNotIn("/site-packages", sys.path)
         self.assertEqual(calendar.source, "candidate")
         self.assertEqual(Path.cwd(), Path("/work"))
         self.assertFalse(Path(".git").exists())

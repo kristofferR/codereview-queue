@@ -118,16 +118,45 @@ func (p validationProfile) run(ctx context.Context, tree string, argv []string) 
 			args = append(args, "--setenv", "GOROOT", "/sdk")
 		}
 	}
+	if p.installed != "" {
+		args = append(args, "--ro-bind", p.installed, "/"+p.dependencies.folder)
+	}
 	args = append(args, "--remount-ro", "/", "--", prlimit,
 		"--as=4294967296", "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
 		"--cpu="+strconv.Itoa(p.timeout), "--", bin)
 	if argv[0] == "python3" {
 		// Resolve the test runner before the candidate is on sys.path.
 		// Keep module-style test names and unittest discovery working.
-		const run = `import importlib, runpy, sys
+		const run = `import importlib, os, runpy, site, sys
 runner = sys.argv.pop(1)
+root = "/site-packages"
+bundled = os.path.isdir(root)
+if bundled:
+    # A .pth line may replace sys.path or import from an earlier entry.
+    # Register each path ahead of the remaining system paths as we go.
+    system = set(sys.path)
+    sys.path.insert(0, root)
+    for name in sorted(os.listdir(root)):
+        if name.startswith(".") or not name.endswith(".pth"):
+            continue
+        fullname = os.path.join(root, name)
+        with open(fullname, encoding="utf-8-sig") as entries:
+            for line in entries:
+                if line.startswith("#") or not line.strip():
+                    continue
+                if line.startswith(("import ", "import\t")):
+                    exec(line, vars(site), {"sitedir": root, "fullname": fullname})
+                    continue
+                path = os.path.abspath(os.path.join(root, line.rstrip()))
+                if os.path.commonpath((root, path)) != root:
+                    raise ValueError("package path outside bundle")
+                first = next((i for i, p in enumerate(sys.path) if p in system), len(sys.path))
+                if path not in sys.path[:first] and os.path.exists(path):
+                    sys.path[first:] = [path] + [p for p in sys.path[first:] if p != path]
 importlib.import_module(runner)
 sys.path.insert(0, "/work")
+if bundled:
+    sys.path.insert(1, "/work/src")
 runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 		args = append(args, "-I", "-B", "-c", run)
 		args = append(args, argv[2:]...)

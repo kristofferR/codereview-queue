@@ -55,6 +55,65 @@ installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
 
+## Supply offline test packages
+
+For a single-package JavaScript or Python project, prepare an uncompressed
+tar file from a **trusted, reviewed lockfile** on the validation host.
+Start with a clean staging directory, separate from PRs and developer
+checkouts. Check the download sources and package integrity. Disable install
+scripts and source builds. Keep secrets, configuration and caches out of
+the archive. The test sandbox can read all packaged files.
+
+| Commands | Required files at the archive root | Read-only package path |
+| --- | --- | --- |
+| Bun or Node | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
+| Python | `pyproject.toml`, `uv.lock`, `site-packages/` | `/site-packages` |
+
+For JavaScript, run these commands from a staging directory containing just
+the two reviewed input files. Set `OUT` to an operator-controlled output
+directory outside it.
+
+```sh
+umask 077
+bun install --frozen-lockfile --ignore-scripts --backend=copyfile
+tar --exclude=.bin -cf "$OUT/tests.tar" package.json bun.lock node_modules
+sha256sum "$OUT/tests.tar"
+```
+
+For Python, prepare the matching system Python version's packages with
+`uv sync --locked --no-install-project --no-build --link-mode copy`
+and the project's test extra. Include only the `site-packages` directory
+from the environment alongside the two input files. Review any `.pth` files
+as code. Use UTF-8 and keep path entries inside `site-packages`. Python
+processes the files in order inside the sandbox before importing the runner.
+Each bundled path takes precedence over system packages as soon as it is added.
+Application imports then search `/work` and `/work/src`. Without a bundle,
+the runner uses the system packages and adds just `/work`.
+
+Add `dependencies` to the JSON profile using the absolute path and
+the complete lowercase SHA-256 from the previous step.
+
+```json
+{
+  "version": 1,
+  "repo": "example/app",
+  "commands": [["bun", "test"]],
+  "dependencies": {
+    "archive": "/opt/crq/app/tests.tar",
+    "sha256": "replace-with-the-64-hex-digit-archive-digest"
+  }
+}
+```
+
+The fixer checks the archive before claiming work and verifies the bytes it
+extracts again before running checks. Both project files must match the
+candidate byte for byte. A change needs a new reviewed bundle and profile.
+Keep each input file under 8 MiB. The archive and its contents must each
+fit within 512 MiB and 65,536 entries. Use regular files and directories
+only, with no links, duplicate paths or extra top-level entries. Files are
+mounted without executable bits. Checks that need a workspace install,
+package executables or a different package manager need a separate plan.
+
 ## Try the profile offline
 
 Before spending a worker attempt, exercise the checks against a pinned
@@ -87,8 +146,8 @@ The process has no effective capabilities and cannot create another user
 namespace. This boundary covers the validator. Worker access is a separate
 [deployment decision](v3-rollout.md#unattended-fixes).
 
-Use offline tests. Include required dependencies in the candidate or trusted
-toolchain. A test that needs downloads, a host cache, the Git history or
+Use offline tests. Include required dependencies in the candidate, trusted
+toolchain or pinned archive. A test that needs downloads, a host cache, the Git history or
 writes to the source tree will fail. Commands cannot share generated files.
 The operator is responsible for selecting checks that actually exercise the
 change.

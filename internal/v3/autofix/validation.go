@@ -67,11 +67,18 @@ func ValidateForRepo(path, repo string) (string, error) {
 	}
 	// A host may have Bubblewrap installed while user namespaces are
 	// disabled. Check an empty sandbox before claiming billable work.
-	tree, err := os.MkdirTemp("", "crq-probe-")
+	temp, err := os.MkdirTemp("", "crq-probe-")
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(tree)
+	defer os.RemoveAll(temp)
+	tree := filepath.Join(temp, "candidate")
+	if err := os.Mkdir(tree, 0700); err != nil {
+		return "", err
+	}
+	if err := p.preparePackages(context.Background(), "", temp); err != nil {
+		return "", err
+	}
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	if err := p.run(ctx, tree, []string{"true"}); err != nil {
@@ -81,10 +88,12 @@ func ValidateForRepo(path, repo string) (string, error) {
 }
 
 type validationProfile struct {
-	repo     string
-	timeout  int
-	commands [][]string
-	tools    map[string]string
+	repo         string
+	timeout      int
+	commands     [][]string
+	tools        map[string]string
+	dependencies testDependencies
+	installed    string
 }
 
 func readProfile(path, repo string) (validationProfile, string, error) {
@@ -107,9 +116,12 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 		return p, "", errors.New("cannot read validation profile as UTF-8 JSON")
 	}
 	var version int
-	var tools json.RawMessage
+	var tools, dependencies json.RawMessage
 	p.timeout = 300
-	if err := strictFields(data, map[string]any{"version": &version, "repo": &p.repo, "commands": &p.commands, "timeout_seconds": &p.timeout, "toolchains": &tools}); err != nil {
+	if err := strictFields(data, map[string]any{
+		"version": &version, "repo": &p.repo, "commands": &p.commands,
+		"timeout_seconds": &p.timeout, "toolchains": &tools, "dependencies": &dependencies,
+	}); err != nil {
 		return p, "", err
 	}
 	if version != 1 || !v3.ValidRepo(p.repo) || repo != "" && p.repo != repo {
@@ -122,6 +134,9 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 		if !testCommand(argv) {
 			return p, "", fmt.Errorf("unsupported validation command %d", i+1)
 		}
+	}
+	if p.dependencies, err = parseDependencies(dependencies, p.commands); err != nil {
+		return p, "", err
 	}
 	if tools != nil {
 		fields := make(map[string]any)
@@ -214,6 +229,9 @@ func (v Validator) runIsolated(ctx context.Context, staged Checkout, repo, temp 
 	}
 	if _, err := staged.git(ctx, "checkout-index", "--all", "--prefix="+tree+string(os.PathSeparator)); err != nil {
 		return fmt.Errorf("prepare isolated candidate: %w", err)
+	}
+	if err := p.preparePackages(ctx, tree, temp); err != nil {
+		return err
 	}
 	for i, argv := range p.commands {
 		if err := p.run(ctx, tree, argv); err != nil {

@@ -21,6 +21,9 @@ type Import struct {
 	FenceID         string                 `json:"fence_id,omitempty"`
 	WriterHost      string                 `json:"writer_host,omitempty"`
 	PrimaryEpoch    int64                  `json:"primary_epoch,omitempty"`
+	SharedPrimary   bool                   `json:"shared_primary,omitempty"`
+	CarryQueue      bool                   `json:"carry_queue,omitempty"`
+	NewRepos        []string               `json:"new_repos,omitempty"`
 	InflightTimeout Duration               `json:"inflight_timeout,omitempty"`
 	Revision        int64                  `json:"revision"`
 	Repos           []string               `json:"repos"`
@@ -111,6 +114,15 @@ func (s *State) checkImport(m *Import, at time.Time) error {
 	}
 	if (m.FenceID != "" || m.WriterHost != "") && (!nameRE.MatchString(m.FenceID) || !nameRE.MatchString(m.WriterHost)) {
 		return errors.New("expected both a valid v2 fence ID and writer host")
+	}
+	if (m.CarryQueue || m.SharedPrimary || len(m.NewRepos) != 0) && m.FenceID == "" ||
+		m.SharedPrimary && (m.PrimaryEpoch != 0 || m.InflightTimeout <= 0) {
+		return errors.New("inconsistent scoped transfer or account reservation")
+	}
+	for i, repo := range m.NewRepos {
+		if !slices.Contains(m.AutofixDisabled, repo) || i > 0 && repo <= m.NewRepos[i-1] {
+			return errors.New("new repositories require explicit autofix exclusions")
+		}
 	}
 	if len(m.Repos) == 0 || !slices.IsSorted(m.Repos) {
 		return errors.New("v2 import needs a sorted explicit repository list")
@@ -496,7 +508,7 @@ func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 		r.Status, r.Reason = "observing", "outside the imported repository scope"
 		return true
 	}
-	if m.FenceID != "" && m.PrimaryEpoch == 0 && r.Name == m.Primary {
+	if m.FenceID != "" && m.PrimaryEpoch == 0 && !m.SharedPrimary && r.Name == m.Primary {
 		r.Status, r.Reason = "observing", "v2 still owns the metered reviewer"
 		return true
 	}

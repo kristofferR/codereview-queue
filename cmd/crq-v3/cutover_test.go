@@ -333,3 +333,6 @@ func TestCutoverIndependentPilotsAndMeteredRollback(t *testing.T) {
 		t.Fatal("primary-off handback disturbed existing enrollment or account history")
 	}
 }
+func (f *fleet) take(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, repos []string, metered bool) (rolloutStatus, error) {
+	return f.takeScoped(ctx, dir, check, baseline, primary, crq.V3Transfer{Repos: repos, Metered: metered})
+}

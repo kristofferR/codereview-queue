@@ -35,13 +35,16 @@ const handoverFile = "handover.json"
 const frozenFile = "frozen-v2.json"
 
 type rolloutStatus struct {
-	Mode       string   `json:"mode"`
-	ID         string   `json:"id,omitempty"`
-	Repos      []string `json:"repos"`
-	Metered    bool     `json:"metered"`
-	Revision   int64    `json:"revision"`
-	Historical int      `json:"historical_jobs"`
-	Epoch      int64    `json:"primary_epoch,omitempty"`
+	Mode          string   `json:"mode"`
+	ID            string   `json:"id,omitempty"`
+	Repos         []string `json:"repos"`
+	Metered       bool     `json:"metered"`
+	SharedPrimary bool     `json:"shared_primary,omitempty"`
+	NewRepos      []string `json:"new_repos,omitempty"`
+	CarryQueue    bool     `json:"carry_queue,omitempty"`
+	Revision      int64    `json:"revision"`
+	Historical    int      `json:"historical_jobs"`
+	Epoch         int64    `json:"primary_epoch,omitempty"`
 }
 
 func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
@@ -54,6 +57,9 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	scope := fs.String("repos", "", "explicit comma-separated owner/repo list")
 	primary := fs.String("primary", "", "v2 primary login")
 	metered := fs.Bool("metered", false, "transfer the account-wide primary slot")
+	shared := fs.Bool("shared-primary", false, "reserve the metered reviewer with v2 for each command")
+	carry := fs.Bool("carry-queue", false, "transfer unsent reviews in queue order")
+	add := fs.String("new-repos", "", "subset of --repos currently outside v2, with unattended fixes disabled")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -61,8 +67,8 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	var repos []string
 	switch mode {
 	case "check", "take":
-		if fs.NArg() != 1 || *scope == "" {
-			return errors.New("expected cutover check|take --repos owner/repo,... [--metered] BASELINE")
+		if fs.NArg() != 1 || *scope == "" || *metered && *shared {
+			return errors.New("expected cutover check|take --repos owner/repo,... [--metered | --shared-primary] [--new-repos LIST] [--carry-queue] BASELINE")
 		}
 		repos = strings.Split(strings.ToLower(*scope), ",")
 		slices.Sort(repos)
@@ -94,7 +100,12 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 		return err
 	}
 	if mode == "check" || mode == "take" {
-		result, err := f.take(ctx, dir, mode == "check", baseline, *primary, repos, *metered)
+		t := crq.V3Transfer{Repos: repos, Metered: *metered, SharedPrimary: *shared, CarryQueue: *carry}
+		if *add != "" {
+			t.NewRepos = strings.Split(strings.ToLower(*add), ",")
+			slices.Sort(t.NewRepos)
+		}
+		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t)
 		if err != nil {
 			return err
 		}
@@ -107,10 +118,33 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	return printJSON(out, result)
 }
 
-func (f *fleet) take(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, repos []string, metered bool) (rolloutStatus, error) {
-	result := rolloutStatus{Mode: "check", Repos: repos, Metered: metered}
+func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, t crq.V3Transfer) (rolloutStatus, error) {
+	repos := t.Repos
+	result := rolloutStatus{Mode: "check", Repos: repos, Metered: t.Metered, SharedPrimary: t.SharedPrimary, NewRepos: t.NewRepos, CarryQueue: t.CarryQueue}
+	for _, repo := range t.NewRepos {
+		owner, name, _ := strings.Cut(repo, "/")
+		if !v3.ValidRepo(repo) || !slices.Contains(repos, repo) {
+			return result, errors.New("new repositories must be included in the transfer scope")
+		}
+		var view struct {
+			Repository struct {
+				NameWithOwner, ViewerPermission string
+				IsArchived                      bool
+			}
+		}
+		const query = `query EnrollV3($owner:String!, $name:String!) {
+			repository(owner:$owner, name:$name) { nameWithOwner viewerPermission isArchived }
+		}`
+		if err := f.client.GraphQL(ctx, query, map[string]any{"owner": owner, "name": name}, &view); err != nil {
+			return result, err
+		}
+		if !strings.EqualFold(repo, view.Repository.NameWithOwner) || view.Repository.ViewerPermission != "ADMIN" || view.Repository.IsArchived {
+			return result, fmt.Errorf("%s requires active administrator access under its current name", repo)
+		}
+	}
 	var store *journal.Store
-	h := handover{Transfer: crq.V3Transfer{ID: "preview", Repos: repos, Metered: metered, Previous: map[string]crq.RepoEnrollment{}}}
+	t.ID, t.Previous = "preview", map[string]crq.RepoEnrollment{}
+	h := handover{Transfer: t}
 	if !check {
 		var err error
 		store, err = journal.Open(dir)
@@ -190,11 +224,21 @@ func (f *fleet) take(ctx context.Context, dir string, check bool, baseline v3.Po
 }
 
 func (f *fleet) makeSeed(st crq.State, h handover, baseline v3.Policy, primary string, now time.Time) ([]byte, v3.Import, error) {
-	data, err := json.Marshal(st)
+	// V2 must keep the queue barriers until rollback. Its private export
+	// carries the operator holds and the original queue without barriers.
+	export := st
+	if err := h.Transfer.ClearQueueHolds(&export); err != nil {
+		return nil, v3.Import{}, err
+	}
+	data, err := json.Marshal(export)
 	if err != nil {
 		return nil, v3.Import{}, err
 	}
-	m, err := migrate.Plan(data, baseline, primary, now, h.Transfer.Repos)
+	plan := migrate.Plan
+	if h.Transfer.SharedPrimary {
+		plan = migrate.PlanShared
+	}
+	m, err := plan(data, baseline, primary, now, h.Transfer.Repos)
 	if err != nil {
 		return nil, m, err
 	}
@@ -207,6 +251,13 @@ func (f *fleet) makeSeed(st crq.State, h handover, baseline v3.Policy, primary s
 		return nil, m, errors.New("metered grant missing from frozen state")
 	}
 	m.FenceID, m.WriterHost = h.Transfer.ID, h.Host
+	m.SharedPrimary, m.CarryQueue, m.NewRepos = h.Transfer.SharedPrimary, h.Transfer.CarryQueue, h.Transfer.NewRepos
+	for _, repo := range m.NewRepos {
+		if !slices.Contains(m.AutofixDisabled, repo) {
+			m.AutofixDisabled = append(m.AutofixDisabled, repo)
+		}
+	}
+	slices.Sort(m.AutofixDisabled)
 	m.InflightTimeout = v3.Duration(f.service.ConfigIn(st, "").InflightTimeout)
 	if m.WriterHost == "" {
 		m.WriterHost = "preview"
@@ -268,7 +319,8 @@ func readTransfer(dir string, m *v3.Import) (handover, error) {
 	if m != nil {
 		frozen, err := os.ReadFile(filepath.Join(dir, frozenFile))
 		if err != nil || !strings.EqualFold(fmt.Sprintf("%x", sha256.Sum256(frozen)), m.SHA256) || id != m.FenceID || host != m.WriterHost ||
-			h.Transfer.Metered != (m.PrimaryEpoch > 0) || !slices.Equal(m.Repos, h.Transfer.Repos) {
+			h.Transfer.Metered != (m.PrimaryEpoch > 0) || !slices.Equal(m.Repos, h.Transfer.Repos) ||
+			h.Transfer.SharedPrimary != m.SharedPrimary || h.Transfer.CarryQueue != m.CarryQueue || !slices.Equal(h.Transfer.NewRepos, m.NewRepos) {
 			return h, errors.New("handover, frozen export and journal do not match")
 		}
 	}
@@ -341,11 +393,14 @@ func (f *fleet) restoreStopped(ctx context.Context, dir string, preview bool, s 
 	}
 	t := h.Transfer
 	result.ID, result.Repos, result.Metered = t.ID, t.Repos, t.Metered
+	result.SharedPrimary, result.CarryQueue, result.NewRepos = t.SharedPrimary, t.CarryQueue, t.NewRepos
 	var usage crq.V3PrimaryUsage
 	if m := s.Imported; m != nil {
 		result.Epoch = m.PrimaryEpoch
-		if t.Metered {
+		if t.Metered || t.SharedPrimary {
 			usage.BlockedUntil = s.Until[m.Primary]
+		}
+		if t.Metered {
 			for _, cmd := range s.Commands() {
 				if cmd.Reviewer == m.Primary && !cmd.ChargedAt.IsZero() {
 					usage.Fires = append(usage.Fires, cmd.ChargedAt)

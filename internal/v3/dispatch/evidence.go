@@ -165,8 +165,6 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 			continue
 		}
 		switch {
-		case r.Result == "retry" && r.RetryAt != nil && now.Before(*r.RetryAt):
-			return Result{Status: Blocked, RetryAt: r.RetryAt, Reason: "reviewer cooldown"}
 		case !r.Unbound && r.Observed.After(answered):
 			answered = r.Observed
 		case r.Result == "notice" && j.fresh(r.Observed) && !r.Observed.Before(v.CommittedAt):

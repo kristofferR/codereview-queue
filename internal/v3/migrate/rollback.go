@@ -78,7 +78,23 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 	}
-	restoreCharges(&next, m.Primary, commands)
+	if !m.SharedPrimary {
+		restoreCharges(&next, m.Primary, commands)
+	} else if receipt := next.V3PrimaryShares[m.FenceID]; receipt != 0 {
+		// A recovered comment may be durable locally but not yet in v2.
+		// The other charges were already settled at delivery. Replaying
+		// those IDs could evict newer entries from v2's bounded ledger.
+		for _, c := range commands {
+			if c.Handoff == receipt && c.Reviewer == m.Primary && !c.ChargedAt.IsZero() && c.Outcome.CommentID > 0 {
+				next.RecordPrimaryCharge(c.Outcome.CommentID)
+				next.V3PrimaryShares[m.FenceID] = 0
+				break
+			}
+		}
+		if next.V3PrimaryShares[m.FenceID] != 0 {
+			return errors.New("unknown shared metered receipt")
+		}
+	}
 	*st = next
 	return nil
 }

@@ -19,6 +19,16 @@ import (
 // neither ownership nor freshness. The installer must fence the v2 writers
 // separately and bind their fence ID to the seed.
 func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string) (v3.Import, error) {
+	return plan(data, baseline, primary, now, repos, false)
+}
+
+// PlanShared does not transfer the account. Unrelated live v2 posts
+// prevent taking the next slot but need not prevent enrolling a repository.
+func PlanShared(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string) (v3.Import, error) {
+	return plan(data, baseline, primary, now, repos, true)
+}
+
+func plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string, shared bool) (v3.Import, error) {
 	old, err := decodeExport(data)
 	if err != nil {
 		return v3.Import{}, err
@@ -31,7 +41,8 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 	otherOwner := false
 	if old.V3PrimaryOwner != "" || old.V3PrimarySince != nil || len(old.V3PrimaryRepos) != 0 ||
 		stamp(old.FireSlotHoldUntil).Equal(state.V3PrimaryHoldUntil()) {
-		if !old.HasV3PrimaryGrant(old.V3PrimaryOwner, old.V3PrimaryEpoch, old.V3PrimaryRepos, now) {
+		if !old.HasV3PrimaryGrant(old.V3PrimaryOwner, old.V3PrimaryEpoch, old.V3PrimaryRepos, now) ||
+			shared || old.V3PrimaryHandoff != 0 && slices.Equal(repos, old.V3PrimaryRepos) {
 			return v3.Import{}, errors.New("invalid v3 primary reservation")
 		}
 		otherOwner = !slices.Equal(repos, old.V3PrimaryRepos)
@@ -86,7 +97,7 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 		}
 		metered = metered || mode != "off"
 	}
-	if metered && old.ActivePrimary() != "" {
+	if metered && !shared && old.ActivePrimary() != "" {
 		return v3.Import{}, errors.New("v2 still has a live metered review")
 	}
 	if metered && otherOwner {
@@ -94,14 +105,17 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 	}
 	for _, id := range slices.Sorted(maps.Keys(old.V2PendingWrites)) {
 		w := old.V2PendingWrites[id]
-		if seed.Contains(w.Repo) || metered && w.Metered() {
+		if seed.Contains(w.Repo) || metered && !shared && w.Metered() {
 			return v3.Import{}, fmt.Errorf("%s has a pending v2 write, inspect with crq debug recover-v2-write %s", state.Key(w.Repo, w.PR), id)
 		}
 	}
-	for _, until := range []*time.Time{report.BlockedUntil, report.SlotUntil} {
-		if until != nil && until.After(now) && until.After(seed.Until) {
-			seed.Until = *until
-		}
+	if until := report.BlockedUntil; until != nil && until.After(now) {
+		seed.Until = *until
+	}
+	// In shared mode v2 enforces the live slot. Acknowledgement can
+	// shorten its lifetime without changing the account cooldown.
+	if until := report.SlotUntil; !shared && until != nil && until.After(now) && until.After(seed.Until) {
+		seed.Until = *until
 	}
 	old.ClearSlotHold()
 	seed.Last = stamp(old.LastFired)

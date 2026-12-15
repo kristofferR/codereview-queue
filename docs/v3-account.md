@@ -3,7 +3,43 @@
 Follow the [rollout procedure](v3-rollout.md) for host readiness, private
 directories and the baseline policy. Each active writer owns one fixed list
 of repositories. Independent writers can run at the same time when their
-lists are disjoint and at most one owns the metered account.
+lists are disjoint. Choose one of the following ways to share the account.
+
+## Gradual transfer
+
+Use `--shared-primary` while v2 still needs to send primary requests. Use a
+fresh private directory for each writer. Keep the earlier writer running
+when adding a second, disjoint group. Repeat the exact arguments from the
+check when taking ownership.
+
+```sh
+crq-v3 --dir "$metered" cutover check --repos "$repos" --shared-primary --carry-queue "$baseline"
+crq-v3 --dir "$metered" cutover take --repos "$repos" --shared-primary --carry-queue "$baseline"
+crq-v3 --dir "$metered" cutover rollback-check
+```
+
+V3 records a local receipt before asking v2 for the account slot. The
+grant names one request and survives a crash. The writer rechecks the
+grant immediately before sending. Once it has recorded the outcome, it
+returns the account and preserves pacing, cooldowns and the in-flight
+window. A lost reply counts once. Restart the original writer to recover
+the matching comment without posting again. An unanswered request can
+outlive its slot. It still blocks rollback.
+
+`--carry-queue` freezes unsent queued and retry rounds in v2 and imports
+their ordering and eligibility times. Operator holds stay in place.
+Outstanding writes, reviews and fix claims must finish first. A stopped
+writer's rollback removes only unchanged transfer holds.
+
+For an unwatched repository, include it in both `--repos` and
+`--new-repos`. This requires GitHub administrator access. A disabled or
+excluded repository cannot use this path. Unattended fixes stay off, and
+rollback restores the original unwatched state.
+
+## Exclusive transfer
+
+Return all shared grants before an exclusive takeover. Keep the private
+directories and their journals for recovery.
 
 For example, leave an existing primary-off pilot on its original grant.
 Put the remaining repositories that need the primary together in one list.
@@ -36,7 +72,7 @@ timestamp or head. The writer holds that PR. Read the IDs and reviewer
 names over the active writer's private socket.
 
 ```sh
-crq-v3 --dir "$pilot" reconcile-v2 "$repo" "$pr"
+crq-v3 --dir "$metered" reconcile-v2 "$repo" "$pr"
 ```
 
 Compare each comment ID with the original GitHub conversation, reviewer
@@ -46,7 +82,7 @@ does not establish that. Keep the evidence privately. Use the exact head
 and every listed ID, comma-separated, then record how you checked them.
 
 ```sh
-crq-v3 --dir "$pilot" reconcile-v2 "$repo" "$pr" "$head" --ids "$ids" --reason "$evidence"
+crq-v3 --dir "$metered" reconcile-v2 "$repo" "$pr" "$head" --ids "$ids" --reason "$evidence"
 ```
 
 The command rechecks the live grant and GitHub snapshot. On older
@@ -66,7 +102,7 @@ Success records a SHA-256 digest of the verification request and leaves
 the PR held. It grants no review verdict. If `held_in_v2` is true,
 inspect the separate operator or budget hold in the frozen export.
 Only after that restriction has been cleared should the operator run
-`crq-v3 --dir "$pilot" unhold "$repo" "$pr" "$head"`.
+`crq-v3 --dir "$metered" unhold "$repo" "$pr" "$head"`.
 
 ## Returning ownership
 

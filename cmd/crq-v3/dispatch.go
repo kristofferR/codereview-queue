@@ -22,6 +22,10 @@ func (c *control) sendCommands(ctx context.Context) {
 		c.mu.Lock()
 		change := c.changed
 		c.mu.Unlock()
+		syncErr := c.syncAccount(ctx)
+		if syncErr != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "crq-v3: shared reviewer settlement: %v\n", syncErr)
+		}
 		var old []v3.Command
 		c.store.Read(func(s *v3.State) { old = s.Commands() })
 		for _, cmd := range old {
@@ -38,6 +42,9 @@ func (c *control) sendCommands(ctx context.Context) {
 			}
 		}
 		for _, name := range names {
+			if syncErr != nil && name == c.active.scope.Primary {
+				continue
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -62,6 +69,14 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
+	if a := c.active; a.scope.SharedPrimary && name == a.scope.Primary {
+		if a.shared == nil {
+			return errors.New("shared metered writer unavailable")
+		}
+		if ready, err := a.shared.ready(ctx); err != nil || !ready {
+			return err
+		}
+	}
 	verified, err := c.verifyStack(ctx, candidate.Target, false, nil)
 	if err != nil {
 		return err
@@ -115,14 +130,27 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	}
 	var result dispatch.Result
 	var err error
-	if recovering {
+	shared := a.scope.SharedPrimary && cmd.Reviewer == a.scope.Primary
+	if shared && (a.shared == nil || a.shared.reload) {
+		return errors.New("shared metered writer unavailable")
+	}
+	if shared && recovering && cmd.Outcome == nil && !a.shared.reload && a.shared.handoff != cmd.Handoff {
+		// A shared grant must exist before the POST, and can only be
+		// released after the matching outcome has reached the journal.
+		err = errors.New("writer stopped before the shared account reservation")
+		result = dispatch.Result{Status: dispatch.Blocked, Reason: err.Error()}
+	} else if recovering {
 		result, err = dispatch.Execute(ctx, a.client, job, nil)
 		if result.Status != dispatch.Adopted && cmd.Outcome != nil {
 			return err
 		}
 	} else {
-		reviewer, checkErr := a.reviewer(ctx, cmd)
-		if checkErr != nil {
+		if shared {
+			err = a.shared.borrow(ctx, cmd)
+		}
+		if err != nil {
+			result = dispatch.Result{Status: dispatch.Blocked, Reason: "shared account reservation unavailable"}
+		} else if reviewer, checkErr := a.reviewer(ctx, cmd); checkErr != nil {
 			err = checkErr
 			result = dispatch.Result{Status: dispatch.Blocked, Reason: "writer ownership or configured reviewer unavailable"}
 		} else {
@@ -144,7 +172,11 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	// the durable reservation for read-only recovery at next startup.
 	saveErr := c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
 		delivery := v3.Delivery{Handoff: cmd.Handoff, Status: result.Status, CommentID: result.CommentID,
-			CreatedAt: result.CreatedAt, Actor: result.Actor, Reason: result.Reason, RetryAt: result.RetryAt, GatewayThrottle: result.GatewayThrottle}
+			CreatedAt: result.CreatedAt, Actor: result.Actor, Reason: result.Reason, RetryAt: result.RetryAt,
+			GatewayThrottle: result.GatewayThrottle}
+		if result.ReviewerUntil.After(now) {
+			delivery.ReviewerUntil = result.ReviewerUntil
+		}
 		if delivery.Status == dispatch.Blocked && (err != nil && delivery.RetryAt == nil || delivery.RetryAt != nil && !delivery.RetryAt.After(now)) {
 			retry := now.Add(2 * time.Minute)
 			delivery.RetryAt = &retry
@@ -153,6 +185,9 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	})
 	if saveErr == nil && (result.Status == dispatch.Posted || result.Status == dispatch.Adopted) {
 		c.intake.Hint(cmd.Repo, cmd.PR)
+	}
+	if shared && saveErr == nil {
+		err = errors.Join(err, c.syncAccount(context.WithoutCancel(parent)))
 	}
 	return errors.Join(saveErr, err)
 }

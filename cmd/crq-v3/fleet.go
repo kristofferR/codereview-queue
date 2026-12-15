@@ -127,10 +127,15 @@ func (f *fleet) check(st crq.State, m *v3.Import, repo string, now time.Time) er
 	if f.service.EnrollmentIn(st, repo).Source != "state" {
 		return errors.New("repository is excluded by host policy")
 	}
-	if m.PrimaryEpoch > 0 && (!st.HasV3PrimaryGrant(m.FenceID, m.PrimaryEpoch, m.Repos, now) || st.ActivePrimary() != "") {
+	if m.PrimaryEpoch > 0 && (st.V3PrimaryHandoff != 0 || !st.HasV3PrimaryGrant(m.FenceID, m.PrimaryEpoch, m.Repos, now) || st.ActivePrimary() != "") {
 		return errors.New("lost or conflicting metered account grant")
 	}
-	return checkReviewers(f.service.ConfigIn(st, repo), m, repo)
+	cfg := f.service.ConfigIn(st, repo)
+	_, registered := st.V3PrimaryShares[m.FenceID]
+	if registered != m.SharedPrimary || m.SharedPrimary && (time.Duration(m.InflightTimeout) != cfg.InflightTimeout || st.V3PrimaryOwner != "" && st.V3PrimaryHandoff == 0) {
+		return errors.New("shared account settings changed or an exclusive account grant is active")
+	}
+	return checkReviewers(cfg, m, repo)
 }
 
 // v2 allows the short spelling. v3 authenticates the full REST bot identity.
@@ -169,8 +174,8 @@ func checkReviewers(cfg crq.Config, m *v3.Import, repo string) error {
 			}
 		}
 		if r.Metered() {
-			if name != m.Primary || bot.Slots != 1 || time.Duration(bot.Interval) < cfg.MinInterval || m.PrimaryEpoch == 0 {
-				return fmt.Errorf("%s needs exclusive metered ownership and v2 pacing", repo)
+			if name != m.Primary || bot.Slots != 1 || time.Duration(bot.Interval) < cfg.MinInterval || m.PrimaryEpoch == 0 && !m.SharedPrimary {
+				return fmt.Errorf("%s needs a metered grant and v2 pacing", repo)
 			}
 		}
 		delete(selected, name)
@@ -197,21 +202,31 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 		return nil, err
 	}
 	baseline := f.service.ConfigIn(st, "")
+	transfer := crq.V3Transfer{ID: m.FenceID, Repos: m.Repos, CarryQueue: m.CarryQueue}
+	check := func(st crq.State, t v3.Target) error {
+		if _, held := st.HeldPR(t.Repo, t.PR); held && !transfer.OwnsQueueHold(&st, t.Repo, t.PR) && !migrate.SameHold(st, t.Key(), m.Jobs[t.Key()]) {
+			return errors.New("a new v2 hold needs reconciliation")
+		}
+		cfg := f.service.ConfigIn(st, t.Repo)
+		if !maps.Equal(cfg.SkipAuthors, baseline.SkipAuthors) || !maps.Equal(cfg.SkipLabels, baseline.SkipLabels) || cfg.SkipMarker != baseline.SkipMarker {
+			return errors.New("fleet exclusions changed, restart the writer to recheck affected pull requests")
+		}
+		return f.check(st, m, t.Repo, time.Now())
+	}
 	fresh := func(ctx context.Context, t v3.Target) (crq.State, error) {
 		st, err := f.load(ctx)
 		if err != nil {
 			return st, err
 		}
-		if _, held := st.HeldPR(t.Repo, t.PR); held && !migrate.SameHold(st, t.Key(), m.Jobs[t.Key()]) {
-			return st, errors.New("a new v2 hold needs reconciliation")
-		}
-		cfg := f.service.ConfigIn(st, t.Repo)
-		if !maps.Equal(cfg.SkipAuthors, baseline.SkipAuthors) || !maps.Equal(cfg.SkipLabels, baseline.SkipLabels) || cfg.SkipMarker != baseline.SkipMarker {
-			return st, errors.New("fleet exclusions changed, restart the writer to recheck affected pull requests")
-		}
-		return st, f.check(st, m, t.Repo, time.Now())
+		return st, check(st, t)
 	}
 	a := &authority{scope: m, client: f.client, skip: baseline.ReviewExclusion}
+	if m.SharedPrimary {
+		// Watch through the next revision in case the previous process's
+		// final reservation is still reaching the remote ref.
+		a.shared = &sharedAccount{fleet: f, grant: m, check: check, afterRev: st.Rev + 1, recheck: time.Now().Add(30 * time.Second)}
+		a.shared.recover(st)
+	}
 	a.check = func(ctx context.Context, t v3.Target, autofix bool) error {
 		st, err := fresh(ctx, t)
 		if err != nil {
@@ -233,7 +248,12 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 				continue
 			}
 			if r.Metered() {
-				if err := crq.CheckV3Primary(st, cmd.Repo, m.FenceID, m.PrimaryEpoch, time.Now()); err != nil {
+				if a.shared != nil {
+					err = crq.CheckV3Borrow(st, a.shared.loan(cmd), time.Now())
+				} else {
+					err = crq.CheckV3Primary(st, cmd.Repo, m.FenceID, m.PrimaryEpoch, time.Now())
+				}
+				if err != nil {
 					return crq.Reviewer{}, err
 				}
 				if until := st.Account.BlockedUntil; until != nil && time.Now().Before(*until) {

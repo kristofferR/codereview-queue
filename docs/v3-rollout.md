@@ -72,7 +72,11 @@ ownership requests appear under `crq-v3@host`.
 
 Use the exact lowercase repository list for this writer. Start with a
 repository whose primary is disabled. Leave `--metered` off for that pilot.
-When transferring the metered fleet, give the entire account to a single
+For a gradual migration with metered reviews on both versions, use
+`--shared-primary` on both `check` and `take`. See the
+[account handover guide](v3-account.md) for the optional queue transfer
+and new repository flags. To transfer the entire metered fleet, first
+return any shared grants. Then give the entire account to a single
 writer in one transaction using `--metered` on both `check` and `take`.
 Other v2 metered commands will stop while this grant exists. Keep separate
 non-metered pilots out of that list. See [account handover](v3-account.md)

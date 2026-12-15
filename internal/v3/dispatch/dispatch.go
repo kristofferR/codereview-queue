@@ -58,6 +58,7 @@ type Result struct {
 	Reason          string     `json:"reason,omitempty"`
 	RetryAt         *time.Time `json:"retry_at,omitempty"`
 	GatewayThrottle bool       `json:"gateway_throttle,omitempty"`
+	ReviewerUntil   time.Time  `json:"reviewer_until,omitzero"`
 }
 
 func blocked(reason string) Result { return Result{Status: Blocked, Reason: reason} }
@@ -188,18 +189,36 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	if err != nil {
 		return failure("could not verify GitHub evidence", errors.New("incomplete dispatch observation"))
 	}
+	// Cooldowns learned on the final read must survive competing reasons
+	// to defer this particular PR, including an intervening head change.
+	now := time.Now().UTC()
+	until := now
+	for _, r := range view.Reviews {
+		if r.Reviewer == j.Reviewer && r.Result == "retry" && r.RetryAt != nil && r.RetryAt.After(until) {
+			until = *r.RetryAt
+		}
+	}
+	// A cooldown vetoes a new send, never adoption of an existing receipt.
+	finish := func(r Result) (Result, error) {
+		if until.After(now) {
+			r.ReviewerUntil = until
+		}
+		return r, nil
+	}
 	if j.Actor != "" && !strings.EqualFold(j.Actor, view.Viewer) {
-		return failure("gateway actor changed", nil)
+		return finish(blocked("gateway actor changed"))
 	}
 	if result := t.reconcile(j, view.Comments); result.Status != "" {
-		return result, nil
+		return finish(result)
 	}
-	now := time.Now().UTC()
 	if result := j.eligible(view, now); result.Status != "" {
-		return result, nil
+		return finish(result)
 	}
 	if result := t.prior(j, view); result.Status != "" {
-		return result, nil
+		return finish(result)
+	}
+	if until.After(now) {
+		return finish(Result{Status: Blocked, RetryAt: &until, Reason: "reviewer cooldown"})
 	}
 	if result := j.authorize(view, defaults, now); result.Status != "" {
 		return result, nil

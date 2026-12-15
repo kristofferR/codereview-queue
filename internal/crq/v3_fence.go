@@ -100,5 +100,9 @@ func CheckV3Fence(st State, repo, id string, now time.Time) error {
 	if !crqstate.ValidV3FenceID(id) || !ok || rec.Enabled || rec.Reason != v3FencePrefix+id {
 		return fmt.Errorf("%s lacks the matching v3 takeover fence", repo)
 	}
-	return CheckV3FenceReady(st, repo, now)
+	if err := CheckV3FenceReady(st, repo, now); err != nil {
+		return err
+	}
+	_, err := (V3Transfer{ID: id, Repos: []string{repo}, CarryQueue: true}).queueHolds(&st)
+	return err
 }

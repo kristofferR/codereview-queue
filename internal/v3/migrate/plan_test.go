@@ -147,6 +147,14 @@ func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	s.FireSlot = &state.FireSlot{Token: private}
 	s.HoldSlotUntil(reset.Add(time.Minute))
 	s.FireSlot = nil // A superseded reservation leaves the account hold behind.
+	sharedData, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := PlanShared(sharedData, baseline(), "", now, []string{"o/app"})
+	if err != nil || !shared.Until.Equal(reset) || !shared.Last.Equal(fired) {
+		t.Fatalf("ordinary slot changed shared cooldown or pacing: %v %v %v", shared.Until, shared.Last, err)
+	}
 	s.HoldWithToken("o/app", 7, private, private, now, private)
 	s.Hold("o/sibling", 4, private, private, now)
 	s.ReviewedHeads = map[string][]string{"o/app#7": {"bbbbbbbb", "aaaaaaaa", "bbbbbbbb"}}

@@ -34,6 +34,7 @@ type Delivery struct {
 	CreatedAt       time.Time  `json:"created_at,omitzero"`
 	RetryAt         *time.Time `json:"retry_at,omitempty"`
 	GatewayThrottle bool       `json:"gateway_throttle,omitempty"`
+	ReviewerUntil   time.Time  `json:"reviewer_until,omitzero"`
 }
 
 func (c Command) Unconfirmed() bool {
@@ -92,7 +93,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 func (s *State) nextCommand(name string, now time.Time, except uint64) *Command {
 	m := s.Imported
 	cfg := s.Policy.Reviewers[name]
-	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 || now.Before(s.availableAt(name)) {
+	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 && !m.SharedPrimary || now.Before(s.availableAt(name)) {
 		return nil
 	}
 	// Policy keys are local aliases. Keep the receipt's GitHub login in
@@ -172,6 +173,9 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 	if r.GatewayThrottle && (r.Status != "blocked" || r.RetryAt == nil) {
 		return errors.New("a gateway throttle needs a refused command and a retry time")
 	}
+	if !r.ReviewerUntil.IsZero() && (r.Status == "posted" || r.GatewayThrottle || !r.ReviewerUntil.After(now)) {
+		return errors.New("invalid reviewer cooldown on delivery")
+	}
 	switch r.Status {
 	case "posted", "adopted":
 		if r.CommentID <= 0 || r.CreatedAt.IsZero() || r.CreatedAt.After(now.Add(time.Minute)) ||
@@ -215,6 +219,9 @@ func (s *State) acceptDelivery(r *Delivery) {
 	c.Outcome = r
 	s.commands[c.Handoff] = c
 	req := c.Request
+	if r.ReviewerUntil.After(s.Until[c.Reviewer]) {
+		s.Until[c.Reviewer] = r.ReviewerUntil
+	}
 	if r.Status == "blocked" {
 		if r.GatewayThrottle && r.RetryAt.After(s.commentRetryAt) {
 			s.commentRetryAt = *r.RetryAt

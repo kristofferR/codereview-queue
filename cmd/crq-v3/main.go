@@ -60,7 +60,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
                                Run the bounded T3 fixer for an enabled repository
-  cutover check|take --repos owner/repo,... [--metered] BASELINE
+  cutover check|take --repos owner/repo,... [--metered | --shared-primary]
+                               [--carry-queue] [--new-repos owner/repo,...] BASELINE
                                Check or transfer idle v2 repositories into a fresh journal
   cutover rollback-check|rollback  Rehearse or restore v2 with the writer stopped
   next REVIEWER                Preview the next eligible handoff

@@ -207,7 +207,15 @@ func TestTransferredRuleCLI(t *testing.T) {
 	if json.Unmarshal([]byte(cli(t, dir, "policy")), &p) != nil || len(p.Rules) != 2 || p.Rules[1].ID != "slower" {
 		t.Fatal("lost scoped edit on upgrade and restart", p)
 	}
+	trace := filepath.Join(dir, "events.jsonl")
+	var simulated snapshot
+	raw = cli(t, dir, "replay", trace, "--remove", "slower")
+	if json.Unmarshal([]byte(raw), &simulated) != nil || len(simulated.Policy.Rules) != 1 || simulated.Policy.Rules[0].ID != "baseline" {
+		t.Fatal(raw)
+	}
 	for _, args := range [][]string{
+		{"replay", trace, "--remove", "baseline"},
+		{"replay", trace, "--rule", "skip", "o/r", "--skip", "audit"},
 		{"rule", "remove", "baseline"},
 		{"rule", "preview", "skip", "o/r", "--skip", "audit"},
 		{"rule", "set", "skip", "o/r", "--skip", "audit"},
@@ -325,6 +333,34 @@ func TestWaitRecoversAfterWriterRestart(t *testing.T) {
 			t.Fatalf("after restart: %q, %d calls, %v", out.String(), calls, err)
 		}
 	})
+}
+
+func TestReplayScopedDeadline(t *testing.T) {
+	const trace = `{"at":"2026-01-01T00:00:00Z","policy":{"reviewers":{"bot":{"model":"test"}},"rules":[{"id":"gate","deadline":"30m","reviewers":{"bot":{"mode":"required"}}}]}}
+{"at":"2026-01-01T00:01:00Z","pull":{"repo":"o/r","pr":1,"head":"a","merge":"ready"}}
+{"at":"2026-01-01T00:02:00Z","pull":{"repo":"o/r","pr":2,"head":"b","merge":"ready"}}
+`
+	check := func(at, want string, opts ...string) {
+		t.Helper()
+		args := append([]string{"-", "--at", at}, opts...)
+		var out bytes.Buffer
+		var got snapshot
+		if err := replay(args, strings.NewReader(trace), &out); err != nil || json.Unmarshal(out.Bytes(), &got) != nil ||
+			got.Now.Format(time.RFC3339) != at || len(got.Jobs) != 2 || got.Jobs[0].Action != want || got.Jobs[1].Action != "review" {
+			t.Fatalf("%q: %v %s", args, err, out.String())
+		}
+	}
+	edit := []string{"--rule", "quick", "o/r", "--prs", "1", "--deadline", "5m", "--expires", "2026-01-01T00:10:00Z"}
+	check("2026-01-01T00:06:00Z", "review")
+	check("2026-01-01T00:06:00Z", "advance", edit...)
+	check("2026-01-01T00:10:00Z", "review", edit...)
+	for _, opts := range [][]string{
+		{"--at", "2026-01-01T00:01:59Z"}, {"--at", "bad"}, {"--rule"}, {"--remove"}, {"--at", "2026-01-01T00:06:00Z", "--why", "o/r", "1"},
+	} {
+		if replay(append([]string{"-"}, opts...), strings.NewReader(trace), io.Discard) == nil {
+			t.Fatal("accepted", opts)
+		}
+	}
 }
 
 func TestReplayDecisionTimeline(t *testing.T) {

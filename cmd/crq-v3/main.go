@@ -82,7 +82,8 @@ Offline commands need no server or GitHub credentials.
   validate REPO SOURCE SHA PROFILE  Run isolated checks on a local commit
   shadow SNAPSHOT STATUS [--repo REPO]   Compare v2 and v3 observations
   shadow --summary REPORTS     Aggregate a JSONL comparison log
-  replay TRACE [POLICY]        Replay JSONL, optionally preview a policy at the end
+  replay TRACE [--at TIME] [POLICY | --rule ID REPO ... | --remove ID]
+                               Preview policy at the end and inspect at TIME (RFC3339)
   replay TRACE --why REPO PR   Stream that PR's decisions at each journal record
   migrate SNAPSHOT BASELINE [--primary LOGIN] Preview a v2 export using an explicit host baseline
   rehearse SNAPSHOT BASELINE TRACE [--primary LOGIN] Check rollback against a v3 journal
@@ -337,9 +338,33 @@ func readPolicy(arg string, in io.Reader) (v3.Policy, error) {
 }
 
 func replay(args []string, in io.Reader, out io.Writer) error {
-	timeline := len(args) == 4 && args[1] == "--why"
-	if !timeline && (len(args) < 1 || len(args) > 2 || len(args) == 2 && args[0] == "-" && args[1] == "-") {
-		return errors.New("usage: crq-v3 replay TRACE [POLICY | --why REPO PR]")
+	const usage = "usage: crq-v3 replay TRACE [--at TIME] [POLICY | --rule ID REPO ... | --remove ID] or replay TRACE --why REPO PR"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	opts := args[1:]
+	var at time.Time
+	if len(opts) >= 2 && opts[0] == "--at" {
+		t, err := time.Parse(time.RFC3339, opts[1])
+		if err != nil || t.IsZero() {
+			return errors.New("expected --at with an RFC3339 timestamp")
+		}
+		at, opts = t.UTC(), opts[2:]
+	}
+	var edit *v3.RuleEdit
+	timeline := len(opts) == 3 && opts[0] == "--why" && at.IsZero()
+	switch {
+	case timeline, len(opts) == 0:
+	case opts[0] == "--rule":
+		r, err := parseRule(opts[1:])
+		if err != nil {
+			return err
+		}
+		edit = &v3.RuleEdit{ID: r.ID, Set: &r}
+	case opts[0] == "--remove" && len(opts) == 2:
+		edit = &v3.RuleEdit{ID: opts[1]}
+	case len(opts) != 1 || strings.HasPrefix(opts[0], "--") || args[0] == "-" && opts[0] == "-":
+		return errors.New(usage)
 	}
 	trace := in
 	if args[0] != "-" {
@@ -351,7 +376,7 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 		trace = f
 	}
 	if timeline {
-		repo, pr, err := parseTarget(args[2], args[3])
+		repo, pr, err := parseTarget(opts[1], opts[2])
 		if err != nil {
 			return err
 		}
@@ -380,17 +405,28 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if len(args) == 2 {
-		p, err := readPolicy(args[1], in)
-		if err != nil {
-			return err
+	if at.IsZero() {
+		at = s.Now
+	} else if at.Before(s.Now) {
+		return errors.New("--at precedes the last journal record")
+	}
+	// Apply one hypothetical edit at the last recorded instant. A later
+	// evaluation can then show a deadline or expiry without inventing work.
+	if len(opts) > 0 {
+		e := v3.Event{At: s.Now, Version: v3.JournalVersion, RuleEdit: edit}
+		if edit == nil {
+			p, err := readPolicy(opts[0], in)
+			if err != nil {
+				return err
+			}
+			p = p.WithCatalog(s.Policy.Reviewers)
+			e.Policy = &p
 		}
-		p = p.WithCatalog(s.Policy.Reviewers)
-		if _, err := s.Apply(v3.Event{At: s.Now, Policy: &p}); err != nil {
+		if _, err := s.Apply(e); err != nil {
 			return err
 		}
 	}
-	return printJSON(out, overview(s, s.Now))
+	return printJSON(out, overview(s, at))
 }
 
 func parseTarget(repo, number string) (string, int, error) {

@@ -112,6 +112,7 @@ func TestGoldenClassification(t *testing.T) {
 		// everywhere. It must NOT be a skip. (This capture is from a Free
 		// private repo, so summaryOnly is true for an unrelated reason.)
 		{file: "coderabbit/review-skipped-auto-reviews-disabled.md", reviewSkipped: false, summaryOnly: true},
+		{file: "coderabbit/free-plan-footer.json", summaryOnly: true},
 		{file: "coderabbit/already-reviewed.md", alreadyDone: true, autoReply: true},
 		{file: "coderabbit/completion-reply.md", completionReply: true, autoReply: true},
 		{file: "coderabbit/failed-pre-merge.md"},
@@ -825,6 +826,29 @@ func TestCheckRunsThatAreNotReviewEvidence(t *testing.T) {
 				t.Fatalf("verdict = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestV3SummaryOnly(t *testing.T) {
+	legacy := readGolden(t, "coderabbit/review-skipped-auto-reviews-disabled.md")
+	var raw struct{ Footer string }
+	if err := json.Unmarshal([]byte(readGolden(t, "coderabbit/free-plan-footer.json")), &raw); err != nil {
+		t.Fatal(err)
+	}
+	body := "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n\n" + raw.Footer
+	for _, text := range []string{legacy, body, strings.ReplaceAll(body, "\n", "\r\n")} {
+		if !V3SummaryOnly(CodeRabbitLogin, text) {
+			t.Fatal("generated plan footer not recognized")
+		}
+	}
+	for _, text := range []string{raw.Footer, body + "\nmore", body + raw.Footer,
+		strings.Replace(body, "tips_start", "example", 1), strings.Replace(body, "Free plan", "Pro plan", 1)} {
+		if V3SummaryOnly(CodeRabbitLogin, text) {
+			t.Fatal("unverified footer changed the reviewer requirements")
+		}
+	}
+	if V3SummaryOnly("someone", body) {
+		t.Fatal("trusted a third-party quote")
 	}
 }
 

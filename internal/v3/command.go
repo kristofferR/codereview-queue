@@ -122,12 +122,19 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			continue
 		}
 		var need, once, eligible bool
+		start, deadline := d.StartedAt, d.Deadline
+		if early := j.Rounds[p.Head].early; name == m.Primary && early != nil {
+			start = early.primary
+		}
 		for _, r := range d.Reviewers {
 			if r.Mode == "required" && r.AnsweredHead == "" {
 				need = true
 			}
 			if r.Name == name && r.Status == "ready" {
 				eligible, once = true, r.Once
+				if r.Deadline != nil {
+					deadline = r.Deadline
+				}
 			}
 		}
 		if !eligible || !need {
@@ -144,8 +151,8 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			}
 		}
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
-			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: d.StartedAt, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
-			ConfirmationAfter: d.ConfirmationAfter, Deadline: d.Deadline, Once: once, SeenActive: active, budgets: d.Budgets}
+			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: start, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
+			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: active, budgets: d.Budgets}
 	}
 	return first
 }
@@ -220,9 +227,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	c.Outcome = r
 	s.commands[c.Handoff] = c
 	req := c.Request
-	if r.ReviewerUntil.After(s.Until[c.Reviewer]) {
-		s.Until[c.Reviewer] = r.ReviewerUntil
-	}
+	s.extendCooldown(c.Reviewer, r.ReviewerUntil)
 	if r.Status == "blocked" {
 		if r.GatewayThrottle && r.RetryAt.After(s.commentRetryAt) {
 			s.commentRetryAt = *r.RetryAt

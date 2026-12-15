@@ -12,6 +12,19 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
+func TestPlanRestrictionNeedsTheConfiguredBotAndACommentID(t *testing.T) {
+	c := gh.IssueComment{ID: 1, CreatedAt: time.Unix(5000, 0).UTC(), Body: string(corpus(t, "coderabbit/review-skipped-auto-reviews-disabled.md"))}
+	p := v3.Policy{Reviewers: Reviewers()}
+	c.User.Login = p.Reviewers["coderabbit"].Login
+	for _, id := range []int64{1, 0} {
+		c.ID = id
+		r, ok := Comment(p, v3.Target{}, c)
+		if !ok || r.Result != "notice" || !r.Unbound || r.SummaryOnly != (id > 0) {
+			t.Fatal("plan restriction requires an authenticated summary notice")
+		}
+	}
+}
+
 func TestRefusalIdentifiesRunAndCommitSeparatelyFromAccount(t *testing.T) {
 	var captured struct{ Start, Details string }
 	if err := json.Unmarshal(corpus(t, "coderabbit/refused-review-run.json"), &captured); err != nil {

@@ -63,6 +63,30 @@ func V3UnboundFinding(login, body string) string {
 	return title
 }
 
+// V3SummaryOnly requires the generated plan footer. Ordinary references
+// to a free plan in a walkthrough are diagnostic only.
+func V3SummaryOnly(login, body string) bool {
+	const start = "<!-- tips_start -->"
+	if login != CodeRabbitLogin || strings.Count(body, start) != 1 || strings.Count(body, "<!-- tips_end -->") != 1 {
+		return false
+	}
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body = strings.TrimPrefix(body, "<!-- coderabbit-ai-generated:v1 -->\n\n")
+	if !strings.HasPrefix(body, "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n") {
+		return false
+	}
+	_, footer, ok := strings.Cut(body, "\n"+start+"\n")
+	return ok && freePlanFooter.MatchString(strings.Trim(footer, "\n"))
+}
+
+var freePlanFooter = regexp.MustCompile(`^(?:---\n+)?>` +
+	` \[!NOTE\]\n> <details>\n` +
+	`> <summary>(?:<strong>Summarized by CodeRabbit Free</strong>|🎁 Summarized by CodeRabbit Free)</summary>\n` +
+	`(?:> <dl>\n> <dd>\n> <br>\n)?> ?\n` +
+	`> Your organization is on the Free plan\. CodeRabbit will generate a high-level summary and a walkthrough for each pull request\. [^\n]*\n` +
+	`> ?\n(?:> </dd>\n> </dl>\n)?> </details>\n+` +
+	`(?:<sub>Comment [^\n]+</sub>\n+)?<!-- tips_end -->$`)
+
 // V3Notice describes a reply that cannot be tied to a particular head.
 // It is safe to explain the recovery, never to infer a new review from it.
 func V3Notice(login, body string) string {

@@ -113,6 +113,7 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 			return v3.Review{}, false
 		}
 		r.Result, r.Unbound = "notice", true
+		r.SummaryOnly = c.ID > 0 && dialect.V3SummaryOnly(login, c.Body)
 	}
 	return r, true
 }

@@ -117,6 +117,7 @@ type Review struct {
 	// Unbound signals can surface work, diagnostics or a shared cooldown.
 	// They never answer a request or release its slot.
 	Unbound          bool        `json:"unbound,omitempty"`
+	SummaryOnly      bool        `json:"summary_only,omitempty"`
 	RefusedRun       *RefusedRun `json:"refused_run,omitempty"`
 	Handoff          uint64      `json:"handoff,omitempty"`
 	CommentID        int64       `json:"comment_id,omitempty"`
@@ -186,6 +187,7 @@ func Decode(data []byte, out any) error {
 
 type Round struct {
 	Started           time.Time // first eligibility, possibly at a future rule expiry
+	early             *earlyReview
 	Sequence          uint64
 	Priority          uint64
 	ConfirmationAfter time.Time
@@ -502,6 +504,9 @@ func (s *State) validatePolicy(p Policy) error {
 }
 
 func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if r.SummaryOnly && (!snapshot || r.Result != "notice" || r.CommentID <= 0) {
+		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
+	}
 	if f := r.RefusedRun; f != nil && (!snapshot || !r.Unbound || r.Result != "retry" ||
 		r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID)) {
 		return fmt.Errorf("a refused run needs an authenticated cooldown, run identity and exact commit")
@@ -767,9 +772,12 @@ func (s *State) Apply(e Event) (uint64, error) {
 func (s *State) activate(j *Job) {
 	r := j.Rounds[j.Pull.Head]
 	if !r.Started.IsZero() && !r.Started.After(s.Now) {
+		if r.early != nil && !j.Unverified {
+			s.updateEarlyReview(j, r)
+		}
 		return
 	}
-	r.Started = time.Time{}
+	r.Started, r.early = time.Time{}, nil
 	if j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Unverified || j.Hold != "" {
 		return
 	}
@@ -777,7 +785,7 @@ func (s *State) activate(j *Job) {
 		e := s.Policy.resolve(j.Pull, at)
 		for _, sel := range e.reviewers {
 			if sel.Mode == "required" {
-				r.Started = s.importStart(j, at, e)
+				r.Started, r.early = s.importStart(j, at, e)
 				return
 			}
 		}
@@ -904,9 +912,16 @@ func (s *State) Accept(e Event) uint64 {
 			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
 		round := j.Rounds[p.Head]
-		s.activate(j)
+		// For plan notices, evaluate the primary exception after replacing
+		// all current activity. Earlier journals started before reduction.
+		checkPlan := e.Snapshot && (round.early != nil || slices.ContainsFunc(e.Reviews, func(r Review) bool { return r.SummaryOnly }))
 		if e.Snapshot {
 			j.observed = e.Reviews
+		}
+		if !checkPlan {
+			s.activate(j)
+		}
+		if e.Snapshot {
 			// A legacy undated request can mask a running check. Keep
 			// each head's last authenticated set until reconciliation.
 			round.importRuns = nil
@@ -938,6 +953,9 @@ func (s *State) Accept(e Event) uint64 {
 					s.observeRefusal(j, r)
 				}
 			}
+			if checkPlan {
+				s.activate(j)
+			}
 		}
 		if sameHead && (settledThread || settledPrior && round.confirmPending) {
 			if settledThread {
@@ -967,7 +985,7 @@ func (s *State) Accept(e Event) uint64 {
 		for at, future := e.At, effective; ; {
 			until = time.Time{}
 			if future.deadline > 0 {
-				until = round.Started.Add(time.Duration(future.deadline))
+				until = s.reviewDeadline(round, req.Reviewer, future)
 				if until.Before(at) {
 					until = at
 				}
@@ -1030,7 +1048,6 @@ func (s *State) confirm(j *Job) {
 	}
 	r.ConfirmationAfter, r.confirmationSeq = s.Now, s.Seq
 	r.Started = time.Time{}
-	s.activate(j)
 	for name, a := range r.attempts {
 		next := attempt{handoff: a.handoff, updates: slices.DeleteFunc(a.updates, func(u reviewUpdate) bool { return !u.github })}
 		// A different reviewer's dismissal cannot retire a pending comment.
@@ -1043,6 +1060,7 @@ func (s *State) confirm(j *Job) {
 		s.reduce(Request{j.Pull.Target, name}, &next)
 		r.attempts[name] = next
 	}
+	s.activate(j)
 }
 
 // An edit is not a new answer. A bot can reuse its status comment if we
@@ -1117,8 +1135,8 @@ func (s *State) acceptReview(r Review, external bool) {
 			j.open[k] = f
 		}
 	}
-	if r.RetryAt != nil && r.RetryAt.After(s.Until[r.Reviewer]) {
-		s.Until[r.Reviewer] = *r.RetryAt
+	if r.RetryAt != nil {
+		s.extendCooldown(r.Reviewer, *r.RetryAt)
 	}
 	if r.Unbound {
 		return

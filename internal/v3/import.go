@@ -455,22 +455,25 @@ const fireWindow = 7 * 24 * time.Hour
 
 // A v2 retry can be farther away than the v3 response deadline. Start
 // the clock when the first required reviewer actually becomes eligible.
-func (s *State) importStart(j *Job, at time.Time, e effective) time.Time {
+func (s *State) importStart(j *Job, at time.Time, e effective) (time.Time, *earlyReview) {
 	m := s.Imported
 	if m == nil || !m.Contains(j.Pull.Repo) {
-		return at
+		return at, nil
 	}
+	first := at
+	_, waived := s.summaryOnlyPrimary(j, e, at)
 	old := m.Jobs[j.Pull.Key()]
 	if sameImportedHead(old.Head, j.Pull.Head) && old.RetryAt.After(at) {
 		at = old.RetryAt
 	}
+	retry := at
 	metered := e.reviewers[m.Primary]
 	if metered.Mode != "required" {
-		return at
+		return at, nil
 	}
 	for name, sel := range e.reviewers {
-		if name != m.Primary && sel.Mode == "required" && sel.Stage <= metered.Stage {
-			return at
+		if !waived && name != m.Primary && sel.Mode == "required" && sel.Stage <= metered.Stage {
+			return at, nil
 		}
 	}
 	for _, until := range []time.Time{s.availableAt(m.Primary), m.weeklyReset(s.weeklyFires)} {
@@ -478,7 +481,111 @@ func (s *State) importStart(j *Job, at time.Time, e effective) time.Time {
 			at = until
 		}
 	}
-	return at
+	if waived && at.After(first) {
+		// Start the co-review now. A later withdrawal of the footer must
+		// not spend the primary's response window during its cooldown.
+		return first, &earlyReview{primary: at, retry: retry, pauses: make(map[string][]reviewPause)}
+	}
+	return at, nil
+}
+
+// A plan exception can open a stage before the primary's scheduled start.
+// Count only the portion of a withdrawn exception that actually prevented
+// co-review. The first eligible time still anchors self-healing.
+type earlyReview struct {
+	primary, retry time.Time
+	pauses         map[string][]reviewPause
+}
+
+type reviewPause struct {
+	from, to time.Time
+	staged   bool
+}
+
+func (s *State) extendCooldown(name string, until time.Time) {
+	if !until.After(s.Until[name]) {
+		return
+	}
+	s.Until[name] = until
+	if s.Imported == nil || name != s.Imported.Primary {
+		return
+	}
+	for _, j := range s.Jobs {
+		for _, r := range j.Rounds {
+			if w := r.early; w != nil && w.primary.After(s.Now) && until.After(w.primary) {
+				for _, pauses := range w.pauses {
+					if last := &pauses[len(pauses)-1]; last.staged && last.to.Equal(w.primary) {
+						last.to = until
+					}
+				}
+				w.primary = until
+			}
+		}
+	}
+}
+
+func (s *State) updateEarlyReview(j *Job, r *Round) {
+	w := r.early
+	e := s.Policy.resolve(j.Pull, s.Now)
+	if !w.primary.After(s.Now) || e.deadline <= 0 {
+		return
+	}
+	_, waived := s.summaryOnlyPrimary(j, e, s.Now)
+	primary := s.Imported.Primary
+	gate := e.reviewers[primary]
+	for name, sel := range e.reviewers {
+		if name == primary || sel.Mode == "off" {
+			continue
+		}
+		a := r.attempts[name]
+		staged := gate.Mode == "required" && sel.Stage > gate.Stage && r.attempts[primary].current.answered.IsZero()
+		until := w.retry
+		if staged {
+			until = w.primary
+		}
+		blocked := !waived && a.requested.IsZero() && a.current.result == "" && s.Now.Before(until)
+		pauses := w.pauses[name]
+		if n := len(pauses); n > 0 && pauses[n-1].to.After(s.Now) {
+			if blocked && pauses[n-1].staged == staged {
+				continue
+			}
+			pauses[n-1].to = s.Now
+		}
+		if blocked {
+			w.pauses[name] = append(pauses, reviewPause{from: s.Now, to: until, staged: staged})
+		}
+	}
+}
+
+func (s *State) reviewDeadline(r *Round, name string, e effective) time.Time {
+	end := r.Started.Add(time.Duration(e.deadline))
+	w := r.early
+	if w == nil {
+		return end
+	}
+	if name == s.Imported.Primary {
+		return w.primary.Add(time.Duration(e.deadline))
+	}
+	// A lost POST can be adopted after a pause ended. A completed check
+	// may also be the first observation of its start. In both cases only
+	// the time before that work began was actually blocked.
+	a := r.attempts[name]
+	start := a.requested
+	for _, u := range a.updates {
+		if at := cmp.Or(u.since, u.at); u.after(r.ConfirmationAfter) && (start.IsZero() || at.Before(start)) {
+			start = at
+		}
+	}
+	for _, p := range w.pauses[name] {
+		if !p.from.Before(end) || !start.IsZero() && !p.from.Before(start) {
+			break
+		}
+		if !start.IsZero() && start.Before(p.to) {
+			p.to = start
+		}
+		end = end.Add(p.to.Sub(p.from))
+	}
+	return end
 }
 
 func (m *Import) weeklyReset(fires []time.Time) time.Time {
@@ -499,7 +606,7 @@ func (s *State) noteImportedFire(req Request) {
 	s.weeklyFires = append(s.weeklyFires, s.Now)
 }
 
-func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool {
+func (s *State) importDenied(d *Decision, r *ReviewerStatus, e effective, now time.Time) bool {
 	m := s.Imported
 	if m == nil {
 		return false
@@ -523,7 +630,9 @@ func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 			}
 		}
 		if j.RetryAt.After(now) {
-			until, r.Window = j.RetryAt, "v2 retry"
+			if _, waived := s.summaryOnlyPrimary(s.Jobs[d.Pull.Key()], e, now); r.Name == m.Primary || !waived {
+				until, r.Window = j.RetryAt, "v2 retry"
+			}
 		}
 	}
 	if end := m.weeklyReset(s.weeklyFires); r.Name == m.Primary && end.After(now) && end.After(until) {

@@ -57,6 +57,21 @@ An older journal that already recorded a binding allowance keeps that
 allowance. A separate primary-off writer can start or roll back without
 moving the grant. Omit `--metered` for both of its commands.
 
+## Private repositories on a summary-only plan
+
+On a transferred private repository, a verified primary bot's generated
+Free-plan footer can leave review to the required co-reviewers, as in v2.
+At least one must require an answer on every head. The effective primary
+status becomes `summary_only` and its mode becomes optional for that
+snapshot. It supplies no answer and spends no quota. The saved policy
+stays intact. A missing footer restores the usual requirement. If a
+required primary was cooling down at first observation, co-review
+can start immediately. The primary retains its own response window
+after cooldown, shown as a reviewer-specific `deadline` if it differs.
+
+An existing request, active review or recorded finding still matters.
+An automatic-review skip on its own never permits this exception.
+
 ## Refused reviews
 
 An account warning pauses the reviewer across the fleet. A generated

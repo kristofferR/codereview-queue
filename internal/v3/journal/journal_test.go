@@ -158,7 +158,9 @@ func TestRestoreLegacyStackHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || !bytes.HasPrefix(data, []byte(prefix+take)) || !bytes.Contains(data, []byte(`"version":4`)) {
+	var appended v3.Event
+	if err != nil || !bytes.HasPrefix(data, []byte(prefix+take)) ||
+		v3.Decode(data[len(prefix+take):], &appended) != nil || !appended.Tick || appended.Version != v3.JournalVersion {
 		t.Fatal("new append rewrote history or omitted its version", string(data), err)
 	}
 	openStore(t, dir)

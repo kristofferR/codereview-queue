@@ -25,7 +25,7 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 
 // ObserveWithFilter evaluates fleet exclusions against the same snapshot
 // as the review evidence. The PR body never enters the journal.
-func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string) (v3.Pull, []v3.Review, error) {
+func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string, pending ...v3.Command) (v3.Pull, []v3.Review, error) {
 	if !v3.ValidRepo(repo) || pr <= 0 {
 		return v3.Pull{}, nil, fmt.Errorf("invalid observation target")
 	}
@@ -36,7 +36,11 @@ func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, r
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
-	return s.observe(repo, policy, now, skip)
+	p, reviews, err := s.observe(repo, policy, now, skip)
+	if err == nil && len(pending) != 0 {
+		s.verifyRefusals(ctx, client, reviews, pending)
+	}
+	return p, reviews, err
 }
 
 func (s snapshot) pull(repo string, skip func(author, body string, labels []string) string) (v3.Pull, error) {

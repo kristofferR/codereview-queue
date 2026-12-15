@@ -273,7 +273,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	s.reduce(req, &a)
 	round.attempts[req.Reviewer] = a
 	s.settlePrior(j)
-	s.settleRefusal(j, c)
+	s.settleDeliveredRefusal(j, c)
 	j.Revision = s.Seq
 }
 

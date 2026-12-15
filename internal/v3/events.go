@@ -345,7 +345,7 @@ type Job struct {
 	open          map[findingKey]Finding
 	settled       map[findingKey]time.Time
 	threads       map[string]bool
-	refusals      map[string]bool
+	refusals      map[string]seenRefusal
 }
 
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
@@ -508,7 +508,8 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
 	}
 	if f := r.RefusedRun; f != nil && (!snapshot || !r.Unbound || r.Result != "retry" ||
-		r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID)) {
+		r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID) ||
+		!f.IntroducedAt.IsZero() && (version < 5 || !f.IntroducedAt.After(r.CommentCreatedAt) || f.IntroducedAt.After(r.Observed))) {
 		return fmt.Errorf("a refused run needs an authenticated cooldown, run identity and exact commit")
 	}
 	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||

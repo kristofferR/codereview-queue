@@ -76,10 +76,15 @@ An automatic-review skip on its own never permits this exception.
 
 An account warning pauses the reviewer across the fleet. A generated
 refusal that includes a new run ID and the exact reviewed commit can
-retire the matching command after GitHub confirms delivery. GitHub must
-have created the comment in a later second than both reservation and
-delivery. An edit to an older comment can update the account cooldown
-but cannot prove when the run began. A refusal cannot settle a running
+retire the matching command after GitHub confirms delivery. The run must
+first appear in a later second than both reservation and delivery. For
+a reused comment the writer checks GitHub's edit history back to creation.
+Every revision must come from the same bot. Missing, redacted, ambiguous
+or incomplete history (including more than 25 revisions) leaves the
+receipt pending. Reusing a run ID across comments disqualifies that run.
+The writer checks edit history only after confirming delivery. A countdown
+edit still updates the account cooldown.
+A refusal cannot settle a running
 review, erase the charge or count as a review answer. After cooldown,
 normal policy and the round deadline
 decide whether another command is eligible. An undated warning or a

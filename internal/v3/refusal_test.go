@@ -9,7 +9,7 @@ import (
 )
 
 func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
-	for _, test := range []string{"after post", "during post", "after push", "lost response", "same second", "old edit", "different head", "generic", "active review"} {
+	for _, test := range []string{"after post", "during post", "after push", "lost response", "same second", "old edit", "verified edit", "other comment", "late proof", "same second edit", "duplicate", "duplicate before adoption", "different head", "generic", "active review"} {
 		t.Run(test, func(t *testing.T) {
 			m, p := dispatchFixture()
 			s := New()
@@ -33,7 +33,7 @@ func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 			outcome := Delivery{Handoff: id, Status: "posted", Actor: "sender", CommentID: 5, CreatedAt: issued}
 			switch test {
 			case "during post":
-			case "lost response":
+			case "lost response", "duplicate before adoption":
 				record(Event{Delivery: &Delivery{Handoff: id, Status: "uncertain", Reason: "lost response"}})
 			default:
 				record(Event{At: issued, Delivery: &outcome})
@@ -53,10 +53,23 @@ func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 				refusal.CommentCreatedAt = time.Time{}
 			case "same second":
 				refusal.CommentCreatedAt = issued.Add(time.Millisecond)
-			case "old edit":
+			case "old edit", "verified edit", "other comment", "late proof", "same second edit", "duplicate", "duplicate before adoption":
 				refusal.CommentCreatedAt = issued.Add(-2 * time.Hour)
 			}
 			reviews := []Review{refusal}
+			if test == "duplicate" || test == "duplicate before adoption" {
+				older := refusal
+				older.CommentID++
+				older.RefusedRun = &RefusedRun{ID: "unique", Head: req.Head}
+				refusal.RefusedRun.IntroducedAt = observed
+				if test == "duplicate before adoption" {
+					if len(s.PendingCommands(req.Key())) != 0 {
+						t.Fatal("requested proof before delivery")
+					}
+					record(Event{At: observed, Pull: &p, Snapshot: true, Reviews: reviews})
+				}
+				reviews = append(reviews, older)
+			}
 			if test == "active review" {
 				reviews = append(reviews, Review{Request: req, Observed: issued.Add(time.Second), Result: "running"})
 			}
@@ -68,7 +81,23 @@ func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 				reviews = append(reviews, edited)
 			}
 			record(Event{At: observed, Pull: &p, Snapshot: true, Reviews: reviews})
-			if test == "during post" || test == "lost response" {
+			switch test {
+			case "verified edit", "other comment", "late proof", "same second edit":
+				// Upgrade an existing journal with the first complete history.
+				proof := refusal
+				proof.Observed = observed.Add(time.Second)
+				proof.RefusedRun = &RefusedRun{ID: "unique", Head: req.Head, IntroducedAt: observed}
+				switch test {
+				case "other comment":
+					proof.CommentID++
+				case "late proof":
+					proof.RefusedRun.IntroducedAt = proof.Observed
+				case "same second edit":
+					proof.RefusedRun.IntroducedAt = issued.Add(time.Millisecond)
+				}
+				record(Event{At: proof.Observed, Pull: &p, Snapshot: true, Reviews: []Review{proof}})
+			}
+			if test == "during post" || test == "lost response" || test == "duplicate before adoption" {
 				if len(s.PendingReviews()) != 1 {
 					t.Fatal("refusal retired a command before confirmation")
 				}
@@ -84,7 +113,7 @@ func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 					t.Fatal("wrong account block, admission or charge")
 				}
 				switch test {
-				case "different head", "generic", "same second", "old edit", "active review":
+				case "different head", "generic", "same second", "old edit", "active review", "other comment", "late proof", "same second edit", "duplicate", "duplicate before adoption":
 					if len(view.PendingReviews()) != 1 || view.NextCommand("bot", reset) != nil {
 						t.Fatal("unverified refusal retired a live command")
 					}
@@ -110,5 +139,88 @@ func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRefusalCollisionBeforeAdoption(t *testing.T) {
+	for _, order := range []string{"new first", "old first", "later poll", "legacy"} {
+		t.Run(order, func(t *testing.T) {
+			m, p := dispatchFixture()
+			req := Request{p.Target, "bot"}
+			sent := base.Add(5 * time.Second)
+			observed := sent.Add(time.Second)
+			reset := observed.Add(time.Minute)
+			fresh := Review{Request: req, CommentID: 9, CommentCreatedAt: observed, Observed: observed, Result: "retry", RetryAt: &reset, Unbound: true, RefusedRun: &RefusedRun{ID: "same", Head: p.Head}}
+			older := fresh
+			older.CommentID, older.CommentCreatedAt = 8, base.Add(-time.Hour)
+			events := []Event{{Import: &m}, {Pull: &p, Snapshot: true}, {Reserve: &req}, {Delivery: &Delivery{Handoff: 3, Status: "uncertain", Reason: "lost response"}}}
+			rs := []Review{fresh, older}
+			switch order {
+			case "old first":
+				rs = []Review{older, fresh}
+			case "later poll":
+				events = append(events, Event{At: observed, Pull: &p, Snapshot: true, Reviews: []Review{fresh}})
+				rs = []Review{older}
+			}
+			events = append(events, Event{At: observed.Add(time.Second), Pull: &p, Snapshot: true, Reviews: rs}, Event{Delivery: &Delivery{Handoff: 3, Status: "adopted", Actor: "sender", CommentID: 5, CreatedAt: sent}})
+			var log bytes.Buffer
+			s := New()
+			for i, e := range events {
+				if e.At.IsZero() {
+					e.At = base.Add(time.Duration(i+1) * time.Second)
+					if e.At.Before(s.Now) {
+						e.At = s.Now
+					}
+				}
+				e.Version = JournalVersion
+				if order == "legacy" {
+					e.Version = 4
+				}
+				if err := json.NewEncoder(&log).Encode(e); err != nil {
+					t.Fatal(err)
+				}
+				apply(t, s, e)
+			}
+			replayed, err := Replay(&log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, view := range []*State{s, replayed} {
+				if (len(view.PendingReviews()) == 0) != (order == "legacy") || !view.Until["bot"].Equal(reset) || view.Usage["gate"] != 12 {
+					t.Fatal("ambiguous evidence or replay changed command settlement")
+				}
+			}
+		})
+	}
+}
+
+func TestNewRefusalCannotReviveDisqualifiedRun(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		m, p := dispatchFixture()
+		s := New()
+		record := func(e Event) uint64 { e.Version = JournalVersion; return apply(t, s, e) }
+		record(Event{At: base, Import: &m})
+		record(Event{Snapshot: true, Pull: &p})
+		req := Request{p.Target, "bot"}
+		id := record(Event{Reserve: &req})
+		sent := s.Now.Add(5 * time.Second)
+		record(Event{At: sent, Delivery: &Delivery{Handoff: id, Status: "posted", Actor: "sender", CommentID: 5, CreatedAt: sent}})
+		after := sent.Add(time.Second)
+		reset := after.Add(time.Hour)
+		fresh := Review{Request: req, CommentID: 7, CommentCreatedAt: after, Observed: after, Result: "retry", RetryAt: &reset, Unbound: true, RefusedRun: &RefusedRun{ID: "same", Head: p.Head}}
+		running := Review{Request: req, Observed: after, Result: "running"}
+		record(Event{At: after, Pull: &p, Snapshot: true, Reviews: []Review{fresh, running}})
+		older, duplicate := fresh, fresh
+		older.CommentID, older.CommentCreatedAt = 8, sent.Add(-time.Second)
+		older.RefusedRun = &RefusedRun{ID: "different", Head: p.Head}
+		duplicate.CommentID = 9
+		rs := []Review{older, duplicate}
+		if first {
+			rs[0], rs[1] = rs[1], rs[0]
+		}
+		record(Event{Pull: &p, Snapshot: true, Reviews: rs})
+		if len(s.PendingReviews()) != 1 {
+			t.Fatalf("disqualified refusal released a receipt (duplicate first=%v)", first)
+		}
 	}
 }

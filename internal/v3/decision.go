@@ -91,7 +91,9 @@ type occupancy struct {
 	until time.Time
 }
 
-func (s *State) activeSlot(req Request, now time.Time) (time.Time, bool) {
+// ReviewSlot reports the original capacity lease. An open-ended lease
+// has a zero end. A released slot does not imply that the worker stopped.
+func (s *State) ReviewSlot(req Request, now time.Time) (time.Time, bool) {
 	end, held := s.inFlight[req]
 	return end, held && (end.IsZero() || now.Before(end))
 }
@@ -252,7 +254,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		if a.requested.IsZero() {
 			a.handoff = 0
 		}
-		_, live := s.activeSlot(Request{p.Target, name}, now)
+		_, live := s.ReviewSlot(Request{p.Target, name}, now)
 		d.Reviewers = append(d.Reviewers, ReviewerStatus{
 			Name: name, Selection: sel, Rule: e.source[name], EstimateCents: cfg.EstimateCents,
 			RequestedAt: a.requested, ObservedAt: a.current.observed, Handoff: a.handoff, InFlight: live,
@@ -391,7 +393,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		return "", false
 	}
 	a := j.Rounds[j.Pull.Head].attempts[name]
-	if _, live := s.activeSlot(Request{j.Pull.Target, name}, now); live || !a.requested.IsZero() || a.current.result != "" {
+	if _, live := s.ReviewSlot(Request{j.Pull.Target, name}, now); live || !a.requested.IsZero() || a.current.result != "" {
 		return "", false
 	}
 	for _, req := range s.pending {
@@ -541,7 +543,7 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	}
 	// A GitHub retry can outlast the account cooldown while the worker
 	// still owns this request. Spare slots are for other jobs.
-	if end, held := s.activeSlot(Request{d.Pull.Target, name}, now); held {
+	if end, held := s.ReviewSlot(Request{d.Pull.Target, name}, now); held {
 		status.Status, status.Reason = "running", "the worker still owns this handoff"
 		if status.RequestedAt.IsZero() {
 			status.Status, status.Reason = "capacity", "a previous handoff is still outstanding"

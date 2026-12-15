@@ -65,6 +65,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   feedback [REPO PR]           Inspect findings without claiming a job
   review --source PATH --base SHA --head SHA [--check | --model NAME [--effort LEVEL]]
                                Inspect a committed diff or send it to a tool-free Codex reviewer
+  review NAME REPO PR --source PATH --head SHA --id KEY [--check | --digest SHA256]
+                               Take one specific model review and record the result
   dismiss REPO PR ID... --reason TEXT   Record a ruling on assigned threadless findings
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO [--runner t3|codex] --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
@@ -192,6 +194,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	switch cmd {
 	case "review":
+		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			return queuedReview(ctx, *dir, args, out, subscriptionReview{autofix.CheckCodexReview, autofix.ReviewInput.Review})
+		}
 		return localReview(ctx, args, out)
 	case "validate":
 		if len(args) != 4 {

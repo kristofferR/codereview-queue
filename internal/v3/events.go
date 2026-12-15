@@ -169,6 +169,7 @@ type Event struct {
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
 	RequestID   string         `json:"request_id,omitempty"`
+	ReviewBase  string         `json:"review_base,omitempty"`
 	Review      *Review        `json:"review,omitempty"`
 	Resolve     *Resolution    `json:"resolve,omitempty"`
 	Hold        *Hold          `json:"hold,omitempty"`
@@ -332,6 +333,11 @@ type evidenceKey struct {
 // A missing head denotes work that carries across pushes, such as a thread.
 type findingKey struct{ head, id string }
 
+type modelComparison struct {
+	head string
+	base string // empty once this comparison is superseded
+}
+
 type Job struct {
 	Pull          Pull
 	Hold          string
@@ -358,6 +364,8 @@ type Job struct {
 	threads       map[string]bool
 	reopened      map[string]uint64
 	refusals      map[string]seenRefusal
+	comparisons   map[uint64]modelComparison
+	modelFindings map[findingKey]uint64
 }
 
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
@@ -574,7 +582,7 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 			return fmt.Errorf("submit a worker receipt as a standalone review")
 		}
 		if r.Result == "running" {
-			if _, held := s.activeSlot(r.Request, at); !held {
+			if _, held := s.ReviewSlot(r.Request, at); !held {
 				return fmt.Errorf("reviewer handoff no longer holds a slot")
 			}
 		}
@@ -630,6 +638,15 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 func (s *State) Check(e Event) error {
 	if e.Version > JournalVersion {
 		return fmt.Errorf("unsupported journal version %d", e.Version)
+	}
+	if e.ReviewBase != "" {
+		if e.Version < 12 || e.Request == nil || e.RequestID == "" || s.Imported != nil {
+			return fmt.Errorf("a comparison base requires a standalone, identified model handoff at journal version 12 or later")
+		}
+		j, cfg := s.Jobs[e.Request.Key()], s.Policy.Reviewers[e.Request.Reviewer]
+		if j == nil || j.Pull.BaseHead != e.ReviewBase || cfg.Model == "" || cfg.Login != "" || cfg.Command != "" {
+			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
+		}
 	}
 	if e.Version < 11 && (e.Policy != nil || e.Import != nil) {
 		p := e.Policy
@@ -912,6 +929,9 @@ func (s *State) Accept(e Event) uint64 {
 			s.importJob(j, p)
 		}
 		sameHead := p.Head == j.Pull.Head
+		if len(j.comparisons) != 0 && (!sameHead || p.BaseHead != j.Pull.BaseHead || p.BaseBranch != j.Pull.BaseBranch) {
+			j.retarget(p)
+		}
 		var settledThread, ambiguous bool
 		if sameHead {
 			settledThread, ambiguous = j.resolvedBetweenReads(e)
@@ -1048,6 +1068,13 @@ func (s *State) Accept(e Event) uint64 {
 		j := s.Jobs[req.Key()]
 		round := j.Rounds[req.Head]
 		j.Revision = s.Seq
+		if e.ReviewBase != "" {
+			if j.comparisons == nil {
+				j.comparisons = make(map[uint64]modelComparison)
+				j.modelFindings = make(map[findingKey]uint64)
+			}
+			j.comparisons[s.Seq] = modelComparison{head: req.Head, base: e.ReviewBase}
+		}
 		round.attempts[req.Reviewer] = attempt{requested: e.At, handoff: s.Seq}
 		effective := s.Policy.resolve(j.Pull, e.At)
 		for request, end := range s.inFlight {
@@ -1171,6 +1198,36 @@ func (j *Job) datedUpdate(c ReviewSummary) reviewUpdate {
 	return reviewUpdate{at: at, since: since, datedSummary: true}
 }
 
+// Retargeting changes the files supplied to a model even on the same
+// head. Leave the cost, history and live lease with the old handoff.
+func (j *Job) retarget(p Pull) {
+	// A normal rebase onto the same branch can advance both tips.
+	// Its prior-head review still qualifies for a once-per-PR rule.
+	for handoff, previous := range j.comparisons {
+		if (previous.head == p.Head || p.BaseBranch != j.Pull.BaseBranch) && previous.base != p.BaseHead {
+			j.comparisons[handoff] = modelComparison{}
+		}
+	}
+	for _, r := range j.Rounds {
+		for name, a := range r.attempts {
+			if j.staleComparison(a.handoff) {
+				r.attempts[name] = attempt{handoff: a.handoff}
+			}
+		}
+	}
+	for key, handoff := range j.modelFindings {
+		if j.staleComparison(handoff) {
+			delete(j.open, key)
+			delete(j.modelFindings, key)
+		}
+	}
+}
+
+func (j *Job) staleComparison(handoff uint64) bool {
+	c, queued := j.comparisons[handoff]
+	return queued && c.base == ""
+}
+
 func (s *State) acceptReview(r Review, external bool) {
 	j := s.Jobs[r.Key()]
 	since := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt)
@@ -1191,6 +1248,15 @@ func (s *State) acceptReview(r Review, external bool) {
 		j.History = append(j.History, r)
 	}
 	round := j.Rounds[r.Head]
+	if j.staleComparison(r.Handoff) {
+		if r.Result != "running" {
+			delete(s.pending, r.Handoff)
+			if round.attempts[r.Reviewer].handoff == r.Handoff {
+				delete(s.inFlight, r.Request)
+			}
+		}
+		return
+	}
 	// A delayed delivery can carry unresolved work even when its clean
 	// verdict can no longer speak for the active head.
 	for _, f := range r.Findings {
@@ -1208,6 +1274,11 @@ func (s *State) acceptReview(r Review, external bool) {
 		}
 		if !resolved || !strings.HasPrefix(f.ID, "thread:") && r.Observed.After(last) {
 			j.open[k] = f
+			if _, queued := j.comparisons[r.Handoff]; queued {
+				j.modelFindings[k] = r.Handoff
+			} else {
+				delete(j.modelFindings, k)
+			}
 		}
 	}
 	if r.RetryAt != nil {

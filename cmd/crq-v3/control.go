@@ -249,6 +249,14 @@ func (c *control) local() http.Handler {
 	c.agentRoutes(mux)
 	c.reportRoutes(mux)
 	c.stackRoutes(mux)
+	mux.HandleFunc("POST /api/reviewer", func(w http.ResponseWriter, r *http.Request) {
+		var req reviewerIntent
+		if !decodeRequest(w, r, &req) {
+			return
+		}
+		reply, err := c.reviewerGrant(r.Context(), req)
+		respond(w, reply, err)
+	})
 	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, r *http.Request) {
 		repo := strings.ToLower(r.URL.Query().Get("repo"))
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {

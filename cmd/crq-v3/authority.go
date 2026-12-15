@@ -33,6 +33,25 @@ func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool, ma
 	return c.verifyChain(ctx, t, autofix, manual, nil)
 }
 
+// Unrelated jobs can advance while the caller is preparing an action.
+// Every verified layer and the policy must still be current at admission.
+func verifiedChain(s *v3.State, target v3.Target, revision uint64) bool {
+	j := s.Jobs[target.Key()]
+	if j == nil || !j.VerifiedHead() || j.Pull.Target != target || j.Revision > revision || s.PolicyRevision > revision {
+		return false
+	}
+	parents, stale := s.StackParents(j.Pull)
+	if stale {
+		return false
+	}
+	for _, parent := range parents {
+		if a := s.Jobs[parent.Key()]; a == nil || !a.VerifiedHead() || a.Revision > revision {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent, confirming *v3.StackGrant) (uint64, error) {
 	if c.intake == nil || !c.intake.Watches(t.Repo) {
 		return 0, errors.New("verification needs a watched repository")

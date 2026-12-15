@@ -136,7 +136,7 @@ func TestHistoricalStageAndSlotSurviveConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if end, ok := s.activeSlot(second, s.Now); !ok || !end.Equal(base.Add(31*time.Minute)) {
+	if end, ok := s.ReviewSlot(second, s.Now); !ok || !end.Equal(base.Add(31*time.Minute)) {
 		t.Fatal("historical slot did not keep its original deadline", end)
 	}
 	if pending := s.PendingReviews(); len(pending) != 1 || pending[0].Handoff != 5 || pending[0].Request != second {
@@ -219,7 +219,7 @@ func TestExpiredReceiptStillNeedsReconciliation(t *testing.T) {
 	if pending := s.PendingReviews(); len(pending) != 1 || pending[0].Handoff != second {
 		t.Fatal(pending)
 	}
-	if _, held := s.activeSlot(req, s.Now); !held {
+	if _, held := s.ReviewSlot(req, s.Now); !held {
 		t.Fatal("a late result released the new receipt")
 	}
 }

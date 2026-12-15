@@ -28,20 +28,7 @@ type reportPlan struct {
 // A changed observation anywhere on this chain invalidates the approval.
 func (p reportPlan) verified(s *v3.State) bool {
 	j := s.Jobs[p.live.Key()]
-	if j == nil || !j.VerifiedHead() || j.Pull.Target != p.live.Target || j.Revision > p.revision ||
-		s.PolicyRevision > p.revision || j.Work != nil && !j.Work.Acknowledged {
-		return false
-	}
-	parents, stale := s.StackParents(j.Pull)
-	if stale {
-		return false
-	}
-	for _, parent := range parents {
-		if a := s.Jobs[parent.Key()]; !a.VerifiedHead() || a.Revision > p.revision {
-			return false
-		}
-	}
-	return true
+	return verifiedChain(s, p.live.Target, p.revision) && (j.Work == nil || j.Work.Acknowledged)
 }
 
 func (p reportPlan) current(s *v3.State, now time.Time, receipt uint64) error {

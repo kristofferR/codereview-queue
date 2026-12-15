@@ -56,6 +56,9 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 	for _, rows := range [][]Review{j.observed, j.History} {
 		for i := len(rows) - 1; i >= 0 && remaining > 0; i-- {
 			r := rows[i]
+			if j.staleComparison(r.Handoff) {
+				continue
+			}
 			r.Findings = nil
 			for _, f := range rows[i].Findings {
 				if seen, ok := current.findings[f]; ok && seen.Reviewer == "" {

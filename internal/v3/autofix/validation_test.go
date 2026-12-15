@@ -62,6 +62,23 @@ func TestValidationProfileRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestFrontendChecks(t *testing.T) {
+	for _, cmd := range [][]string{{"vitest", "run"}, {"tsc", "--noEmit"}, {"tsc", "--noEmit", "-p", "tsconfig.app.json"}, {"biome", "check", "."}} {
+		if !testCommand(cmd) {
+			t.Fatal("rejected", cmd)
+		}
+	}
+	for _, cmd := range [][]string{
+		{"vitest", "run", "--passWithNoTests"}, {"vitest", "watch"}, {"node", "./vitest.mjs", "run"},
+		{"tsc", "--noEmit", "--project", "../unrelated"}, {"tsc", "--noEmit", "--showConfig"}, {"tsc", "--build"},
+		{"biome", "check", "--write"}, {"biome", "format"},
+	} {
+		if testCommand(cmd) {
+			t.Fatal("accepted", cmd)
+		}
+	}
+}
+
 func TestCoverageRequiresLiteralFilesOrSubtrees(t *testing.T) {
 	for _, name := range []string{"", ".", "/", "./", "./src", "../src", "/src/", "C:/src", "a/../b", "a/./b",
 		"src//", "a//b", "a/.GiT/file", "a/ b", "b /c", "src/**", "a?", "[a]", ":(exclude)src", "a\\b", "a\nb"} {

@@ -153,6 +153,15 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 		if !testCommand(argv) {
 			return p, "", fmt.Errorf("unsupported validation command %d", i+1)
 		}
+		if argv[0] == "vitest" {
+			if dependencies == nil {
+				return p, "", errors.New("vitest needs a pinned JavaScript dependency archive")
+			}
+			// Use the bundled runner directly. No package scripts, .bin links or
+			// cache writes to the read-only candidate and dependency trees.
+			p.commands[i] = []string{"node", vitestRunner, "run", "--configLoader", "runner", "--maxWorkers=2",
+				"--maxConcurrency=2", "--passWithNoTests=false", "--no-cache", "--fsModuleCachePath=/tmp/vitest"}
+		}
 	}
 	if p.dependencies, err = parseDependencies(dependencies, p.commands); err != nil {
 		return p, "", err
@@ -207,6 +216,12 @@ func strictFields(data []byte, fields map[string]any) error {
 	return nil
 }
 
+const vitestRunner = "/node_modules/vitest/vitest.mjs"
+
+func runsVitest(argv []string) bool {
+	return len(argv) > 1 && argv[0] == "node" && argv[1] == vitestRunner
+}
+
 func testCommand(argv []string) bool {
 	if len(argv) < 2 || len(argv) > 64 {
 		return false
@@ -223,6 +238,13 @@ func testCommand(argv []string) bool {
 		return argv[1] == "test"
 	case "node":
 		return argv[1] == "--test"
+	case "vitest":
+		return len(argv) == 2 && argv[1] == "run"
+	case "biome":
+		return argv[1] == "check" && (len(argv) == 2 || len(argv) == 3 && argv[2] == ".")
+	case "tsc":
+		return argv[1] == "--noEmit" && (len(argv) == 2 ||
+			len(argv) == 4 && (argv[2] == "-p" || argv[2] == "--project") && filepath.IsLocal(argv[3]) && !strings.HasPrefix(argv[3], "-"))
 	case "python3":
 		return len(argv) >= 3 && argv[1] == "-m" && (argv[2] == "unittest" || argv[2] == "pytest")
 	default:
@@ -261,7 +283,11 @@ func (p validationProfile) runTests(ctx context.Context, staged Checkout, temp s
 	}
 	for i, argv := range p.commands {
 		if err := p.run(ctx, tree, argv); err != nil {
-			return fmt.Errorf("isolated validation command %d (%s) failed, retaining commit: %w", i+1, argv[0], err)
+			name := argv[0]
+			if runsVitest(argv) {
+				name = "vitest"
+			}
+			return fmt.Errorf("isolated validation command %d (%s) failed, retaining commit: %w", i+1, name, err)
 		}
 	}
 	return nil

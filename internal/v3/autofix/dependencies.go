@@ -41,7 +41,7 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 		switch {
 		case cmd[0] == "python3" && d.folder != "node_modules":
 			d.manifest, d.lock, d.folder = "pyproject.toml", "uv.lock", "site-packages"
-		case (cmd[0] == "bun" || cmd[0] == "node") && d.folder != "site-packages":
+		case (cmd[0] == "bun" || cmd[0] == "node" || cmd[0] == "tsc" || cmd[0] == "biome") && d.folder != "site-packages":
 			d.manifest, d.lock, d.folder = "package.json", "bun.lock", "node_modules"
 		default:
 			return d, errors.New("one dependency archive supports Python or JavaScript tests only")
@@ -96,6 +96,13 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 	}
 	if source.N == 0 || hex.EncodeToString(h.Sum(nil)) != d.digest {
 		return errors.New("dependency archive SHA-256 does not match the profile")
+	}
+	for _, cmd := range p.commands {
+		if runsVitest(cmd) {
+			if st, err := os.Stat(filepath.Join(dest, vitestRunner)); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+				return errors.New("dependency archive is missing the Vitest runner")
+			}
+		}
 	}
 	if candidate != "" {
 		for _, name := range []string{d.manifest, d.lock} {

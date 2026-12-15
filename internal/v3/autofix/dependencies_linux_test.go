@@ -95,6 +95,81 @@ assert not os.path.exists('/site-packages/uv.lock')
 	check(w.Commit, "SHA-256")
 }
 
+func TestPinnedFrontendChecks(t *testing.T) {
+	requireSandbox(t)
+	dir, tree := t.TempDir(), t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "private"), "outside bin")
+	tool := func(name, tests string) {
+		t.Helper()
+		write(filepath.Join(bin, name), "#!/bin/sh\nset -eu\ntest ! -e /sdk/private\n"+tests+"\n")
+	}
+	tool("tsc", `test -f /sdk/bin/lib.d.ts
+test "$*" = "--noEmit -p app.json"`)
+	tool("biome", `test ! -e /sdk/bin/lib.d.ts
+test "$*" = "check ."`)
+	tool("node", `test "$1" = "/node_modules/vitest/vitest.mjs"
+test "$(cat "$1")" = pinned
+test "$2" = run
+test ! -w /work && test ! -w /node_modules
+case " $* " in *" --passWithNoTests=false "*) ;; *) exit 1 ;; esac
+test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
+	profile := filepath.Join(dir, "checks.json")
+	archive := filepath.Join(dir, "js.tar")
+	pack := func(entry string) {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, file := range []string{"package.json", "bun.lock", entry} {
+			if err := tw.WriteHeader(&tar.Header{Name: file, Mode: 0600, Size: 6}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte("pinned")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		write(archive, buf.String())
+		write(profile, fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["vitest","run"],["tsc","--noEmit","-p","app.json"],["biome","check","."]],
+			"toolchains":{"node":%q,"tsc":%q,"biome":%q},"dependencies":{"archive":%q,"sha256":"%x"}}`, dir, dir, dir, archive, sha256.Sum256(buf.Bytes())))
+	}
+	pack("node_modules/other/package.json")
+	if _, err := ValidateForRepo(profile, "o/r"); err == nil || !strings.Contains(err.Error(), "lib.d.ts") {
+		t.Fatal("accepted compiler without its declarations", err)
+	}
+	write(filepath.Join(bin, "lib.d.ts"), "declarations")
+	if _, err := ValidateForRepo(profile, "o/r"); err == nil || !strings.Contains(err.Error(), "Vitest runner") {
+		t.Fatal("accepted package archive without runner", err)
+	}
+	pack("node_modules/vitest/vitest.mjs")
+	p, _, err := readProfile(profile, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(tree, "package.json"), "pinned")
+	write(filepath.Join(tree, "bun.lock"), "pinned")
+	write(filepath.Join(tree, "vitest.mjs"), "candidate")
+	if err := p.preparePackages(t.Context(), tree, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range p.commands {
+		if err := p.run(t.Context(), tree, argv); err != nil {
+			t.Fatal(argv[0], err)
+		}
+	}
+}
+
 func TestPackagePreflightRejectsFileAsDirectory(t *testing.T) {
 	requireSandbox(t)
 	var buf bytes.Buffer

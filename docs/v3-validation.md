@@ -37,7 +37,7 @@ unknown keys and changed profiles stop the operation.
 
 Each command is an argument vector. There is no shell interpolation. Choose
 one to eight commands using these prefixes and append runner-specific
-arguments as separate strings.
+arguments as separate strings where the runner permits them.
 
 | Prefix | Example |
 | --- | --- |
@@ -45,8 +45,11 @@ arguments as separate strings.
 | `bun test` | `["bun", "test", "tests"]` |
 | `node --test` | `["node", "--test", "test/app.test.js"]` |
 | `python3 -m unittest` or `python3 -m pytest` | `["python3", "-m", "unittest", "discover"]` |
+| `vitest run` | `["vitest", "run"]` |
+| Native TypeScript | `["tsc", "--noEmit", "-p", "tsconfig.app.json"]` |
+| Biome | `["biome", "check", "."]` |
 
-By default each tool comes from `/usr/bin`. The optional `toolchains` object
+Go, Bun, Node and Python default to `/usr/bin`. The `toolchains` object
 maps a tool in use to an absolute, canonical installation root containing
 `bin/<tool>`. Use dedicated installations with no credentials or project data.
 The root, `bin` directory and executable must be free of symlinks and group or
@@ -55,6 +58,47 @@ For Bun and Node only the selected executable is bound. Python uses the system
 installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
+
+### Check a frontend
+
+Use a pinned [JavaScript package archive](#supply-offline-test-packages)
+for Vitest and for projects whose types come from dependencies. A profile
+can run tests, type checking and lint on the same read-only source.
+
+```json
+{
+  "version": 1,
+  "repo": "example/web",
+  "allowed_paths": ["src/"],
+  "commands": [
+    ["vitest", "run"],
+    ["tsc", "--noEmit"],
+    ["biome", "check", "."]
+  ],
+  "toolchains": {"tsc": "/opt/ts7", "biome": "/opt/biome"},
+  "dependencies": {
+    "archive": "/opt/checks/web.tar",
+    "sha256": "replace with the archive's lowercase SHA-256"
+  }
+}
+```
+
+- `vitest run` takes no extra flags. Node launches the pinned
+  `node_modules/vitest/vitest.mjs` directly with the runner config loader,
+  two workers, a temporary module cache and `passWithNoTests=false`.
+  The archive must contain that file before the fixer claims work.
+  Inline WebAssembly bounds checks keep the process within the address
+  space limit. The tested combination is Vitest 5.0.5 and Node 22.23.5.
+  A local Node 26.13.1 build aborted under the same limits. Test the
+  selected Node build with `validate` before enabling a fixer.
+- `tsc --noEmit` accepts an optional `-p` or `--project` and one relative
+  config path. Use a dedicated native TypeScript 7 installation. Copy the
+  compiler and its adjacent declaration files from the reviewed native
+  package's `lib/` to `/opt/ts7/bin/`. The sandbox mounts this whole
+  directory read-only. Keep all unrelated files out of it.
+- `biome check` and `biome check .` run the native `bin/biome` from a
+  dedicated installation. Only that executable is mounted. Use lint as a
+  supplement to behavioral tests. Neither tool accepts write flags.
 
 ## Limit changes to tested source
 
@@ -107,7 +151,7 @@ the archive. The test sandbox can read all packaged files.
 
 | Commands | Required files at the archive root | Read-only package path |
 | --- | --- | --- |
-| Bun or Node | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
+| Bun, Node, Vitest, TypeScript or Biome | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
 | Python | `pyproject.toml`, `uv.lock`, `site-packages/` | `/site-packages` |
 
 For JavaScript, run these commands from a staging directory containing just

@@ -105,8 +105,9 @@ retire the matching command after GitHub confirms delivery. The run must
 first appear in a later second than both reservation and delivery. For
 a reused comment the writer checks GitHub's edit history back to creation.
 Every revision must come from the same bot. Missing, redacted, ambiguous
-or incomplete history (including more than 25 revisions) leaves the
-receipt pending. The latest revision must match the observed body and its
+or incomplete history leaves the receipt pending. Refusals and cancellations
+use the same limit as clean reviews, up to ten pages of 25 revisions.
+The latest revision must match the observed body and its
 edit time. Other metadata may advance GitHub's update time independently.
 Reusing a run ID across comments disqualifies that run.
 The writer checks edit history only after confirming delivery. A countdown

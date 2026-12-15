@@ -31,7 +31,7 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		if !c.agentEnabled(e.Repo) || e.Host == "" || c.fixHosts[e.Repo] != e.Host {
 			return v3.Decision{}, errors.New("publishing needs an active writer and an enabled fix host")
 		}
-		verified, err := c.verifyStack(ctx, e.Target, true)
+		verified, err := c.verifyStack(ctx, e.Target, true, nil)
 		if err != nil {
 			return v3.Decision{}, err
 		}
@@ -92,7 +92,7 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		if err != nil {
 			return v3.Decision{}, err
 		}
-		verified, err = c.verifyStack(ctx, e.Target, true)
+		verified, err = c.verifyStack(ctx, e.Target, true, nil)
 		if err != nil {
 			return v3.Decision{}, err
 		}

@@ -73,7 +73,7 @@ func (c *control) agentRoutes(mux *http.ServeMux) {
 			http.Error(w, "agent verification unavailable", http.StatusBadRequest)
 			return
 		}
-		seq, err := c.refreshStackRevision(r.Context(), a.Target)
+		seq, err := c.verifyStack(r.Context(), a.Target, false, &a)
 		if err != nil {
 			http.Error(w, "verify PR and stack: "+err.Error(), http.StatusBadRequest)
 			return
@@ -186,6 +186,13 @@ func (a agentIntent) matches(d v3.Decision) bool {
 		a.BaseBranch == p.BaseBranch && a.BaseHead == p.BaseHead && a.Stack == p.Stack
 }
 
+// A moving base invalidates permission to push. It cannot undo a push
+// already witnessed on the same branch at the exact saved commit.
+func observedManualPush(w *v3.Work, p v3.Pull, host string, receipt uint64, head string) bool {
+	return w != nil && receipt != 0 && w.Receipt == receipt && w.Runner == "manual" && w.Host == host &&
+		!w.Acknowledged && w.Repo == p.Repo && w.PR == p.PR && w.Pushed && w.Commit != w.Head && w.Commit == head && w.Commit == p.Head
+}
+
 func (a agentIntent) resolution(id string, now time.Time) v3.Event {
 	return v3.Event{At: now, Resolve: &v3.Resolution{Target: a.Target, ID: id, Reason: a.Reason}}
 }
@@ -260,9 +267,8 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 			if a.Verified != 0 && !a.matches(d) {
 				// A post-push refresh may be the first to see the commit
 				// checkpointed by this very receipt.
-				w := d.Work
-				if a.Dismiss == nil && w != nil && w.Receipt == a.Receipt && w.Pushed && w.Commit == a.LocalHead && w.Commit == d.Pull.Head {
-					a.Head = d.Pull.Head
+				if a.Dismiss == nil && d.Work != nil && observedManualPush(&d.Work.Work, d.Pull, a.Host, a.Receipt, a.LocalHead) {
+					a.Head, a.BaseHead = d.Pull.Head, d.Pull.BaseHead
 				}
 				if !a.matches(d) {
 					return v3.Event{}, errors.New("PR or policy changed during verification, rerun next")

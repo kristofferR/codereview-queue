@@ -417,9 +417,11 @@ type RetryCheck struct {
 }
 
 // StackParents returns direct parent first and whether the chain is stale.
-// A parent change invalidates every descendant before its own next poll.
+// An unverified or mismatched head invalidates descendants. Keep the chain in
+// that case so a verifier can refresh the known PRs before checking again.
 func (s *State) StackParents(p Pull) ([]Target, bool) {
 	var parents []Target
+	var stale bool
 	for p.Stack != "" {
 		if s.legacy && p.DefaultBranch == "" {
 			break
@@ -433,11 +435,12 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
 				continue
 			}
-			if parent != nil || j.Unverified || j.Hold != "" || q.Closed || q.Draft || q.Behind || q.Head != p.BaseHead ||
+			if parent != nil || j.Hold != "" || q.Closed || q.Draft || q.Behind ||
 				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
 				return nil, true
 			}
+			stale = stale || j.Unverified || q.Head != p.BaseHead
 			parent = j
 		}
 		if parent == nil {
@@ -451,7 +454,7 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 		p = parent.Pull
 		parents = append(parents, p.Target)
 	}
-	return parents, false
+	return parents, stale
 }
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {

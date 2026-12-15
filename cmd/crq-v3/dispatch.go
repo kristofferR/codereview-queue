@@ -62,7 +62,7 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	verified, err := c.refreshStackRevision(ctx, candidate.Target)
+	verified, err := c.verifyStack(ctx, candidate.Target, false, nil)
 	if err != nil {
 		return err
 	}

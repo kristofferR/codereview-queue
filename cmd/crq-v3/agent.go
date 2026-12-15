@@ -158,7 +158,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			// The GitHub refresh may have taken a while. Only release after
 			// inspecting the checkout again, against the same journal revision.
 			if v.canRelease(local) {
-				intent.Target, intent.Receipt = v.Pull.Target, v.Receipt
+				intent.Target, intent.Receipt, intent.BaseHead = v.Pull.Target, v.Receipt, v.Pull.BaseHead
 				intent.Release, intent.Verified = true, v.Sequence
 				v, err = agentRequest[agentView](ctx, link, "/api/agent", &intent)
 				if err != nil {
@@ -184,9 +184,10 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 func (v agentView) canRelease(local agentCheckout) bool {
 	w, p := v.Work, v.Pull
 	if v.Receipt == 0 || w == nil || w.CancelRequested || w.Expired || w.Dirty || local.dirty ||
-		local.head != p.Head || v.Unverified || w.Branch != p.Branch || w.BaseHead != p.BaseHead ||
+		local.head != p.Head || v.Unverified || w.Branch != p.Branch ||
 		w.BaseBranch != p.BaseBranch || w.Stack != p.Stack || w.PolicyRevision != v.PolicyRevision {
 		return false
 	}
-	return w.Pushed && w.Commit == p.Head || w.Target == p.Target && w.Commit == "" && v.Action == "done"
+	return observedManualPush(&w.Work, p, local.host, v.Receipt, local.head) ||
+		w.BaseHead == p.BaseHead && w.Target == p.Target && w.Commit == "" && v.Action == "done"
 }

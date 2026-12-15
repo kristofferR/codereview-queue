@@ -25,6 +25,7 @@ type agentFixture struct {
 	p              v3.Pull
 	reads          atomic.Int32
 	live           atomic.Pointer[v3.Event]
+	liveParent     atomic.Pointer[v3.Event]
 	editDuringRead atomic.Bool
 }
 
@@ -64,12 +65,15 @@ func newAgentFixture(t *testing.T, active bool) *agentFixture {
 		}
 		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
-			func(context.Context, string, int) error {
+			func(_ context.Context, _ string, pr int) error {
 				f.reads.Add(1)
 				if f.editDuringRead.Swap(false) {
 					if err := os.WriteFile("local-edit", []byte("preserve"), 0600); err != nil {
 						return err
 					}
+				}
+				if e := f.liveParent.Load(); e != nil && e.Pull.PR == pr {
+					return c.write(func(*v3.State, time.Time) (v3.Event, error) { return *e, nil })
 				}
 				if e := f.live.Load(); e != nil {
 					return c.write(func(*v3.State, time.Time) (v3.Event, error) { return *e, nil })
@@ -135,6 +139,52 @@ func TestAgentParentMoved(t *testing.T) {
 	}
 	if r := f.report("", "feedback"); r.Work.Commit != "" || !r.Unverified {
 		t.Fatal("stale parent allowed a checkpoint")
+	}
+}
+
+func TestAgentPublishedStackMove(t *testing.T) {
+	for _, order := range []string{"unpublished", "together", "child first", "parent hint", "still stale"} {
+		f := newAgentFixture(t, true)
+		parent := f.p
+		parent.PR, parent.Branch, parent.Stack = 2, "parent", "7"
+		parent.Head, parent.BaseHead = f.p.BaseHead, strings.Repeat("b", 40)
+		f.p.BaseBranch, f.p.Stack, f.p.Merge = parent.Branch, parent.Stack, "fix"
+		f.seed(v3.Event{Pull: &parent, Snapshot: true})
+		f.seed(f.snapshot("clean"))
+		f.report("fix", "next")
+		commit := agentCommit(t)
+		f.report("push", "next")
+		if order == "parent hint" {
+			f.seed(v3.Event{Invalidate: []v3.Target{parent.Target}})
+		}
+		parent.Head = strings.Repeat("c", 40)
+		f.p.BaseHead = parent.Head
+		if order != "unpublished" {
+			f.p.Head, f.p.Merge = commit, "ready"
+		}
+		child := f.snapshot("")
+		if order == "child first" || order == "parent hint" || order == "still stale" {
+			f.seed(child)
+		}
+		if order == "still stale" {
+			parent.Head = strings.Repeat("d", 40)
+		}
+		f.liveParent.Store(&v3.Event{Pull: &parent, Snapshot: true})
+		f.live.Store(&child)
+		if order == "parent hint" {
+			for _, autofix := range []bool{false, true} {
+				if _, err := f.c.verifyStack(t.Context(), f.p.Target, autofix, nil); err == nil {
+					t.Fatal("unverified parent accepted for automated work")
+				}
+			}
+		}
+		if order == "unpublished" || order == "still stale" {
+			f.reject("stack, verification or policy changed", "next")
+			continue
+		}
+		if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
+			t.Fatal("verified child push stayed reserved after a consistent parent update")
+		}
 	}
 }
 
@@ -397,6 +447,7 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 		t.Fatalf("bad checkpoint: %+v", r)
 	}
 	f.p.Merge, f.p.Head, f.p.Checks = "ready", commit, nil
+	f.p.BaseHead = strings.Repeat("b", 40) // main also advanced during the push
 	fresh := f.snapshot("")
 	f.live.Store(&fresh)
 	r = f.report("wait", "next")
@@ -406,6 +457,30 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 	f.live.Store(nil)
 	f.seed(f.snapshot("clean"))
 	f.report("done", "next", "o/r", "1", "--json")
+}
+
+func TestAgentPublishedAfterBaseMove(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge = "fix"
+	f.seed(f.snapshot("clean"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	f.report("push", "next")
+	f.p.BaseHead = strings.Repeat("b", 40)
+	f.seed(f.snapshot("clean"))
+	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
+		t.Fatal("base change released unpublished work")
+	}
+	f.p.Head, f.p.Merge, f.p.BaseBranch = commit, "ready", "release"
+	f.seed(f.snapshot(""))
+	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
+		t.Fatal("retargeted pull released the previous assignment")
+	}
+	f.p.BaseBranch = "main"
+	f.seed(f.snapshot(""))
+	if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
+		t.Fatal("verified push stayed reserved after the base moved")
+	}
 }
 
 func TestAgentReadOnlyAndStaleCheckouts(t *testing.T) {

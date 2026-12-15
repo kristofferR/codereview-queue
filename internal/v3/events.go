@@ -36,6 +36,7 @@ type Pull struct {
 	BaseBranch      string   `json:"base_branch,omitempty"`
 	DefaultBranch   string   `json:"default_branch,omitempty"`
 	BaseHead        string   `json:"base_head,omitempty"`
+	RecordedBase    string   `json:"recorded_base,omitempty"` // previous base on a native child whose parent moved
 	Behind          bool     `json:"behind,omitempty"`
 	Conflict        bool     `json:"conflict,omitempty"`
 	Stack           string   `json:"stack,omitempty"`
@@ -731,6 +732,10 @@ func (s *State) Check(e Event) error {
 		}
 		if p.Behind && p.Merge == "ready" {
 			return fmt.Errorf("a head behind its base cannot be ready")
+		}
+		if p.RecordedBase != "" && (e.Version < 10 || p.Stack == "" || p.BaseBranch == "" || p.BaseBranch == cmp.Or(p.StackBase, p.DefaultBranch) ||
+			!p.Behind || p.BaseHead == "" || !nameRE.MatchString(p.RecordedBase) || p.RecordedBase == p.BaseHead) {
+			return fmt.Errorf("inconsistent stack parent evidence")
 		}
 		if p.Conflict && p.Merge == "ready" {
 			return fmt.Errorf("a conflicting head cannot be ready")

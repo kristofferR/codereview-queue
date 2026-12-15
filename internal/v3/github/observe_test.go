@@ -31,7 +31,8 @@ func connectionOf(nodes ...fields) fields {
 func pullPage() fields {
 	return fields{
 		"number": 7, "headRefOid": head, "headRefName": "feature/api", "baseRefOid": strings.Repeat("b", 40), "baseRefName": "feature/base",
-		"state": "OPEN", "title": "API change", "author": fields{"login": "alex", "__typename": "User"}, "stack": fields{"number": 17},
+		"baseRef": fields{"target": fields{"oid": strings.Repeat("b", 40)}},
+		"state":   "OPEN", "title": "API change", "author": fields{"login": "alex", "__typename": "User"}, "stack": fields{"number": 17},
 		"isDraft": false, "body": "", "reviewDecision": nil, "headRepository": fields{"nameWithOwner": "Org/App"},
 		"commits":   connectionOf(fields{"commit": fields{"oid": head, "committedDate": at.Add(-2 * time.Hour)}}),
 		"updatedAt": at, "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
@@ -449,6 +450,39 @@ func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 	}
 }
 
+func TestObserveCleanStackWithMovedParent(t *testing.T) {
+	page := pullPage()
+	tip := strings.Repeat("c", 40)
+	page["baseRef"] = fields{"target": fields{"oid": tip}}
+	read := func() (v3.Pull, error) {
+		client := &fakeObserver{pages: []fields{page}, permission: "ADMIN"}
+		p, _, err := Observe(t.Context(), client, v3.Policy{}, "org/app", 7, at)
+		return p, err
+	}
+	for _, stack := range []any{nil, fields{"number": 17, "baseRefName": "feature/base"}} {
+		page["stack"] = stack
+		if p, err := read(); err != nil || p.Behind || p.Merge != "ready" || p.RecordedBase != "" || p.BaseHead != page["baseRefOid"] {
+			t.Fatalf("unrelated base movement: %+v %v", p, err)
+		}
+	}
+	page["stack"] = fields{"number": 17, "baseRefName": "release"}
+	if p, err := read(); err != nil || !p.Behind || p.Merge != "fix" || p.BaseHead != tip || p.RecordedBase != page["baseRefOid"] {
+		t.Fatalf("missed moved parent: %+v %v", p, err)
+	}
+	page["reviewDecision"] = "CHANGES_REQUESTED"
+	if p, err := read(); err != nil || !p.Behind || !p.ReviewBlocked || p.Merge != "blocked" {
+		t.Fatalf("lost review gate: %+v %v", p, err)
+	}
+	page["baseRef"] = nil
+	if _, err := read(); err == nil {
+		t.Fatal("accepted a missing stack parent tip")
+	}
+	page["state"] = "CLOSED"
+	if p, err := read(); err != nil || !p.Closed {
+		t.Fatalf("deleted branch prevented closure: %+v %v", p, err)
+	}
+}
+
 func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 	first, second := pullPage(), pullPage()
 	first["reviewThreads"] = fields{"totalCount": 2, "pageInfo": fields{"hasNextPage": true, "endCursor": "cursor"},
@@ -473,6 +507,12 @@ func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 	if !reflect.DeepEqual(pull.Threads, map[string]bool{"thread:resolved": true, "thread:thread-id": false}) {
 		t.Fatalf("thread states=%v", pull.Threads)
 	}
+	first["stack"], second["stack"] = fields{"number": 17, "baseRefName": "release"}, fields{"number": 17, "baseRefName": "release"}
+	second["baseRef"] = fields{"target": fields{"oid": strings.Repeat("c", 40)}}
+	if _, _, err := readPages(); err == nil {
+		t.Fatal("accepted a stack parent that changed between pages")
+	}
+	second["baseRef"] = first["baseRef"]
 	second["commits"] = connectionOf()
 	if _, _, err := readPages(); err == nil {
 		t.Fatal("commit time disappeared during pagination")

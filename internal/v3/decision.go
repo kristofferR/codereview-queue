@@ -346,13 +346,16 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	case p.SkipReason != "":
 		d.Action, d.Reason = "blocked", p.SkipReason
 	case stale:
-		d.Action, d.Reason = "wait", "stack base changed or is unverified, refresh the dependent PR"
+		d.Action, d.Reason = "wait", s.stackWaitReason(p, parents)
 	case len(d.Findings) > 0:
 		d.Action, d.Reason = "fix", "unresolved reviewer findings"
 	case r.repeatedDismissal:
 		d.Action, d.Reason = "blocked", "confirmation findings were dismissed again, push a new head or request a ruling"
 	case p.Behind:
 		d.Action, d.Reason = "fix", "branch is behind its base"
+		if onto := d.RestackOnto; onto != nil {
+			d.Reason = "restack onto " + onto.Key() + "@" + onto.Head
+		}
 	case !required:
 		d.Action, d.Reason = "blocked", "no required reviewer selected"
 	case hard:
@@ -465,9 +468,26 @@ type RetryCheck struct {
 	Rule string `json:"rule"`
 }
 
+func (s *State) stackWaitReason(p Pull, parents []Target) string {
+	reason := "stack base changed or is unverified, refresh the dependent PR"
+	// Name the outdated layer closest to the root only if every
+	// observed base still agrees with the corresponding parent.
+	for _, parent := range parents {
+		j := s.Jobs[parent.Key()]
+		if j.Unverified || parent.Head != p.BaseHead {
+			return "refresh stack parent " + parent.Key() + " and its dependent PR"
+		}
+		if j.Pull.Behind {
+			reason = "waiting for " + parent.Key() + " to be restacked first"
+		}
+		p = j.Pull
+	}
+	return reason
+}
+
 // StackParents returns direct parent first and whether the chain is stale.
-// An unverified or mismatched head invalidates descendants. Keep the chain in
-// that case so a verifier can refresh the known PRs before checking again.
+// Keep the chain on unverified, mismatched or behind heads so a verifier
+// can refresh the known PRs before checking again.
 func (s *State) StackParents(p Pull) ([]Target, bool) {
 	var parents []Target
 	var stale bool
@@ -484,12 +504,12 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
 				continue
 			}
-			if parent != nil || j.Hold != "" || q.Closed || q.Draft || q.Behind ||
+			if parent != nil || j.Hold != "" || q.Closed || q.Draft ||
 				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
 				return nil, true
 			}
-			stale = stale || j.Unverified || q.Head != p.BaseHead
+			stale = stale || j.Unverified || q.Head != p.BaseHead || q.Behind
 			parent = j
 		}
 		if parent == nil {

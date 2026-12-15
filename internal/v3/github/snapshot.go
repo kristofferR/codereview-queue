@@ -29,6 +29,7 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
     nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
     pullRequest(number:$number) {
       number headRefOid headRefName baseRefOid baseRefName state title body isDraft updatedAt
+      baseRef { target { oid } }
       headRepository { nameWithOwner }
       commits(last:1) { nodes { commit { oid committedDate } } }
       mergeable mergeStateStatus reviewDecision author { login __typename } stack { number baseRefName }
@@ -159,6 +160,7 @@ type pullInfo struct {
 	HeadRepository                                   struct{ NameWithOwner string }
 	StackNumber                                      int
 	StackBase                                        string
+	stackTip                                         string
 }
 
 type repository struct {
@@ -181,6 +183,7 @@ type response struct {
 			IsDraft              *bool
 			Commits              commits
 			Stack                *stack
+			BaseRef              struct{ Target oid }
 			Labels               connection[label]
 			Reviews, Comments    connection[message]
 			ReviewThreads        connection[thread]
@@ -271,6 +274,14 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 				return snapshot{}, fmt.Errorf("missing pull request stack number")
 			}
 			p.StackNumber, p.StackBase = p.Stack.Number, p.Stack.BaseRefName
+			// GitHub can report CLEAN while baseRefOid still refers to
+			// the old parent. Only native children require the live tip.
+			if p.State == "OPEN" && !r.archived && p.BaseRefName != cmp.Or(p.StackBase, r.DefaultBranchRef.Name) {
+				p.stackTip = p.BaseRef.Target.OID
+				if !objectID.MatchString(p.stackTip) {
+					return snapshot{}, fmt.Errorf("missing or invalid stack parent branch tip")
+				}
+			}
 		}
 		if s.Number != 0 && (s.pullInfo != p.pullInfo || s.repository != r.repository ||
 			s.viewer != result.Viewer.Login || !slices.Equal(s.Commits.Nodes, p.Commits.Nodes)) {

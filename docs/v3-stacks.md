@@ -56,6 +56,13 @@ of earlier pushes can continue.
 
 ## When a child qualifies
 
+GitHub can mark a child `CLEAN` after its parent branch advances. For an
+open native stack child, the writer compares the base commit recorded on
+the PR with the current parent branch tip. If they differ, `crq why` shows
+`recorded_base` and, once the parent chain is verified, `restack_onto`.
+Later layers wait for the first outdated layer. Movement of the stack's
+integration branch alone does not trigger this check.
+
 - Both PRs must belong to the same GitHub stack in the same administered
   repository. The child must be behind its unique open parent, with a
   verified base, passing checks, no open findings and no conflict. A held
@@ -65,6 +72,7 @@ of earlier pushes can continue.
   answer on that exact head after the grant second. A check needs a
   recorded fresh start. Editing an old summary alone cannot qualify.
 - The fix and the child's changes must start at the expected merge base.
+  If GitHub reports a different recorded base, restack manually.
   Each side can have up to 128 commits and 512 changed files. The fixer
   accepts disjoint regular files, checks for case-insensitive collisions
   and rejects attribute and submodule changes. An incompatible history,

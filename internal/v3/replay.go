@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 9 records scoped rule edits without replacing the imported policy.
-const JournalVersion = 9
+// Version 10 distinguishes a stack child's recorded base from the parent tip.
+const JournalVersion = 10
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

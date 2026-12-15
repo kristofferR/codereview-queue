@@ -58,6 +58,9 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 	}
 	if s.StackNumber > 0 {
 		p.Stack, p.StackBase = strconv.Itoa(s.StackNumber), s.StackBase
+		if s.stackTip != "" && s.stackTip != p.BaseHead {
+			p.RecordedBase, p.BaseHead, p.Behind = p.BaseHead, s.stackTip, true
+		}
 	}
 	for _, l := range s.labels.Nodes {
 		if l.Name == "" {
@@ -344,7 +347,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	slices.SortStableFunc(reviews, func(a, b v3.Review) int {
 		return cmp.Or(a.Observed.Compare(b.Observed), cmp.Compare(a.Reviewer, b.Reviewer), cmp.Compare(a.URL, b.URL))
 	})
-	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate)
+	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate, p.Behind)
 	return p, reviews, nil
 }
 
@@ -354,6 +357,9 @@ type commitsSeen map[string]bool
 // head from other commits visible in this pull request.
 func (s snapshot) knownCommits() commitsSeen {
 	known := commitsSeen{s.HeadRefOID: true, s.BaseRefOID: true}
+	if s.stackTip != "" {
+		known[s.stackTip] = true
+	}
 	for _, review := range s.reviews.Nodes {
 		if objectID.MatchString(review.Commit.OID) {
 			known[review.Commit.OID] = true
@@ -455,7 +461,7 @@ func (c check) ci() engine.CISeen {
 
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
-func (s snapshot) merge(seen engine.MergeSeen) (string, string, bool) {
+func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, bool) {
 	g := engine.MergeGate(seen)
 	// A failing check identifies work but cannot authorize automated fixes
 	// while a person or a repository rule still blocks publication.
@@ -483,7 +489,7 @@ func (s snapshot) merge(seen engine.MergeSeen) (string, string, bool) {
 		return "fix", "CI failed: " + g.Failed[0].Name, false
 	case g.Conflict || s.Mergeable == "CONFLICTING":
 		return "fix", "merge conflict", false
-	case g.Behind:
+	case g.Behind || behind:
 		return "fix", "branch is behind its base", false
 	case g.Wait != "":
 		return "wait", g.Wait, false

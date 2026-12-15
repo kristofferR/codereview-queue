@@ -102,8 +102,12 @@ func (v agentView) feedback() agentReport {
 			gate("ci_check", "CI check failed: "+check.Name, check.URL, check.ID)
 		}
 	}
-	if v.Pull.Behind {
-		gate("branch_behind", "Branch is behind its base", "", "")
+	if v.Pull.Behind && !v.Unverified {
+		title := "Branch is behind its base"
+		if onto := v.RestackOnto; onto != nil {
+			title += ", restack onto " + onto.Key() + "@" + onto.Head
+		}
+		gate("branch_behind", title, "", "")
 	}
 	if v.Pull.Conflict || v.Pull.Merge == "fix" && v.Pull.Reason == "merge conflict" {
 		gate("merge_conflict", "Merge conflict", "", "")
@@ -111,6 +115,8 @@ func (v agentView) feedback() agentReport {
 	switch {
 	case r.Converged:
 		r.Status = "converged"
+	case v.Unverified && v.Pull.Stack != "" && v.Action == "wait":
+		r.Status = "waiting"
 	case len(r.Findings) > 0:
 		r.Status = "feedback"
 	case v.Action == "wait" || v.Action == "review":

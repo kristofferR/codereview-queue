@@ -81,6 +81,9 @@ func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 		w.BaseBranch != q.BaseBranch || w.BaseHead != q.BaseHead || w.PolicyRevision != s.PolicyRevision {
 		return empty, errors.New("parent needs an acknowledged automatic publication on the exact branch and policy")
 	}
+	if p.RecordedBase != "" && p.RecordedBase != w.Head {
+		return empty, errors.New("child's recorded base does not match the start of the published parent fix")
+	}
 	runner, merged := w.Runner, ""
 	if w.Runner == "stack" && w.stackConfirmed && w.Propagation != nil {
 		runner, merged = w.Propagation.Runner, w.Propagation.Parent.Head

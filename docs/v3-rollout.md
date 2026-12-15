@@ -64,8 +64,12 @@ coverage and capture gaps before interpreting agreement. Check different
 heads, lost holds, possible duplicate requests, withdrawn evidence and
 unverified stacks individually. A complete discovery scan can still have
 unverified PRs. A historical completion may prevent another post without
-proving the current head is clean. The shadow cannot spend a review on
-its own. Keep all agent routes on v2 during this observation.
+proving the current head is clean. On a transferred private repository,
+`summary_only` can leave the primary optional for this decision while its
+rule still requires it. Comparison checks the underlying rule and the
+mandatory current-head stand-in. Only the stand-in supplies an answer.
+The shadow cannot spend a review on its own. Keep all agent routes on v2
+during this observation.
 
 Use `crq requests --window 1h` on the shared gateway to measure traffic.
 Shadow reads appear under `crq-v3-shadow@host`. Active writer and

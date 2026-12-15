@@ -404,11 +404,28 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	// A later rule can require an extra answer, but cannot turn it into
 	// permission to waive the original review.
 	for other, sel := range m.Policy.resolve(j.Pull, now).reviewers {
-		if other != name && sel.Mode == "required" && sel.MustAnswer && !sel.Once {
+		if other != name && sel.requiresCurrentAnswer() {
 			return name, mode == "required"
 		}
 	}
 	return "", false
+}
+
+func (s Selection) requiresCurrentAnswer() bool {
+	return s.Mode == "required" && s.MustAnswer && !s.Once
+}
+
+// SummaryWaiver distinguishes a runtime exception from a policy edit in
+// saved decisions. Only the live projection can grant the exception.
+func (p Policy) SummaryWaiver(d Decision, primary ReviewerStatus, at time.Time) bool {
+	if d.Pull.Public || primary.Mode != "optional" || primary.Status != "summary_only" {
+		return false
+	}
+	e := p.resolve(d.Pull, at)
+	return e.reviewers[primary.Name].Mode == "required" && e.source[primary.Name] == primary.Rule &&
+		slices.ContainsFunc(d.Reviewers, func(other ReviewerStatus) bool {
+			return other.Name != primary.Name && other.requiresCurrentAnswer() && e.reviewers[other.Name] == other.Selection
+		})
 }
 
 // SummaryAllowed applies the original round's evidence requirements even

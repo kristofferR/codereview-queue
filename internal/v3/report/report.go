@@ -4,18 +4,18 @@ package report
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
 const (
-	marker = "<!-- crq:v3:summary "
+	marker = summary.Marker
 	// Leave room for the marker and an explicit overflow notice. Never cut
 	// the Markdown in the middle of a finding, UTF-8 sequence or details tag.
 	bodyLimit = 60_000
@@ -28,18 +28,11 @@ func Summary(s *v3.State, repo string, pr int, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	text, _ := render(d, s.Jobs[d.Pull.Key()])
+	text, _ := render(d, s.Jobs[d.Pull.Key()], "", false)
 	return text, nil
 }
 
-// The digest detects operator edits between passes. Authorship is checked
-// separately against the authenticated login.
-func stamp(key, body string) string {
-	body = strings.TrimRight(body, "\n")
-	return fmt.Sprintf("%s%x -->\n%s", marker, sha256.Sum256([]byte(key+"\n"+body)), body)
-}
-
-func render(d v3.Decision, job *v3.Job) (string, bool) {
+func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, bool) {
 	p := d.Pull
 	var b strings.Builder
 	reason := d.Reason
@@ -48,9 +41,12 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 	} else if d.Work != nil && !d.Work.Acknowledged {
 		reason = "local fix " + d.Work.Phase + ", waiting for reconciliation"
 	}
-	fmt.Fprintf(&b, "## Review status · %s\n\n**%s** · %s\n", commit(p.Target), inline(d.Action), inline(reason))
-	fmt.Fprintf(&b, "\nMerge gate · %s", inline(cmp.Or(p.Merge, "unknown")))
-	if p.Reason != "" && p.Reason != d.Reason {
+	fmt.Fprintf(&b, "## Review status · %s\n\n**%s**", commit(p.Target), inline(d.Action))
+	if !publish {
+		fmt.Fprintf(&b, " · %s", inline(reason))
+	}
+	fmt.Fprintf(&b, "\n\nMerge gate · %s", inline(cmp.Or(p.Merge, "unknown")))
+	if !publish && p.Reason != "" && p.Reason != d.Reason {
 		fmt.Fprintf(&b, " · %s", inline(p.Reason))
 	}
 	if d.RestackOnto != nil {
@@ -93,10 +89,10 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 			if r.MustAnswer {
 				mode += " (must answer)"
 			}
-			if r.Reason != "" {
+			if !publish && r.Reason != "" {
 				status += " · " + r.Reason
 			}
-			if r.Notice != nil {
+			if !publish && r.Notice != nil {
 				status += " · Unconfirmed notice · " + r.Notice.Message
 			}
 			fmt.Fprintf(&b, "%s | %d | %s | %s | %s\n", inline(r.Name), r.Stage, inline(mode), inline(status), inline(r.Rule))
@@ -109,17 +105,23 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 	fmt.Fprintf(&b, "\n\n### Open findings (%d)\n\n", len(d.Findings))
 	authors := map[v3.Finding]string{}
 	for _, review := range job.History {
+		if publish && !published(&review) {
+			continue
+		}
 		for _, f := range review.Findings {
 			authors[f] = review.Reviewer
 		}
 	}
 	for _, f := range d.Findings {
+		if publish && authors[f] == "" {
+			continue
+		}
 		fmt.Fprintf(&b, "- **%s** · %s%s\n", inline(authors[f]), inline(f.Title), source(p.Target, f.URL))
 		if b.Len() > bodyLimit {
 			break
 		}
 	}
-	if len(d.Resolutions) > 0 {
+	if !publish && len(d.Resolutions) > 0 {
 		b.WriteString("\n### Dismissals\n")
 		for _, r := range d.Resolutions {
 			fmt.Fprintf(&b, "\n- %s · %s · %s", commit(r.Target), inline(r.ID), inline(r.Reason))
@@ -130,12 +132,12 @@ func render(d v3.Decision, job *v3.Job) (string, bool) {
 	}
 	if b.Len() > bodyLimit {
 		b.Reset()
-		fmt.Fprintf(&b, "## Review status\n\n**%s** · %d reviewers · %d open findings\n", inline(d.Action), len(d.Reviewers), len(d.Findings))
-	} else if archive(&b, job) {
-		return stamp(p.Key(), b.String()), true
+		fmt.Fprintf(&b, "## Review status · %s\n\n**%s** · %d reviewers · %d open findings\n", commit(p.Target), inline(d.Action), len(d.Reviewers), len(d.Findings))
+	} else if archive(&b, job, publish) {
+		return summary.Stamp(p.Key(), prologue, b.String()), true
 	}
 	b.WriteString("\n\n**Summary incomplete.** The full record exceeds the comment budget. Check the journal for all evidence. Original comments must stay visible.")
-	return stamp(p.Key(), b.String()), false
+	return summary.Stamp(p.Key(), prologue, b.String()), false
 }
 
 func commit(t v3.Target) string {
@@ -173,17 +175,20 @@ func inline(s string) string {
 	return b.String()
 }
 
-// Keep archived text literal, including Markdown, bot commands and mentions.
-// Escaping spaces also breaks command phrases in the raw comment body.
-var preformatted = strings.NewReplacer(
-	"&", "&amp;", "<", "&lt;", ">", "&gt;", "@", "&#64;", "#", "&#35;", " ", "&#32;",
-)
+// Worker reports and local rulings may contain private diagnostics. Only
+// carry forward evidence already published on this pull request.
+func published(r *v3.Review) bool {
+	return r.Handoff == 0 && (r.CommentID > 0 || source(r.Target, r.URL) != "")
+}
 
-func archive(b *strings.Builder, job *v3.Job) bool {
+func archive(b *strings.Builder, job *v3.Job, publish bool) bool {
 	var reviews []*v3.Review
 	last := map[int64]*v3.Review{}
 	for i := range job.History {
 		r := &job.History[i]
+		if publish && !published(r) {
+			continue
+		}
 		if r.CommentID > 0 {
 			old := last[r.CommentID]
 			last[r.CommentID] = r
@@ -207,7 +212,7 @@ func archive(b *strings.Builder, job *v3.Job) bool {
 			if b.Len()+section.Len()+len(r.Body) > bodyLimit {
 				return false
 			}
-			fmt.Fprintf(&section, "\n%s · %s%s\n\n<pre><code>%s</code></pre>\n", r.Observed.UTC().Format(time.RFC3339), inline(r.Result), source(r.Target, r.URL), preformatted.Replace(r.Body))
+			fmt.Fprintf(&section, "\n%s · %s%s\n\n<pre><code>%s</code></pre>\n", r.Observed.UTC().Format(time.RFC3339), inline(r.Result), source(r.Target, r.URL), summary.Archived(r.Body))
 			reviews = reviews[1:]
 		}
 		section.WriteString("\n</details>")

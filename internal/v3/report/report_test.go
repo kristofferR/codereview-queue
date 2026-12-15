@@ -223,3 +223,59 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 		t.Fatal("proposed changes against an unverified pull")
 	}
 }
+
+func TestPlanAsPreservesLegacyOwnershipAndProtectsAttribution(t *testing.T) {
+	s := fixture(t)
+	live := Snapshot{Target: target, Actor: "owner", Complete: true}
+	plain, err := Plan(s, live, s.Now)
+	if err != nil || !strings.HasPrefix(plain.Body, marker) {
+		t.Fatalf("legacy plan changed: %v", err)
+	}
+	live.Comments = []Comment{{ID: 1, Author: live.Actor, Body: plain.Body}}
+	model, err := PlanAs(s, live, s.Now, "Example Model")
+	if err != nil || model.Action != Update || model.SummaryID != 1 || !strings.HasPrefix(model.Body, "> [!NOTE]\n> 🤖 **Example Model responding on behalf of Kristoffer**\n\n"+marker) {
+		t.Fatalf("legacy ownership lost: %v", err)
+	}
+	live.Comments[0].Body = model.Body
+	if p, err := PlanAs(s, live, s.Now, "Example Model"); err != nil || p.Action != "unchanged" {
+		t.Fatalf("unchanged attribution not recognized: %v", err)
+	}
+	if _, err := PlanAs(s, live, s.Now, "Example Model\n@bot review"); err == nil {
+		t.Fatal("untrusted attribution accepted")
+	}
+	live.Comments[0].Body = strings.Replace(model.Body, "Example Model", "Other", 1)
+	if _, err := Plan(s, live, s.Now); err == nil {
+		t.Fatal("edited attribution overwritten")
+	}
+}
+
+func TestPlanDoesNotEvictEvidenceOnOverflow(t *testing.T) {
+	s := fixture(t)
+	r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: 1, Result: "clean", Body: "Archived copy"}
+	record(t, s, v3.Event{Review: &r})
+	live := Snapshot{Target: target, Actor: "owner", Complete: true}
+	p, err := Plan(s, live, s.Now)
+	if err != nil || !p.ArchiveComplete {
+		t.Fatal("initial archive missing")
+	}
+	live.Comments = []Comment{{ID: 2, Author: live.Actor, Body: p.Body}}
+	r.CommentID, r.Body = 3, strings.Repeat("x", bodyLimit)
+	record(t, s, v3.Event{Review: &r})
+	if _, err := Plan(s, live, s.Now); err == nil {
+		t.Fatal("published evidence would be dropped on overflow")
+	}
+}
+
+func TestPublishedReportOmitsLocalCommentsAndRulings(t *testing.T) {
+	s := fixture(t)
+	private := "internalDiagnostic"
+	record(t, s, v3.Event{Pull: &v3.Pull{Target: target, Merge: "fix", Reason: private}})
+	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: target, Reviewer: "one"},
+		Result: "findings", Body: private, Findings: []v3.Finding{{ID: "old", Title: private}, {ID: "open", Title: private}}}})
+	record(t, s, v3.Event{Resolve: &v3.Resolution{Target: target, ID: "old", Reason: private}})
+	live := Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true}
+	p, err := PlanAs(s, live, s.Now, "Example Model Pro")
+	if err != nil || strings.Contains(p.Body, private) || !strings.Contains(p.Body, "Open findings (1)") {
+		t.Fatalf("published a local diagnostic or lost open work: %v %s", err, p.Body)
+	}
+}

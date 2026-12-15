@@ -67,6 +67,31 @@ func TestRollbackReportsCooldownsInReviewerOrder(t *testing.T) {
 	}
 }
 
+func TestRollbackNeedsConclusiveReport(t *testing.T) {
+	s, st, before := rollbackPilot(t)
+	p := pilotPull(1)
+	record(t, s, v3.Event{Pull: &p, Snapshot: true})
+	g := v3.ReportGrant{Target: p.Target, Kind: "create", Actor: "operator", BodyDigest: strings.Repeat("a", 64)}
+	g.Digest = g.ComputeDigest()
+	id := record(t, s, v3.Event{Report: &g})
+	assertFenced := func() {
+		t.Helper()
+		if err := Rollback(s, st, s.Now.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "outstanding report") {
+			t.Fatalf("expected unresolved report to prevent rollback, got %v", err)
+		}
+		if after, err := json.Marshal(st); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("pending report changed the v2 state")
+		}
+	}
+	assertFenced()
+	record(t, s, v3.Event{Reported: &v3.ReportOutcome{Receipt: id, Digest: g.Digest, Status: "uncertain", Reason: "lost reply"}})
+	assertFenced()
+	record(t, s, v3.Event{Reported: &v3.ReportOutcome{Receipt: id, Digest: g.Digest, Status: "confirmed", SummaryID: 33}})
+	if err := Rollback(s, st, s.Now); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRollbackParksRealCommandsAndRetainsAuthorship(t *testing.T) {
 	s, st, _ := rollbackPilot(t)
 	for i, status := range []string{"posted", "adopted"} {

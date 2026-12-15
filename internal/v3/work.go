@@ -202,6 +202,9 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 var commitRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
+	if s.PendingReport(target.Key()) != nil {
+		return errors.New("reconcile the outstanding report action before fixing this PR")
+	}
 	if j.Pull.Target != target {
 		return errors.New("fix requires the current head")
 	}

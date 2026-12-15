@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
@@ -16,12 +17,18 @@ type Snapshot struct {
 	Complete  bool      `json:"complete"`
 	Comments  []Comment `json:"comments"`
 	SummaryID int64     `json:"summary_id,omitempty"` // prior receipt, when known
+	// Offline snapshots support proposals only. The GitHub reader supplies
+	// the authenticated viewer and actor types for operational previews.
+	Verified bool `json:"-"`
 }
 
 type Comment struct {
-	ID     int64  `json:"id"`
-	Author string `json:"author"`
-	Body   string `json:"body"`
+	ID        int64  `json:"id"`
+	Author    string `json:"author"`
+	Body      string `json:"body"`
+	Minimized bool   `json:"minimized,omitempty"`
+	Owner     bool   `json:"-"`
+	Bot       bool   `json:"-"`
 }
 
 type Proposal struct {
@@ -40,10 +47,46 @@ type Cleanup struct {
 	Action    string `json:"action"` // minimize or delete
 }
 
+// OwnedSummary fails closed on a hidden, altered, missing or ambiguous
+// marker. A marker quoted by a different account never claims ownership.
+func (live Snapshot) OwnedSummary() (Comment, error) {
+	var found Comment
+	if !live.Complete || strings.TrimSpace(live.Actor) == "" {
+		return Comment{}, fmt.Errorf("need posting identity and complete issue comments")
+	}
+	seen := map[int64]bool{}
+	for _, c := range live.Comments {
+		if c.ID <= 0 || seen[c.ID] {
+			return Comment{}, fmt.Errorf("invalid or duplicate issue comment id %d", c.ID)
+		}
+		seen[c.ID] = true
+		if !strings.EqualFold(c.Author, live.Actor) || !strings.Contains(c.Body, marker) {
+			continue
+		}
+		_, _, ok := summary.Parse(live.Key(), c.Body)
+		if !ok || c.Minimized || live.Verified && !c.Owner || found.ID != 0 {
+			return Comment{}, fmt.Errorf("summary was edited, hidden, unowned or more than one matches")
+		}
+		found = c
+	}
+	if live.SummaryID != 0 && live.SummaryID != found.ID {
+		return Comment{}, fmt.Errorf("recorded summary %d is missing or no longer matches", live.SummaryID)
+	}
+	return found, nil
+}
+
 // Plan only proposes cleanup once the full archive is visible on GitHub.
-// A future executor must reacquire the snapshot and revalidate before each
-// operation. A proposal alone never authorizes a write.
+// A proposal alone never authorizes a write.
 func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
+	return PlanAs(s, live, now, "")
+}
+
+// PlanAs includes an optional model attribution within the integrity check.
+func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string) (Proposal, error) {
+	note, err := summary.Note(attribution)
+	if err != nil {
+		return Proposal{}, err
+	}
 	d, err := s.Why(live.Repo, live.PR, now)
 	if err != nil {
 		return Proposal{}, err
@@ -51,66 +94,47 @@ func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
 	if d.Pull.ObservationOnly {
 		return Proposal{}, fmt.Errorf("no changes proposed without repository admin permission")
 	}
-	if d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Hold != "" || d.Pull.Target != live.Target || !live.Complete || strings.TrimSpace(live.Actor) == "" {
-		return Proposal{}, fmt.Errorf("need a verified open head, posting identity and complete issue comments")
+	if d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || d.Hold != "" || d.Pull.Target != live.Target {
+		return Proposal{}, fmt.Errorf("need a verified, eligible open head")
+	}
+	owned, err := live.OwnedSummary()
+	if err != nil {
+		return Proposal{}, err
+	}
+	// A cleanup preview compares against the already-published attribution.
+	// It has no new author and never needs to invent or remove a note.
+	if live.Verified && attribution == "" && owned.ID != 0 {
+		note, _, _ = summary.Parse(live.Key(), owned.Body)
 	}
 	job := s.Jobs[live.Key()]
-	body, full := render(d, job)
-	p := Proposal{Target: live.Target, Action: "create", Body: body, ArchiveComplete: full,
+	body, full := render(d, job, note, live.Verified)
+	p := Proposal{Target: live.Target, Action: Create, Body: body, ArchiveComplete: full,
 		RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
-	seen := map[int64]bool{}
-	for _, c := range live.Comments {
-		if c.ID <= 0 || seen[c.ID] {
-			return Proposal{}, fmt.Errorf("invalid or duplicate issue comment id %d", c.ID)
-		}
-		seen[c.ID] = true
-		if !strings.EqualFold(c.Author, live.Actor) || !strings.Contains(c.Body, marker) {
-			continue
-		}
-		_, payload, ok := strings.Cut(c.Body, "\n")
-		if !ok || c.Body != stamp(live.Key(), payload) || p.SummaryID != 0 {
-			return Proposal{}, fmt.Errorf("summary was edited or more than one matches")
-		}
-		p.Action, p.SummaryID = "update", c.ID
-		if c.Body == body {
+	if owned.ID != 0 {
+		p.Action, p.SummaryID = Update, owned.ID
+		if owned.Body == body {
 			p.Action = "unchanged"
+		} else {
+			// An earlier cleanup may have left the summary as the only
+			// published copy. Overflow cannot silently evict that evidence.
+			_, old, _ := summary.Parse(live.Key(), owned.Body)
+			_, next, ok := summary.Parse(live.Key(), body)
+			if !ok || !summary.PreservesArchive(old, next) {
+				return Proposal{}, fmt.Errorf("update would remove previously archived review evidence")
+			}
 		}
 	}
-	if live.SummaryID != 0 && live.SummaryID != p.SummaryID {
-		return Proposal{}, fmt.Errorf("recorded summary %d is missing or no longer matches", live.SummaryID)
-	}
-	if p.Action != "unchanged" || !full || d.Action != "done" || len(d.Findings) > 0 {
+	if p.Action != "unchanged" || !full {
 		return p, nil
 	}
-	latest := map[int64]*v3.Review{}
-	current := map[int64]bool{}
-	once := map[string]string{}
-	for _, r := range d.Reviewers {
-		if r.Once {
-			once[r.Name] = r.AnsweredHead
-		}
-	}
-	for i := range job.History {
-		r := &job.History[i]
-		// An archive cannot replace live evidence on the next GitHub read.
-		// A bot may reuse an issue comment across heads. A once-per-PR
-		// gate can also depend on a summary from a previous head.
-		if r.Head == live.Head || r.Head == once[r.Reviewer] {
-			current[r.CommentID] = true
-		}
-		if old := latest[r.CommentID]; old == nil || !r.Observed.Before(old.Observed) {
-			latest[r.CommentID] = r
-		}
-	}
+	candidates := v3.CleanupCandidates(d, job, s.Policy)
 	for _, c := range live.Comments {
-		r := latest[c.ID]
-		if r == nil || c.ID == p.SummaryID || r.Body == "" || c.Body != r.Body || (r.Result != "clean" && r.Result != "findings") {
+		candidate, ok := candidates[c.ID]
+		if !ok || c.ID == p.SummaryID || c.Minimized || live.Verified && !c.Bot {
 			continue
 		}
-		bot := s.Policy.Reviewers[r.Reviewer]
-		if strings.EqualFold(c.Author, bot.Login) && strings.HasSuffix(strings.ToLower(c.Author), "[bot]") &&
-			(bot.Cleanup == "minimize" || bot.Cleanup == "delete" && !current[c.ID]) {
-			p.Cleanup = append(p.Cleanup, Cleanup{CommentID: c.ID, Action: bot.Cleanup})
+		if c.Body == candidate.Review.Body && strings.EqualFold(c.Author, candidate.Login) {
+			p.Cleanup = append(p.Cleanup, Cleanup{CommentID: c.ID, Action: candidate.Action})
 		}
 	}
 	return p, nil

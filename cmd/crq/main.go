@@ -1905,6 +1905,13 @@ first, over the last --window (default and maximum 1h, counted by the minute).
   .outcomes  the same activity by status; for PATCH /repos/*/git/refs/heads/* a
              200 is a state write that landed and a 422 one that lost its swap
   .quota     each allowance as GitHub last reported it on a response
+  .day       complete minutes over the past day, independent of --window
+
+In .day, all covers all callers, including v3_shadow and v3_active. Each
+peak_hour counter is the most seen in any 60 consecutive complete minutes.
+The gateway omits peaks until an hour is available and sets complete after
+1,440 full minutes. GraphQL counts requests. Check lowest_graphql_remaining
+for the allowance in points. Older gateways omit .day.
 
 Every GitHub request in the fleet goes through the one server, so this is the
 whole account's crq traffic — and the place to look when the quota runs dry.

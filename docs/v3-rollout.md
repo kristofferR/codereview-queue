@@ -75,6 +75,33 @@ Use `crq requests --window 1h` on the shared gateway to measure traffic.
 Shadow reads appear under `crq-v3-shadow@host`. Active writer and
 ownership requests appear under `crq-v3@host`.
 
+### Verify a day of gateway traffic
+
+`crq requests | jq .day` reports up to 1,440 completed minutes for the
+current gateway process, independent of `--window`. The interval includes
+`start` and excludes `end`. Neither the partial startup minute nor the
+current minute counts. After a restart the interval starts over. An older
+gateway omits this field.
+
+`all` includes `v3_shadow` and `v3_active`. Each group has a `total` and,
+once an hour is available, a `peak_hour`. Each peak is the largest count
+for that counter in any consecutive 60 minutes. Peaks can occur at
+different times. Use the combined peak directly. Adding the group peaks
+or adding overlapping hourly samples can overstate usage.
+
+`rest` and `graphql` count charged requests using the same classification
+as the detailed rows. GraphQL points vary by query. The lowest observed
+remaining allowances come from GitHub headers across all callers.
+Missing observations leave the corresponding minimum absent. Check
+`refused` and `failed` separately. A complete interval includes idle
+minutes, so compare it with the shadow scans and active writer uptime
+before drawing conclusions about a rollout.
+
+```sh
+crq requests | jq -e '.day | select(.complete) |
+  {start, end, all, v3_shadow, v3_active, lowest_core_remaining, lowest_graphql_remaining}'
+```
+
 ## Transfer a pilot
 
 Use the exact lowercase repository list for this writer. Start with a

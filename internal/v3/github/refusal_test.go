@@ -40,7 +40,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fixture struct{ Prefix, Failure, Commit, Progress string }
+	var fixture struct{ Prefix, Failure, Commit, Progress, Footer string }
 	if err := json.Unmarshal(b, &fixture); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 	created, start := at.Add(-time.Hour), at.Add(-time.Minute)
 	failure := fixture.Prefix + fixture.Failure + strings.ReplaceAll(fixture.Commit, "HEAD", head)
 	progress := fixture.Prefix + strings.ReplaceAll(fixture.Progress, "HEAD", head)
-	for _, test := range []string{"closed", "merged", "open", "other head", "quoted", "fenced head", "wrong run", "foreign", "same second", "reused", "gap", "uncertain", "app check", "legacy status", "pending review"} {
+	for _, test := range []string{"closed", "merged", "no walkthrough", "wrong prior head", "open", "other head", "quoted", "fenced head", "wrong run", "foreign", "same second", "reused", "gap", "uncertain", "app check", "legacy status", "pending review"} {
 		t.Run(test, func(t *testing.T) {
 			page := pullPage()
 			page["state"] = "CLOSED"
@@ -65,6 +65,11 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 				page["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(row)}
 			}
 			switch test {
+			case "no walkthrough", "wrong prior head":
+				latest["diff"] = fixture.Prefix + fixture.Failure + fixture.Footer
+				if test == "wrong prior head" {
+					run["diff"] = strings.ReplaceAll(progress, head, strings.Repeat("c", 40))
+				}
 			case "pending review":
 				page["reviews"] = connectionOf(fields{"fullDatabaseId": "70", "author": bot, "state": "PENDING", "commit": fields{"oid": head}})
 			case "app check":
@@ -105,7 +110,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 			if (test == "app check" || test == "legacy status" || test == "pending review") && f.reads > 0 {
 				t.Fatal("fetched cancellation proof despite active reviewer")
 			}
-			if test == "closed" || test == "merged" {
+			if test == "closed" || test == "merged" || test == "no walkthrough" {
 				if proof == nil || proof.Head != head || proof.ID == "" || !proof.IntroducedAt.Equal(start) {
 					t.Fatal("missing run proof", proof)
 				}

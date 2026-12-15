@@ -226,8 +226,15 @@ func V3ClosedFailure(login, body, head string) bool {
 		"> The pull request is closed.\n> <!-- failure_reason_end -->\n\n" +
 		"<!-- end of auto-generated comment: failure by coderabbit.ai -->\n"
 	body = summaryStatus(login, body)
-	if len(head) != 40 || !strings.HasPrefix(body, failure+"\n<!-- walkthrough_start -->\n") || (CodeRabbit{}).IsReviewInProgress(body) {
+	tail, ok := strings.CutPrefix(body, failure+"\n")
+	if !ok || len(head) != 40 || (CodeRabbit{}).IsReviewInProgress(body) {
 		return false
+	}
+	// A first run canceled before the walkthrough has no assessment.
+	// Only the generated checkbox and tips may follow the failure. As
+	// with a walkthrough, edit history must prove the exact run and SHA.
+	if !strings.HasPrefix(tail, "<!-- walkthrough_start -->\n") {
+		return cancellationFooter.MatchString(tail)
 	}
 	// Match the complete sequence of standalone markers. A premature
 	// closer must not hide a conflicting commit further down the report.
@@ -257,6 +264,16 @@ func V3ClosedFailure(login, body, head string) bool {
 	}
 	return len(want) == 0
 }
+
+var cancellationFooter = regexp.MustCompile(`^<!-- autopilot:start -->\n` +
+	`- \[ \] <!-- \{"checkboxId":"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"\} --> ` +
+	`<strong title="Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts">Autofix</strong> · ` +
+	`Keep fixing CodeRabbit findings and required CI, and resolving merge conflicts\n` +
+	`<!-- autopilot:end -->\n<!-- tips_start -->\n+` +
+	`Thanks for using \[CodeRabbit\]\(https://coderabbit\.ai(?:\?[^<>\s]*)?\)! It's free for OSS, and your support helps us grow\. ` +
+	`If you like it, consider giving us a shout-out\.\n+` +
+	`<details>\n<summary><strong>Share</strong></summary>\n<dl>\n<dd>\n<br>\n\n` +
+	`(?:- \[[a-zA-Z]+\]\(https://[^<>\s]+\)\n){4}\n</dd>\n</dl>\n</details>\n\n<!-- tips_end -->\n?$`)
 
 var processingRunRE = regexp.MustCompile("(?m)^- \\*\\*Run ID\\*\\*: `([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`\n" +
 	`\n</dd>\n</dl>\n</details>\n\n<details>\n` +

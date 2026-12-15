@@ -60,7 +60,7 @@ func (c *control) startIntake(opts intake.Config, active bool) error {
 			if !ok {
 				scan.Err = err
 			}
-			c.intake.RecordScan(repo, scan.Open, scan.Archived, scan.RenamedTo, scan.Err)
+			c.intake.RecordScan(repo, scan)
 		}
 		// A PR missing from the open list may have closed. Do not keep
 		// handing out the previous head while its final read is queued.

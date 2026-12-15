@@ -14,6 +14,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 // Budgets count complete observations, not individual HTTP requests. A
@@ -45,12 +46,13 @@ type Status struct {
 }
 
 type Coverage struct {
-	ScannedAt  time.Time `json:"scanned_at,omitzero"`
-	CompleteAt time.Time `json:"complete_at,omitzero"`
-	ObservedAt time.Time `json:"observed_at,omitzero"`
-	Open       int       `json:"open"`
-	Issue      string    `json:"issue,omitempty"`
-	Archived   bool      `json:"archived,omitempty"`
+	Signals    gh.RepoSignals `json:"signals,omitzero"`
+	ScannedAt  time.Time      `json:"scanned_at,omitzero"`
+	CompleteAt time.Time      `json:"complete_at,omitzero"`
+	ObservedAt time.Time      `json:"observed_at,omitzero"`
+	Open       int            `json:"open"`
+	Issue      string         `json:"issue,omitempty"`
+	Archived   bool           `json:"archived,omitempty"`
 }
 
 // Only expose typed causes. Transport errors can contain request URLs and
@@ -81,15 +83,16 @@ func problem(err error) string {
 	}
 }
 
-func (s *Scheduler) RecordScan(repo string, open int, archived bool, renamed string, err error) {
+func (s *Scheduler) RecordScan(repo string, listing github.Listing) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.status.Repositories[repo]
-	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), open, archived
-	c.Issue = problem(err)
-	if renamed != "" {
-		c.Issue = "renamed to " + renamed + ", check allowlist and policy"
-	} else if err == nil {
+	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), listing.Open, listing.Archived
+	c.Signals = listing.Signals
+	c.Issue = problem(listing.Err)
+	if listing.RenamedTo != "" {
+		c.Issue = "renamed to " + listing.RenamedTo + ", check allowlist and policy"
+	} else if listing.Err == nil {
 		c.CompleteAt = c.ScannedAt
 	}
 	s.status.Repositories[repo] = c

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 func scheduler(t *testing.T) *Scheduler {
@@ -466,20 +467,23 @@ func TestFullQueueBackpressuresDiscoveryInsteadOfLosingTail(t *testing.T) {
 func TestCoverageSeparatesListingFromIndividualReadHealth(t *testing.T) {
 	s := scheduler(t)
 	const repo = "acme/repo"
-	s.RecordScan(repo, 3, false, "", nil)
+	s.RecordScan(repo, github.Listing{Open: 3, Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 42}})
 	good := s.Status()
-	s.RecordScan(repo, 0, false, "acme/new", gh.ErrNotFound)
+	s.RecordScan(repo, github.Listing{RenamedTo: "acme/new", Err: gh.ErrNotFound})
 	s.recordRead(target{repo, 7}, &gh.APIError{Status: 401, Body: "private response"})
 	s.recordRead(target{repo, 8}, nil)
 	st := s.Status()
 	key := repo + "#7"
+	if good.Repositories[repo].Signals.Stars != 42 || st.Repositories[repo].Signals.Visibility != "" {
+		t.Fatal("repository signals should be available only on a complete current scan")
+	}
 	if !st.Repositories[repo].CompleteAt.Equal(good.Repositories[repo].CompleteAt) || good.Repositories[repo].Issue != "" ||
 		!strings.Contains(st.Repositories[repo].Issue, "acme/new") || st.Repositories[repo].ObservedAt.IsZero() ||
 		!strings.Contains(st.ReadFailures[key], "credentials") || strings.Contains(st.ReadFailures[key], "private") {
 		t.Fatalf("missing or unsafe coverage: %+v", st)
 	}
 	s.recordRead(target{repo, 7}, nil)
-	s.RecordScan(repo, 4, false, "", nil)
+	s.RecordScan(repo, github.Listing{Open: 4})
 	if len(s.Status().ReadFailures) != 0 || s.Status().Repositories[repo].Issue != "" || st.ReadFailures[key] == "" {
 		t.Fatal("recovery lost or mutated prior snapshot")
 	}

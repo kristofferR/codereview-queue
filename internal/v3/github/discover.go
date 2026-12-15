@@ -14,14 +14,15 @@ import (
 )
 
 type DiscoveryClient interface {
-	LookupRepos(context.Context, []string, []string, bool) (map[string]gh.RepoState, error)
-	MoreOpenPRs(context.Context, string, string, bool) ([]gh.SearchPR, string, error)
+	DiscoverRepos(context.Context, []string) (map[string]gh.RepoState, error)
+	MoreDiscoveredPRs(context.Context, string, string) gh.RepoState
 }
 
 type Listing struct {
 	Open      int
 	RenamedTo string
 	Archived  bool
+	Signals   gh.RepoSignals
 	Err       error
 }
 
@@ -44,7 +45,7 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 	}
 	// Bound each exchange, not the sweep: visiting a page can wait on queue space.
 	requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	listed, err := client.LookupRepos(requestCtx, targets, nil, false)
+	listed, err := client.DiscoverRepos(requestCtx, targets)
 	cancel()
 	if err != nil {
 		return nil, err
@@ -53,22 +54,10 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 	var errs []error
 	for _, repo := range targets {
 		found, ok := listed[repo]
-		var result Listing
-		switch {
-		case found.Err != nil:
-			result.Err = found.Err
-		case !ok || found.Missing:
-			result.Err = gh.ErrNotFound
-		case !strings.EqualFold(found.Name, repo):
-			if name := strings.ToLower(found.Name); v3.ValidRepo(name) {
-				result.RenamedTo = name
-			}
-			result.Err = fmt.Errorf("repository is now %q, check its allowlist and policy", result.RenamedTo)
-		case found.Archived:
-			result.Archived = true
-		default:
-			result.Open, result.Err = visitPages(ctx, client, repo, found, visit)
+		if !ok {
+			found.Missing = true
 		}
+		result := visitPages(ctx, client, repo, found, visit)
 		coverage[repo] = result
 		if result.Err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", repo, result.Err))
@@ -80,39 +69,58 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 	return coverage, errors.Join(errs...)
 }
 
-func visitPages(ctx context.Context, client DiscoveryClient, repo string, found gh.RepoState, visit func(string, int)) (int, error) {
+func visitPages(ctx context.Context, client DiscoveryClient, repo string, page gh.RepoState, visit func(string, int)) Listing {
 	cursors := map[string]bool{}
 	visited := map[int]bool{}
-	page, cursor := found.PRs, found.Next
-	var invalid error
+	signals := page.Signals
+	var result Listing
 	for {
-		for _, pr := range page {
+		if name := strings.ToLower(page.Name); !strings.EqualFold(page.Name, repo) && v3.ValidRepo(name) {
+			result.RenamedTo = name
+		}
+		switch {
+		case page.Err != nil:
+			result.Err = page.Err
+			return result
+		case page.Missing:
+			result.Err = gh.ErrNotFound
+			return result
+		case !strings.EqualFold(page.Name, repo):
+			result.Err = fmt.Errorf("repository is now %q, check its allowlist and policy", result.RenamedTo)
+			return result
+		case page.Archived:
+			result.Archived = true
+			return result
+		}
+		for _, pr := range page.PRs {
 			if ctx.Err() != nil {
-				return len(visited), ctx.Err()
+				result.Err = ctx.Err()
+				return result
 			}
 			// A PR edited while paging can appear twice.
 			if pr.Number < 1 || pr.Repo != "" && !strings.EqualFold(pr.Repo, repo) {
-				invalid = errors.New("invalid or mismatched pull in listing")
+				result.Err = errors.New("invalid or mismatched pull in listing")
 				continue
 			}
 			if !visited[pr.Number] {
 				visit(repo, pr.Number)
 				visited[pr.Number] = true
+				result.Open++
 			}
 		}
-		if cursor == "" {
-			return len(visited), invalid
+		if page.Next == "" {
+			if result.Err == nil {
+				result.Signals = signals
+			}
+			return result
 		}
-		if cursors[cursor] {
-			return len(visited), errors.New("repeated open pull cursor")
+		if cursors[page.Next] {
+			result.Err = errors.New("repeated open pull cursor")
+			return result
 		}
-		cursors[cursor] = true
+		cursors[page.Next] = true
 		requestCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		var err error
-		page, cursor, err = client.MoreOpenPRs(requestCtx, repo, cursor, false)
+		page = client.MoreDiscoveredPRs(requestCtx, repo, page.Next)
 		cancel()
-		if err != nil {
-			return len(visited), err
-		}
 	}
 }

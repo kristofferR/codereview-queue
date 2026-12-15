@@ -97,6 +97,7 @@ assert not os.path.exists('/site-packages/uv.lock')
 
 func TestPinnedFrontendChecks(t *testing.T) {
 	requireSandbox(t)
+	const manifest = `{"workspaces":null}` // Bun treats this as a single package.
 	dir, tree := t.TempDir(), t.TempDir()
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0700); err != nil {
@@ -136,10 +137,14 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 			if strings.HasPrefix(file, "node_modules/tools/") {
 				mode = 0755
 			}
-			if err := tw.WriteHeader(&tar.Header{Name: file, Mode: mode, Size: 6}); err != nil {
+			body := "pinned"
+			if file == "package.json" {
+				body = manifest
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: file, Mode: mode, Size: int64(len(body))}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tw.Write([]byte("pinned")); err != nil {
+			if _, err := tw.Write([]byte(body)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -175,7 +180,7 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(filepath.Join(tree, "package.json"), "pinned")
+	write(filepath.Join(tree, "package.json"), manifest)
 	write(filepath.Join(tree, "bun.lock"), "pinned")
 	write(filepath.Join(tree, "vitest.mjs"), "candidate")
 	if err := p.preparePackages(t.Context(), tree, t.TempDir()); err != nil {
@@ -185,6 +190,110 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 		if err := p.run(t.Context(), tree, argv); err != nil {
 			t.Fatal(argv[0], err)
 		}
+	}
+}
+
+func TestBunWorkspaceInputs(t *testing.T) {
+	const root = `{"workspaces":["api","tools/cli"]}`
+	const child = "tools/cli/package.json"
+	inputs := map[string]string{"package.json": root, "bun.lock": "locked", "api/package.json": "{}", child: `{"name":"cli"}`}
+	tree := t.TempDir()
+	for name, body := range inputs {
+		path := filepath.Join(tree, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pack := func(manifest, member, source string) validationProfile {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		// The manifest can come after the nested inputs.
+		if err := tw.WriteHeader(&tar.Header{Name: "node_modules/", Typeflag: tar.TypeDir, Mode: 0700}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{member, "api/package.json", "bun.lock", "package.json"} {
+			body := inputs[name]
+			if name == "package.json" {
+				body = manifest
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(body))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "bun.tar")
+		if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d, err := parseDependencies([]byte(fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_source":%q}`, path, sha256.Sum256(buf.Bytes()), source)), [][]string{{"bun", "test"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return validationProfile{dependencies: d}
+	}
+	for _, bad := range []validationProfile{
+		pack(root, child, "operator"), pack(root, "wrong/package.json", "project"),
+		pack(`{"workspaces":["api"]}`, child, "project"),
+		pack(`{"workspaces":[],"workspaces":["api","tools/cli"]}`, child, "project"),
+		pack(`{"workspaces":["api","tools/*"]}`, "tools/*/package.json", "project"),
+	} {
+		if err := bad.preparePackages(t.Context(), "", t.TempDir()); err == nil {
+			t.Fatal("unsupported workspace passed preflight")
+		}
+	}
+	p := pack(root, child, "project")
+	for _, candidate := range []string{"", tree} {
+		if err := p.preparePackages(t.Context(), candidate, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A similarly spelled field must never change the exact workspace list.
+	ambiguous := pack(`{"workspaces":["api","tools/cli","extra"],"Workspaces":["api","tools/cli"]}`, child, "project")
+	if err := ambiguous.preparePackages(t.Context(), "", t.TempDir()); err == nil {
+		t.Error("case-insensitive decoding dropped a required workspace")
+	}
+	original := inputs[child]
+	for _, nested := range []string{`{"workspaces":[]}`, `{"workspaces":null}`} {
+		inputs[child] = nested
+		bad := pack(root, child, "project")
+		if err := bad.preparePackages(t.Context(), "", t.TempDir()); err == nil {
+			t.Error("accepted nested workspace declaration", nested)
+		}
+	}
+	inputs[child] = original
+	for _, name := range []string{"tools/node_modules", "tools/cli/bun.lock", child} {
+		path := filepath.Join(tree, name)
+		if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.preparePackages(t.Context(), tree, t.TempDir()); err == nil || !strings.Contains(err.Error(), filepath.Base(name)) {
+			t.Fatalf("workspace change %s: %v", name, err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(tree, child), []byte(inputs[child]), 0600); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(tree, "tools")
+	if err := os.Rename(parent, parent+"-other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("tools-other", parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.preparePackages(t.Context(), tree, t.TempDir()); err == nil || !strings.Contains(err.Error(), "linked workspace") {
+		t.Fatal("accepted a linked workspace parent", err)
 	}
 }
 

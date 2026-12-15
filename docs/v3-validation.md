@@ -156,7 +156,7 @@ paths narrow enough to exclude untested projects and test infrastructure.
 
 ## Supply offline test packages
 
-For a single-package JavaScript or Python project, prepare an uncompressed
+For a JavaScript project or a single-package Python project, prepare an uncompressed
 tar file from a **trusted, reviewed lockfile** on the validation host.
 Start with a clean staging directory, separate from PRs and developer
 checkouts. Check the download sources and package integrity. Disable install
@@ -210,9 +210,8 @@ both project files must match the candidate byte for byte. A change needs
 a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
-only, with no links, duplicate paths or extra top-level entries. Checks
-that need a workspace install or a different package manager need a
-separate plan.
+only, with no links, duplicate paths or extra top-level entries. See below
+for the additional inputs required for Bun workspaces.
 
 Package files lose all executable bits by default. If a test needs a
 packaged helper, verify the exact binary and its provenance when building
@@ -224,6 +223,32 @@ Each entry must be a distinct, nonempty regular file below the package
 directory with owner execute set in the archive. Missing files, directories,
 links and globs fail preflight. Only the listed files regain owner execute
 after the archive digest matches. The package mount stays read-only.
+
+### Bun workspaces with one hoisted install
+
+The root `package.json` can list literal workspace directories, for example
+`"workspaces": ["api", "tools/cli"]`. Start with the root manifest, the
+committed `bun.lock` and every listed `package.json` in its original directory.
+Use a hoisted install only if the checks work with one shared `node_modules`.
+
+```sh
+umask 077
+bun install --frozen-lockfile --ignore-scripts --backend=copyfile --linker=hoisted
+tar --exclude=.bin --exclude=node_modules/@example/api --exclude=node_modules/@example/cli \
+  -cf "$OUT/tests.tar" package.json bun.lock api/package.json tools/cli/package.json node_modules
+sha256sum "$OUT/tests.tar"
+```
+
+Replace the exclusions with the workspace links created by Bun. Never follow
+them into project source. Include `node_modules/` even if removing the links
+leaves it empty. Run `validate` on a known-good commit to confirm
+the tests work without those links. Preflight requires a JSON root manifest
+and exactly one packaged manifest per workspace. Candidate manifests must
+match byte for byte, including for members outside `allowed_paths`. A linked
+directory, local package install or separate lock on a workspace path stops
+validation. Declare `workspaces` only at the root, exactly once. Globs,
+workspace objects, operator locks for workspaces and
+projects that need linked packages require a separate plan.
 
 ### Single-package projects without a committed lockfile
 

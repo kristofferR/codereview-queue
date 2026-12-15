@@ -167,6 +167,13 @@ their separate worker and decision APIs.
 | `done` | The observed head matches the clean checkout and the configured review and merge gates passed. Stop the fix loop. Merge authorization is separate. |
 | `blocked` | Stop and inspect `reason`, `work`, `pending` and `reviewers`. Check for a [pending stack update](v3-stacks.md) before manually restacking a branch behind its parent. |
 
+Late findings still require a fix. With the fix saved, a required reviewer
+that missed the deadline, is unavailable or exceeds a budget can prevent
+publication. In that case `next` and `wait --agent` stop with `blocked`
+and retain your receipt. Inspect the reviewer and applicable policy.
+Waiting longer cannot change the deadline. If a review is still running,
+the writer can keep waiting for its findings even after the deadline.
+
 Honor the top-level `action`. The `status` field describes the writer's
 review decision before local checks. A zero exit code means the command
 returned a result. On a nonzero exit, inspect `crq-v3 why OWNER/REPO PR`

@@ -98,6 +98,9 @@ func newAgentWriter(t *testing.T, active bool, initial *v3.Event) *agentFixture 
 			t.Fatal(err)
 		}
 	})
+	if initial != nil {
+		cli(t, f.dir, "status") // finish startup invalidation before seeding historical snapshots
+	}
 	return f
 }
 
@@ -390,6 +393,52 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.p.Checks = []v3.Check{{Name: "ci", State: "fail"}}
 	f.seed(f.findings("Initial evidence", "one"))
 	f.report("push", "next")
+}
+
+func TestAgentStopsAfterFixingALateReview(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	rule, err := parseRule([]string{"review", "o/r", "--must-answer", "codex", "--deadline", "30m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newAgentWriter(t, true, &v3.Event{At: at, Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{rule}}})
+	first := f.snapshot("")
+	first.At = at
+	if err := f.c.store.Apply(first); err != nil {
+		t.Fatal(err)
+	}
+	f.seed(f.findings("Real issue after the deadline", "one"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	for _, cmd := range [][]string{{"next"}, {"wait", "--agent"}} {
+		r := f.report("blocked", cmd...)
+		if r.Receipt != claim.Receipt || !r.Work.CoversFindings || r.Work.Commit != commit || r.Work.Acknowledged ||
+			r.RecheckAfter != nil || r.Converged || !strings.Contains(r.Reason, "deadline") || !strings.Contains(r.Reason, "codex") {
+			t.Fatal("missed deadline must stop the wait and retain the checkpoint", r)
+		}
+	}
+}
+
+func TestAgentWaitForPendingReviews(t *testing.T) {
+	for _, tc := range []struct {
+		action, status, want string
+	}{
+		{"fix", "budget", "blocked"},
+		{"fix", "unavailable", "blocked"},
+		{"fix", "cooldown", "hold"},
+		// The deadline can mask a running review that keeps a new
+		// assignment from being offered until the receipt settles.
+		{"wait", "timed_out", "hold"},
+	} {
+		v := agentView{Enabled: true, Receipt: 7, Now: time.Now()}
+		v.Pull.Head, v.Action = "original", tc.action
+		v.Work = &v3.WorkStatus{Work: v3.Work{Runner: "manual", Receipt: 7, Commit: "local"}, CoversFindings: tc.action == "fix"}
+		v.Reviewers = []v3.ReviewerStatus{{Name: "audit", Status: tc.status, Selection: v3.Selection{Mode: "required"}}}
+		r := v.plan(agentCheckout{head: "local"})
+		if r.Action != tc.want || (r.RecheckAfter == nil) != (tc.want == "blocked") || r.Push != nil || r.Converged {
+			t.Errorf("%+v produced %s with wake %v", tc, r.Action, r.RecheckAfter)
+		}
+	}
 }
 
 func TestAgentCanFinishLongEditAfterRestart(t *testing.T) {

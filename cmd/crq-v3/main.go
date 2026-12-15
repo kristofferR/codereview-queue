@@ -63,6 +63,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   next [REPO PR] [--wait]      Verify the current checkout and return one agent action
   wait --agent [REPO PR]       Wait for an agent action on the checked out branch
   feedback [REPO PR]           Inspect findings without claiming a job
+  review --source PATH --base SHA --head SHA [--check | --model NAME [--effort LEVEL]]
+                               Inspect a committed diff or send it to a tool-free Codex reviewer
   dismiss REPO PR ID... --reason TEXT   Record a ruling on assigned threadless findings
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO [--runner t3|codex] --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
@@ -189,6 +191,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "review":
+		return localReview(ctx, args, out)
 	case "validate":
 		if len(args) != 4 {
 			return errors.New("usage: crq-v3 validate OWNER/REPO LOCAL_SOURCE COMMIT ABSOLUTE_PROFILE.json")

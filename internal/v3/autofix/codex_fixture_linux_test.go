@@ -31,17 +31,19 @@ func TestCodexOfflineAdapter(t *testing.T) {
 		t.Fatal(err)
 	}
 	schema := filepath.Join(t.TempDir(), "schema.json")
-	if err := os.WriteFile(schema, []byte(editSchema), 0600); err != nil {
-		t.Fatal(err)
-	}
 	bin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := codexCommand(ctx, "", schema, false)
-	cmd.Args = append(cmd.Args[:len(cmd.Args)-2], "--ro-bind", bin, "/fixture", "--", "/fixture", "-test.run=^TestCodexLoopbackOnly$")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("isolated test: %s: %v", out, err)
+	for _, spec := range []string{editSchema, reviewSchema} {
+		if err := os.WriteFile(schema, []byte(spec), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := codexCommand(ctx, "", schema, false)
+		cmd.Args = append(cmd.Args[:len(cmd.Args)-2], "--ro-bind", bin, "/fixture", "--", "/fixture", "-test.run=^TestCodexLoopbackOnly$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated test: %s: %v", out, err)
+		}
 	}
 }
 
@@ -60,6 +62,15 @@ func TestCodexLoopbackOnly(t *testing.T) {
 	if err := os.WriteFile("/private/canary", []byte("hidden-value"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	schema, err := os.ReadFile("/schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	field, answer := "edits", `{"edits":[{"file":"test","before":"old","after":"new"}]}`
+	if string(schema) == reviewSchema {
+		field, answer = "reviewed", `{"result":"clean","reviewed":[1],"findings":[]}`
+	}
+	text, _ := json.Marshal(answer)
 	var seen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" || r.URL.Path != "/v1/responses" {
@@ -70,7 +81,7 @@ func TestCodexLoopbackOnly(t *testing.T) {
 		var request map[string]any
 		if err != nil || json.Unmarshal(in, &request) != nil || !bytes.Contains(in, []byte("fixture-input")) ||
 			!bytes.Contains(in, []byte("<special>:minimal</special>")) || bytes.Contains(in, []byte("hidden-value")) ||
-			r.Header.Get("Authorization") != "" || seen.Swap(true) {
+			!bytes.Contains(in, []byte(field)) || r.Header.Get("Authorization") != "" || seen.Swap(true) {
 			t.Error("unexpected request, authorization or permission context")
 		}
 		if tools, ok := request["tools"].([]any); request["tools"] != nil && (!ok || len(tools) != 0) {
@@ -79,7 +90,7 @@ func TestCodexLoopbackOnly(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, line := range []string{
 			`{"type":"response.created","response":{"id":"resp_1"}}`,
-			`{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"{\"edits\":[{\"file\":\"test\",\"before\":\"old\",\"after\":\"new\"}]}"}]}}`,
+			fmt.Sprintf(`{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":%s}]}}`, text),
 			`{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`,
 		} {
 			fmt.Fprintf(w, "data: %s\n\n", line)
@@ -92,6 +103,13 @@ func TestCodexLoopbackOnly(t *testing.T) {
 	cmd.Stdin = strings.NewReader("fixture-input")
 	cmd.Stderr = os.Stderr
 	data, err := runProposal(t.Context(), cmd, time.Now().Add(time.Minute))
+	if string(schema) == reviewSchema {
+		result, decodeErr := (ReviewInput{lines: []int{1}}).result("local", data)
+		if err != nil || !seen.Load() || decodeErr != nil || result.Result != "clean" {
+			t.Fatal("CLI did not return the expected review", err, decodeErr)
+		}
+		return
+	}
 	var p Proposal
 	if err != nil || !seen.Load() || p.decode(data) != nil || len(p.edits) != 1 || p.edits[0].After != "new" {
 		t.Fatal("CLI did not return the expected proposal", err)

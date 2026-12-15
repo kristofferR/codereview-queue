@@ -116,10 +116,11 @@ type Review struct {
 	Request
 	// Unbound signals can surface work, diagnostics or a shared cooldown.
 	// They never answer a request or release its slot.
-	Unbound          bool      `json:"unbound,omitempty"`
-	Handoff          uint64    `json:"handoff,omitempty"`
-	CommentID        int64     `json:"comment_id,omitempty"`
-	CommentCreatedAt time.Time `json:"comment_created_at,omitzero"`
+	Unbound          bool        `json:"unbound,omitempty"`
+	RefusedRun       *RefusedRun `json:"refused_run,omitempty"`
+	Handoff          uint64      `json:"handoff,omitempty"`
+	CommentID        int64       `json:"comment_id,omitempty"`
+	CommentCreatedAt time.Time   `json:"comment_created_at,omitzero"`
 	// Observed comes from an exact, commit-bound run, not an edit time.
 	DatedSummary   bool       `json:"dated_summary,omitempty"`
 	CheckID        string     `json:"check_id,omitempty"`
@@ -342,6 +343,7 @@ type Job struct {
 	open          map[findingKey]Finding
 	settled       map[findingKey]time.Time
 	threads       map[string]bool
+	refusals      map[string]bool
 }
 
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
@@ -500,6 +502,10 @@ func (s *State) validatePolicy(p Policy) error {
 }
 
 func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if f := r.RefusedRun; f != nil && (!snapshot || !r.Unbound || r.Result != "retry" ||
+		r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID)) {
+		return fmt.Errorf("a refused run needs an authenticated cooldown, run identity and exact commit")
+	}
 	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
 		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
 		return fmt.Errorf("invalid dated review summary")
@@ -509,8 +515,8 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 		return fmt.Errorf("invalid start time for completed review check")
 	}
 	if !r.CommentCreatedAt.IsZero() && (!snapshot || r.CommentID <= 0 ||
-		(r.Result != "clean" && r.Result != "unavailable") || r.CommentCreatedAt.After(r.Observed)) {
-		return fmt.Errorf("invalid creation time for review summary")
+		(r.Result != "clean" && r.Result != "unavailable" && r.RefusedRun == nil) || r.CommentCreatedAt.After(r.Observed)) {
+		return fmt.Errorf("invalid creation time for review comment")
 	}
 	if _, ok := s.Policy.Reviewers[r.Reviewer]; !ok {
 		return fmt.Errorf("unknown reviewer %q", r.Reviewer)
@@ -926,6 +932,11 @@ func (s *State) Accept(e Event) uint64 {
 			for name, a := range round.attempts {
 				s.reduce(Request{p.Target, name}, &a)
 				round.attempts[name] = a
+			}
+			for _, r := range e.Reviews {
+				if r.RefusedRun != nil {
+					s.observeRefusal(j, r)
+				}
 			}
 		}
 		if sameHead && (settledThread || settledPrior && round.confirmPending) {

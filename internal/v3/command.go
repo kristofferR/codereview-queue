@@ -22,6 +22,7 @@ type Command struct {
 	Once              bool       `json:"once,omitempty"`
 	SeenActive        bool       `json:"seen_active,omitempty"`
 	Outcome           *Delivery  `json:"outcome,omitempty"`
+	RefusedAt         time.Time  `json:"refused_at,omitzero"`
 	budgets           []Budget
 }
 
@@ -267,6 +268,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	s.reduce(req, &a)
 	round.attempts[req.Reviewer] = a
 	s.settlePrior(j)
+	s.settleRefusal(j, c)
 	j.Revision = s.Seq
 }
 

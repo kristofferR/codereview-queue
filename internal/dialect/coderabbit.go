@@ -338,8 +338,10 @@ var (
 	promptFileRE      = regexp.MustCompile("^In (?:`@([^`]+)`|@([^:]+)):$")
 	promptBulletRE    = regexp.MustCompile("^- (?:Around line|Line)\\s+([0-9]+)(?:\\s*-\\s*([0-9]+))?:\\s*(.*)$")
 	preMergeFailureRE = regexp.MustCompile(`^(?:(?:[ \t]*|---|<!--[^<>\n]*-->)\n)*\*\*(Failed pre-merge checks \([1-9][0-9]*\))\*\*(?:\n|$)`)
-	preMergeMarkerRE  = regexp.MustCompile("(?i)<!--|-->|</?(?:pre|code)\\b[^>]*>|`+")
-	preMergeRangeRE   = regexp.MustCompile(`(?m)^<details>\n<summary>(?:📥 |<picture>[^\n]*</picture> )?Commits</summary>\n` +
+	preMergeCounterRE = regexp.MustCompile(`^<!-- coderabbit-ai-generated:v1 -->\n+<details>\n<summary><strong>Pre-merge checks: <sup><picture>` +
+		`<img src="https://storage\.googleapis\.com/coderabbit_public_assets/pre-merge-checks-counter-failed-[^"/\n]+\.svg" [^<>\n]*alt="Failed"[^<>\n]*></picture></sup> ([1-9][0-9]*)</strong></summary>\n`)
+	preMergeMarkerRE = regexp.MustCompile("(?i)<!--|-->|</?(?:pre|code)\\b[^>]*>|`+")
+	preMergeRangeRE  = regexp.MustCompile(`(?m)^<details>\n<summary>(?:📥 |<picture>[^\n]*</picture> )?Commits</summary>\n` +
 		`(?:<dl>\n<dd>\n<br>\n)?\n?Reviewing files that changed (?:from the base of the PR and )?between [0-9a-f]{40} and ([0-9a-f]{40})\.\n` +
 		`\n?(?:</dd>\n</dl>\n)?</details>$`)
 )
@@ -457,19 +459,23 @@ func ParseCodeRabbitSubmittedFindings(raw string, review ReviewMeta) []Finding {
 // A check-only submission has no inline location. Require its own commit
 // section and leading heading. Never promote examples in the check text.
 func preMergeFailure(raw, head string) string {
-	if !strings.Contains(raw, "**Failed pre-merge checks (") {
+	if !strings.Contains(raw, "**Failed pre-merge checks (") && !strings.Contains(raw, "pre-merge-checks-counter-failed-") {
 		return ""
 	}
 	body := strings.ReplaceAll(raw, "\r\n", "\n")
-	title := preMergeFailureRE.FindStringSubmatch(body)
-	if title == nil {
+	var title string
+	if match := preMergeFailureRE.FindStringSubmatch(body); match != nil {
+		title = match[1]
+	} else if match := preMergeCounterRE.FindStringSubmatch(body); match != nil {
+		title = "Failed pre-merge checks (" + match[1] + ")"
+	} else {
 		return ""
 	}
 	ranges := preMergeRangeRE.FindAllStringSubmatch(reportMetadata(body), 2)
 	if len(ranges) != 1 || ranges[0][1] != head {
 		return ""
 	}
-	return title[1]
+	return title
 }
 
 // A suggested fix can quote the report itself. Read code and comment

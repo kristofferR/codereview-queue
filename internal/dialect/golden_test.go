@@ -84,6 +84,7 @@ func TestGoldenClassification(t *testing.T) {
 		registryPrimary bool
 	}{
 		{file: "coderabbit/rate-limit-fair-usage.md", rateLimited: true, autoReply: true, availableIn: 48 * time.Minute},
+		{file: "coderabbit/refused-review-run.json", rateLimited: true, availableIn: 56 * time.Minute},
 		// Contains the "does not re-review" boilerplate in its help section —
 		// must still classify as a rate limit, NOT as an already-reviewed ack.
 		{file: "coderabbit/rate-limit-bold-window.md", rateLimited: true, autoReply: true, availableIn: 40 * time.Minute},
@@ -114,6 +115,7 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "coderabbit/already-reviewed.md", alreadyDone: true, autoReply: true},
 		{file: "coderabbit/completion-reply.md", completionReply: true, autoReply: true},
 		{file: "coderabbit/failed-pre-merge.md"},
+		{file: "coderabbit/pre-merge-failed-counter.md"},
 		// The standalone trailer is an ack; a real finding CARRYING the trailer
 		// must stay actionable (a substring match dropped four real findings).
 		{file: "coderabbit/thread-ack-also-applies.md", nonActionable: true},
@@ -149,6 +151,25 @@ func TestGoldenClassification(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			body := readGolden(t, tc.file)
+			if tc.file == "coderabbit/refused-review-run.json" {
+				// Verbatim sections on each side of the account dashboard URL.
+				var captured struct{ Start, Details string }
+				if err := json.Unmarshal([]byte(body), &captured); err != nil {
+					t.Fatal(err)
+				}
+				body = captured.Start + "\n" + captured.Details
+				run, head := V3RefusedRun(CodeRabbitLogin, body)
+				if run != "9989d924-9904-4ef7-a4d2-7c835f39af62" || head != "f605fda0021909cc6de227411c5dd03b38eaab75" {
+					t.Fatalf("missing refusal identity %q %q", run, head)
+				}
+				for _, other := range []string{captured.Start, captured.Details, body + body, "> " + body,
+					strings.Replace(body, head, head+"a", 1), strings.Replace(body, " Commits<", " Example<", 1),
+					strings.Replace(body, "> **Review configuration:**", "> ```", 1)} {
+					if id, _ := V3RefusedRun(CodeRabbitLogin, other); id != "" {
+						t.Fatal("ambiguous refusal became retryable")
+					}
+				}
+			}
 			activeClassifier := classifier
 			if tc.registryPrimary {
 				primary, ok := CoReviewerByName("codex")
@@ -328,6 +349,23 @@ func TestCodeRabbitSubmittedFindings(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubmittedCheckCounterBindsToTheReviewedCommit(t *testing.T) {
+	body := readGolden(t, "coderabbit/pre-merge-failed-counter.md")
+	meta := ReviewMeta{CommitID: "3651b29576b628c2f57da5b7cfc42419c36b00cd"}
+	if got := ParseCodeRabbitSubmittedFindings(body, meta); len(got) != 1 || got[0].Title != "Failed pre-merge checks (1)" {
+		t.Fatalf("missing submitted check: %v", got)
+	}
+	for _, other := range []string{
+		strings.Replace(body, "counter-failed-", "counter-passed-", 1),
+		strings.Replace(body, meta.CommitID, strings.Repeat("0", 40), 1),
+		"Example:\n" + body,
+	} {
+		if got := ParseCodeRabbitSubmittedFindings(other, meta); len(got) != 0 {
+			t.Fatal("unverified header or commit passed")
+		}
 	}
 }
 

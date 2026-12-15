@@ -57,6 +57,19 @@ An older journal that already recorded a binding allowance keeps that
 allowance. A separate primary-off writer can start or roll back without
 moving the grant. Omit `--metered` for both of its commands.
 
+## Refused reviews
+
+An account warning pauses the reviewer across the fleet. A generated
+refusal that includes a new run ID and the exact reviewed commit can
+retire the matching command after GitHub confirms delivery. GitHub must
+have created the comment in a later second than both reservation and
+delivery. An edit to an older comment can update the account cooldown
+but cannot prove when the run began. A refusal cannot settle a running
+review, erase the charge or count as a review answer. After cooldown,
+normal policy and the round deadline
+decide whether another command is eligible. An undated warning or a
+message with no matching run leaves the receipt pending.
+
 ## Before takeover
 
 A pending v2 write can still reach GitHub even after its lease ends.

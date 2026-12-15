@@ -98,10 +98,15 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 			r.Observed, r.DatedSummary = completed, true
 		}
 	case "retry":
-		// An account-wide notice can delay other handoffs but cannot
-		// establish which (if any) specific request was rejected.
+		// The countdown itself applies account-wide. Only a distinct run
+		// on an exact commit can retire a specific delivered request.
 		r.Unbound = true
 		r.Notice = "Account cooldown. Verify the affected request before retrying it."
+		if id, head := dialect.V3RefusedRun(login, c.Body); id != "" && c.ID > 0 && !c.CreatedAt.IsZero() {
+			r.RefusedRun = &v3.RefusedRun{ID: id, Head: head}
+			r.CommentCreatedAt = c.CreatedAt
+			r.Notice = "Account cooldown. Only a new refusal can settle a posted command."
+		}
 	case "":
 		r.Notice = dialect.V3Notice(login, c.Body)
 		if r.Notice == "" {

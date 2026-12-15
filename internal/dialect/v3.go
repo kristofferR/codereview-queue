@@ -141,6 +141,35 @@ func V3ReviewMatches(login, body, head string) bool {
 	return !IsCodexReviewSummary(body) && !IsCodexReviewError(body) && !IsCodexUsageLimit(body)
 }
 
+// The run and commit must come from the same generated refusal. The
+// surrounding walkthrough can contain old commit ranges or quoted input.
+var refusedRunRE = regexp.MustCompile("(?m)^> - \\*\\*Run ID\\*\\*: `([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`\n" +
+	`> ?\n> </dd>\n> </dl>\n> </details>\n> ?\n> <details>\n` +
+	`> <summary><strong><picture><source [^<>\n]+><img [^<>\n]+></picture> Commits</strong></summary>\n` +
+	`> <dl>\n> <dd>\n> <br>\n> ?\n> Reviewing files that changed (?:from the base of the PR and )?between [0-9a-f]{40} and ([0-9a-f]{40})\.\n` +
+	`> ?\n> </dd>\n> </dl>\n> </details>$`)
+
+// V3RefusedRun returns no identity for account-only cooldowns.
+func V3RefusedRun(login, body string) (id, head string) {
+	const start = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
+	const end = "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->"
+	const prefix = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n"
+	if login != CodeRabbitLogin || strings.Count(body, start) != 1 || strings.Count(body, end) != 1 {
+		return "", ""
+	}
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	notice, _, _ := strings.Cut(body, end)
+	if !strings.HasPrefix(notice, prefix+start+"\n\n> [!WARNING]\n> ## Review limit reached\n") ||
+		strings.Count(notice, "**Run ID**") != 1 || strings.Count(notice, "Reviewing files that changed ") != 1 ||
+		strings.Contains(notice[len(prefix)+len(start):], "<!--") || strings.Contains(notice, "```") || strings.Contains(notice, "~~~") {
+		return "", ""
+	}
+	if m := refusedRunRE.FindStringSubmatch(notice); m != nil {
+		return m[1], m[2]
+	}
+	return "", ""
+}
+
 // V3Comment requires a commit witness for PR-local verdicts. Account
 // exhaustion is the exception, as the allowance applies across heads.
 func V3Comment(login, body, head string, at time.Time) (string, *time.Time) {

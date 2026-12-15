@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
 // Coverage limits what a validator can approve. The zero value keeps
@@ -116,16 +118,23 @@ func (c Coverage) Allows(name string) bool {
 }
 
 // Read Git's NUL-delimited records from the private staged store. Disabling
-// rename detection exposes both endpoints. Comparing merges to every parent
-// also catches edits made solely in a merge or discarded from a side branch.
-func (c Coverage) checkRange(ctx context.Context, staged Checkout, base, head string) error {
+// rename detection exposes both endpoints. Check worker merges against
+// every parent, including edits discarded from a side branch.
+func (c Coverage) checkRange(ctx context.Context, staged Checkout, w v3.Work) error {
 	if !c.Scoped() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	mergeDiff := "--diff-merges=separate"
+	if w.Runner == "stack" {
+		// The coordinator builds this merge on the existing child. Comparing
+		// to its second parent would count the child's own files as new.
+		// Keep walking the full range, including the incoming commits.
+		mergeDiff = "--diff-merges=first-parent"
+	}
 	cmd := command(ctx, staged.Path, nil, "git", "log", "--format=", "--raw", "-z", "--no-abbrev",
-		"--no-renames", "--ignore-submodules=none", "--full-history", "--diff-merges=separate", "--root", base+".."+head, "--")
+		"--no-renames", "--ignore-submodules=none", "--full-history", mergeDiff, "--root", w.Head+".."+w.Commit, "--")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

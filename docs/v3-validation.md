@@ -88,6 +88,10 @@ permits changes only to regular files. A change involving a symlink or
 submodule on either side requires manual review. Editing the allowlist
 changes the profile digest and cannot broaden an existing receipt.
 
+For a stack update the coordinator builds the merge itself. It checks
+the changes relative to the existing child and walks the incoming history.
+An unchanged file already on the child can stay outside `allowed_paths`.
+
 The sandbox still sees the full candidate. The list limits which changes
 may be published and does not measure test coverage. Keep the permitted
 paths narrow enough to exclude untested projects and test infrastructure.

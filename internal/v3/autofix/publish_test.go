@@ -261,7 +261,7 @@ func TestCoverageChecksEveryCommitAndBothFileModes(t *testing.T) {
 		{"ignored gitlink alongside code", base, module, false},
 		{"symlink replaced", base, revision("100644", "src/alias", link), false},
 	} {
-		err := c.checkRange(t.Context(), Checkout{Path: dir}, tc.from, tc.to)
+		err := c.checkRange(t.Context(), Checkout{Path: dir}, v3.Work{Target: v3.Target{Head: tc.from}, Commit: tc.to})
 		if (err == nil) != tc.allow {
 			t.Errorf("%s: got %v, want allowed=%v", tc.name, err, tc.allow)
 		}

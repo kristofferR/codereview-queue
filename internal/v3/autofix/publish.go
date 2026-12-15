@@ -85,29 +85,42 @@ func (v Validator) prepare(dir string) (string, error) {
 	return path, nil
 }
 
-// Never run credentialed Git in a checkout the worker has used. Both fetch
-// and push use a fresh bare store with no inherited config or remote.
-func githubGit(ctx context.Context, dir string, p v3.Pull, commit string) error {
-	if !ManagedBranch(p) {
-		return errors.New("fix requires an administered same-repository PR branch with a verified base")
+type remoteBranch struct{ repo, branch, head string }
+
+// A stack fetch brings both advertised branches into one private bare store.
+// Each push names exactly one destination, guarded by requireExpectedTip.
+func (b remoteBranch) transfer(ctx context.Context, dir, parent, commit string) error {
+	if !v3.ValidRepo(b.repo) || b.branch == "" || !fullSHA.MatchString(b.head) || parent != "" && (parent == b.branch || commit != "") {
+		return errors.New("invalid PR transfer")
 	}
-	if _, err := run(ctx, dir, nil, "git", "check-ref-format", "refs/heads/"+p.Branch); err != nil {
-		return errors.New("invalid pull request branch")
+	for _, name := range []string{b.branch, parent} {
+		if name != "" {
+			if _, err := run(ctx, dir, nil, "git", "check-ref-format", "refs/heads/"+name); err != nil {
+				return errors.New("invalid pull request branch")
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	args := []string{"-c", "credential.helper=", "-c", "credential.https://github.com.helper=!gh auth git-credential",
 		"-c", "http.followRedirects=false", "-c", "transfer.fsckObjects=true", "--git-dir=objects.git"}
-	operation, refspec := "fetch", "refs/heads/"+p.Branch+":refs/crq/base"
+	operation, refspec := "fetch", "refs/heads/"+b.branch+":refs/crq/base"
 	if commit == "" {
-		args = append(args, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules")
+		depth := "--depth=1"
+		if parent != "" {
+			depth = "--depth=260" // each stack layer can span up to 128 commits
+		}
+		args = append(args, "fetch", "--quiet", depth, "--no-tags", "--no-recurse-submodules")
 	} else if fullSHA.MatchString(commit) {
-		operation, refspec = "push", commit+":refs/heads/"+p.Branch
+		operation, refspec = "push", commit+":refs/heads/"+b.branch
 		args = append(args, "push", "--quiet", "--no-follow-tags", "--recurse-submodules=no")
 	} else {
 		return errors.New("publication requires the full commit SHA")
 	}
-	args = append(args, "--", "https://github.com/"+p.Repo+".git", refspec)
+	args = append(args, "--", "https://github.com/"+b.repo+".git", refspec)
+	if parent != "" {
+		args = append(args, "refs/heads/"+parent+":refs/crq/parent")
+	}
 	cmd := command(ctx, dir, nil, "git", args...)
 	for i, kv := range cmd.Env {
 		if strings.HasPrefix(kv, "GIT_ALLOW_PROTOCOL=") {
@@ -119,7 +132,7 @@ func githubGit(ctx context.Context, dir string, p v3.Pull, commit string) error 
 			cmd.Env = append(cmd.Env, k+"="+val)
 		}
 	}
-	cmd.Env = append(cmd.Env, "GH_PROMPT_DISABLED=1", "CRQ_EXPECT_REF=refs/heads/"+p.Branch, "CRQ_EXPECT_HEAD="+p.Head, "CRQ_EXPECT_COMMIT="+commit)
+	cmd.Env = append(cmd.Env, "GH_PROMPT_DISABLED=1", "CRQ_EXPECT_REF=refs/heads/"+b.branch, "CRQ_EXPECT_HEAD="+b.head, "CRQ_EXPECT_COMMIT="+commit)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("GitHub %s was not confirmed, inspect the branch and receipt: %w", operation, err)
 	}
@@ -127,8 +140,11 @@ func githubGit(ctx context.Context, dir string, p v3.Pull, commit string) error 
 }
 
 func (c Checkout) PrepareRemote(ctx context.Context, p v3.Pull) error {
+	if !ManagedBranch(p) {
+		return errors.New("fix requires an administered same-repository PR branch with a verified base")
+	}
 	return c.prepare(ctx, p.Head, func() error {
-		return githubGit(ctx, c.root, p, "")
+		return (remoteBranch{p.Repo, p.Branch, p.Head}).transfer(ctx, c.root, "", "")
 	})
 }
 
@@ -196,6 +212,15 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if err := c.VerifyResult(ctx, w); err != nil {
 		return err
 	}
+	return validateAndSend(ctx, filepath.Join(c.root, "objects.git"), remoteBranch{p.Repo, p.Branch, p.Head}, w, validator, func(ctx context.Context) (time.Time, error) {
+		if err := c.VerifyResult(ctx, w); err != nil {
+			return time.Time{}, err
+		}
+		return authorize(ctx)
+	})
+}
+
+func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
 	temp, err := os.MkdirTemp("", "crq-verify-")
 	if err != nil {
 		return err
@@ -205,7 +230,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if err != nil {
 		return err
 	}
-	if err := staged.Prepare(ctx, filepath.Join(c.root, "objects.git"), w.Commit); err != nil {
+	if err := staged.Prepare(ctx, source, w.Commit); err != nil {
 		return err
 	}
 	if _, err := staged.git(ctx, "merge-base", "--is-ancestor", w.Head, w.Commit); err != nil {
@@ -241,7 +266,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if _, err := run(ctx, send, nil, "git", "init", "--bare", "--template=", "-q", "objects.git"); err != nil {
 		return err
 	}
-	if _, err := run(ctx, send, nil, "git", "--git-dir=objects.git", "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--update-shallow", "--", filepath.Join(c.root, "objects.git"), w.Commit+":refs/crq/candidate"); err != nil {
+	if _, err := run(ctx, send, nil, "git", "--git-dir=objects.git", "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-recurse-submodules", "--no-tags", "--update-shallow", "--", source, w.Commit+":refs/crq/candidate"); err != nil {
 		return err
 	}
 	hooks := filepath.Join(send, "objects.git", "hooks")
@@ -255,9 +280,6 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	// Git silently skips a non-executable hook, including on noexec mounts.
 	if _, err := exec.LookPath(hook); err != nil {
 		return errors.New("the remote tip check must be executable before publication")
-	}
-	if err := c.VerifyResult(ctx, w); err != nil {
-		return err
 	}
 	// Bound the grant by both clocks, even when the control socket is
 	// forwarded. A lease that cannot cover startup must never launch Git.
@@ -274,5 +296,5 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if push.Err() != nil {
 		return errors.New("publication grant missing or expired, retaining the receipt")
 	}
-	return githubGit(push, send, p, w.Commit)
+	return dest.transfer(push, send, "", w.Commit)
 }

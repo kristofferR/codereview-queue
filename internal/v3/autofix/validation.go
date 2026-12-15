@@ -238,7 +238,7 @@ func (v Validator) runIsolated(ctx context.Context, staged Checkout, temp string
 	if id != v.ID {
 		return errors.New("validation profile bytes do not match the receipt")
 	}
-	if err := p.coverage.checkRange(ctx, staged, w.Head, w.Commit); err != nil {
+	if err := p.coverage.checkRange(ctx, staged, w); err != nil {
 		return err
 	}
 	return p.runTests(ctx, staged, temp)

@@ -1982,14 +1982,13 @@ func TestLoopDoesNotBlockOnThreadlessReviewBodyFromPreviousHead(t *testing.T) {
 	store := NewMemoryStore(cfg)
 	svc := NewService(cfg, gh, store, nil)
 
-	go func() {
-		time.Sleep(5 * time.Millisecond)
+	gh.postHook = func() {
 		fresh := ghapi.Review{ID: 8, CommitID: pull.Head.SHA, SubmittedAt: time.Now().UTC()}
 		fresh.User.Login = "coderabbitai[bot]"
 		gh.mu.Lock()
 		gh.reviews[fakeKey("owner/repo", 12)] = append(gh.reviews[fakeKey("owner/repo", 12)], fresh)
 		gh.mu.Unlock()
-	}()
+	}
 
 	report, code, err := svc.Loop(ctx, "owner/repo", 12)
 	if err != nil {

@@ -67,6 +67,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   why REPO PR                  Explain the decision for a job
   wait REPO PR                 Attach until the decision leaves wait
   next [REPO PR] [--wait]      Verify the current checkout and return one agent action
+  next [REPO PR] --receipt N --renew
+                               Recheck an expired manual claim in its original checkout
   wait --agent [REPO PR]       Wait for an agent action on the checked out branch
   feedback [REPO PR]           Inspect findings without claiming a job
   review --source PATH --base SHA --head SHA [--check | --model NAME [--effort LEVEL]]

@@ -189,7 +189,7 @@ func agentIntentRepo(body []byte) string {
 		case "repo":
 			repo, _ = value.(string)
 		case "pr", "head", "branch", "base_branch", "base_head", "stack", "policy_revision", "host",
-			"receipt", "local_head", "dirty", "release", "verified", "valid_until", "proof", "reason":
+			"receipt", "local_head", "dirty", "release", "renew", "verified", "valid_until", "proof", "reason":
 		default:
 			return ""
 		}

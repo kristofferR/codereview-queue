@@ -120,6 +120,23 @@ func relayWithWriter(t *testing.T, handle http.HandlerFunc) http.Handler {
 	}}}).routes()
 }
 
+func TestV3AgentRelayRenewal(t *testing.T) {
+	const intent = `{"repo":"o/r","pr":7,"receipt":123,"host":"mac","renew":true}`
+	handler := relayWithWriter(t, func(w http.ResponseWriter, r *http.Request) {
+		if body, err := io.ReadAll(r.Body); err != nil || string(body) != intent {
+			t.Errorf("lost renewal intent: %s (%v)", body, err)
+		}
+		io.WriteString(w, `{"writer":true}`)
+	})
+	for _, path := range []string{"/verify", ""} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, relayRequest("POST", path, intent))
+		if w.Code != 200 || w.Header().Get("X-CRQ-Agent") != "1" {
+			t.Fatalf("renewal relay %s: %d", path, w.Code)
+		}
+	}
+}
+
 func TestV3AgentRelay(t *testing.T) {
 	var calls atomic.Int32
 	handler := relayWithWriter(t, func(w http.ResponseWriter, r *http.Request) {

@@ -229,9 +229,28 @@ checkout or writer revision changed, inspect the current state and rerun
 `next`. New interactive claims allow two hours between heartbeats. Check
 `work.lease_until` for the exact expiry, especially on older receipts.
 For a long edit, rerun `next` after the first hour and before expiry to
-renew the claim. An expired heartbeat keeps ownership reserved. `next` cannot renew
-it automatically. Verify the original owner and checkout before using the
-[explicit work recovery commands](v3.md) or releasing preserved work.
+renew the claim. An expired heartbeat keeps ownership reserved. Ordinary
+`next` cannot renew it automatically.
+
+If the lease expired while waiting for reviews, verify that you are the
+original owner in the same session and checkout. Check that the checkout
+is clean at the last saved commit, or the original PR head if there was
+no checkpoint. Use the receipt you saved when you claimed the work.
+
+```sh
+crq next "$repo" "$pr" --receipt "$receipt" --renew
+```
+
+The writer checks the PR and its stack again. A changed base, hold, lost
+access or unpublished edits beyond the checkpoint require reconciliation.
+Renewal retains the assignment when the evidence still matches. If
+`next` returns `fix` for new findings, it records the new assignment
+at the saved commit. Follow the returned action even if the previous
+result said `push`.
+If the response is lost, rerun ordinary `next` with the same receipt and
+inspect the lease before retrying. Upgrade the client, gateway and writer
+together for this option. When the original checkout is unavailable,
+use the [explicit work recovery commands](v3.md) after verifying the owner.
 
 After the writer sees that exact saved commit as the current head and
 the checkout is clean, `next` can acknowledge the result and wait for the

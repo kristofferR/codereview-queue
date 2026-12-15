@@ -62,6 +62,11 @@ return `fix` with a new receipt. Use the latest top-level `receipt` from then on
 Stop at `done`. When blocked, inspect `reason`, `pending` and `work`.
 New interactive claims last two hours between heartbeats. Check
 `work.lease_until` before long edits. Expiry still reserves ownership.
+After expiry, only the original owner in the same session and clean
+checkout at the saved checkpoint (or original head) may run
+`crq next REPO PR --receipt N --renew`. Use your saved receipt, verify
+the commit first and follow the new action. If the route lacks this
+option or the checkout changed, preserve the work and inspect the claim.
 Never fall back to `crq loop`, enqueue, direct triggers or another writer
 when a v3 route is unavailable. The v2 claim duration and recovery rules
 below apply only to unmapped repositories.

@@ -52,6 +52,9 @@ func title(w v3.Work) string { return fmt.Sprintf("crq-v3 %s fix %d", w.Key(), w
 // Register the exact checkout, require its echoed canonical root, then pass
 // the new id to start. A changed CLI response must fail before dispatch.
 func (c Checkout) Project(ctx context.Context, w v3.Work) (string, error) {
+	if w.Runner != "t3" || !c.matches(w) {
+		return "", errors.New("T3 project does not match the checkout receipt")
+	}
 	label := title(w)
 	out, err := run(ctx, c.Path, nil, "t3", "project", "add", "--title", label, c.Path)
 	if err != nil {
@@ -82,7 +85,7 @@ type thread struct {
 }
 
 func (c Checkout) Start(ctx context.Context, d v3.Decision, m Model, instructions string) (string, error) {
-	if d.Work == nil || !d.Work.MayStart || d.Work.ProjectID == "" || d.Work.Phase != "starting" || d.Work.CancelRequested || d.Work.Expired || d.Unverified ||
+	if d.Work == nil || d.Work.Runner != "t3" || !c.matches(d.Work.Work) || !d.Work.MayStart || d.Work.ProjectID == "" || d.Work.Phase != "starting" || d.Work.CancelRequested || d.Work.Expired || d.Unverified ||
 		d.Pull.Target != d.Work.Target || d.Pull.Closed || d.Pull.Draft || d.Hold != "" {
 		return "", errors.New("T3 launch no longer authorized")
 	}
@@ -137,7 +140,7 @@ var ErrNoThread = errors.New("no T3 thread found for this receipt")
 
 // A crash between start and bind must never result in a second start.
 func (c Checkout) Recover(ctx context.Context, w v3.Work) (string, error) {
-	if w.ThreadID != "" || w.ProjectID == "" {
+	if w.Runner != "t3" || !c.matches(w) || w.ThreadID != "" || w.ProjectID == "" {
 		return "", errors.New("no pending T3 launch")
 	}
 	out, err := run(ctx, c.Path, nil, "t3", "thread", "list", "--json", "--project", w.ProjectID)
@@ -161,7 +164,7 @@ func (c Checkout) Recover(ctx context.Context, w v3.Work) (string, error) {
 // Polling is read-only, including when the coordinator has requested
 // cancellation. The CLI's send command queues a turn and cannot interrupt.
 func (c Checkout) Progress(ctx context.Context, w v3.Work) (string, error) {
-	if w.ThreadID == "" || w.ProjectID == "" {
+	if w.Runner != "t3" || !c.matches(w) || w.ThreadID == "" || w.ProjectID == "" {
 		return "", errors.New("missing T3 identity")
 	}
 	out, err := run(ctx, c.Path, nil, "t3", "thread", "show", "--json", "--messages", "0", w.ThreadID)

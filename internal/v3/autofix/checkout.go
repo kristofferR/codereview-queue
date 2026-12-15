@@ -20,8 +20,9 @@ import (
 )
 
 type Checkout struct {
-	root string
-	Path string
+	root    string
+	Path    string
+	receipt uint64
 }
 
 type Result struct {
@@ -45,7 +46,11 @@ func Local(dir string, receipt uint64) (Checkout, error) {
 		return Checkout{}, errors.New("fixes require an owner-only v3 directory and a valid receipt")
 	}
 	base := filepath.Join(root, "fix-"+strconv.FormatUint(receipt, 10))
-	return Checkout{root: base, Path: filepath.Join(base, "checkout")}, nil
+	return Checkout{root: base, Path: filepath.Join(base, "checkout"), receipt: receipt}, nil
+}
+
+func (c Checkout) matches(w v3.Work) bool {
+	return c.receipt != 0 && c.receipt == w.Receipt && c.Path == filepath.Join(c.root, "checkout")
 }
 
 // Keep GitHub, queue, SSH and provider tokens out of both commands. The
@@ -208,7 +213,7 @@ func (c Checkout) Busy(ctx context.Context) (bool, error) {
 // Keep the bare object store and T3 history. Git refuses to remove a locked
 // or modified worktree. Retain even ignored files and unpublished commits.
 func (c Checkout) Cleanup(ctx context.Context, w v3.Work) error {
-	if !w.Acknowledged || w.Dirty || w.Commit != "" && !w.Pushed {
+	if !c.matches(w) || !w.Acknowledged || w.Dirty || w.Commit != "" && !w.Pushed {
 		return errors.New("acknowledge and reconcile the result before removing the checkout")
 	}
 	r, err := c.Inspect(ctx, w.Head)

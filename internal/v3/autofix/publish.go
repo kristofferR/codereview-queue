@@ -145,6 +145,9 @@ if read -r extra; then exit 1; fi
 `
 
 func (c Checkout) VerifyResult(ctx context.Context, w v3.Work) error {
+	if !c.matches(w) {
+		return errors.New("checkout does not match the publication receipt")
+	}
 	result, err := c.Inspect(ctx, w.Head)
 	if err != nil || result.Dirty || result.Commit != w.Commit {
 		return errors.New("checkout changed after the worker completed")

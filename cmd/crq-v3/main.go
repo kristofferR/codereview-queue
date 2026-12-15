@@ -36,8 +36,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
                                Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
   refresh REPO PR              Read a watched PR through the writer's intake budget
-  policy [FILE]                Read or replace the ordered policy
-  rule set ID REPO [flags]     Upsert a rule (use * for fleet scope)
+  policy [FILE]                Read policy or replace it outside an active transfer
+  rule set ID REPO [flags]     Upsert a rule (active transfers require one repo)
   rule preview ID REPO [flags] List affected jobs without applying the rule
   rule remove ID               Remove one rule
   event FILE                   Submit one pull, review, resolution or priority

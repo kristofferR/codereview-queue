@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,28 +131,9 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	return d, err
 }
 
-func ruleChange(s *v3.State, now time.Time, id string, rule *v3.Rule) (v3.Event, error) {
-	p := s.Policy
-	p.Rules = slices.Clone(p.Rules)
-	i := slices.IndexFunc(p.Rules, func(r v3.Rule) bool { return r.ID == id })
-	switch {
-	case rule == nil && i < 0:
-		return v3.Event{}, fmt.Errorf("unknown rule %q", id)
-	case rule == nil:
-		p.Rules = slices.Delete(p.Rules, i, i+1)
-	case rule.Expires != nil && !rule.Expires.After(now):
-		return v3.Event{}, errors.New("rule already expired")
-	case i < 0:
-		p.Rules = append(p.Rules, *rule)
-	default:
-		p.Rules[i] = *rule
-	}
-	return v3.Event{Policy: &p}, nil
-}
-
 func (c *control) rule(id string, rule *v3.Rule) error {
-	err := c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
-		return ruleChange(s, now, id, rule)
+	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {
+		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
 	})
 	// A PR named by an agent may have just opened. Don't wait for the
 	// next discovery sweep. The scheduler enforces its allowlist and budget.
@@ -326,7 +306,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
-			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil ||
+			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return

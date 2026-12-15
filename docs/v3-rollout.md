@@ -102,7 +102,9 @@ The active writer verifies the original directory, host, export, repository
 list and current ownership. Its ID incorporates a salted digest of the local
 OS machine ID. A backup on another machine cannot activate the grant even
 if that machine has the same hostname. Keep the original host available for
-rollback. The imported policy stays fixed for this transfer. When fleet
+rollback. The imported policy stays fixed for this transfer. Operators can
+[add scoped rules](v3.md#rules-on-a-transferred-writer) within those
+permissions on the private writer socket. When fleet
 exclusions change, restart the v3 writer to refresh the affected observations.
 A failed or interrupted takeover may have fenced the repositories. Inspect
 the saved handover and current enrollment before proceeding. Keep the

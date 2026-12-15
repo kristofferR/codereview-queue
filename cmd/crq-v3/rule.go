@@ -137,11 +137,7 @@ type rulePreview struct {
 
 func previewRule(s *v3.State, now time.Time, rule v3.Rule) (rulePreview, error) {
 	result := rulePreview{PolicyRevision: s.PolicyRevision, Rule: rule, Open: []v3.Target{}}
-	e, err := ruleChange(s, now, rule.ID, &rule)
-	if err != nil {
-		return result, err
-	}
-	e.At = now
+	e := v3.Event{At: now, Version: v3.JournalVersion, RuleEdit: &v3.RuleEdit{ID: rule.ID, Set: &rule}}
 	if err := s.Check(e); err != nil {
 		return result, err
 	}

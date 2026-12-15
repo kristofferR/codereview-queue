@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const defaultReviewRounds = 10
+
 type ReviewerStatus struct {
 	Name string `json:"name"`
 	Selection
@@ -200,7 +202,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	if e.maxReviewRounds != nil {
 		d.MaxReviewRounds = *e.maxReviewRounds
 	} else if !s.legacy {
-		d.MaxReviewRounds = 10
+		d.MaxReviewRounds = defaultReviewRounds
 	}
 	d.Unverified = d.Unverified || stale
 	if !p.Closed && !p.Draft && p.SkipReason == "" && !d.Unverified && j.Hold == "" && !p.ObservationOnly {
@@ -394,7 +396,9 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 			return "", false
 		}
 	}
-	for other, sel := range e.reviewers {
+	// A later rule can require an extra answer, but cannot turn it into
+	// permission to waive the original review.
+	for other, sel := range m.Policy.resolve(j.Pull, now).reviewers {
 		if other != name && sel.Mode == "required" && sel.MustAnswer && !sel.Once {
 			return name, mode == "required"
 		}

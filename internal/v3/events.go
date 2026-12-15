@@ -145,10 +145,11 @@ type Resolution struct {
 // Event is the wire format and the journal record. Exactly one operation is
 // allowed. At is assigned by the writer and explicit in offline traces.
 type Event struct {
-	At     time.Time `json:"at,omitzero"`
-	Import *Import   `json:"import,omitempty"`
-	Policy *Policy   `json:"policy,omitempty"`
-	Pull   *Pull     `json:"pull,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+	Import   *Import   `json:"import,omitempty"`
+	Policy   *Policy   `json:"policy,omitempty"`
+	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
+	Pull     *Pull     `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
 	Reviews []Review `json:"reviews,omitempty"`
@@ -636,7 +637,8 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
+	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil,
+		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
 		}
@@ -688,9 +690,14 @@ func (s *State) Check(e Event) error {
 		if h.ReconciledV2 || h.CancelPrior != "" {
 			return s.checkV2Reconciliation(j, h)
 		}
+	case e.RuleEdit != nil:
+		if e.Version < 9 {
+			return fmt.Errorf("individual rule edits require journal version 9 or later")
+		}
+		return s.checkRuleEdit(*e.RuleEdit, e.At)
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
-			return fmt.Errorf("the active policy is bound to the fenced import")
+			return fmt.Errorf("the active baseline is bound to the transfer, use rule set or rule remove")
 		}
 		return s.validatePolicy(*e.Policy)
 	case e.Invalidate != nil:
@@ -860,8 +867,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		j.Hold = strings.TrimSpace(e.Hold.Reason)
 		s.activate(j)
-	case e.Policy != nil:
-		s.Policy = *e.Policy
+	case e.Policy != nil || e.RuleEdit != nil:
+		if e.RuleEdit != nil {
+			s.Policy = s.Policy.edited(*e.RuleEdit)
+		} else {
+			s.Policy = *e.Policy
+		}
 		s.PolicyRevision = s.Seq
 		for _, j := range s.Jobs {
 			s.activate(j)

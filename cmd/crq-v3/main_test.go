@@ -181,6 +181,48 @@ func TestRulePreviewBacklog(t *testing.T) {
 	}
 }
 
+func TestTransferredRuleCLI(t *testing.T) {
+	dir := t.TempDir()
+	m := v3.Import{SHA256: strings.Repeat("a", 64), Repos: []string{"o/r"}, Primary: "audit", FenceID: "pilot", WriterHost: "host",
+		Policy: v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]"}},
+			Rules: []v3.Rule{{ID: "baseline", Scope: v3.Scope{Repo: "o/r"}, Reviewers: map[string]v3.Selection{"audit": {Mode: "required", MustAnswer: true}}}}}}
+	record, err := json.Marshal(v3.Event{Version: 8, At: time.Now().UTC().Add(-time.Minute), Import: &m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), append(record, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, stop := start(t, dir)
+	baseline := cli(t, dir, "policy")
+	var preview rulePreview
+	raw := cli(t, dir, "rule", "preview", "slower", "o/r", "--prs", "2,3", "--deadline", "1h")
+	if json.Unmarshal([]byte(raw), &preview) != nil || len(preview.Unknown) != 2 || cli(t, dir, "policy") != baseline {
+		t.Fatal(raw)
+	}
+	cli(t, dir, "rule", "set", "slower", "o/r", "--prs", "2,3", "--deadline", "1h")
+	stop()
+	start(t, dir)
+	var p v3.Policy
+	if json.Unmarshal([]byte(cli(t, dir, "policy")), &p) != nil || len(p.Rules) != 2 || p.Rules[1].ID != "slower" {
+		t.Fatal("lost scoped edit on upgrade and restart", p)
+	}
+	for _, args := range [][]string{
+		{"rule", "remove", "baseline"},
+		{"rule", "preview", "skip", "o/r", "--skip", "audit"},
+		{"rule", "set", "skip", "o/r", "--skip", "audit"},
+		{"event", `{"rule_edit":{"id":"slower"}}`},
+	} {
+		if run(t.Context(), append([]string{"--dir", dir}, args...), nil, io.Discard) == nil {
+			t.Fatal("accepted", args)
+		}
+	}
+	cli(t, dir, "rule", "remove", "slower")
+	if got := cli(t, dir, "policy"); got != baseline {
+		t.Fatal("changed the imported policy", got)
+	}
+}
+
 func TestManualFixClaimAndHold(t *testing.T) {
 	dir := t.TempDir()
 	_, stop := start(t, dir)

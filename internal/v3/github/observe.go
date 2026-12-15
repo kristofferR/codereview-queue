@@ -38,7 +38,7 @@ func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, r
 	}
 	p, reviews, err := s.observe(repo, policy, now, skip)
 	if err == nil && len(pending) != 0 {
-		s.verifyRefusals(ctx, client, reviews, pending)
+		s.verifyRefusals(ctx, client, reviews, pending, now)
 	}
 	return p, reviews, err
 }

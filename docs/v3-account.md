@@ -81,7 +81,9 @@ first appear in a later second than both reservation and delivery. For
 a reused comment the writer checks GitHub's edit history back to creation.
 Every revision must come from the same bot. Missing, redacted, ambiguous
 or incomplete history (including more than 25 revisions) leaves the
-receipt pending. Reusing a run ID across comments disqualifies that run.
+receipt pending. The latest revision must match the observed body and its
+edit time. Other metadata may advance GitHub's update time independently.
+Reusing a run ID across comments disqualifies that run.
 The writer checks edit history only after confirming delivery. A countdown
 edit still updates the account cooldown.
 A refusal cannot settle a running
@@ -89,6 +91,13 @@ review, erase the charge or count as a review answer. After cooldown,
 normal policy and the round deadline
 decide whether another command is eligible. An undated warning or a
 message with no matching run leaves the receipt pending.
+
+Closing a PR alone never retires a posted command. If the bot replaces an
+active review with a cancellation because the PR closed, the writer checks
+the complete edit history of that comment. The immediately preceding
+revision must introduce a new run on the same full commit after delivery.
+The cancellation must name the closed head. This retires the attempt and
+preserves its charge without creating an answer or an account cooldown.
 
 ## Before takeover
 

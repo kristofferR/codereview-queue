@@ -138,6 +138,13 @@ func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirma
 	for _, c := range v.Comments {
 		v.Active = v.Active || c.Bot && c.User.Login == cfg.Login
 	}
+	return s.reviewActivity(v, policy, cfg, confirmationAfter, now)
+}
+
+// A pending review, app check or legacy status can veto both a new
+// command and the retirement of an old one. Neither grants an answer.
+func (s snapshot) reviewActivity(v DispatchView, policy v3.Policy, cfg v3.Reviewer, confirmationAfter, now time.Time) (DispatchView, error) {
+	p := v.Pull
 	for _, r := range s.reviews.Nodes {
 		if r.Author.botLogin() != cfg.Login {
 			continue

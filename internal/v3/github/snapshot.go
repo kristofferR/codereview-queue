@@ -42,7 +42,7 @@ const query = `query Observe($owner:String!, $name:String!, $number:Int!,
       }
       comments(first:100, after:$Comments) @skip(if:$skipComments) {
         totalCount pageInfo { hasNextPage endCursor }
-        nodes { id fullDatabaseId author { login __typename } viewerDidAuthor authorAssociation body url createdAt updatedAt }
+        nodes { id fullDatabaseId author { login __typename } viewerDidAuthor authorAssociation body url createdAt updatedAt lastEditedAt }
       }
       reviewThreads(first:100, after:$Threads) @skip(if:$skipThreads) {
         totalCount pageInfo { hasNextPage endCursor }
@@ -91,6 +91,7 @@ type message struct {
 	Path                   string
 	Line, OriginalLine     int
 	CreatedAt, UpdatedAt   time.Time
+	LastEditedAt           time.Time
 	State                  string
 	SubmittedAt            time.Time
 	Commit, OriginalCommit oid

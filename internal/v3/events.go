@@ -509,10 +509,19 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 	if r.SummaryOnly && (!snapshot || r.Result != "notice" || r.CommentID <= 0) {
 		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
 	}
-	if f := r.RefusedRun; f != nil && (!snapshot || !r.Unbound || r.Result != "retry" ||
-		r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID) ||
-		!f.IntroducedAt.IsZero() && (version < 5 || !f.IntroducedAt.After(r.CommentCreatedAt) || f.IntroducedAt.After(r.Observed))) {
-		return fmt.Errorf("a refused run needs an authenticated cooldown, run identity and exact commit")
+	if f := r.RefusedRun; f != nil {
+		if !snapshot || !r.Unbound || r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID) {
+			return fmt.Errorf("a refused run needs an authenticated comment, run identity and exact commit")
+		}
+		if r.Result == "notice" {
+			if version < 6 || pull == nil || !pull.Closed || f.Head != pull.Head || r.SummaryOnly ||
+				f.IntroducedAt.Before(r.CommentCreatedAt) || !f.IntroducedAt.Before(r.Observed.Truncate(time.Second)) {
+				return fmt.Errorf("a canceled run needs the verified start and closure on the same commit")
+			}
+		} else if r.Result != "retry" || !f.IntroducedAt.IsZero() &&
+			(version < 5 || !f.IntroducedAt.After(r.CommentCreatedAt) || f.IntroducedAt.After(r.Observed)) {
+			return fmt.Errorf("a refused run needs an authenticated cooldown")
+		}
 	}
 	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
 		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {

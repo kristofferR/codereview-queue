@@ -165,6 +165,8 @@ func V3ReviewMatches(login, body, head string) bool {
 	return !IsCodexReviewSummary(body) && !IsCodexReviewError(body) && !IsCodexUsageLimit(body)
 }
 
+const generatedSummary = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n"
+
 // The run and commit must come from the same generated refusal. The
 // surrounding walkthrough can contain old commit ranges or quoted input.
 var refusedRunRE = regexp.MustCompile("(?m)^> - \\*\\*Run ID\\*\\*: `([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`\n" +
@@ -177,21 +179,105 @@ var refusedRunRE = regexp.MustCompile("(?m)^> - \\*\\*Run ID\\*\\*: `([0-9a-f]{8
 func V3RefusedRun(login, body string) (id, head string) {
 	const start = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
 	const end = "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->"
-	const prefix = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n"
 	if login != CodeRabbitLogin || strings.Count(body, start) != 1 || strings.Count(body, end) != 1 {
 		return "", ""
 	}
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	notice, _, _ := strings.Cut(body, end)
-	if !strings.HasPrefix(notice, prefix+start+"\n\n> [!WARNING]\n> ## Review limit reached\n") ||
+	if !strings.HasPrefix(notice, generatedSummary+start+"\n\n> [!WARNING]\n> ## Review limit reached\n") ||
 		strings.Count(notice, "**Run ID**") != 1 || strings.Count(notice, "Reviewing files that changed ") != 1 ||
-		strings.Contains(notice[len(prefix)+len(start):], "<!--") || strings.Contains(notice, "```") || strings.Contains(notice, "~~~") {
+		strings.Contains(notice[len(generatedSummary)+len(start):], "<!--") || strings.Contains(notice, "```") || strings.Contains(notice, "~~~") {
 		return "", ""
 	}
 	if m := refusedRunRE.FindStringSubmatch(notice); m != nil {
 		return m[1], m[2]
 	}
 	return "", ""
+}
+
+// A stack banner may precede the status. Never search the walkthrough or
+// a quotation for a status marker.
+func summaryStatus(login, body string) string {
+	if login != CodeRabbitLogin {
+		return ""
+	}
+	body, ok := strings.CutPrefix(strings.ReplaceAll(body, "\r\n", "\n"), generatedSummary)
+	if !ok {
+		return ""
+	}
+	if rest, banner := strings.CutPrefix(body, "<!-- review_stack_entry_start -->\n\n"); banner {
+		line, rest, _ := strings.Cut(rest, "\n")
+		if strings.Contains(line, "<!--") || strings.Contains(line, "```") || strings.Contains(line, "~~~") {
+			return ""
+		}
+		body, ok = strings.CutPrefix(rest, "\n<!-- review_stack_entry_end -->\n")
+		if !ok {
+			return ""
+		}
+	}
+	return body
+}
+
+// V3ClosedFailure identifies a cancellation candidate. Only the previous
+// revision of this same comment can identify the run it canceled.
+func V3ClosedFailure(login, body, head string) bool {
+	const failure = "<!-- This is an auto-generated comment: failure by coderabbit.ai -->\n\n" +
+		"> [!CAUTION]\n> ## Review failed\n> \n> <!-- failure_reason_start -->\n" +
+		"> The pull request is closed.\n> <!-- failure_reason_end -->\n\n" +
+		"<!-- end of auto-generated comment: failure by coderabbit.ai -->\n"
+	body = summaryStatus(login, body)
+	if len(head) != 40 || !strings.HasPrefix(body, failure+"\n<!-- walkthrough_start -->\n") || (CodeRabbit{}).IsReviewInProgress(body) {
+		return false
+	}
+	// Match the complete sequence of standalone markers. A premature
+	// closer must not hide a conflicting commit further down the report.
+	const begin, end = "<!-- walkthrough_start -->", "<!-- walkthrough_end -->"
+	const open, close = "<!-- change_assessment_start -->", "<!-- change_assessment_end -->"
+	want := []string{begin, open, `<!-- change_assessment_commit:"` + head + `" -->`, close, end}
+	for raw := range strings.Lines(reportMetadata(body)) {
+		line := strings.TrimRight(raw, " \t\n")
+		marker := strings.TrimLeft(line, " ")
+		if len(line)-len(marker) >= 4 {
+			continue // indented code
+		}
+		switch marker {
+		case begin, open, close, end:
+		default:
+			if !strings.HasPrefix(marker, "<!-- change_assessment_commit:") {
+				continue
+			}
+			if _, tail, ok := strings.Cut(marker, "-->"); !ok || tail != "" {
+				continue
+			}
+		}
+		if len(want) == 0 || line != want[0] {
+			return false
+		}
+		want = want[1:]
+	}
+	return len(want) == 0
+}
+
+var processingRunRE = regexp.MustCompile("(?m)^- \\*\\*Run ID\\*\\*: `([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`\n" +
+	`\n</dd>\n</dl>\n</details>\n\n<details>\n` +
+	`<summary><strong><picture><source [^<>\n]+><img [^<>\n]+></picture> Commits</strong></summary>\n` +
+	`<dl>\n<dd>\n<br>\n\nReviewing files that changed (?:from the base of the PR and )?between [0-9a-f]{40} and ([0-9a-f]{40})\.\n` +
+	`\n</dd>\n</dl>\n</details>$`)
+
+// V3ProcessingRun requires the full commit from the generated run metadata.
+func V3ProcessingRun(login, body, head string) string {
+	const start = "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n\n> [!NOTE]\n"
+	const end = "\n<!-- end of auto-generated comment: review in progress by coderabbit.ai -->"
+	body, ok := strings.CutPrefix(summaryStatus(login, body), start)
+	details, _, ended := strings.Cut(body, end)
+	if !ok || !ended || strings.Count(details, "**Run ID**") != 1 || strings.Count(details, "Reviewing files that changed ") != 1 ||
+		strings.Contains(details, "<!--") || strings.Contains(details, "```") || strings.Contains(details, "~~~") {
+		return ""
+	}
+	if m := processingRunRE.FindStringSubmatch(details); m != nil && m[2] == head {
+		return m[1]
+	}
+	return ""
 }
 
 // V3Comment requires a commit witness for PR-local verdicts. Account

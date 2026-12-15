@@ -10,7 +10,7 @@ import (
 type RefusedRun struct {
 	ID           string    `json:"id"`
 	Head         string    `json:"head"`
-	IntroducedAt time.Time `json:"introduced_at,omitzero"` // first authenticated edit that introduced this run
+	IntroducedAt time.Time `json:"introduced_at,omitzero"` // first authenticated revision that introduced this run
 }
 
 type seenRefusal struct {
@@ -74,6 +74,14 @@ func (s *State) observeRefusal(j *Job, r Review) {
 		return
 	}
 	at := cmp.Or(r.RefusedRun.IntroducedAt, r.CommentCreatedAt)
+	if r.Result == "notice" {
+		// Only the run's start establishes ordering against delivery.
+		// The later cancellation closes the attempt without an answer.
+		if c.Unconfirmed() || !at.Truncate(time.Second).After(c.ReservedAt) || !at.Truncate(time.Second).After(c.Outcome.CreatedAt) {
+			return
+		}
+		at = r.Observed
+	}
 	if !ok || s.pending[c.Handoff] != req || !at.Truncate(time.Second).After(c.ReservedAt) || !at.After(previous.at) {
 		return
 	}

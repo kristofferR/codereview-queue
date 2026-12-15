@@ -93,6 +93,7 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "coderabbit/rate-limit-no-window.md", rateLimited: true, autoReply: true},
 		{file: "coderabbit/review-in-progress.md", inProgress: true},
 		{file: "coderabbit/review-failed.md", failed: true},
+		{file: "coderabbit/review-closed.json", failed: true},
 		{file: "coderabbit/reviews-paused.md", paused: true},
 		{file: "coderabbit/no-actionable-comments.md", noAction: true},
 		// CodeRabbit Free on a private repo: the walkthrough IS the whole
@@ -152,6 +153,34 @@ func TestGoldenClassification(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			body := readGolden(t, tc.file)
+			if tc.file == "coderabbit/review-closed.json" {
+				var captured struct{ Prefix, Failure, Commit string }
+				if err := json.Unmarshal([]byte(body), &captured); err != nil {
+					t.Fatal(err)
+				}
+				head := strings.Repeat("c", 40)
+				body = captured.Prefix + captured.Failure + strings.ReplaceAll(captured.Commit, "HEAD", head)
+				line := `<!-- change_assessment_commit:"` + head + `" -->`
+				for _, example := range []string{body, strings.Replace(body, "Assessment\n\n", "", 1),
+					strings.Replace(body, "\nStatus pending", "", 1), body + "\n```\n" + line + "\n```",
+					strings.Replace(body, line, line+"\n> "+line+"\n`"+line+"`", 1),
+					body + "\n" + line + " example <!-- note -->"} {
+					if !V3ClosedFailure(CodeRabbitLogin, example, head) {
+						t.Error("missed a unique commit in assessment metadata")
+					}
+				}
+				conflict := strings.Replace(line, head, strings.Repeat("d", 40), 1)
+				if V3ClosedFailure(CodeRabbitLogin, body+"\n"+conflict+" ", head) {
+					t.Error("accepted a conflicting commit after the walkthrough")
+				}
+				for _, marker := range []string{line + "\n" + line, "```\n" + line + "\n```", "> " + line, "<pre>\n" + line + "\n</pre>",
+					line + "\n" + conflict + " \t", line + "\n  " + conflict,
+					line + "\n<!-- change_assessment_end -->\n" + conflict + " ", line + "\n<!-- change_assessment_end --> example\n" + conflict} {
+					if V3ClosedFailure(CodeRabbitLogin, strings.Replace(body, line, marker, 1), head) {
+						t.Error("accepted ambiguous or quoted assessment metadata")
+					}
+				}
+			}
 			if tc.file == "coderabbit/refused-review-run.json" {
 				// Verbatim sections on each side of the account dashboard URL.
 				var captured struct{ Start, Details string }

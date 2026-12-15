@@ -8,6 +8,69 @@ import (
 	"time"
 )
 
+func TestCancelOnClosureOnlyRetiresTheExactDeliveredRun(t *testing.T) {
+	for _, test := range []string{"confirmed", "same second", "still active", "missing proof"} {
+		t.Run(test, func(t *testing.T) {
+			m, p := dispatchFixture()
+			s := New()
+			var log bytes.Buffer
+			appendEvent := func(e Event) uint64 {
+				t.Helper()
+				if e.At.IsZero() {
+					e.At = s.Now.Add(time.Second)
+				}
+				if err := json.NewEncoder(&log).Encode(e); err != nil {
+					t.Fatal(err)
+				}
+				return apply(t, s, e)
+			}
+			appendEvent(Event{At: base, Version: 5, Import: &m})
+			appendEvent(Event{Version: 5, Pull: &p, Snapshot: true})
+			req := Request{p.Target, "bot"}
+			id := appendEvent(Event{Version: 5, Reserve: &req})
+			delivered := s.Now.Add(time.Second)
+			appendEvent(Event{Version: 5, Delivery: &Delivery{Handoff: id, Status: "posted", Actor: "sender", CommentID: 5, CreatedAt: delivered}})
+			start := delivered.Add(time.Second)
+			active := Review{Request: req, Observed: start, Result: "running", CommentID: 7}
+			appendEvent(Event{Version: 5, Pull: &p, Snapshot: true, Reviews: []Review{active}})
+			p.Closed = true
+			r := Review{Request: req, Unbound: true, CommentID: 7, Result: "notice", Notice: "failure", Observed: start.Add(time.Second)}
+			appendEvent(Event{Version: 5, Pull: &p, Snapshot: true, Reviews: []Review{r}})
+			if len(s.PendingReviews()) != 1 {
+				t.Fatal("closure without proof released the command")
+			}
+			r.CommentCreatedAt = base
+			r.RefusedRun = &RefusedRun{ID: "run", Head: p.Head, IntroducedAt: start}
+			reviews := []Review{r}
+			switch test {
+			case "same second":
+				r.RefusedRun.IntroducedAt = delivered.Add(time.Millisecond)
+			case "still active":
+				active.CommentID = 8
+				reviews = append(reviews, active)
+			case "missing proof":
+				reviews[0].RefusedRun = nil
+				reviews[0].CommentCreatedAt = time.Time{}
+			}
+			appendEvent(Event{Version: JournalVersion, Pull: &p, Snapshot: true, Reviews: reviews})
+			replay, err := Replay(&log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, view := range []*State{s, replay} {
+				settled := test == "confirmed"
+				if (len(view.PendingReviews()) == 0) != settled || view.commands[id].RefusedAt.Equal(r.Observed) != settled {
+					t.Fatal("wrong receipt settlement", view.PendingReviews())
+				}
+				if view.Usage["gate"] != 12 || !view.Until["bot"].IsZero() || view.NextCommand("bot", view.Now.Add(time.Hour)) != nil ||
+					!view.Jobs[p.Key()].Rounds[p.Head].attempts["bot"].current.answered.IsZero() {
+					t.Fatal("cancellation changed the charge, cooldown, answer or eligibility")
+				}
+			}
+		})
+	}
+}
+
 func TestExactRefusalCanRetryOnlyItsOwnCommand(t *testing.T) {
 	for _, test := range []string{"after post", "during post", "after push", "lost response", "same second", "old edit", "verified edit", "other comment", "late proof", "same second edit", "duplicate", "duplicate before adoption", "different head", "generic", "active review"} {
 		t.Run(test, func(t *testing.T) {

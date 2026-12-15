@@ -67,6 +67,9 @@ func checkV2Idle(st *State, repo string, now time.Time) error {
 	if busy := st.BusyPulls(repo, now); len(busy) > 0 {
 		return fmt.Errorf("%s has active v2 work on PRs %v", repo, busy)
 	}
+	if err := expiredV2ClaimBlock(st, repo, now); err != nil {
+		return err
+	}
 	if posting := triggerClaimedPulls(st, repo, now); len(posting) > 0 {
 		return fmt.Errorf("%s has v2 review triggers in progress on PRs %v", repo, posting)
 	}

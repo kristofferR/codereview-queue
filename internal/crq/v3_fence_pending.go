@@ -126,7 +126,7 @@ func noteLateFire(st *State, at time.Time) {
 // An empty repository asks about the shared account, across all projects.
 func pendingWriteBlock(st *State, repo string) error {
 	for id, w := range st.V2PendingWrites {
-		if repo == "" && w.Metered() || repo != "" && w.Repo == repo {
+		if repo == "" && w.Metered() || repo != "" && (w.Repo == repo || st.ResolveRepo(w.Repo) == repo) {
 			return fmt.Errorf("%s has an unconfirmed v2 %s by %s at %s; inspect with crq debug recover-v2-write %s",
 				QueueKey(w.Repo, w.PR), w.Action, w.Writer, w.At.Format(time.RFC3339), id)
 		}
@@ -139,6 +139,7 @@ func pendingWriteBlock(st *State, repo string) error {
 type V2WriteEvidence struct {
 	ID        string       `json:"id"`
 	Write     pendingWrite `json:"write"`
+	Actor     string       `json:"actor,omitempty"`
 	Head      string       `json:"current_head,omitempty"`
 	Merged    bool         `json:"merged"`
 	Comments  []int64      `json:"visible_comment_ids"`
@@ -174,6 +175,9 @@ func (s *Service) RecoverV2Write(ctx context.Context, id string, confirmed bool,
 		return out, err
 	}
 	w, ok := st.V2PendingWrites[id]
+	if !ok && strings.HasPrefix(id, "claim-") {
+		return s.recoverV2Claim(ctx, &st, out, confirmed, reason)
+	}
 	if !ok || id == "" || checkRepoShape(w.Repo) != nil || w.PR <= 0 {
 		return out, errors.New("unknown or invalid pending v2 write")
 	}

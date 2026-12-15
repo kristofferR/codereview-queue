@@ -92,6 +92,113 @@ func TestAutofixSettingsListEnrolledRepositories(t *testing.T) {
 	}
 }
 
+func TestAutofixListSeparatesV3OwnershipFromTheSharedSwitch(t *testing.T) {
+	cfg := firingConfig()
+	cfg.AllowRepos = map[string]bool{"owner/normal": true, "owner/old": true}
+	store := NewMemoryStore(cfg)
+	svc := NewService(cfg, newFakeGitHub(), store, nil)
+	_, err := store.Update(t.Context(), func(st *State) error {
+		st.RepoAliases = map[string]string{"owner/old": "owner/new"}
+		st.SetEnrollment("owner/new", RepoEnrollment{Reason: v3FencePrefix + "pilot"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, configured := range []bool{true, false} {
+		if !configured {
+			if changed, err := svc.SetAutofixEnabled(t.Context(), "owner/old", false, "manual only"); err != nil || changed.Repo != "owner/new" {
+				t.Fatalf("old name did not update the current switch: %+v %v", changed, err)
+			}
+		}
+		got, err := svc.AutofixSettings(t.Context())
+		if err != nil || len(got) != 2 || !got[0].Enabled || got[0].V3Owner || got[0].ConfiguredEnabled != nil {
+			t.Fatalf("v2 settings changed: %+v, %v", got, err)
+		}
+		row := got[1]
+		if row.Repo != "owner/new" || row.Enabled || !row.V3Owner || row.ConfiguredEnabled == nil || *row.ConfiguredEnabled != configured || row.Default != configured {
+			t.Fatalf("wrong effective or configured state: %+v", row)
+		}
+	}
+	reset, cleared, err := svc.ClearAutofixEnabled(t.Context(), "owner/old")
+	if err != nil || !cleared || reset.Repo != "owner/new" || !reset.Default || !reset.Enabled {
+		t.Fatalf("old name did not clear the current switch: %+v %t %v", reset, cleared, err)
+	}
+}
+
+func TestAutofixDefaultClearsLegacyAliases(t *testing.T) {
+	cfg := firingConfig()
+	store := NewMemoryStore(cfg)
+	gh := newFakeGitHub()
+	gh.renamedRepos = map[string]string{"owner/old": "owner/new", "owner/older": "owner/new"}
+	svc := NewService(cfg, gh, store, nil)
+	if _, err := store.Update(t.Context(), func(st *State) error {
+		st.RepoAliases = map[string]string{"owner/old": "owner/new", "owner/older": "owner/new", "owner/reused": "owner/new", "owner/other": "owner/different"}
+		for alias := range st.RepoAliases {
+			st.SetAutofixSwitch(alias, RepoAutofixSwitch{Enabled: false})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gh.goneRepos = map[string]bool{"owner/old": true}
+	if _, _, err := svc.ClearAutofixEnabled(t.Context(), "owner/new"); err == nil {
+		t.Fatal("reset with an inconclusive lookup")
+	}
+	gh.goneRepos = nil
+	gh.renamedRepos["owner/new"], gh.renamedRepos["owner/old"] = "owner/latest", "owner/latest"
+	if _, _, err := svc.ClearAutofixEnabled(t.Context(), "owner/new"); err == nil {
+		t.Fatal("reset despite a second rename of the target")
+	}
+	delete(gh.renamedRepos, "owner/new")
+	gh.renamedRepos["owner/old"] = "owner/new"
+	got, cleared, err := svc.ClearAutofixEnabled(t.Context(), "owner/new")
+	if err != nil || !cleared || !got.Default || !got.Enabled {
+		t.Fatalf("old switches did not count as cleared: %+v %t %v", got, cleared, err)
+	}
+	st, _, err := store.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.RenameRepo("owner/old", "owner/new")
+	st.RenameRepo("owner/older", "owner/new")
+	if !st.AutofixEnabled("owner/new") || st.AutofixEnabled("owner/other") || st.AutofixEnabled("owner/reused") {
+		t.Fatal("reconciliation restored a cleared switch or lost an unrelated switch")
+	}
+}
+
+func TestAutofixDefaultKeepsSwitchChangedDuringLookup(t *testing.T) {
+	cfg := firingConfig()
+	store := NewMemoryStore(cfg)
+	gh := newFakeGitHub()
+	gh.renamedRepos = map[string]string{"owner/old": "owner/new"}
+	ctx := t.Context()
+	if _, err := store.Update(ctx, func(st *State) error {
+		st.RepoAliases = map[string]string{"owner/old": "owner/new"}
+		st.SetAutofixSwitch("owner/old", RepoAutofixSwitch{Enabled: true})
+		st.SetAutofixSwitch("owner/new", RepoAutofixSwitch{Enabled: false})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(cfg, gh, &hookedStore{StateStore: store, hook: func() {
+		delete(gh.renamedRepos, "owner/old")
+		if _, err := store.Update(ctx, func(st *State) error {
+			st.SetAutofixSwitch("owner/old", RepoAutofixSwitch{Enabled: false, Reason: "reused"})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}}, nil)
+	if _, _, err := svc.ClearAutofixEnabled(ctx, "owner/new"); err == nil {
+		t.Fatal("reset deleted a replacement switch")
+	}
+	st, _, err := store.Load(ctx)
+	if err != nil || st.AutofixEnabled("owner/old") || st.AutofixEnabled("owner/new") {
+		t.Fatal("failed reset changed a switch", err)
+	}
+}
+
 func TestAutofixSettingsUseFleetResolvedAllowList(t *testing.T) {
 	ctx := context.Background()
 	cfg, err := BuildConfig(map[string]string{

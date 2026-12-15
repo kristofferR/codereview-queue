@@ -19,6 +19,9 @@ comments. A missing comment or expired lease cannot prove that a request
 failed. Only after confirming that the sender has stopped and reconciling
 its result, run `crq debug recover-v2-write ID --confirm-stopped-and-reconciled
 --reason "how the outcome was verified"`. Then run the takeover check again.
+For an ID starting with `claim-`, follow the
+[expired co-review claim procedure](v3-claim-recovery.md). It also covers
+a completed or archived round that retained an old trigger lease.
 
 Build `./cmd/crq` and `./cmd/crq-v3` as separate executables. The v2
 binary remains the gateway and the agent entry point. Keep the v3 journal
@@ -131,8 +134,12 @@ A PR with no findings tests the review path alone.
 
 ## Unattended fixes
 
+For a transferred repository, `crq autofix list` shows `v3_owner: true`
+and `enabled: false` because v2 cannot launch a fix. Check
+`configured_enabled` for the shared switch. V3 also requires permission
+in the import and a host on the active writer's allowlist.
 Add `--allow-autofix "example/app@buildhost"` to the active writer after
-checking the v2 autofix setting. Run the fixer on the same host, with an
+checking those settings. Run the fixer on the same host, with an
 explicit provider instance, model and PR scope. Start with one worker.
 
 ```sh

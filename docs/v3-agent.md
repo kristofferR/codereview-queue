@@ -68,9 +68,12 @@ that checkout for instructions about fixing or pushing.
   `once` permits an earlier answer on this PR. `answered_once` names
   that outcome and `answered_head` identifies the reviewed commit.
   `one_pass_rule` controls the separate same-head confirmation policy.
-- `pending` lists required reviewers still owing an answer.
-  `pending_reviews` lists outstanding handoffs and observed activity,
-  including earlier heads. `work` summarizes an unacknowledged fix.
+- `pending` lists required reviewers still owing an answer. On a closed PR
+  this list is empty. Reviewers with no answer or outstanding work on the
+  last head show `closed`. `pending_reviews` lists outstanding handoffs and observed
+  activity, including earlier heads and reviews still running after closure.
+  The one-line status shows their count on a closed PR. `work` summarizes an
+  unacknowledged fix.
 - `checked_at` is the timestamp of the latest PR observation recorded
   in the journal. Identical polls leave it unchanged. An `unverified`
   result requires fresh evidence on the PR or its stack.

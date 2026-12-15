@@ -142,7 +142,27 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	if w := d.Work; w != nil && !w.Acknowledged {
 		v.Work = &inspectionWork{Head: w.Head, Runner: w.Runner, Phase: w.Phase, Next: w.Next, LeaseUntil: w.LeaseUntil, Expired: w.Expired}
 	}
+	v.clearClosedGates()
 	return v, nil
+}
+
+// Retain the last observed merge state and real outstanding handoffs.
+// A closed PR owes no further reviews or merge checks.
+func (v *agentInspection) clearClosedGates() {
+	if v.Action != "closed" {
+		return
+	}
+	v.Pending = []string{}
+	v.MergeReason = ""
+	v.Deadline, v.RecheckAt = nil, nil
+	for i := range v.Reviewers {
+		r := &v.Reviewers[i]
+		if r.AnsweredHead != "" || slices.Contains(v.PendingReviews, v3.Request{Target: v.Target, Reviewer: r.Name}) {
+			continue
+		}
+		r.Status, r.Reason, r.Window = "closed", "", ""
+		r.RetryAfter, r.Deadline, r.InFlight = time.Time{}, nil, false
+	}
 }
 
 func inspectAgentCommand(ctx context.Context, link http.RoundTripper, cmd string, args []string, out io.Writer) error {
@@ -184,14 +204,20 @@ func inspectAgentCommand(ctx context.Context, link http.RoundTripper, cmd string
 		v.Action == "" || v.CheckedAt.IsZero() {
 		return errors.New("missing or mismatched v3 inspection, check the writer version and target")
 	}
+	v.clearClosedGates() // The client can be upgraded before the writer.
 	if !line {
 		return printJSON(out, v)
 	}
-	parts := []string{v.Key() + "@" + v.Head, v.Action, v.Reason, "merge " + v.Merge}
+	parts := []string{v.Key() + "@" + v.Head, v.Action, v.Reason}
+	if v.Action != "closed" {
+		parts = append(parts, "merge "+v.Merge)
+	}
 	if v.Unverified {
 		parts = append(parts, "unverified")
 	}
-	if len(v.Pending) != 0 {
+	if v.Action == "closed" && len(v.PendingReviews) != 0 {
+		parts = append(parts, fmt.Sprintf("outstanding reviews %d", len(v.PendingReviews)))
+	} else if len(v.Pending) != 0 {
 		parts = append(parts, "pending "+strings.Join(v.Pending, ", "))
 	}
 	if v.Work != nil {

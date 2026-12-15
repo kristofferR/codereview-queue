@@ -231,7 +231,7 @@ By default (`"lock_source":"project"`) both project files must match the
 bundle byte for byte. A change needs a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
-only, with no links, duplicate paths or extra top-level entries. See below
+only, with no links, duplicate paths or undeclared entries. See below
 for the additional inputs required for Bun workspaces.
 
 Package files lose all executable bits by default. If a test needs a
@@ -244,6 +244,32 @@ Each entry must be a distinct, nonempty regular file below the package
 directory with owner execute set in the archive. Missing files, directories,
 links and globs fail preflight. Only the listed files regain owner execute
 after the archive digest matches. The package mount stays read-only.
+
+### Additional dependency files
+
+If a test environment also depends on `requirements.txt` or an application
+manifest, include the reviewed files at their repository paths in each
+archive. List them in `dependencies.inputs` in the profile.
+
+```json
+{
+  "dependencies": {
+    "archive": "/opt/crq/app/tests.tar",
+    "sha256": "replace-with-the-64-hex-digit-archive-digest",
+    "inputs": ["requirements.txt", "app/manifest.json"]
+  }
+}
+```
+
+Add the files to the tar command by name, without entries for their
+parent directories. Use distinct, literal repository-relative paths.
+Keep the lock, the root package manifest, Bun workspace manifests and
+the installed packages out of this list. They have separate checks.
+The host checks each archive for every listed file. Both the PR head
+and the proposed commit must match these files byte for byte, including
+when `lock_source` is `operator`. A missing file or a link anywhere in
+its path stops validation. The validator does not discover transitive
+inputs. Include any referenced files used to build the bundle.
 
 ### Branches with different project locks
 
@@ -323,7 +349,8 @@ lock, including a switch to a recognized alternative such as `yarn.lock`,
 back to project mode and prepare a new archive. Other package managers
 need a separate validation plan.
 The worker never resolves or downloads packages. Use this option only
-for root packages without extra dependency inputs or workspace members.
+for root packages without workspace members. Pin any other files used
+by the installer as [additional dependency files](#additional-dependency-files).
 
 ## Try the profile offline
 

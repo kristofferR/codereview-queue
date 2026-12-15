@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +31,7 @@ func TestPinnedPackages(t *testing.T) {
 	}
 	write("pyproject.toml", manifest)
 	write("uv.lock", lock)
+	write("requirements.txt", "demo==1\n")
 	write("pytest.py", "raise RuntimeError('wrong runner')")
 	write("app.py", "answer = 42\n")
 	git(t, c.Path, "add", ".")
@@ -41,7 +43,7 @@ func TestPinnedPackages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, source := range map[string]string{
-		"pyproject.toml": manifest, "uv.lock": lock,
+		"pyproject.toml": manifest, "uv.lock": lock, "requirements.txt": "demo==1\n",
 		"site-packages/vendor.pth": `import sys; sys.path = [p for p in sys.path if not p.endswith(".zip")]
 import sys; sys.path.append("/site-packages/vendor")
 vendor
@@ -74,7 +76,14 @@ assert not os.path.exists('/site-packages/uv.lock')
 	if err := os.WriteFile(archive, buf.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["python3","-m","pytest"]],"dependencies":{"archive":%q,"sha256":"%x"}}`, archive, sha256.Sum256(buf.Bytes()))
+	body := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["python3","-m","pytest"]],"dependencies":{"archive":%q,"sha256":"%x","inputs":["requirements.txt"]}}`, archive, sha256.Sum256(buf.Bytes()))
+	missing := strings.Replace(body, `"requirements.txt"`, `"requirements.txt","app/manifest.json"`, 1)
+	if err := os.WriteFile(profile, []byte(missing), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateForRepo(profile, p.Repo); err == nil || !strings.Contains(err.Error(), "app/manifest.json") {
+		t.Fatalf("missing bundled input passed preflight: %v", err)
+	}
 	if err := os.WriteFile(profile, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +129,16 @@ assert not os.path.exists('/site-packages/uv.lock')
 	if _, err := v.CheckSource(t.Context(), dir, next); !errors.Is(err, ErrDependencyInputs) || !strings.Contains(err.Error(), "uv.lock") {
 		t.Fatal("changed lock must fail before claiming", err)
 	}
+	write("uv.lock", lock)
+	write("requirements.txt", "demo==2\n")
+	git(t, c.Path, "add", "uv.lock", "requirements.txt")
+	commit(t, c.Path)
+	next.Head = git(t, c.Path, "rev-parse", "HEAD")
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	if _, err := v.CheckSource(t.Context(), dir, next); !errors.Is(err, ErrDependencyInputs) || !strings.Contains(err.Error(), "requirements.txt") {
+		t.Fatal("changed dependency input must fail before claiming", err)
+	}
+	check(next.Head, "requirements.txt")
 	if err := source.Prepare(t.Context(), assigned, p); err != nil {
 		t.Fatal("receipt checkout must use the inspected object without another remote fetch", err)
 	}
@@ -340,7 +359,7 @@ func TestBunWorkspaceInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pack := func(manifest, member, source string) validationProfile {
+	pack := func(manifest, member, source string, extra ...string) validationProfile {
 		t.Helper()
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
@@ -367,7 +386,11 @@ func TestBunWorkspaceInputs(t *testing.T) {
 		if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
 			t.Fatal(err)
 		}
-		d, err := parseDependencies([]byte(fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_source":%q}`, path, sha256.Sum256(buf.Bytes()), source)), [][]string{{"bun", "test"}})
+		files, err := json.Marshal(append([]string{}, extra...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := parseDependencies([]byte(fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_source":%q,"inputs":%s}`, path, sha256.Sum256(buf.Bytes()), source, files)), [][]string{{"bun", "test"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,6 +398,7 @@ func TestBunWorkspaceInputs(t *testing.T) {
 	}
 	for _, bad := range []validationProfile{
 		pack(root, child, "operator"), pack(root, "wrong/package.json", "project"),
+		pack(root, child, "project", child),
 		pack(`{"workspaces":["api"]}`, child, "project"),
 		pack(`{"workspaces":[],"workspaces":["api","tools/cli"]}`, child, "project"),
 		pack(`{"workspaces":["api","tools/*"]}`, "tools/*/package.json", "project"),
@@ -382,6 +406,10 @@ func TestBunWorkspaceInputs(t *testing.T) {
 		if err := bad.preparePackages(t.Context(), "", t.TempDir()); err == nil {
 			t.Fatal("unsupported workspace passed preflight")
 		}
+	}
+	fixture := pack(`{"workspaces":["api"]}`, child, "project", child)
+	if err := fixture.preparePackages(t.Context(), "", t.TempDir()); err != nil {
+		t.Fatal("explicit manifest outside the workspace", err)
 	}
 	p := pack(root, child, "project")
 	for _, candidate := range []string{"", tree} {

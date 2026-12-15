@@ -96,6 +96,33 @@ func TestOperatorLockInputs(t *testing.T) {
 			if err := d.checkInputs(tree, bundle); err != nil {
 				t.Fatal(err)
 			}
+			for _, bad := range []string{`"../outside"`, `"*.txt"`, `"extra","extra"`, fmt.Sprintf("%q", tc.lock), fmt.Sprintf("%q", d.folder+"/lib")} {
+				if _, err := parse(`,"inputs":[` + bad + `]`); err == nil {
+					t.Errorf("accepted invalid extra input %s", bad)
+				}
+			}
+			scoped, err := parse(`,"lock_source":"operator","inputs":["app/manifest.json"]`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{tree, bundle} {
+				if err := os.Mkdir(filepath.Join(dir, "app"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				write(dir, "app/manifest.json", "exact")
+			}
+			if err := scoped.checkInputs(tree, bundle); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(tree, "app"), filepath.Join(tree, "saved")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("saved", filepath.Join(tree, "app")); err != nil {
+				t.Fatal(err)
+			}
+			if err := scoped.checkInputs(tree, bundle); err == nil || !strings.Contains(err.Error(), "linked input") {
+				t.Fatal("followed a directory link to a matching dependency input", err)
+			}
 			write(tree, tc.manifest, "changed")
 			if err := d.checkInputs(tree, bundle); err == nil || !strings.Contains(err.Error(), tc.manifest) {
 				t.Fatal("accepted changed manifest", err)

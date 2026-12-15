@@ -34,6 +34,7 @@ type testDependencies struct {
 	lock        string
 	lockSource  string
 	folder      string
+	inputs      []string
 	executables map[string]bool
 }
 
@@ -48,7 +49,7 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 	var archives []json.RawMessage
 	if err := strictFields(raw, map[string]any{
 		"archive": &single.archive, "sha256": &single.digest, "archives": &archives,
-		"lock_source": &d.lockSource, "executables": &helpers,
+		"lock_source": &d.lockSource, "executables": &helpers, "inputs": &d.inputs,
 	}); err != nil {
 		return d, err
 	}
@@ -89,6 +90,13 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 			d.manifest, d.lock, d.folder = "package.json", "bun.lock", "node_modules"
 		default:
 			return d, errors.New("one dependency archive supports Python or JavaScript tests only")
+		}
+	}
+	slices.Sort(d.inputs)
+	for i, name := range d.inputs {
+		if !validCoveragePath(name) || strings.ContainsAny(name, "*?[]") || i > 0 && d.inputs[i-1] == name ||
+			name == d.manifest || name == d.lock || slices.Contains(strings.Split(name, "/"), d.folder) {
+			return d, fmt.Errorf("inputs must name distinct extra dependency files outside %s", d.folder)
 		}
 	}
 	d.executables = make(map[string]bool, len(helpers))
@@ -207,6 +215,11 @@ func (d testDependencies) checkInputs(candidate, dest string) error {
 	if err := matchInput(candidate, dest, d.manifest); err != nil {
 		return err
 	}
+	for _, name := range d.inputs {
+		if err := matchInput(candidate, dest, name); err != nil {
+			return err
+		}
+	}
 	if d.lockSource != "operator" {
 		return matchInput(candidate, dest, d.lock)
 	}
@@ -308,12 +321,9 @@ func (d testDependencies) checkWorkspaces(bundle *os.Root, members map[string]bo
 			if candidate == "" {
 				continue
 			}
-			// Never follow candidate directory links during host-side checks.
 			parent = filepath.Join(parent, part)
-			if info, err := os.Lstat(parent); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			} else if err != nil || !info.IsDir() {
-				return fmt.Errorf("%w: missing or linked workspace directory in %s", ErrDependencyInputs, dir)
+			if err := checkInputDirectory(parent, "workspace"); err != nil {
+				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
 			if err := noLocalPackages(parent, d.folder); err != nil {
 				return fmt.Errorf("workspace %s: %w", dir, err)
@@ -355,8 +365,9 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 			name = strings.TrimSuffix(name, "/")
 		}
 		inPackages := strings.HasPrefix(name, d.folder+"/")
-		allowed := inPackages || name == d.folder && isDir || !isDir && (name == d.lock || name == d.manifest)
-		if !inPackages && !isDir && d.folder == "node_modules" && strings.HasSuffix(name, "/package.json") {
+		_, input := slices.BinarySearch(d.inputs, name)
+		allowed := inPackages || name == d.folder && isDir || !isDir && (name == d.lock || name == d.manifest || input)
+		if !input && !inPackages && !isDir && d.folder == "node_modules" && strings.HasSuffix(name, "/package.json") {
 			members[name] = true
 			allowed = true
 		}
@@ -404,6 +415,11 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	if !seen[d.manifest] || !seen[d.lock] || !installed && !linksOnly {
 		return fmt.Errorf("archive needs %s, %s and %s", d.manifest, d.lock, d.folder)
 	}
+	for _, name := range d.inputs {
+		if !seen[name] {
+			return fmt.Errorf("dependency archive is missing input %q", name)
+		}
+	}
 	for name := range d.executables {
 		if !seen[name] {
 			return fmt.Errorf("dependency archive is missing executable %q", name)
@@ -412,7 +428,24 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	return nil
 }
 
+// Never follow candidate directory links during host-side checks.
+func checkInputDirectory(path, kind string) error {
+	if info, err := os.Lstat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if err != nil || !info.IsDir() {
+		return fmt.Errorf("%w: missing or linked %s directory", ErrDependencyInputs, kind)
+	}
+	return nil
+}
+
 func dependencyInput(candidate, name string) ([]byte, error) {
+	for i := range name {
+		if name[i] == '/' {
+			if err := checkInputDirectory(filepath.Join(candidate, name[:i]), "input"); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
 	path := filepath.Join(candidate, name)
 	st, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

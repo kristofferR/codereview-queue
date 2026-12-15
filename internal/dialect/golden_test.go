@@ -387,6 +387,50 @@ func TestGoldenFindings(t *testing.T) {
 	}
 }
 
+func TestSameLinePromptFindings(t *testing.T) {
+	const first = "- Around line 4365-4366: Update the disconnect flow"
+	const separate = "- Around line 4365-4366: Handle the later timeout separately."
+	raw := readGolden(t, "coderabbit/findings-outside-diff-summary.md")
+	withSample := func(sample string) string {
+		const header = "> <details>\n> <summary>🤖"
+		return strings.Replace(raw, header, "> "+strings.ReplaceAll(sample, "\n", "\n> ")+"\n"+header, 1)
+	}
+	for name, body := range map[string]string{
+		"CRLF":                strings.ReplaceAll(raw, "\n", "\r\n"),
+		"indented example":    withSample("    ~~~"),
+		"tabbed example":      withSample("\t```"),
+		"list example":        withSample("1. Example\n   ~~~\n   sample\n    ~~~\n"),
+		"thematic break":      withSample("- - -\n  ~~~\nsample\n  ~~~"),
+		"number in paragraph": withSample("Some text\n2. Example\n   ~~~\nsample\n   ~~~"),
+		"review comment": strings.Replace(raw, "In `@custom_components/adjustable_bed/coordinator.py` around lines 4365 - 4366,",
+			"Review comment at @custom_components/adjustable_bed/coordinator.py around lines 4365 - 4366:", 1),
+	} {
+		if got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{}); len(got) != 2 || got[1].Line != 4236 || got[1].Source != "review_body" {
+			t.Errorf("%s: expected both original details and no repeated instruction", name)
+		}
+	}
+	example := strings.Replace(raw, "🤖 Prompt for AI Agents", "Suggested example", 1)
+	if got := ParseCodeRabbitSubmittedFindings(example, ReviewMeta{}); len(got) != 3 || got[2].Source != "review_prompt" {
+		t.Error("a fenced example suppressed an independent prompt")
+	}
+	for _, fence := range []string{"~~~", "````"} {
+		quoted := strings.Replace(raw, "> <details>\n> <summary>🤖", "> "+fence+"markdown\n> <details>\n> <summary>🤖", 1)
+		quoted = strings.Replace(quoted, "> </details>", "> </details>\n> "+fence, 1)
+		if got := ParseCodeRabbitSubmittedFindings(quoted, ReviewMeta{}); len(got) != 3 || got[2].Source != "review_prompt" {
+			t.Errorf("a prompt quoted inside %s suppressed an independent finding", fence)
+		}
+	}
+	for _, body := range []string{
+		strings.Replace(raw, first, separate+"\n"+first, 1),
+		strings.Replace(raw, "\n\nAfter applying", "\n"+separate+"\n\nAfter applying", 1),
+	} {
+		got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{})
+		if len(got) != 3 || got[2].Source != "review_prompt" || got[2].Line != 4365 || got[2].Path != got[0].Path || !strings.HasPrefix(got[2].Body, "Handle the later timeout separately.") {
+			t.Fatalf("wanted two details and one distinct prompt, got %d findings", len(got))
+		}
+	}
+}
+
 func TestCodeRabbitSubmittedFindings(t *testing.T) {
 	t.Run("file groups do not inherit closed sections", func(t *testing.T) {
 		category := "<details>\n<summary>Follow-ups (2)</summary><blockquote>\n"

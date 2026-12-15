@@ -1,0 +1,150 @@
+//go:build linux
+
+package autofix
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+const (
+	bubblewrap = "/usr/bin/bwrap"
+	prlimit    = "/usr/bin/prlimit"
+)
+
+func (p validationProfile) checkHost() error {
+	for _, path := range []string{bubblewrap, prlimit} {
+		if _, err := exec.LookPath(path); err != nil {
+			return fmt.Errorf("isolated validation requires %s", path)
+		}
+	}
+	for _, argv := range p.commands {
+		file, _, err := p.tool(argv[0])
+		if err != nil {
+			return err
+		}
+		if file != nil {
+			file.Close()
+		}
+	}
+	return nil
+}
+
+// Bind one designated executable for Node or Bun. Go also needs the
+// standard library, compiler and linker from its dedicated SDK directory.
+// Pass an open descriptor to bwrap so it cannot resolve a different path.
+func (p validationProfile) tool(name string) (*os.File, string, error) {
+	root := p.tools[name]
+	if root == "" {
+		_, err := exec.LookPath("/usr/bin/" + name)
+		if err != nil {
+			return nil, "", fmt.Errorf("missing system test tool %s", name)
+		}
+		return nil, "", nil
+	}
+	invalid := fmt.Errorf("expected a dedicated, trusted %s toolchain root containing bin/%s", name, name)
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil || !filepath.IsAbs(root) || real != root || root == "/" || root == os.Getenv("HOME") {
+		return nil, "", invalid
+	}
+	program := filepath.Join(root, "bin", name)
+	resolved, err := filepath.EvalSymlinks(program)
+	if err != nil || resolved != program {
+		return nil, "", invalid
+	}
+	for _, dir := range []string{root, filepath.Dir(program)} {
+		if st, err := os.Stat(dir); err != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 {
+			return nil, "", invalid
+		}
+	}
+	if st, err := os.Stat(program); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 || st.Mode().Perm()&0022 != 0 {
+		return nil, "", invalid
+	}
+	path, mount := program, "/sdk/bin/"+name
+	if name == "go" {
+		for _, folder := range []string{"pkg/tool", "src/runtime"} {
+			if st, err := os.Lstat(filepath.Join(root, folder)); err != nil || !st.IsDir() {
+				return nil, "", invalid
+			}
+		}
+		path, mount = root, "/sdk"
+	}
+	checked, err := os.Lstat(path)
+	if err != nil || checked.Mode()&os.ModeSymlink != 0 {
+		return nil, "", invalid
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, "", invalid
+	}
+	if opened, err := file.Stat(); err != nil || !os.SameFile(checked, opened) || opened.Mode().Perm()&0022 != 0 {
+		file.Close()
+		return nil, "", invalid
+	}
+	return file, mount, nil
+}
+
+func (p validationProfile) run(ctx context.Context, tree string, argv []string) error {
+	file, mount, err := p.tool(argv[0])
+	if err != nil {
+		return err
+	}
+	args := []string{
+		"--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+		"--die-with-parent", "--new-session", "--hostname", "crq-check", "--clearenv",
+		"--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
+		"--ro-bind-try", "/usr/lib64", "/usr/lib64", "--ro-bind-try", "/usr/include", "/usr/include",
+		"--ro-bind", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64", "--ro-bind", "/bin", "/bin",
+		"--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/dev/shm",
+		"--remount-ro", "/dev", "--remount-ro", "/proc",
+		"--size", "536870912", "--tmpfs", "/tmp", "--dir", "/tmp/home",
+		"--ro-bind", tree, "/work", "--chdir", "/work",
+		"--setenv", "HOME", "/tmp/home", "--setenv", "TMPDIR", "/tmp", "--setenv", "PATH", "/sdk/bin:/usr/bin:/bin",
+		"--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "GOMAXPROCS", "2",
+		"--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOENV", "off", "--setenv", "GOPROXY", "off",
+		"--setenv", "GOSUMDB", "off", "--setenv", "GOFLAGS", "-buildvcs=false -p=2",
+	}
+	bin := "/usr/bin/" + argv[0]
+	if file != nil {
+		defer file.Close()
+		args = append(args, "--ro-bind-fd", "3", mount)
+		bin = "/sdk/bin/" + argv[0]
+		if argv[0] == "go" {
+			args = append(args, "--setenv", "GOROOT", "/sdk")
+		}
+	}
+	args = append(args, "--remount-ro", "/", "--", prlimit,
+		"--as=4294967296", "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
+		"--cpu="+strconv.Itoa(p.timeout), "--", bin)
+	if argv[0] == "python3" {
+		// Resolve the test runner before the candidate is on sys.path.
+		// Keep module-style test names and unittest discovery working.
+		const run = `import importlib, runpy, sys
+runner = sys.argv.pop(1)
+importlib.import_module(runner)
+sys.path.insert(0, "/work")
+runpy.run_module(runner, run_name="__main__", alter_sys=True)`
+		args = append(args, "-I", "-B", "-c", run)
+		args = append(args, argv[2:]...)
+	} else {
+		args = append(args, argv[1:]...)
+	}
+	cmd := exec.CommandContext(ctx, bubblewrap, args...)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = "/", []string{}, 2*time.Second
+	if file != nil {
+		cmd.ExtraFiles = []*os.File{file}
+	}
+	// Keep candidate-controlled output out of the coordinator log.
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("sandbox or test program: %w", err)
+	}
+	return nil
+}

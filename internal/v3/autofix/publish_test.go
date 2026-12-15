@@ -46,7 +46,8 @@ func TestValidatorExecutesOnlyPinnedBytes(t *testing.T) {
 
 // The wrapper permits only the file protocol, even on test failure. Exercise
 // the actual Git upload and receive packs and their advertised remote tips.
-func TestPublishAgainstLocalRemote(t *testing.T) {
+func localPublication(t *testing.T) (Checkout, v3.Pull, v3.Work, string) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -99,6 +100,12 @@ exec "$real" "$@"
 	if err := c.PrepareRemote(ctx, p); err != nil {
 		t.Fatal(err)
 	}
+	return c, p, w, remote
+}
+
+func TestPublishAgainstLocalRemote(t *testing.T) {
+	c, p, w, remote := localPublication(t)
+	head, base, ref, dir, ctx := p.Head, p.BaseHead, "refs/heads/"+p.Branch, filepath.Dir(remote), t.Context()
 	if err := os.WriteFile(filepath.Join(c.Path, "change"), []byte("tested"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -125,10 +132,11 @@ test -z "$(git config test.worker)"
 		if err := os.WriteFile(validate.Path, []byte(text), 0700); err != nil {
 			t.Fatal(err)
 		}
-		validate.ID, err = ValidatorID(validate.Path)
+		id, err := ValidatorID(validate.Path)
 		if err != nil {
 			t.Fatal(err)
 		}
+		validate.ID = id
 	}
 	writeCheck(check + "exit 7\n")
 	authorize := func(context.Context) (time.Time, error) {
@@ -196,5 +204,37 @@ test -z "$(git config test.worker)"
 	}
 	if err := stale.PrepareRemote(ctx, p); err == nil || !strings.Contains(err.Error(), "no longer matches") {
 		t.Fatal("prepared a stale branch", err)
+	}
+}
+
+func TestSensitivePublicationRetainsCommit(t *testing.T) {
+	c, p, w, remote := localPublication(t)
+	workflow := filepath.Join(c.Path, ".github", "workflows", "check.yml")
+	if err := os.MkdirAll(filepath.Dir(workflow), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workflow, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.Path, "add", ".")
+	commit(t, c.Path)
+	if err := os.Rename(workflow, filepath.Join(c.Path, "notes")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.Path, "add", "-A")
+	commit(t, c.Path)
+	w.Commit = git(t, c.Path, "rev-parse", "HEAD")
+	approve := func(context.Context) (time.Time, error) {
+		t.Fatal("sensitive history reached grant")
+		return time.Time{}, nil
+	}
+	if err := c.Publish(t.Context(), p, w, Validator{Path: "/bin/false", ID: "unused"}, approve); err == nil || !strings.Contains(err.Error(), "sensitive files") {
+		t.Fatal("published a transient workflow", err)
+	}
+	if git(t, remote, "rev-parse", "refs/heads/"+p.Branch) != p.Head {
+		t.Fatal("remote changed")
+	}
+	if git(t, c.Path, "rev-parse", "HEAD") != w.Commit {
+		t.Fatal("local commit lost")
 	}
 }

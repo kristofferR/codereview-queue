@@ -76,7 +76,7 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 		return errors.New("automatic publication requires both --publish and --validate /path/to/check")
 	}
 	if f.validator != "" {
-		if f.validatorID, err = autofix.ValidatorID(f.validator); err != nil {
+		if f.validatorID, err = autofix.ValidateForRepo(f.validator, f.repo); err != nil {
 			return err
 		}
 	}

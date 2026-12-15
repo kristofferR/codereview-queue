@@ -25,6 +25,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
@@ -72,6 +73,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
 Offline commands need no server or GitHub credentials.
   catalog                      Starter reviewer catalog, no active rules
+  validate REPO SOURCE SHA PROFILE  Run isolated checks on a local commit
   shadow SNAPSHOT STATUS [--repo REPO]   Compare v2 and v3 observations
   shadow --summary REPORTS     Aggregate a JSONL comparison log
   replay TRACE [POLICY]        Replay JSONL, optionally preview a policy at the end
@@ -179,6 +181,15 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "validate":
+		if len(args) != 4 {
+			return errors.New("usage: crq-v3 validate OWNER/REPO LOCAL_SOURCE COMMIT ABSOLUTE_PROFILE.json")
+		}
+		id, err := autofix.ValidateCommit(ctx, args[0], args[1], args[2], args[3])
+		if err != nil {
+			return err
+		}
+		return printJSON(out, map[string]string{"repo": args[0], "commit": args[2], "validator": id, "status": "passed"})
 	case "shadow":
 		return shadowCommand(args, in, out)
 	case "catalog":

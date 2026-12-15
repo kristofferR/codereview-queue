@@ -39,6 +39,10 @@ func ValidatorID(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
+	if IsValidationProfile(path) {
+		_, id, err := readProfile(path, "")
+		return id, err
+	}
 	return copyValidator(path, io.Discard)
 }
 
@@ -143,10 +147,32 @@ if read -r extra; then exit 1; fi
 func (c Checkout) VerifyResult(ctx context.Context, w v3.Work) error {
 	result, err := c.Inspect(ctx, w.Head)
 	if err != nil || result.Dirty || result.Commit != w.Commit {
-		return errors.New("checkout changed after T3 completed")
+		return errors.New("checkout changed after the worker completed")
 	}
 	if busy, err := c.Busy(ctx); err != nil || busy {
 		return errors.New("cannot verify checkout is idle")
+	}
+	return nil
+}
+
+// Inspect the entire range, including merge commits and files deleted or
+// renamed away before the final tree. Never log candidate-controlled names.
+func (c Checkout) checkPublishPaths(ctx context.Context, base, head string) error {
+	args := []string{"log", "--full-history", "--format=%H", "-1", "--no-renames", "--diff-merges=first-parent", base + ".." + head, "--"}
+	for _, pattern := range []string{
+		".github/**", ".circleci/**", ".buildkite/**", ".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml",
+		".gitmodules", ".gitattributes", ".gitconfig", "CODEOWNERS", "AGENTS.md", "CLAUDE.md",
+		".crq/**", ".t3/**", ".codex/**", ".claude/**", ".env", ".env.*", ".npmrc", ".yarnrc*",
+		"*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "credentials.json", "secrets.*",
+	} {
+		args = append(args, ":(glob,icase)**/"+pattern)
+	}
+	found, err := c.git(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("check sensitive paths: %w", err)
+	}
+	if found != "" {
+		return errors.New("sensitive files changed, retain this commit for manual review")
 	}
 	return nil
 }
@@ -157,8 +183,11 @@ func (c Checkout) VerifyResult(ctx context.Context, w v3.Work) error {
 func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
 	if !ManagedBranch(p) || p.Target != w.Target || p.BaseHead != w.BaseHead || p.Stack != w.Stack || p.Branch != w.Branch || p.BaseBranch != w.BaseBranch ||
 		w.Phase != "finished" || w.Acknowledged || w.Pushed || w.Dirty || w.CancelRequested ||
-		w.Runner != "t3" || !fullSHA.MatchString(w.Commit) || w.Commit == w.Head || authorize == nil || validator.ID == "" || !filepath.IsAbs(validator.Path) {
-		return errors.New("publication needs an owned, finished T3 commit and an absolute validation program")
+		!v3.AutomatedRunner(w.Runner) || !fullSHA.MatchString(w.Commit) || w.Commit == w.Head || authorize == nil || validator.ID == "" || !filepath.IsAbs(validator.Path) {
+		return errors.New("publication needs an owned, finished worker commit and an absolute validator path")
+	}
+	if w.Runner == "codex" && !IsValidationProfile(validator.Path) {
+		return errors.New("Codex publication requires an isolated validation profile")
 	}
 	if err := c.VerifyResult(ctx, w); err != nil {
 		return err
@@ -182,20 +211,18 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if err != nil || changes == "" {
 		return errors.New("no changes to publish")
 	}
-	validation, stop := context.WithTimeout(ctx, 30*time.Minute)
-	defer stop()
-	// Only run a trusted operator program. A private home limits inherited
-	// configuration. Isolation of repository code belongs to the validator.
-	validate, err := validator.prepare(temp)
-	if err != nil {
+	if err := staged.checkPublishPaths(ctx, w.Head, w.Commit); err != nil {
 		return err
 	}
-	cmd := command(validation, staged.Path, nil, validate)
-	cmd.Env = []string{"HOME=" + temp, "PATH=" + os.Getenv("PATH"), "PWD=" + staged.Path, "TMPDIR=" + temp,
-		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_ALLOW_PROTOCOL=file",
-		"CRQ_BASE=" + w.Head, "CRQ_COMMIT=" + w.Commit, "CRQ_REPO=" + p.Repo, fmt.Sprintf("CRQ_PR=%d", p.PR)}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("validation failed, keeping the local commit: %w", err)
+	validation, stop := context.WithTimeout(ctx, 30*time.Minute)
+	defer stop()
+	if IsValidationProfile(validator.Path) {
+		err = validator.runIsolated(validation, staged, p.Repo, temp)
+	} else {
+		err = validator.runTrusted(validation, staged, temp, w)
+	}
+	if err != nil {
+		return err
 	}
 	if err := staged.Ready(ctx, w.Commit); err != nil {
 		return fmt.Errorf("validation modified the candidate: %w", err)

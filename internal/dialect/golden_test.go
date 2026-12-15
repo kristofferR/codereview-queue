@@ -91,6 +91,11 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "coderabbit/rate-limit-legacy.md", rateLimited: true, availableIn: 3 * time.Minute},
 		// No parseable window: the engine must fall back to its conservative fixed block.
 		{file: "coderabbit/rate-limit-no-window.md", rateLimited: true, autoReply: true},
+		{file: "coderabbit/command-quota.md", rateLimited: true, autoReply: true, author: CodeRabbitLogin, wantKind: EvRateLimited},
+		{file: "coderabbit/command-quota-window.md", rateLimited: true, autoReply: true, availableIn: 40 * time.Minute,
+			author: CodeRabbitLogin, wantKind: EvRateLimited},
+		{file: "coderabbit/command-no-files.md", autoReply: true},
+		{file: "coderabbit/command-skipped.md", autoReply: true},
 		{file: "coderabbit/review-in-progress.md", inProgress: true},
 		{file: "coderabbit/review-failed.md", failed: true},
 		{file: "coderabbit/review-closed.json", failed: true},

@@ -257,12 +257,20 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			target.Head = sha
 		}
 		if result, ok := catalog.Comment(policy, target, in); ok {
-			if result.Result == "clean" && login == dialect.CodeRabbitLogin && !c.LastEditedAt.IsZero() {
-				// Reactions can update metadata after the actual completion.
-				if c.LastEditedAt.Before(c.CreatedAt) || c.LastEditedAt.After(c.UpdatedAt) {
+			// Reactions update metadata without changing the completion or
+			// restarting a countdown. Run-specific refusals have their own
+			// edit-history checks for settling delivered commands.
+			cooldown := result.RetryAt != nil && result.RefusedRun == nil
+			if login == dialect.CodeRabbitLogin && (cooldown || result.Result == "clean" && !c.LastEditedAt.IsZero()) {
+				written := cmp.Or(c.LastEditedAt, c.CreatedAt)
+				if written.IsZero() || written.Before(c.CreatedAt) || written.After(c.UpdatedAt) {
 					return v3.Pull{}, nil, fmt.Errorf("invalid review comment edit time")
 				}
-				result.Observed = c.LastEditedAt
+				if cooldown {
+					until := written.Add(result.RetryAt.Sub(result.Observed))
+					result.RetryAt = &until
+				}
+				result.Observed = written
 			}
 			// A clean review can leave only an editable summary. Rebuild the
 			// once-per-PR witness from the still-visible full commit each time.

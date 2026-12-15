@@ -430,6 +430,32 @@ func TestLateSummaryOnlySettlesEarlierActivity(t *testing.T) {
 	}
 }
 
+func TestCommandCooldownUsesBodyTime(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/coderabbit/command-quota.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, edited := range []bool{false, true} {
+		j, f := fixture("coderabbit")
+		c := comment(string(body), now.Add(-2*time.Hour))
+		c["author"], c["viewerDidAuthor"] = data{"login": dialect.NormalizeBotName(j.ReviewerConfig.Login), "__typename": "Bot"}, false
+		c["updatedAt"] = now
+		if edited {
+			c["lastEditedAt"] = now.Add(-time.Minute)
+		}
+		f.pull["comments"] = page(c)
+		r, err := Execute(t.Context(), f, j, allow)
+		if edited {
+			if err != nil || r.Status != Blocked || !r.ReviewerUntil.Equal(now.Add(59*time.Minute)) || f.sends != 0 {
+				t.Fatalf("body edit lost its reset: %+v %v", r, err)
+			}
+		} else if err != nil || r.Status != Posted || f.sends != 1 {
+			t.Fatalf("metadata renewed an old cooldown: %+v %v", r, err)
+		}
+	}
+}
+
 func TestDispatchFreshCheckAndCooldown(t *testing.T) {
 	j, f := fixture("greptile")
 	j.Mode = "selfheal"

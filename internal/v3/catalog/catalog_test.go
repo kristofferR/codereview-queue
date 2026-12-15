@@ -390,6 +390,10 @@ func TestNoticesExplainRecoveryWithoutAuthorizingAnotherHandoff(t *testing.T) {
 		{"coderabbit", "completion-reply.md", "notice", "no commit witness"},
 		{"coderabbit", "no-actionable-comments.md", "notice", "no commit witness"},
 		{"coderabbit", "already-reviewed.md", "notice", "no commit witness"},
+		{"coderabbit", "command-skipped.md", "notice", "Incremental review skipped"},
+		{"coderabbit", "command-no-files.md", "notice", "No files to review"},
+		{"coderabbit", "command-quota.md", "retry", "cooldown"},
+		{"coderabbit", "command-quota-window.md", "retry", "cooldown"},
 		{"coderabbit", "rate-limit-fair-usage.md", "retry", "cooldown"},
 	} {
 		t.Run(tc.file, func(t *testing.T) {
@@ -415,6 +419,12 @@ func TestNoticesExplainRecoveryWithoutAuthorizingAnotherHandoff(t *testing.T) {
 			r, ok := Comment(p, pull.Target, c)
 			if !ok || r.Result != tc.result || !r.Unbound || !strings.Contains(r.Notice, tc.message) {
 				t.Fatalf("missing recovery: %+v", r)
+			}
+			if r.RefusedRun != nil {
+				t.Fatal("an unbound reply identified an exact review run")
+			}
+			if tc.file == "command-quota-window.md" && (r.RetryAt == nil || !r.RetryAt.Equal(c.CreatedAt.Add(41*time.Minute))) {
+				t.Fatal("expected the reported window plus one minute", r.RetryAt)
 			}
 			record(v3.Event{Pull: &pull, Snapshot: true, Reviews: []v3.Review{r}})
 			d, _ := s.Why(pull.Repo, pull.PR, at)

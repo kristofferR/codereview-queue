@@ -73,6 +73,23 @@ func (d CodeRabbit) IsAutoReply(body string) bool {
 	return strings.Contains(strings.ToLower(body), strings.ToLower(marker))
 }
 
+// The same help about previously reviewed commits follows every command
+// outcome. Read the first sentence in the bot's failure block, never a
+// quoted command reply or the explanatory footer.
+var failedCommandRE = regexp.MustCompile(`^(?:<!-- coderabbit-ai-generated:v1 -->\n\n)?` +
+	`<!-- this is an auto-generated reply by coderabbit -->\n` +
+	`<!-- coderabbit review command invocation: (?:v2:[a-f0-9]{64}|[a-f0-9-]{36}) -->\n` +
+	`<details>\n<summary>(?:⚠️ )?action not completed</summary>\n(?:<dl>\n<dd>\n(?:<br>\n)?)?\n([^\n.]+)\.`)
+
+func failedCommandReason(lower string) string {
+	if strings.Contains(lower, "action not completed") {
+		if m := failedCommandRE.FindStringSubmatch(strings.ReplaceAll(lower, "\r\n", "\n")); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 // IsRateLimited reports whether a CodeRabbit comment is a rate-limit notice. It
 // matches the configured CRQ_RL_MARKER plus CodeRabbit's current phrasings (the
 // "Fair Usage Limits Policy" / "currently rate limited" message), which the old
@@ -85,7 +102,8 @@ func (d CodeRabbit) IsRateLimited(body string) bool {
 	}
 	return strings.Contains(l, "currently rate limited") ||
 		strings.Contains(l, "rate limited under") ||
-		strings.Contains(l, "fair usage limits policy")
+		strings.Contains(l, "fair usage limits policy") ||
+		failedCommandReason(l) == "review rate limited"
 }
 
 // IsReviewsPaused reports whether a CodeRabbit comment is the "Reviews paused"
@@ -115,7 +133,7 @@ func (d CodeRabbit) IsReviewAlreadyDone(body string) bool {
 		!strings.Contains(l, "already reviewed commit") {
 		return false
 	}
-	return !d.IsRateLimited(l)
+	return failedCommandReason(l) == "" && !d.IsRateLimited(l)
 }
 
 // IsSummaryOnlyPlan reports whether a CodeRabbit comment declares that the

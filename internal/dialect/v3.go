@@ -91,6 +91,12 @@ var freePlanFooter = regexp.MustCompile(`^(?:---\n+)?>` +
 // It is safe to explain the recovery, never to infer a new review from it.
 func V3Notice(login, body string) string {
 	if login == CodeRabbitLogin {
+		switch failedCommandReason(strings.ToLower(body)) {
+		case "no files to review":
+			return "No files to review. Verify the comparison and the commit before requesting another review."
+		case "incremental review skipped":
+			return "Incremental review skipped. Verify which commits were covered before requesting another review."
+		}
 		cr := CodeRabbit{RateLimitMarker: DefaultRateLimitMarker, CompletionMarker: "Review finished", CalibrationMarker: "auto-generated reply by CodeRabbit"}
 		switch {
 		case cr.IsSummaryOnlyPlan(body):

@@ -93,8 +93,14 @@ the answer.
 
 ## Refused reviews
 
-An account warning pauses the reviewer across the fleet. A generated
-refusal that includes a new run ID and the exact reviewed commit can
+An account warning pauses the reviewer across the fleet. A short quota
+reply uses the reported delay plus one minute, or an hour if it gives no
+delay. The window starts when the bot wrote or edited the reply. A later
+reaction cannot restart it. A skipped incremental review or a reply that
+there are no files to review leaves a notice. The help text common to
+these replies cannot establish which commit the bot reviewed.
+
+A generated refusal that includes a new run ID and the exact reviewed commit can
 retire the matching command after GitHub confirms delivery. The run must
 first appear in a later second than both reservation and delivery. For
 a reused comment the writer checks GitHub's edit history back to creation.

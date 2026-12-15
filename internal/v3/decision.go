@@ -34,6 +34,7 @@ type Notice struct {
 }
 
 type Decision struct {
+	Advice
 	Sequence          uint64            `json:"sequence"`
 	PolicyRevision    uint64            `json:"policy_revision"`
 	Pull              Pull              `json:"pull"`
@@ -122,14 +123,14 @@ func (s *State) Why(repo string, pr int, now time.Time) (Decision, error) {
 	if j == nil {
 		return Decision{}, fmt.Errorf("unknown job %s", Key(repo, pr))
 	}
-	return s.decide(j, now, s.occupied(now)), nil
+	return s.describe(j, now, s.occupied(now)), nil
 }
 
 func (s *State) Decisions(now time.Time) []Decision {
 	used := s.occupied(now)
 	out := make([]Decision, 0, len(s.Jobs))
 	for _, key := range s.Keys() {
-		out = append(out, s.decide(s.Jobs[key], now, used))
+		out = append(out, s.describe(s.Jobs[key], now, used))
 	}
 	return out
 }
@@ -200,7 +201,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	for _, rule := range e.budgets {
 		d.Budgets = append(d.Budgets, Budget{Rule: rule.ID, LimitCents: *rule.BudgetCents, SpentCents: s.Usage[rule.ID]})
 	}
-	parents, stale := s.StackParents(p)
+	parents, stale, heldParent := s.stackParents(p)
 	if e.maxReviewRounds != nil {
 		d.MaxReviewRounds = *e.maxReviewRounds
 	} else if !s.legacy {
@@ -349,6 +350,9 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		d.Action, d.Reason = "blocked", p.SkipReason
 	case stale:
 		d.Action, d.Reason = "wait", s.stackWaitReason(p, parents)
+		if heldParent != "" {
+			d.Reason = "stack parent " + heldParent + " is on hold"
+		}
 	case len(d.Findings) > 0:
 		d.Action, d.Reason = "fix", "unresolved reviewer findings"
 	case r.repeatedDismissal:
@@ -508,14 +512,21 @@ func (s *State) stackWaitReason(p Pull, parents []Target) string {
 // Keep the chain on unverified, mismatched or behind heads so a verifier
 // can refresh the known PRs before checking again.
 func (s *State) StackParents(p Pull) ([]Target, bool) {
+	parents, stale, _ := s.stackParents(p)
+	return parents, stale
+}
+
+// A known hold explains why refreshing the child cannot clear the gate.
+// Do not expose an unverified ancestor or pass a held chain to a verifier.
+func (s *State) stackParents(p Pull) ([]Target, bool, string) {
 	var parents []Target
-	var stale bool
+	var moved, behind bool
 	for p.Stack != "" {
 		if s.legacy && p.DefaultBranch == "" {
 			break
 		}
 		if p.BaseBranch == "" || p.BaseHead == "" {
-			return nil, true
+			return nil, true, ""
 		}
 		var parent *Job
 		for _, j := range s.Jobs {
@@ -523,26 +534,33 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
 				continue
 			}
-			if parent != nil || j.Hold != "" || q.Closed || q.Draft ||
+			if parent != nil || q.Closed || q.Draft ||
 				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
-				return nil, true
+				return nil, true, ""
 			}
-			stale = stale || j.Unverified || q.Head != p.BaseHead || q.Behind
+			moved = moved || j.Unverified || q.Head != p.BaseHead
+			behind = behind || q.Behind
 			parent = j
 		}
 		if parent == nil {
 			// A native stack may target a release or integration branch.
 			// Older snapshots only know the repository's default branch.
 			if p.BaseBranch != cmp.Or(p.StackBase, p.DefaultBranch) {
-				return nil, true
+				return nil, true, ""
 			}
 			break
+		}
+		if parent.Hold != "" {
+			if moved {
+				return nil, true, ""
+			}
+			return nil, true, parent.Pull.Key()
 		}
 		p = parent.Pull
 		parents = append(parents, p.Target)
 	}
-	return parents, stale
+	return parents, moved || behind, ""
 }
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {

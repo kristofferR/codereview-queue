@@ -122,6 +122,45 @@ func TestReplayWaiterExitAndLateFindings(t *testing.T) {
 	}
 }
 
+func TestDecisionAdviceFollowsTheCurrentGate(t *testing.T) {
+	for _, mandatory := range []bool{false, true} {
+		s, p := New(), Pull{Target: Target{"example/app", 1, "abc1234"}, Merge: "ready"}
+		policy := fixPolicy()
+		policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: mandatory}
+		policy.Reviewers["extra"] = Reviewer{Model: "other"}
+		policy.Rules[0].Reviewers["extra"] = Selection{Mode: "optional"}
+		apply(t, s, Event{At: base, Policy: policy})
+		apply(t, s, Event{Pull: &p, Snapshot: true})
+		d := why(t, s, p.Target, s.Now, "review")
+		if d.DecisionPacket != nil || len(d.AdvisoryLabels) > 0 {
+			t.Fatal("routine review requested a ruling", d)
+		}
+		now := *d.Deadline
+		action, kind := "advance", "incomplete_round"
+		if mandatory {
+			action, kind = "blocked", "mandatory_timeout"
+		}
+		d = why(t, s, p.Target, now, action)
+		if q := d.DecisionPacket; q == nil || q.Kind != kind || !slices.Equal(q.Reviewers, []string{"bot"}) ||
+			len(q.Options) < 2 || !slices.Equal(d.AdvisoryLabels, []string{"crq:decision-needed"}) {
+			t.Fatal(d)
+		}
+		// A recovered answer keeps its completion time. An agent with
+		// local work must never treat a suggested label as a push grant.
+		apply(t, s, Event{At: now, Pull: &p, Snapshot: true, Reviews: []Review{{
+			Request: Request{p.Target, "bot"}, Result: "clean", Observed: now.Add(-time.Second),
+		}}})
+		d = s.Decisions(now)[0]
+		if d.Action != "done" || d.DecisionPacket != nil || !slices.Equal(d.AdvisoryLabels, []string{"crq:ready"}) {
+			t.Fatal(d)
+		}
+		local, err := s.ManualDecision(p.Repo, p.PR, now, "host", 0)
+		if err != nil || len(local.AdvisoryLabels) > 0 || local.DecisionPacket != nil {
+			t.Fatal(local, err)
+		}
+	}
+}
+
 func TestScopesExpirationAndBudgets(t *testing.T) {
 	var policy Policy
 	if err := Decode(example(t, "policy.json"), &policy); err != nil {

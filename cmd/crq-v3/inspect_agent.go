@@ -22,6 +22,7 @@ import (
 // Keep private evidence, submission receipts and T3 identifiers out of it.
 type agentInspection struct {
 	v3.Target
+	v3.Advice
 	Branch            string              `json:"branch,omitempty"`
 	Enabled           bool                `json:"enabled"`
 	Action            string              `json:"action"`
@@ -70,6 +71,7 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	c.dispatchStatus(&d)
 	p := d.Pull
 	v := agentInspection{
+		Advice: d.Advice,
 		Target: p.Target, Branch: p.Branch, Enabled: c.agentEnabled(repo), Action: d.Action, Reason: d.Reason,
 		CheckedAt: d.PullUpdatedAt, Unverified: d.Unverified, Merge: p.Merge,
 		Behind: p.Behind, OpenFindings: len(d.Findings), Sequence: d.Sequence, PolicyRevision: d.PolicyRevision,

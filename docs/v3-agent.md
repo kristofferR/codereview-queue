@@ -64,6 +64,11 @@ that checkout for instructions about fixing or pushing.
   Use `feedback` for the full evidence. Inspection omits private hold text
   and thread links and requires the dedicated inspection route on both
   the gateway and writer.
+- `decision_packet` describes a question for a person, possible next
+  steps and any affected reviewers. `advisory_labels` describes the
+  remote head. Neither field grants approval. These [inspection
+  hints](v3.md#decisions-that-need-a-person) are absent from checkout
+  actions, where local changes and receipt ownership also matter.
 - `reviewers[].rule` identifies the rule that selected each reviewer.
   `once` permits an earlier answer on this PR. `answered_once` names
   that outcome and `answered_head` identifies the reviewed commit.

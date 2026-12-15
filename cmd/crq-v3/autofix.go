@@ -126,6 +126,9 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		if json.Unmarshal(b.Bytes(), &d) != nil || d.Work == nil || !v3.AutomatedRunner(d.Work.Runner) || d.Work.Receipt != receipt || d.Work.Host != host {
 			return errors.New("use the recorded worker receipt on the owning host")
 		}
+		// Cleanup and already-finished resumes can return this inspection
+		// directly, without a subsequent worker reply.
+		d.Advice = v3.Advice{}
 		c.owner = d.Work.Work
 		c.checkout, err = autofix.Local(dir, receipt)
 		if err != nil {

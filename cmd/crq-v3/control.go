@@ -374,6 +374,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		d, err := c.work(r.Context(), e)
+		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})
 	return mux

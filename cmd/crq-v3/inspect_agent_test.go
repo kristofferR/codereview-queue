@@ -154,6 +154,18 @@ func TestAgentInspectionMovedStackParent(t *testing.T) {
 		!strings.Contains(d.Reason, "refresh") || !strings.Contains(d.Reason, f.p.Key()) {
 		t.Errorf("relied on superseded parent: %q %v", d.Reason, err)
 	}
+	cli(t, f.dir, "hold", parent.Repo, "2", parent.Head, "--reason", "PRIVATE hold reason")
+	if d, _ := f.c.current("o/r", top.PR); strings.Contains(d.Reason, "on hold") {
+		t.Fatal("trusted a stale parent relationship", d.Reason)
+	}
+	top.BaseHead = f.p.Head
+	f.seed(v3.Event{Pull: &top, Snapshot: true})
+	got = cli(t, f.dir, "why", "--agent", "o/r", "3")
+	var held agentInspection
+	if err := json.Unmarshal([]byte(got), &held); err != nil || held.Action != "wait" || !held.Unverified ||
+		!strings.Contains(held.Reason, parent.Key()+" is on hold") || strings.Contains(got, "PRIVATE") || held.DecisionPacket != nil {
+		t.Fatalf("expected held ancestor with no private reason or duplicate ruling: %s %v", got, err)
+	}
 }
 
 func TestAgentInspectionOmitsPrivateReasons(t *testing.T) {
@@ -177,6 +189,11 @@ func TestAgentInspectionOmitsPrivateReasons(t *testing.T) {
 	check("blocked by review or branch protection")
 	cli(t, f.dir, "hold", "o/r", "1", f.p.Head, "--reason", "PRIVATE operator note")
 	check("on hold")
+	var v agentInspection
+	if err := json.Unmarshal([]byte(cli(t, f.dir, "why", "--agent", "o/r", "1")), &v); err != nil ||
+		v.DecisionPacket == nil || v.DecisionPacket.Kind != "hold" || len(v.AdvisoryLabels) != 1 {
+		t.Fatal("missing guidance for the hold", v, err)
+	}
 	f.p.Stack, f.p.BaseBranch = "2", "missing"
 	f.seed(f.snapshot("clean"))
 	if current, err := f.c.current("o/r", 1); err != nil || !current.Unverified || !strings.Contains(current.Reason, "PRIVATE") {

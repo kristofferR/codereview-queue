@@ -307,6 +307,14 @@ func TestGoldenFindings(t *testing.T) {
 		want []want
 	}{
 		{
+			file: "coderabbit/findings-counted-file.md",
+			bot:  "coderabbitai[bot]",
+			want: []want{
+				{path: "tests/test_state.py", line: 129, source: "review_body"},
+				{path: "tests/test_state.py", line: 198, source: "review_body"},
+			},
+		},
+		{
 			file: "coderabbit/findings-outside-diff.md",
 			bot:  "coderabbitai[bot]",
 			want: []want{{path: "internal/foo.go", line: 42, severity: "major", title: "Fix the cancellation path.", source: "review_body"}},
@@ -380,6 +388,17 @@ func TestGoldenFindings(t *testing.T) {
 }
 
 func TestCodeRabbitSubmittedFindings(t *testing.T) {
+	t.Run("file groups do not inherit closed sections", func(t *testing.T) {
+		category := "<details>\n<summary>Follow-ups (2)</summary><blockquote>\n"
+		unbound := "\n`10`: Major\n**Use the correct location.**\n</blockquote></details>\n"
+		files := readGolden(t, "coderabbit/findings-counted-file.md")
+		files = strings.Replace(files, "<summary>Suggested test</summary>", "<summary>Related tests: 1</summary>", 1)
+		body := category + unbound + files + unbound
+		got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{})
+		if len(got) != 2 || got[0].Path != "tests/test_state.py" || got[1].Path != got[0].Path {
+			t.Fatalf("misplaced line-only finding: %#v", got)
+		}
+	})
 	for _, tc := range []struct {
 		file  string
 		lines []int

@@ -328,6 +328,8 @@ func ParseRemainingReviews(text string) *int {
 
 var (
 	detailSummaryRE = regexp.MustCompile(`(?i)<summary>\s*([^<]+?)\s+\([0-9]+\)\s*</summary>`)
+	// New CodeRabbit file groups use "path: N" alongside older "path (N)" headings.
+	codeRabbitSummaryRE = regexp.MustCompile(`(?i)<summary>\s*([^<]+?)(?:\s+\([0-9]+\)|:\s+[0-9]+)\s*</summary>`)
 	// Line headers come backticked in "Outside diff range comments" (`12-15`:) and
 	// un-backticked in "Comments failed to post" (12-15:) — accept both.
 	detailHeaderRE = regexp.MustCompile("^`?([0-9]+)(?:\\s*-\\s*([0-9]+))?`?: *(.*)$")
@@ -352,6 +354,10 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 	currentPath := ""
 	inFence := false
 	codeRabbit := NormalizeBotName(bot) == NormalizeBotName(CodeRabbitLogin)
+	group := detailSummaryRE
+	if codeRabbit {
+		group = codeRabbitSummaryRE
+	}
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		if strings.HasPrefix(line, "```") {
@@ -361,8 +367,18 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 		if inFence {
 			continue
 		}
-		if match := detailSummaryRE.FindStringSubmatch(line); match != nil {
+		if codeRabbit && strings.HasSuffix(line, "</details>") {
+			currentPath = ""
+		}
+		if match := group.FindStringSubmatch(line); match != nil {
 			summary := strings.TrimSpace(match[1])
+			if codeRabbit {
+				// A category such as Follow-ups is not a root-level filename.
+				currentPath = ""
+				if summary == "Follow-ups" {
+					continue
+				}
+			}
 			if LooksLikePath(summary) {
 				currentPath = summary
 			}
@@ -396,7 +412,10 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 			// Nested AI prompts belong to this finding; the enclosing details
 			// close ends it, before later findings or review metadata can leak in.
 			depth += strings.Count(next, "<details>") - strings.Count(next, "</details>")
-			if depth < 0 || detailHeaderRE.MatchString(next) || (codeRabbit && detailLocationRE.MatchString(next)) || detailSummaryRE.MatchString(next) {
+			if codeRabbit && depth > 0 {
+				continue
+			}
+			if depth < 0 || detailHeaderRE.MatchString(next) || (codeRabbit && detailLocationRE.MatchString(next)) || group.MatchString(next) {
 				end = j
 				break
 			}

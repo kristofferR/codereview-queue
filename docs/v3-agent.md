@@ -161,8 +161,12 @@ it automatically. Verify the original owner and checkout before using the
 
 After the writer sees that exact saved commit as the current head and
 the checkout is clean, `next` can acknowledge the result and wait for the
-new review. It can also release a clean claim when the original head
-converged without changes. To stop early from the same checkout, use
+new review. If that review already has actionable findings, `next` verifies
+the new head again and returns `fix` with a new receipt. Use the latest
+top-level `receipt` for subsequent calls. If the original head converges
+without changes, `next` can also release a clean claim.
+
+To stop early from the same checkout, use
 `crq-v3 unclaim --receipt N`. If edits, unpublished commits or superseded work remain,
 first preserve them, then add `--reason "how the work was preserved"`.
 This releases ownership only. Checkouts and commits remain in place.

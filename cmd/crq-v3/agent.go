@@ -164,6 +164,14 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 				if err != nil {
 					return err
 				}
+				// A new review may have beaten the acknowledgement. Claim
+				// it through the normal verification path on the new head.
+				if v.Action == "fix" && v.Receipt == 0 && v.Work != nil && v.Work.Pushed && v.Work.Acknowledged {
+					if again, err := agentLocal(ctx); err != nil || again != local {
+						return reportBlocked("checkout changed after acknowledgement, rerun next without the old receipt")
+					}
+					continue
+				}
 			}
 		}
 		r := v.plan(local)

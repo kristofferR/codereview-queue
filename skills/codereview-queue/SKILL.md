@@ -48,6 +48,8 @@ that head blocks the loop.
 
 For `push`, recheck the exact remote head, local commit and clean tree,
 then use a normal fast-forward push if authorized. Call `next` again.
+If a new review already needs a fix, `next` can acknowledge the push and
+return `fix` with a new receipt. Use the latest top-level `receipt` from then on.
 Stop at `done`. When blocked, inspect `reason`, `pending` and `work`.
 New interactive claims last two hours between heartbeats. Check
 `work.lease_until` before long edits. Expiry still reserves ownership.

@@ -459,6 +459,27 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 	f.report("done", "next", "o/r", "1", "--json")
 }
 
+func TestAgentFollowUpReceipt(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("First review", "one"))
+	first := f.report("fix", "next")
+	commit := agentCommit(t)
+	f.report("push", "next")
+
+	// The next review arrived before the owner acknowledged the push.
+	f.p.Head = commit
+	f.seed(f.findings("New review", "two"))
+	reads := f.reads.Load()
+	id := strconv.FormatUint(first.Receipt, 10)
+	next := f.report("fix", "next", "o/r", "1", "--receipt", id)
+	if next.Receipt <= first.Receipt || next.Work == nil || next.Work.Receipt != next.Receipt ||
+		next.Work.Head != f.p.Head || next.Work.Commit != "" || next.LocalWork || next.Work.Acknowledged ||
+		len(next.Findings) != 1 || next.Findings[0].ID != "two" || f.reads.Load()-reads != 2 {
+		t.Fatal("new review did not get an independent verified claim")
+	}
+	f.reject("stale manual receipt", "next", "o/r", "1", "--receipt", id)
+}
+
 func TestAgentPublishedAfterBaseMove(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.p.Merge = "fix"

@@ -4,10 +4,13 @@ package autofix
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -41,7 +44,7 @@ func (p validationProfile) checkHost() error {
 func (p validationProfile) tool(name string) (*os.File, string, error) {
 	root := p.tools[name]
 	if root == "" {
-		if name == "biome" || name == "tsc" {
+		if name == "biome" || name == "tsc" || name == "qmltestrunner" {
 			return nil, "", fmt.Errorf("%s needs a dedicated toolchain", name)
 		}
 		_, err := exec.LookPath("/usr/bin/" + name)
@@ -140,6 +143,11 @@ func (p validationProfile) run(ctx context.Context, tree string, argv []string) 
 	if p.installed != "" {
 		args = append(args, "--ro-bind", p.installed, "/"+p.dependencies.folder)
 	}
+	qt := argv[0] == "qmltestrunner"
+	if qt {
+		args = append(args, "--setenv", "QT_QPA_PLATFORM", "offscreen", "--setenv", "QT_QUICK_BACKEND", "software",
+			"--setenv", "QML_DISABLE_DISK_CACHE", "1")
+	}
 	if runsVitest(argv) {
 		// Inline Wasm bounds checks avoid a large virtual address reservation
 		// in Node and its test workers under the 4 GiB address-space limit.
@@ -187,8 +195,15 @@ runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 	} else {
 		args = append(args, argv[1:]...)
 	}
+	if qt {
+		args = append(args, "-o", "-,junitxml")
+	}
 	cmd := exec.CommandContext(ctx, bubblewrap, args...)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = "/", []string{}, 2*time.Second
+	var results qtResults
+	if qt {
+		cmd.Stdout = &results
+	}
 	if file != nil {
 		cmd.ExtraFiles = []*os.File{file}
 	}
@@ -198,6 +213,55 @@ runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 			return ctx.Err()
 		}
 		return fmt.Errorf("sandbox or test program: %w", err)
+	}
+	if qt {
+		return results.check()
+	}
+	return nil
+}
+
+// Qt can exit successfully without running tests, even for a suite
+// containing just initTestCase and cleanupTestCase.
+type qtResults []byte
+
+func (q *qtResults) Write(p []byte) (int, error) {
+	if len(*q)+len(p) > 4<<20 {
+		return 0, errors.New("Qt test report exceeds 4 MiB")
+	}
+	*q = append(*q, p...)
+	return len(p), nil
+}
+
+// The suite may contain parentheses and the data tag may contain "::".
+// Require a test or benchmark function at the end, never a lifecycle hook.
+var qtTestName = regexp.MustCompile(`(?s)(?:^|::)(?:test|benchmark)_[^:()]*(?:\(.*\))?$`)
+
+func (q qtResults) check() error {
+	var suite struct {
+		XMLName  xml.Name `xml:"testsuite"`
+		Failures int      `xml:"failures,attr"`
+		Errors   int      `xml:"errors,attr"`
+		Cases    []struct {
+			Name    string    `xml:"name,attr"`
+			Skipped *struct{} `xml:"skipped"`
+			Failure *struct{} `xml:"failure"`
+			Error   *struct{} `xml:"error"`
+		} `xml:"testcase"`
+	}
+	if xml.Unmarshal(q, &suite) != nil || suite.Failures != 0 || suite.Errors != 0 {
+		return errors.New("missing, invalid or failing Qt test report")
+	}
+	ran := false
+	for _, c := range suite.Cases {
+		if c.Failure != nil || c.Error != nil {
+			return errors.New("Qt reported a failing test")
+		}
+		if c.Skipped == nil && qtTestName.MatchString(c.Name) {
+			ran = true
+		}
+	}
+	if !ran {
+		return errors.New("Qt did not run any tests or benchmarks")
 	}
 	return nil
 }

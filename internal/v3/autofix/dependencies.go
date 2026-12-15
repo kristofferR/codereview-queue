@@ -20,12 +20,13 @@ import (
 // The profile pins one operator-built archive. Bind only its packages,
 // never a developer's home directory, package cache or virtual environment.
 type testDependencies struct {
-	archive    string
-	digest     string
-	manifest   string
-	lock       string
-	lockSource string
-	folder     string
+	archive     string
+	digest      string
+	manifest    string
+	lock        string
+	lockSource  string
+	folder      string
+	executables map[string]bool
 }
 
 func parseDependencies(raw json.RawMessage, commands [][]string) (testDependencies, error) {
@@ -34,7 +35,10 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 		return d, nil
 	}
 	d.lockSource = "project"
-	if err := strictFields(raw, map[string]any{"archive": &d.archive, "sha256": &d.digest, "lock_source": &d.lockSource}); err != nil {
+	var helpers []string
+	if err := strictFields(raw, map[string]any{
+		"archive": &d.archive, "sha256": &d.digest, "lock_source": &d.lockSource, "executables": &helpers,
+	}); err != nil {
 		return d, err
 	}
 	if d.lockSource != "project" && d.lockSource != "operator" {
@@ -52,6 +56,13 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 		default:
 			return d, errors.New("one dependency archive supports Python or JavaScript tests only")
 		}
+	}
+	d.executables = make(map[string]bool, len(helpers))
+	for _, name := range helpers {
+		if !strings.HasPrefix(name, d.folder+"/") || !validCoveragePath(name) || strings.ContainsAny(name, "*?[]") || d.executables[name] {
+			return d, fmt.Errorf("executables must name distinct literal files under %s", d.folder)
+		}
+		d.executables[name] = true
 	}
 	return d, nil
 }
@@ -102,6 +113,13 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 	}
 	if source.N == 0 || hex.EncodeToString(h.Sum(nil)) != d.digest {
 		return errors.New("dependency archive SHA-256 does not match the profile")
+	}
+	// Strip the archive's permissions at extraction. Only the verified
+	// helpers selected in the operator's profile regain owner execute.
+	for name := range d.executables {
+		if err := output.Chmod(name, 0700); err != nil {
+			return fmt.Errorf("prepare dependency executable: %w", err)
+		}
 	}
 	for _, cmd := range p.commands {
 		if runsVitest(cmd) {
@@ -178,6 +196,9 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 			return errors.New("unexpected or repeated dependency archive member")
 		}
 		seen[name] = true
+		if d.executables[name] && (isDir || entry.Size == 0 || entry.Mode&0100 == 0) {
+			return fmt.Errorf("expected a nonempty executable file at %q in dependency archive", name)
+		}
 		if isDir {
 			if err := output.MkdirAll(name, 0700); err != nil {
 				return err
@@ -211,6 +232,11 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	}
 	if !seen[d.manifest] || !seen[d.lock] || !installed {
 		return fmt.Errorf("archive needs %s, %s and %s", d.manifest, d.lock, d.folder)
+	}
+	for name := range d.executables {
+		if !seen[name] {
+			return fmt.Errorf("dependency archive is missing executable %q", name)
+		}
 	}
 	return nil
 }

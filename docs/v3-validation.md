@@ -48,6 +48,7 @@ arguments as separate strings where the runner permits them.
 | `vitest run` | `["vitest", "run"]` |
 | Native TypeScript | `["tsc", "--noEmit", "-p", "tsconfig.app.json"]` |
 | Biome | `["biome", "check", "."]` |
+| Qt Quick Test | `["qmltestrunner", "-input", "tests"]` |
 
 Go, Bun, Node and Python default to `/usr/bin`. The `toolchains` object
 maps a tool in use to an absolute, canonical installation root containing
@@ -58,6 +59,19 @@ For Bun and Node only the selected executable is bound. Python uses the system
 installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
+
+### Check Qt Quick logic without a desktop
+
+Use `"toolchains":{"qmltestrunner":"/usr/lib/qt6"}` on a host with Qt 6
+and its QML test modules installed there. The fixed command runs the
+`tests` directory with the offscreen platform and software renderer.
+The runner must exit successfully and report at least one non-skipped
+test or benchmark in its JUnit XML output (up to 4 MiB). Setup and cleanup
+methods do not count. The sandbox has no display socket, desktop session
+or graphics device.
+Limit the profile's paths to components these tests exercise. Effects
+that require a GPU, desktop integration and skipped cases still need
+separate verification.
 
 ### Check a frontend
 
@@ -196,9 +210,20 @@ both project files must match the candidate byte for byte. A change needs
 a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
-only, with no links, duplicate paths or extra top-level entries. Files are
-mounted without executable bits. Checks that need a workspace install,
-package executables or a different package manager need a separate plan.
+only, with no links, duplicate paths or extra top-level entries. Checks
+that need a workspace install or a different package manager need a
+separate plan.
+
+Package files lose all executable bits by default. If a test needs a
+packaged helper, verify the exact binary and its provenance when building
+the bundle. List its literal archive path under `dependencies`. For esbuild
+on Linux x86-64, add `"executables": ["node_modules/@esbuild/linux-x64/bin/esbuild"]`
+alongside the archive path and digest.
+
+Each entry must be a distinct, nonempty regular file below the package
+directory with owner execute set in the archive. Missing files, directories,
+links and globs fail preflight. Only the listed files regain owner execute
+after the archive digest matches. The package mount stays read-only.
 
 ### Single-package projects without a committed lockfile
 

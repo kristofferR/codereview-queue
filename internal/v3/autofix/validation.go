@@ -240,6 +240,8 @@ func testCommand(argv []string) bool {
 		return argv[1] == "--test"
 	case "vitest":
 		return len(argv) == 2 && argv[1] == "run"
+	case "qmltestrunner":
+		return len(argv) == 3 && argv[1] == "-input" && argv[2] == "tests"
 	case "biome":
 		return argv[1] == "check" && (len(argv) == 2 || len(argv) == 3 && argv[2] == ".")
 	case "tsc":

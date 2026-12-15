@@ -121,6 +121,8 @@ test "$*" = "check ."`)
 test "$(cat "$1")" = pinned
 test "$2" = run
 test ! -w /work && test ! -w /node_modules
+test -x /node_modules/tools/pack
+test ! -x /node_modules/tools/other
 case " $* " in *" --passWithNoTests=false "*) ;; *) exit 1 ;; esac
 test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 	profile := filepath.Join(dir, "checks.json")
@@ -129,8 +131,12 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 		t.Helper()
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
-		for _, file := range []string{"package.json", "bun.lock", entry} {
-			if err := tw.WriteHeader(&tar.Header{Name: file, Mode: 0600, Size: 6}); err != nil {
+		for _, file := range []string{"package.json", "bun.lock", entry, "node_modules/tools/pack", "node_modules/tools/other"} {
+			mode := int64(0600)
+			if strings.HasPrefix(file, "node_modules/tools/") {
+				mode = 0755
+			}
+			if err := tw.WriteHeader(&tar.Header{Name: file, Mode: mode, Size: 6}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := tw.Write([]byte("pinned")); err != nil {
@@ -142,7 +148,7 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 		}
 		write(archive, buf.String())
 		write(profile, fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["vitest","run"],["tsc","--noEmit","-p","app.json"],["biome","check","."]],
-			"toolchains":{"node":%q,"tsc":%q,"biome":%q},"dependencies":{"archive":%q,"sha256":"%x"}}`, dir, dir, dir, archive, sha256.Sum256(buf.Bytes())))
+			"toolchains":{"node":%q,"tsc":%q,"biome":%q},"dependencies":{"archive":%q,"sha256":"%x","executables":["node_modules/tools/pack"]}}`, dir, dir, dir, archive, sha256.Sum256(buf.Bytes())))
 	}
 	pack("node_modules/other/package.json")
 	if _, err := ValidateForRepo(profile, "o/r"); err == nil || !strings.Contains(err.Error(), "lib.d.ts") {
@@ -153,6 +159,18 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 		t.Fatal("accepted package archive without runner", err)
 	}
 	pack("node_modules/vitest/vitest.mjs")
+	valid, err := os.ReadFile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"bun.lock", "node_modules/../bun.lock", "node_modules/tools/*", "node_modules/tools",
+		"node_modules/tools/unknown", "node_modules/vitest/vitest.mjs", `node_modules/tools/pack","node_modules/tools/pack`} {
+		write(profile, strings.Replace(string(valid), "node_modules/tools/pack", name, 1))
+		if _, err := ValidateForRepo(profile, "o/r"); err == nil || !strings.Contains(err.Error(), "executable") {
+			t.Fatalf("helper %q: %v", name, err)
+		}
+	}
+	write(profile, string(valid))
 	p, _, err := readProfile(profile, "o/r")
 	if err != nil {
 		t.Fatal(err)

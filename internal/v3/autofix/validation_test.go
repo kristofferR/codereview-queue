@@ -62,6 +62,59 @@ func TestValidationProfileRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestOperatorLockInputs(t *testing.T) {
+	for _, tc := range []struct{ tool, manifest, lock, alternative string }{
+		{"node", "package.json", "bun.lock", "package-lock.json"},
+		{"python3", "pyproject.toml", "uv.lock", "pylock.test.toml"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			tree, bundle := t.TempDir(), t.TempDir()
+			write := func(dir, name, body string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			input := fmt.Sprintf(`{"archive":%q,"sha256":%q`, filepath.Join(bundle, "packages.tar"), strings.Repeat("a", 64))
+			parse := func(source string) (testDependencies, error) {
+				return parseDependencies([]byte(input+source+"}"), [][]string{{tc.tool}})
+			}
+			if _, err := parse(`,"lock_source":"auto"`); err == nil {
+				t.Fatal("accepted unknown source")
+			}
+			write(bundle, tc.manifest, "exact")
+			write(bundle, tc.lock, "pinned")
+			write(tree, tc.manifest, "exact")
+			original, err := parse("")
+			if err != nil || original.checkInputs(tree, bundle) == nil {
+				t.Fatal("missing project lock must require opt-in", err)
+			}
+			d, err := parse(`,"lock_source":"operator"`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.checkInputs(tree, bundle); err != nil {
+				t.Fatal(err)
+			}
+			write(tree, tc.manifest, "changed")
+			if err := d.checkInputs(tree, bundle); err == nil || !strings.Contains(err.Error(), tc.manifest) {
+				t.Fatal("accepted changed manifest", err)
+			}
+			write(tree, tc.manifest, "exact")
+			write(tree, tc.lock, "pinned")
+			if d.checkInputs(tree, bundle) == nil || original.checkInputs(tree, bundle) != nil {
+				t.Fatal("new project lock must replace operator lock")
+			}
+			if err := os.Rename(filepath.Join(tree, tc.lock), filepath.Join(tree, tc.alternative)); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.checkInputs(tree, bundle); err == nil || !strings.Contains(err.Error(), tc.alternative) {
+				t.Fatal("missed package manager change", err)
+			}
+		})
+	}
+}
+
 func TestFrontendChecks(t *testing.T) {
 	for _, cmd := range [][]string{{"vitest", "run"}, {"tsc", "--noEmit"}, {"tsc", "--noEmit", "-p", "tsconfig.app.json"}, {"biome", "check", "."}} {
 		if !testCommand(cmd) {

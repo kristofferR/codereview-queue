@@ -13,17 +13,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // The profile pins one operator-built archive. Bind only its packages,
 // never a developer's home directory, package cache or virtual environment.
 type testDependencies struct {
-	archive  string
-	digest   string
-	manifest string
-	lock     string
-	folder   string
+	archive    string
+	digest     string
+	manifest   string
+	lock       string
+	lockSource string
+	folder     string
 }
 
 func parseDependencies(raw json.RawMessage, commands [][]string) (testDependencies, error) {
@@ -31,8 +33,12 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 	if raw == nil {
 		return d, nil
 	}
-	if err := strictFields(raw, map[string]any{"archive": &d.archive, "sha256": &d.digest}); err != nil {
+	d.lockSource = "project"
+	if err := strictFields(raw, map[string]any{"archive": &d.archive, "sha256": &d.digest, "lock_source": &d.lockSource}); err != nil {
 		return d, err
+	}
+	if d.lockSource != "project" && d.lockSource != "operator" {
+		return d, errors.New("dependency lock_source must be project or operator")
 	}
 	if hash, err := hex.DecodeString(d.digest); !filepath.IsAbs(d.archive) || err != nil || len(hash) != sha256.Size || d.digest != strings.ToLower(d.digest) {
 		return d, errors.New("dependencies require an absolute archive path and lowercase SHA-256")
@@ -105,13 +111,44 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 		}
 	}
 	if candidate != "" {
-		for _, name := range []string{d.manifest, d.lock} {
-			if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
-				return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
-			}
+		if err := d.checkInputs(candidate, dest); err != nil {
+			return err
 		}
 	}
 	p.installed = filepath.Join(dest, d.folder)
+	return nil
+}
+
+func (d testDependencies) checkInputs(candidate, dest string) error {
+	match := func(name string) error {
+		if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
+			return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
+		}
+		return nil
+	}
+	if err := match(d.manifest); err != nil {
+		return err
+	}
+	if d.lockSource != "operator" {
+		return match(d.lock)
+	}
+	// An operator lock is only for a project without its own lockfile.
+	// Stop even on a dangling symlink or a switch to another package manager.
+	names := []string{"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "pylock.toml", "requirements.lock"}
+	if d.folder == "node_modules" {
+		names = []string{"bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "deno.lock"}
+	}
+	entries, err := os.ReadDir(candidate)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		namedLock := d.folder == "site-packages" && strings.HasPrefix(name, "pylock.") && strings.HasSuffix(name, ".toml")
+		if namedLock || slices.Contains(names, name) {
+			return fmt.Errorf("operator lock requires %s to be absent from the candidate", name)
+		}
+	}
 	return nil
 }
 
@@ -149,6 +186,9 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 		}
 		if !inPackages && entry.Size > 8<<20 {
 			return errors.New("dependency manifest or lock exceeds 8 MiB")
+		}
+		if name == d.lock && d.lockSource == "operator" && entry.Size == 0 {
+			return errors.New("operator lockfile is empty")
 		}
 		if entry.Size > maxDependencyBytes-total {
 			return errors.New("dependency contents exceed 512 MiB")

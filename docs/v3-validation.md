@@ -191,13 +191,34 @@ the complete lowercase SHA-256 from the previous step.
 ```
 
 The fixer checks the archive before claiming work and verifies the bytes it
-extracts again before running checks. Both project files must match the
-candidate byte for byte. A change needs a new reviewed bundle and profile.
+extracts again before running checks. By default (`"lock_source":"project"`)
+both project files must match the candidate byte for byte. A change needs
+a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
 only, with no links, duplicate paths or extra top-level entries. Files are
 mounted without executable bits. Checks that need a workspace install,
 package executables or a different package manager need a separate plan.
+
+### Single-package projects without a committed lockfile
+
+If the root manifest describes all dependencies for the checks, you can
+pin a test environment separately. Copy the trusted `package.json` or
+`pyproject.toml` into an empty staging directory. Resolve once with
+`bun install --ignore-scripts --backend=copyfile` or `uv lock --no-build`.
+Review the package sources, versions and hashes. Use the resulting lock
+in the same frozen installation and archive steps above. Keep it alongside
+the unchanged manifest **inside the archive**.
+
+Set `"lock_source":"operator"` inside `dependencies`. The archive hash
+pins the test environment. Every candidate must still match its packaged
+manifest exactly. The check stops when the project supplies its own root
+lock, including a switch to a recognized alternative such as `yarn.lock`,
+`poetry.lock` or `pylock.test.toml`. For `bun.lock` or `uv.lock`, switch
+back to project mode and prepare a new archive. Other package managers
+need a separate validation plan.
+The worker never resolves or downloads packages. Use this option only
+for root packages without extra dependency inputs or workspace members.
 
 ## Try the profile offline
 

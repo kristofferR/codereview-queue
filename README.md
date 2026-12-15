@@ -20,7 +20,8 @@ so a fleet of parallel agents never stampedes CodeRabbit's shared review limit.
 
 The [v3 queue](docs/v3.md) has a separate binary and journal.
 Try the offline traces or compare live observations in shadow mode.
-The [rollout guide](docs/v3-rollout.md) covers ownership, the pilot and rollback.
+Check [what the pilot needs to prove](docs/v3-readiness.md) before
+[moving a repository](docs/v3-rollout.md), especially if v2 pushes fixes for it.
 
 ## Two jobs, one tool
 

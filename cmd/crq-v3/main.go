@@ -34,6 +34,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host]
                                Own the journal, optionally permit local T3 fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
+  refresh REPO PR              Read a watched PR through the writer's intake budget
   policy [FILE]                Read or replace the ordered policy
   rule set ID REPO [flags]     Upsert a rule (use * for fleet scope)
   rule preview ID REPO [flags] List affected jobs without applying the rule
@@ -433,13 +434,17 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			}
 			return "PUT", "/api/rule", data, err
 		}
-	case "why", "wait", "summary":
+	case "why", "wait", "summary", "refresh":
 		if len(args) == 2 {
 			repo, pr, err := parseTarget(args[0], args[1])
 			if err != nil {
 				return "", "", nil, err
 			}
-			return "GET", fmt.Sprintf("/api/%s?repo=%s&pr=%d", cmd, url.QueryEscape(repo), pr), nil, nil
+			method := "GET"
+			if cmd == "refresh" {
+				method = "POST"
+			}
+			return method, fmt.Sprintf("/api/%s?repo=%s&pr=%d", cmd, url.QueryEscape(repo), pr), nil, nil
 		}
 	case "next", "take":
 		if cmd == "take" && len(args) == 3 && args[0] != "" && args[1] == "--id" && args[2] != "" {
@@ -523,7 +528,8 @@ func exchange(ctx context.Context, tr http.RoundTripper, method, path string, bo
 		return fmt.Errorf("contact v3 writer: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusServiceUnavailable && method == http.MethodGet &&
+		(req.URL.Path == "/api/wait" || req.URL.Path == "/api/agent/wait") {
 		return errRestart
 	}
 	if resp.StatusCode != http.StatusOK {

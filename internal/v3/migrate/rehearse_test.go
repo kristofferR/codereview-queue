@@ -88,6 +88,49 @@ func TestFencedRehearsalProjectsOnlyThePilot(t *testing.T) {
 	}
 }
 
+func TestSharedRehearsalRetainsAccountWindowsOnly(t *testing.T) {
+	at := time.Unix(7000, 0).UTC()
+	reset := at.Add(time.Minute)
+	st := state.New()
+	st.SetEnrollment("o/r", state.RepoEnrollment{Reason: state.V3FencePrefix + "pilot"})
+	st.Account.BlockedUntil = &reset
+	st.FireSlot = &state.FireSlot{Token: "v2"}
+	st.HoldSlotUntil(reset.Add(time.Hour))
+	st.FireSlot = nil
+	run := func() (Rehearsal, error) {
+		t.Helper()
+		export, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := PlanShared(export, baseline(), "", at, []string{"o/r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.FenceID, m.WriterHost = "pilot", "worker"
+		m.SharedPrimary, m.InflightTimeout = true, v3.Duration(time.Minute)
+		var trace bytes.Buffer
+		if err := json.NewEncoder(&trace).Encode(v3.Event{At: at, Version: v3.JournalVersion, Import: &m}); err != nil {
+			t.Fatal(err)
+		}
+		return Rehearse(export, baseline(), "", &trace)
+	}
+	st.V3PrimaryShares = map[string]uint64{"pilot": 0}
+	r, err := run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := r.Rollback
+	if r.Frozen.SlotUntil == nil || g.Metered || !g.SharedPrimary || !g.HoldsProjected ||
+		!g.Windows["v2/metered"].Equal(reset) || !g.Windows["v3/metered"].Equal(reset) {
+		t.Fatalf("unexpected account handback: %+v", g)
+	}
+	delete(st.V3PrimaryShares, "pilot")
+	if _, err := run(); err == nil || !strings.Contains(err.Error(), "registration") {
+		t.Fatalf("missing registration: %v", err)
+	}
+}
+
 func TestRehearsalCarriesBothWritersObligations(t *testing.T) {
 	at := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
 	reset := at.Add(time.Hour)

@@ -190,6 +190,11 @@ would be parked on return. If the transfer fails, the list includes only
 holds recorded in the export and journal. Inspect `rollback.blockers` for
 the reason.
 
+For a shared account transfer, `rollback.shared_primary` verifies the
+initial registration in the frozen export. The rehearsal reports account
+cooldowns and pacing separately from the ordinary v2 slot hold. Use the
+live check to verify that the writer returned its last borrowed slot.
+
 Rehearsal always uses the last journal timestamp. For a cooldown, wait
 until the relevant time in `rollback.recheck_after`, then run the live
 `cutover rollback-check` with the v3 writer stopped. Replaying the same

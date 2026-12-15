@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
@@ -86,6 +87,26 @@ func newAgentFixture(t *testing.T, active bool) *agentFixture {
 	})
 	cli(t, f.dir, "rule", "set", "review", "o/r", "--require", "codex")
 	return f
+}
+
+func TestRefreshBeforeDiscoveryUsesWatchedIntake(t *testing.T) {
+	f := newAgentFixture(t, false)
+	f.p.Closed = true
+	e := f.snapshot("")
+	f.live.Store(&e)
+	if err := run(t.Context(), []string{"--dir", f.dir, "refresh", "o/other", "1"}, nil, io.Discard); err == nil || f.reads.Load() != 0 {
+		t.Fatal("refresh reached a repository outside the watch list")
+	}
+	var d v3.Decision
+	if err := json.Unmarshal([]byte(cli(t, f.dir, "refresh", "o/r", "1")), &d); err != nil ||
+		f.reads.Load() != 1 || d.Action != "closed" || d.Pull.Target != f.p.Target || d.Work != nil {
+		t.Fatalf("fresh decision: %v %+v", err, d)
+	}
+	f.c.intake.NoteQuota([]gh.QuotaSeen{{Resource: "graphql", Limit: 100, Remaining: 0, Reset: time.Now().Add(time.Minute)}})
+	err := run(t.Context(), []string{"--dir", f.dir, "refresh", "o/r", "1"}, nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "quota") || f.reads.Load() != 1 {
+		t.Fatalf("missing verification failure: %v", err)
+	}
 }
 
 func TestAgentRefreshDoesNotReleaseNewEdits(t *testing.T) {

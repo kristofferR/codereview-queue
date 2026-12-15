@@ -164,8 +164,9 @@ type observation struct {
 }
 
 type verification struct {
-	done chan struct{}
-	err  error
+	done       chan struct{}
+	err        error
+	hint, poll bool // preserve the retry rules of coalesced background reads
 }
 
 // BeginRead fences the serial observer's current read, including a first
@@ -295,17 +296,32 @@ func (s *Scheduler) Hint(repo string, pr int) bool {
 // Refresh must see a read that began after the request. It shares the
 // normal priority budget and never attaches to an in-flight observation.
 func (s *Scheduler) Refresh(ctx context.Context, repo string, pr int) error {
+	return s.refresh(ctx, repo, pr, true)
+}
+
+// RefreshOnce lets operators inspect an arbitrary PR number without
+// subscribing the scheduler to future retries of a failed lookup.
+func (s *Scheduler) RefreshOnce(ctx context.Context, repo string, pr int) error {
+	return s.refresh(ctx, repo, pr, false)
+}
+
+func (s *Scheduler) refresh(ctx context.Context, repo string, pr int, retry bool) error {
 	t := target{strings.ToLower(repo), pr}
 	s.mu.Lock()
-	if !s.allowed[t.repo] || t.pr <= 0 || time.Now().Before(s.status.BlockedUntil) || !s.enqueue(t, true) {
+	if !s.allowed[t.repo] || t.pr <= 0 || time.Now().Before(s.status.BlockedUntil) {
 		s.mu.Unlock()
 		return errors.New("live verification unavailable, check intake allowlist, quota and queue capacity")
 	}
 	check := s.checks[t]
 	if check == nil {
-		check = &verification{done: make(chan struct{})}
+		check = &verification{done: make(chan struct{}), hint: s.hooks.pending[t] != nil, poll: s.polls.pending[t] != nil}
+		if !s.enqueue(t, true) {
+			s.mu.Unlock()
+			return errors.New("live verification unavailable, intake queue full")
+		}
 		s.checks[t] = check
 	}
+	check.hint = check.hint || retry
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
@@ -315,9 +331,19 @@ func (s *Scheduler) Refresh(ctx context.Context, repo string, pr int) error {
 	}
 }
 
+// A verification occupies a priority slot, but a poll sharing it still
+// retries only on throttles, against the poll budget.
+func (s *Scheduler) coalesce(t target, hook bool) bool {
+	if check := s.checks[t]; check != nil {
+		check.hint = check.hint || hook
+		check.poll = check.poll || !hook
+	}
+	return s.hooks.pending[t] != nil || !hook && s.polls.pending[t] != nil
+}
+
 // Called with mu held. A full queue must retain its current FIFO order.
 func (s *Scheduler) enqueue(t target, hook bool) bool {
-	if s.hooks.pending[t] != nil || !hook && s.polls.pending[t] != nil {
+	if s.coalesce(t, hook) {
 		return true
 	}
 	q := &s.polls
@@ -393,7 +419,7 @@ func (s *Scheduler) failed(operation string, err error) bool {
 func (s *Scheduler) retry(t target, hook, throttled bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hooks.pending[t] != nil || !hook && s.polls.pending[t] != nil {
+	if s.coalesce(t, hook) {
 		return
 	}
 	q := &s.polls
@@ -445,18 +471,18 @@ func (s *Scheduler) sweep(ctx context.Context) {
 
 // next returns either a target or the delay before a budget frees up.
 // Negative delay means idle until a new hint or discovery wakes the loop.
-func (s *Scheduler) next(now time.Time) (target, bool, time.Duration) {
+func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if now.Before(s.status.BlockedUntil) {
-		return target{}, false, s.status.BlockedUntil.Sub(now)
+		return target{}, false, nil, s.status.BlockedUntil.Sub(now)
 	}
 	if now.Before(s.status.LowUntil) && now.Sub(s.lastRead) < time.Minute {
-		return target{}, false, min(s.status.LowUntil.Sub(now), s.lastRead.Add(time.Minute).Sub(now))
+		return target{}, false, nil, min(s.status.LowUntil.Sub(now), s.lastRead.Add(time.Minute).Sub(now))
 	}
 	hasHook, hasPoll := s.hooks.items.Len() > 0, s.polls.items.Len() > 0
 	if !hasHook && !hasPoll {
-		return target{}, false, -1
+		return target{}, false, nil, -1
 	}
 	// Under a continuous stream of hints, every fourth eligible read goes
 	// to the safety sweep. Neither consumer can spend the other's budget.
@@ -464,9 +490,9 @@ func (s *Scheduler) next(now time.Time) (target, bool, time.Duration) {
 	poll := hasPoll && !now.Before(s.polls.next)
 	if !hook && !poll {
 		if !hasPoll || hasHook && s.hooks.next.Before(s.polls.next) {
-			return target{}, false, s.hooks.next.Sub(now)
+			return target{}, false, nil, s.hooks.next.Sub(now)
 		}
-		return target{}, false, s.polls.next.Sub(now)
+		return target{}, false, nil, s.polls.next.Sub(now)
 	}
 	q := &s.hooks
 	if poll && (!hook || s.streak >= 3) {
@@ -482,7 +508,10 @@ func (s *Scheduler) next(now time.Time) (target, bool, time.Duration) {
 	q.remove(t)
 	s.lastRead = now
 	q.next = now.Add(q.spacing)
-	return t, q == &s.hooks, 0
+	// An arriving request must never attach to an already dequeued read.
+	check := s.checks[t]
+	delete(s.checks, t)
+	return t, q == &s.hooks, check, 0
 }
 
 // Run starts one producer and one serial consumer. Both stop on cancellation.
@@ -491,7 +520,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	go func() { defer close(done); s.sweep(ctx) }()
 	defer func() { <-done }()
 	for ctx.Err() == nil {
-		t, hook, delay := s.next(time.Now().UTC())
+		t, hook, check, delay := s.next(time.Now().UTC())
 		if t.pr == 0 {
 			var ready <-chan time.Time
 			if delay > 0 {
@@ -509,12 +538,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 		if hook {
 			caller = "v3-webhook"
 		}
-		s.mu.Lock()
-		check := s.checks[t]
-		delete(s.checks, t)
-		s.mu.Unlock()
 		err := s.observe(gh.WithCaller(ctx, caller), t.repo, t.pr)
-		current := s.recordRead(t, err)
+		oneShot := check != nil && !check.hint && !check.poll
+		current := true
+		if !oneShot || err == nil {
+			current = s.recordRead(t, err)
+		}
 		if check != nil {
 			if !current {
 				check.err = errors.New("a newer GitHub delivery superseded this verification")
@@ -527,8 +556,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 			throttled := s.failed("observation", err)
 			// Closed PRs cannot return through open-PR discovery. Retain
 			// hints on read failures; queue pacing bounds the retry rate.
-			if throttled || hook {
-				s.retry(t, hook, throttled)
+			retryHint := hook && (check == nil || check.hint)
+			if retryHint || throttled && !oneShot {
+				s.retry(t, retryHint, throttled)
 			}
 		}
 	}

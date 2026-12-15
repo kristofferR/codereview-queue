@@ -318,6 +318,19 @@ func (c *control) local() http.Handler {
 			return event, nil
 		}))
 	})
+	mux.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
+		repo, pr := target(r)
+		if c.intake == nil || !c.intake.Watches(repo) || pr <= 0 {
+			http.Error(w, "refresh requires a watched repository and a positive PR number", http.StatusBadRequest)
+			return
+		}
+		if err := c.intake.RefreshOnce(r.Context(), repo, pr); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		d, err := c.current(repo, pr, false)
+		respond(w, d, err)
+	})
 	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {
 		var e v3.WorkEvent
 		if !decodeRequest(w, r, &e) {

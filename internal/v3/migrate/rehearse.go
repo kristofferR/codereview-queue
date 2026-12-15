@@ -27,6 +27,7 @@ type Rehearsal struct {
 type Guards struct {
 	Repos          []string             `json:"repos,omitempty"`
 	Metered        bool                 `json:"metered,omitempty"`
+	SharedPrimary  bool                 `json:"shared_primary,omitempty"`
 	Held           []string             `json:"held"`
 	HoldsProjected bool                 `json:"holds_projected,omitempty"`
 	Claimed        []string             `json:"claimed"`
@@ -77,6 +78,10 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 		// Keep the original fleet report intact. Only the transferred
 		// repositories participate in the stopped writer's handback.
 		g.Repos, g.Metered = m.Repos, m.PrimaryEpoch != 0
+		g.SharedPrimary = m.SharedPrimary
+		if receipt, shared := old.V3PrimaryShares[m.FenceID]; shared != g.SharedPrimary || receipt != 0 {
+			return Rehearsal{}, errors.New("frozen shared account registration does not match this transfer")
+		}
 		if g.Metered && !old.HasV3PrimaryGrant(m.FenceID, m.PrimaryEpoch, m.Repos, s.Now) ||
 			!g.Metered && old.V3PrimaryOwner == m.FenceID {
 			return Rehearsal{}, errors.New("frozen account grant does not match this transfer")
@@ -99,15 +104,19 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 			g.Windows[id] = until
 		}
 	}
-	if !fenced || g.Metered {
-		for _, t := range []*time.Time{frozen.BlockedUntil, frozen.PacedUntil, frozen.SlotUntil} {
+	if !fenced || g.Metered || g.SharedPrimary {
+		for _, t := range []*time.Time{frozen.BlockedUntil, frozen.PacedUntil} {
 			if t != nil {
 				window("v2/"+frozen.Primary, *t)
 			}
 		}
+		// A shared transfer leaves an ordinary slot hold with the v2 scheduler.
+		if !g.SharedPrimary && frozen.SlotUntil != nil {
+			window("v2/"+frozen.Primary, *frozen.SlotUntil)
+		}
 	}
 	for name, cfg := range s.Policy.Reviewers {
-		if fenced && !g.Metered && name == m.Primary {
+		if fenced && !g.Metered && !g.SharedPrimary && name == m.Primary {
 			continue
 		}
 		window("v3/"+name, s.Until[name])
@@ -155,6 +164,7 @@ func Rehearse(export []byte, baseline v3.Policy, primary string, trace io.Reader
 			add(true, "only recorded holds are listed until the rollback check succeeds")
 		}
 		add(g.Metered, "verify the transferred account usage and cooldown at handback")
+		add(g.SharedPrimary, "verify the borrowed slot is settled and the shared cooldown is recorded in v2")
 	} else {
 		add(len(g.Held) > len(frozen.Held), "restore additional v3 holds before resuming v2")
 	}

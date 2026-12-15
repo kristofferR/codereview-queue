@@ -136,6 +136,10 @@ A PR with no findings tests the review path alone.
 
 ## Unattended fixes
 
+Before fencing the repository, [check the proposed host](v3-fixer-fleet.md#before-transferring-a-repository)
+with `crq-v3 fixer --fleet "$config" --check-host`. Leave v2 in place
+while addressing local setup failures. Run the full `--check` after transfer.
+
 For a transferred repository, `crq autofix list` shows `v3_owner: true`
 and `enabled: false` because v2 cannot launch a fix. Check
 `configured_enabled` for the shared switch. V3 also requires permission

@@ -14,8 +14,28 @@ The example keeps results local. Its second entry uses the Linux-only Codex
 runner. Use an absolute path and keep the file writable only by its owner.
 Keep credentials out of this file.
 
+## Before transferring a repository
+
+Test the proposed configuration on the intended fixer host while v2
+still owns the repository. Run this as the future worker account.
+
 ```sh
 config="$HOME/.config/crq/fixer-fleet.json"
+crq-v3 fixer --fleet "$config" --check-host
+```
+
+`host_checks_passed` covers local prerequisites only. The command needs
+no writer or journal. It checks the tools and runner setup described below.
+For a proposed publication it reports the validator digest (`validator_sha256`)
+and any `allowed_paths`. If that list is absent, the profile places no
+limit on paths. A T3 executable on `PATH` says nothing about the project
+permissions, so verify the restricted worker profile separately. Use
+[`validate`](v3-validation.md#try-the-profile-offline) on a known good
+commit and a representative failure before authorizing publication.
+
+## After activating the writer
+
+```sh
 crq-v3 --dir "$pilot" fixer --fleet "$config" --check
 ```
 

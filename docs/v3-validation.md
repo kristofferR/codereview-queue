@@ -60,6 +60,19 @@ installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
 
+On Linux, `crq-v3 fixer --fleet "$config" --check-host` verifies the
+profile and probes an empty sandbox before a repository has a writer.
+Compare the reported `validator_sha256` with `sha256sum "$profile"`.
+Then exercise the [actual checks](#try-the-profile-offline) against the
+intended commit. Node 22's built-in TypeScript loader can exhaust the
+sandbox's virtual address space before it collects any tests. This
+invocation worked with Node 22.23.5 on tests that need only type stripping.
+
+```json
+["node", "--test", "--disable-wasm-trap-handler", "--test-concurrency=1",
+ "--v8-pool-size=2", "--max-old-space-size=512", "tests/inbox.test.ts"]
+```
+
 ### Check Qt Quick logic without a desktop
 
 Use `"toolchains":{"qmltestrunner":"/usr/lib/qt6"}` on a host with Qt 6

@@ -71,7 +71,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO [--runner t3|codex] --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
                                Run the bounded fixer for an enabled repository
-  fixer --fleet ABSOLUTE_PATH [--once | --check]
+  fixer --fleet ABSOLUTE_PATH [--once | --check | --check-host]
                                Share a concurrency limit or inspect readiness without claiming
   cutover check|take --repos owner/repo,... [--metered | --shared-primary]
                                [--carry-queue] [--new-repos owner/repo,...] BASELINE
@@ -143,6 +143,8 @@ func interruptibleInput(ctx context.Context, source io.Reader) (io.Reader, func(
 	}
 }
 
+var errWriterDir = errors.New("set --dir or CRQ_V3_DIR")
+
 func defaultDir() string {
 	if dir := os.Getenv("CRQ_V3_DIR"); dir != "" {
 		return dir
@@ -193,11 +195,13 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "fixer":
+		// Fleet host checks can run before there is a writer or state directory.
+		return fixerCommand(ctx, *dir, args, out)
 	case "review":
-		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			return queuedReview(ctx, *dir, args, out, subscriptionReview{autofix.CheckCodexReview, autofix.ReviewInput.Review})
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			return localReview(ctx, args, out)
 		}
-		return localReview(ctx, args, out)
 	case "validate":
 		if len(args) != 4 {
 			return errors.New("usage: crq-v3 validate OWNER/REPO LOCAL_SOURCE COMMIT ABSOLUTE_PROFILE.json")
@@ -262,7 +266,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return printJSON(out, report)
 	}
 	if *dir == "" {
-		return errors.New("set --dir or CRQ_V3_DIR")
+		return errWriterDir
 	}
 	if cmd == "serve" {
 		return serve(ctx, *dir, args)
@@ -270,8 +274,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if cmd == "cutover" {
 		return cutoverCommand(ctx, *dir, args, in, out)
 	}
-	if cmd == "fixer" {
-		return fixerCommand(ctx, *dir, args, out)
+	if cmd == "review" {
+		return queuedReview(ctx, *dir, args, out, subscriptionReview{autofix.CheckCodexReview, autofix.ReviewInput.Review})
 	}
 	if agentInvocation(cmd, args) {
 		local := socketTransport(filepath.Join(*dir, "control.sock"))

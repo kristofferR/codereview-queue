@@ -137,7 +137,14 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 		if publish && authors[f] == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "- **%s** · %s%s\n", inline(authors[f]), inline(f.Title), source(p.Target, f.URL))
+		fmt.Fprintf(&b, "- **%s** · %s", inline(authors[f]), inline(f.Title))
+		if f.Path != "" {
+			fmt.Fprintf(&b, " · %s", inline(f.Path))
+			if f.Line > 0 {
+				fmt.Fprintf(&b, ":%d", f.Line)
+			}
+		}
+		fmt.Fprintln(&b, source(p.Target, f.URL))
 		if b.Len() > bodyLimit {
 			break
 		}

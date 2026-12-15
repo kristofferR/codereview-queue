@@ -346,7 +346,7 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 	}{{"Org/App", true}, {"fork/App", false}, {"", false}} {
 		p["headRepository"] = fields{"nameWithOwner": tc.repo}
 		client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
-		pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter)
+		pull, _, err := ObserveWith(t.Context(), client, v3.Policy{}, "org/app", 7, at, ObservationOptions{Skip: filter})
 		if err != nil || pull.ManagedHead != tc.managed || pull.HeadRepo != strings.ToLower(tc.repo) || pull.SkipReason != "skipped by policy" {
 			t.Fatalf("pull=%+v err=%v", pull, err)
 		}
@@ -356,7 +356,7 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 	}
 	p["author"] = nil
 	client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
-	if pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter); err != nil || pull.SkipReason == "" {
+	if pull, _, err := ObserveWith(t.Context(), client, v3.Policy{}, "org/app", 7, at, ObservationOptions{Skip: filter}); err != nil || pull.SkipReason == "" {
 		t.Fatalf("missing author escaped the filter: %+v %v", pull, err)
 	}
 }

@@ -155,7 +155,11 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		skip = c.active.skip
 	}
 	started := time.Now().UTC()
-	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip, pending...)
+	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
+		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
+		return
+	}}
+	pull, reviews, err := github.ObserveWith(ctx, client, policy, repo, pr, started, opts)
 	if err != nil {
 		return failed(err)
 	}

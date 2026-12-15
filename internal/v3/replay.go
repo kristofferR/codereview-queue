@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 11 supports activity windows on reviewer suggestions.
-const JournalVersion = 12
+// Version 13 records authenticated run starts recovered from comment history.
+const JournalVersion = 13
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

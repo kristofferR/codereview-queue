@@ -20,12 +20,18 @@ import (
 // Observe returns a pull and its evidence together, suitable for one journal
 // record. A partial observation cannot be used to mark a job ready.
 func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time) (v3.Pull, []v3.Review, error) {
-	return ObserveWithFilter(ctx, client, policy, repo, pr, now, nil)
+	return ObserveWith(ctx, client, policy, repo, pr, now, ObservationOptions{})
 }
 
-// ObserveWithFilter evaluates fleet exclusions against the same snapshot
+type ObservationOptions struct {
+	Skip          func(author, body string, labels []string) string
+	Pending       []v3.Command
+	SummaryTiming func(v3.Review) (cutoff, recovered time.Time)
+}
+
+// ObserveWith evaluates fleet exclusions against the same snapshot
 // as the review evidence. The PR body never enters the journal.
-func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string, pending ...v3.Command) (v3.Pull, []v3.Review, error) {
+func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, opts ObservationOptions) (v3.Pull, []v3.Review, error) {
 	if !v3.ValidRepo(repo) || pr <= 0 {
 		return v3.Pull{}, nil, fmt.Errorf("invalid observation target")
 	}
@@ -36,9 +42,12 @@ func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, r
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
-	p, reviews, err := s.observe(repo, policy, now, skip)
-	if err == nil && len(pending) != 0 {
-		s.verifyRefusals(ctx, client, reviews, pending, now)
+	p, reviews, err := s.observe(repo, policy, now, opts.Skip)
+	if err == nil && len(opts.Pending) != 0 {
+		s.verifyRefusals(ctx, client, reviews, opts.Pending, now)
+	}
+	if err == nil && opts.SummaryTiming != nil {
+		s.verifySummaries(ctx, client, reviews, opts)
 	}
 	return p, reviews, err
 }
@@ -236,6 +245,13 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			target.Head = sha
 		}
 		if result, ok := catalog.Comment(policy, target, in); ok {
+			if result.Result == "clean" && login == dialect.CodeRabbitLogin && !c.LastEditedAt.IsZero() {
+				// Reactions can update metadata after the actual completion.
+				if c.LastEditedAt.Before(c.CreatedAt) || c.LastEditedAt.After(c.UpdatedAt) {
+					return v3.Pull{}, nil, fmt.Errorf("invalid review comment edit time")
+				}
+				result.Observed = c.LastEditedAt
+			}
 			// A clean review can leave only an editable summary. Rebuild the
 			// once-per-PR witness from the still-visible full commit each time.
 			if result.Result == "clean" && target.Head != p.Head {

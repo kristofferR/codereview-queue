@@ -72,6 +72,25 @@ after cooldown, shown as a reviewer-specific `deadline` if it differs.
 An existing request, active review or recorded finding still matters.
 An automatic-review skip on its own never permits this exception.
 
+## Reused review summaries
+
+CodeRabbit can start and finish a review between observations, including
+before the first read after a transfer. When a clean summary reuses a
+comment older than the request or confirmation, the writer can recover
+the start from the comment's complete edit history. The previous revision
+must introduce a new run for this exact commit in a later second than
+the cutoff. Every revision must come from the same bot and the latest
+text and edit time must match the PR read. The writer reads up to ten
+pages of 25 revisions. Incomplete or ambiguous history leaves the old
+comment unable to prove a fresh answer. If a confirmation started while
+delivery was pending, a run that began before confirmation can only
+settle the original request.
+
+The journal records the recovered start with the answer. Restart and
+repeated reads of that revision need no new history query. A cosmetic
+edit cannot move the answer forward and removing the comment withdraws
+the answer.
+
 ## Refused reviews
 
 An account warning pauses the reviewer across the fleet. A generated

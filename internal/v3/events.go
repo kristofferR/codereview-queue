@@ -124,6 +124,7 @@ type Review struct {
 	Handoff          uint64      `json:"handoff,omitempty"`
 	CommentID        int64       `json:"comment_id,omitempty"`
 	CommentCreatedAt time.Time   `json:"comment_created_at,omitzero"`
+	SummaryStartedAt time.Time   `json:"summary_started_at,omitzero"`
 	// Observed comes from an exact, commit-bound run, not an edit time.
 	DatedSummary   bool       `json:"dated_summary,omitempty"`
 	CheckID        string     `json:"check_id,omitempty"`
@@ -545,6 +546,11 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
 		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
 		return fmt.Errorf("invalid dated review summary")
+	}
+	if !r.SummaryStartedAt.IsZero() && (version < 13 || !snapshot || r.Unbound || r.DatedSummary ||
+		r.Result != "clean" || r.CommentCreatedAt.IsZero() || !r.SummaryStartedAt.After(r.CommentCreatedAt) ||
+		!r.SummaryStartedAt.Before(r.Observed.Truncate(time.Second))) {
+		return fmt.Errorf("invalid review start from comment history")
 	}
 	if !r.CheckStartedAt.IsZero() && (!snapshot || r.CommentID != 0 || r.CheckStartedAt.After(r.Observed) ||
 		(r.Result != "clean" && r.Result != "unavailable" && r.Result != "failed")) {
@@ -1165,6 +1171,37 @@ func (s *State) confirm(j *Job) {
 	s.activate(j)
 }
 
+// SummaryTiming asks for history only when a reused comment spans a
+// request or confirmation. The first snapshot can follow a v2 transfer.
+// Reuse a verified start only for the same comment revision.
+func (s *State) SummaryTiming(r Review) (cutoff, recovered time.Time) {
+	j := s.Jobs[r.Key()]
+	if j == nil {
+		j = &Job{Pull: Pull{Target: r.Target}}
+	}
+	for _, i := range j.seen[r.evidenceKey()] {
+		prev := j.History[i]
+		if !prev.SummaryStartedAt.IsZero() && prev.Observed.Equal(r.Observed) &&
+			prev.CommentCreatedAt.Equal(r.CommentCreatedAt) && prev.Body == r.Body {
+			return time.Time{}, prev.SummaryStartedAt
+		}
+	}
+	round := j.Rounds[r.Head]
+	if round == nil {
+		round = s.newRound(j, r.Head)
+	}
+	// An older command can still need settlement during a confirmation.
+	// Look for the first boundary the known run has not cleared.
+	start, _ := j.summaryTimes(r)
+	for _, at := range []time.Time{round.attempts[r.Reviewer].requested, round.ConfirmationAfter} {
+		if !at.IsZero() && !start.After(at) && r.Observed.Truncate(time.Second).After(at) &&
+			(cutoff.IsZero() || at.Before(cutoff)) {
+			cutoff = at
+		}
+	}
+	return cutoff, time.Time{}
+}
+
 // An edit is not a new answer. A bot can reuse its status comment if we
 // saw another run on that exact comment and commit.
 func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
@@ -1172,11 +1209,14 @@ func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
 	// A verified run can precede publication of the comment. Earlier
 	// writers recorded edits, so never treat those as dated starts.
 	if !r.DatedSummary {
-		since = r.CommentCreatedAt
+		since = cmp.Or(r.SummaryStartedAt, r.CommentCreatedAt)
 	}
 	seen := j.seen[r.evidenceKey()]
 	for _, i := range seen {
 		prev := j.History[i]
+		if !r.DatedSummary && prev.SummaryStartedAt.After(since) && !prev.Observed.After(observed) {
+			since = prev.SummaryStartedAt
+		}
 		if prev.Result == "running" && (!r.DatedSummary || prev.DatedSummary) && prev.Observed.After(since) && !prev.Observed.After(observed) {
 			since = prev.Observed
 		}

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,12 +31,16 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
 
+//go:embed agent_contract.json
+var checkoutContract []byte
+
 const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host[:t3|codex]]
                                Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
   status --suggestions [REPO]  Show reviewer matches from the latest repository scans
+  contract                     Print the checkout agent's JSON contract offline
   refresh REPO PR              Read a watched PR through the writer's intake budget
   policy [FILE]                Read policy or replace it outside an active transfer
   rule set ID REPO [flags]     Upsert a rule (active transfers require one repo)
@@ -196,6 +201,12 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "contract":
+		if len(args) != 0 {
+			return errors.New("usage: crq-v3 contract")
+		}
+		_, err := out.Write(checkoutContract)
+		return err
 	case "fixer":
 		// Fleet host checks can run before there is a writer or state directory.
 		return fixerCommand(ctx, *dir, args, out)

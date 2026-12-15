@@ -424,7 +424,7 @@ func (f *agentFixture) report(want string, args ...string) agentReport {
 	f.t.Helper()
 	raw := cli(f.t, f.dir, args...)
 	var r agentReport
-	if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Action != want || r.Repo != "o/r" || r.PR != 1 {
+	if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Action != want || r.Repo != "o/r" || r.PR != 1 || (r.Push != nil) != (want == "push") {
 		f.t.Fatalf("agent %v: want %q, got %q %q (%v) %s", args, want, r.Action, r.Reason, err, raw)
 	}
 	return r
@@ -464,7 +464,9 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 	f.reject("--reason", "unclaim")
 	fixtureGit(t, "add", "local-change")
 	commit := agentCommit(t)
-	if r := f.report("push", "wait", "o/r", "1", "--agent"); r.Work.Commit != commit || r.LocalHead != commit || r.Head != f.p.Head || r.Receipt == 0 {
+	r = f.report("push", "wait", "o/r", "1", "--agent")
+	if r.Work.Commit != commit || r.LocalHead != commit || r.Head != f.p.Head || r.Receipt == 0 ||
+		*r.Push != (agentPush{Remote: "origin", Ref: "refs/heads/" + f.p.Branch, ExpectedHead: f.p.Head, Commit: commit}) {
 		t.Fatalf("bad checkpoint: %+v", r)
 	}
 	f.p.Merge, f.p.Head, f.p.Checks = "ready", commit, nil

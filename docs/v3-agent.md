@@ -136,7 +136,7 @@ their separate worker and decision APIs.
 | `wait` | A review, CI, verification or another owner is outstanding. Use the same wait command. |
 | `push` | Check authorization and deployment policy. Verify that the working tree is still clean, local HEAD is `local_head` and the exact remote branch still points to `head`. Push only that commit to that branch on `origin` with a normal fast-forward push. Rerun `next` immediately. |
 | `done` | The observed head matches the clean checkout and the configured review and merge gates passed. Stop the fix loop. Merge authorization is separate. |
-| `blocked` | Stop and inspect `reason`, `work`, `pending` and `reviewers`. A branch behind its parent needs a manual restack followed by fresh verification. |
+| `blocked` | Stop and inspect `reason`, `work`, `pending` and `reviewers`. Check for a [pending stack update](v3-stacks.md) before manually restacking a branch behind its parent. |
 
 Honor the top-level `action`. The `status` field describes the writer's
 review decision before local checks. A zero exit code means the command

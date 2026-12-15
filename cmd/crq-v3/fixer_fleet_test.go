@@ -122,6 +122,24 @@ func TestFixerFleetRunnerFence(t *testing.T) {
 	t.Fatal("missing codex job")
 }
 
+func TestFixerFleetPropagationDisabled(t *testing.T) {
+	f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", propagate: true, prs: map[int]bool{1: true, 2: true, 3: true}}
+	fleet := fixerFleet{concurrency: 2, repos: []fixer{f}}
+	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{f.repo: f.host}, Active: []string{f.repo},
+		Jobs: []v3.Decision{fleetJob(f.repo, f.host, 1), fleetJob(f.repo, f.host, 2), fleetJob(f.repo, f.host, 3)}}
+	d := &view.Jobs[0]
+	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: "t3", Phase: "question"}}
+	if err := reserveFix(f.markerPath(d.Pull.Target), fixerReceipt{Target: d.Pull.Target, Host: f.host, Receipt: 5}); err != nil {
+		t.Fatal(err)
+	}
+	view.Jobs[2].Pull.Behind = true
+	view.Jobs[2].AutofixBlocked = "behind"
+	q := fleet.candidates(view, nil)[0]
+	if len(q.resume) != 1 || q.resume[0].Pull.PR != 1 || len(q.launch) != 1 || q.launch[0].Pull.PR != 2 {
+		t.Fatalf("ordinary work lost when stack permission was withdrawn: %d resumes, %d launches", len(q.resume), len(q.launch))
+	}
+}
+
 func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	fleet := fixerFleet{concurrency: 2}

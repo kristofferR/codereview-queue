@@ -24,14 +24,15 @@ type fixerFile struct {
 }
 
 type fixerRepo struct {
-	Repo     string `json:"repo"`
-	PRs      []int  `json:"prs"`
-	Runner   string `json:"runner"`
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
-	Effort   string `json:"effort"`
-	Publish  bool   `json:"publish"`
-	Validate string `json:"validate"`
+	Repo      string `json:"repo"`
+	PRs       []int  `json:"prs"`
+	Runner    string `json:"runner"`
+	Provider  string `json:"provider"`
+	Model     string `json:"model"`
+	Effort    string `json:"effort"`
+	Publish   bool   `json:"publish"`
+	Propagate bool   `json:"propagate"`
+	Validate  string `json:"validate"`
 }
 
 func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out io.Writer) error {
@@ -128,7 +129,7 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 			return nil, fmt.Errorf("repos[%d]: expected a unique owner/repo, got %q", i, entry.Repo)
 		}
 		seen[repo] = true
-		f := fixer{dir: dir, host: host, repo: repo, runner: entry.Runner, validator: entry.Validate,
+		f := fixer{dir: dir, host: host, repo: repo, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
 			model: autofix.Model{Provider: entry.Provider, Name: entry.Model, Effort: entry.Effort}}
 		if entry.PRs != nil {
 			if len(entry.PRs) == 0 {

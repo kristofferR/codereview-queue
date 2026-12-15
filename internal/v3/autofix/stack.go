@@ -34,7 +34,7 @@ func (fix stackPatch) build(ctx context.Context, bare, child string) (string, er
 		}
 		parents = append(parents, fix.merged)
 	}
-	name, email, err := proposalAuthor()
+	name, email, err := CommitAuthor()
 	if err != nil {
 		return "", err
 	}

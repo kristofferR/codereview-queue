@@ -30,6 +30,10 @@ func (c *control) agentEnabled(repo string) bool {
 // A caller committing a dependent action must still see the returned revision
 // under the journal lock. That binds the action to the chain we verified.
 func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent) (uint64, error) {
+	return c.verifyChain(ctx, t, autofix, manual, nil)
+}
+
+func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent, confirming *v3.StackGrant) (uint64, error) {
 	if c.intake == nil || !c.intake.Watches(t.Repo) {
 		return 0, errors.New("verification needs a watched repository")
 	}
@@ -47,9 +51,11 @@ func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool, ma
 			return
 		}
 		parents, stale = s.StackParents(j.Pull)
-		if stale && len(parents) != 0 && published(j) {
-			// The child snapshot may have arrived before its parent.
-			// Refresh this chain, then require the heads to agree.
+		recovering := confirming != nil && !autofix && j.Work != nil && !j.Work.Acknowledged &&
+			j.Work.Propagation != nil && *j.Work.Propagation == *confirming
+		if stale && len(parents) != 0 && (published(j) || recovering) {
+			// A child can arrive first, or a restart can invalidate the
+			// chain. Refresh it before enforcing the post-push checks.
 			stale = false
 		}
 		revision = s.PolicyRevision

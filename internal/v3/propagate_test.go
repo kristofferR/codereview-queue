@@ -173,6 +173,9 @@ func TestPropagationLosesStackMembership(t *testing.T) {
 	if s.workOwner(parent) != nil || s.workOwner(child) != nil {
 		t.Fatal("reconciled publication still holds a PR")
 	}
+	if w, status := s.Jobs[child.Key()].StackPublication(); status != "disposed" || w.Receipt != grant.Receipt {
+		t.Fatal("missing operator disposition", status)
+	}
 }
 
 func TestPropagationNextLayerNeedsReviewAndVerifiedPublication(t *testing.T) {

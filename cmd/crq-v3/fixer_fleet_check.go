@@ -25,6 +25,7 @@ type fixerRepoReadiness struct {
 	PRs       []int    `json:"prs,omitempty"`
 	Runner    string   `json:"runner"`
 	Publish   bool     `json:"publish"`
+	Propagate bool     `json:"propagate,omitempty"`
 	Eligible  int      `json:"eligible"`
 	Resumable int      `json:"resumable"`
 	Occupied  int      `json:"occupied"`
@@ -46,7 +47,10 @@ func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
 		f := fleet.repos[i]
 		entry := fixerRepoReadiness{
 			Repo: f.repo, PRs: slices.Sorted(maps.Keys(f.prs)), Runner: f.Runner(), Publish: f.validator != "",
-			Eligible: len(q.launch), Resumable: len(q.resume), Occupied: q.occupied,
+			Propagate: f.propagate, Eligible: len(q.launch), Resumable: len(q.resume), Occupied: q.occupied,
+		}
+		if f.propagate && !view.Propagation[f.repo] {
+			entry.Problems = append(entry.Problems, "new stack updates require the writer's --allow-propagation permission for this repository")
 		}
 		for _, name := range []string{"git", f.Runner()} {
 			if name == "codex" {

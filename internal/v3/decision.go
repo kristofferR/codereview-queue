@@ -64,6 +64,7 @@ type Decision struct {
 	Suggestions       []string          `json:"suggestions,omitempty"`
 	RetryChecks       []RetryCheck      `json:"retry_checks,omitempty"`
 	RestackOnto       *Target           `json:"restack_onto,omitempty"`
+	StackPlan         *StackPlan        `json:"stack_plan,omitempty"`
 }
 
 type Budget struct {

@@ -47,6 +47,9 @@ publish still need verification at execution time.
   [validation profile](v3-validation.md) bound to that exact repository. The T3 runner also
   accepts a [trusted executable](v3-rollout.md#unattended-fixes). Inspect the
   tests, worker permissions and deployment triggers before allowing pushes.
+- To [carry reviewed fixes up a stack](v3-stacks.md), enable
+  `"propagate": true` with an explicit PR list, a JSON validator, publishing
+  and the writer's `--allow-propagation` permission. This is off by default.
 
 ## Start and recover
 

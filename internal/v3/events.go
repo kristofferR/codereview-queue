@@ -337,6 +337,7 @@ type Job struct {
 	lastReport    int             // one-based index into the writer's report history
 	propagated    map[string]bool // a rewind cannot rearm either tip of a spent grant
 	childGrant    *Work           // still reserved if a new observation removes the stack
+	lastStack     *Work           // inspect the last grant even after a new fix starts
 	Work          *Work
 	observedHead  string
 	readStartedAt time.Time

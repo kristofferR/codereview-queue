@@ -46,6 +46,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
                                Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
+  propagate REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]
+                               Inspect or settle a stack update from the local fixer
   report REPO PR [--model NAME] [--apply DIGEST | --confirm DIGEST]
                                Preview, authorize or reconcile one report action
   autofix REPO PR --head SHA --source PATH [--runner t3|codex] --provider NAME --model NAME
@@ -270,6 +272,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "report" {
 		return reportCommand(ctx, *dir, args, out)
+	}
+	if cmd == "propagate" {
+		return propagateCommand(ctx, *dir, args, out)
 	}
 	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
 		args = args[:len(args)-1]

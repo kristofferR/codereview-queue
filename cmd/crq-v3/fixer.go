@@ -26,6 +26,7 @@ type fixer struct {
 	validator       string
 	validatorID     string
 	coverage        autofix.Coverage
+	propagate       bool
 }
 
 func (f fixer) Runner() string {
@@ -42,6 +43,14 @@ func (f *fixer) validate(publish bool) error {
 	}
 	if publish != (f.validator != "") {
 		return errors.New("automatic publication requires both --publish and --validate /path/to/check")
+	}
+	if f.propagate {
+		if len(f.prs) < 2 || !publish || !autofix.IsValidationProfile(f.validator) {
+			return errors.New("propagate requires an explicit PR list for the stack, publish and an isolated JSON validator")
+		}
+		if _, _, err := autofix.CommitAuthor(); err != nil {
+			return err
+		}
 	}
 	var err error
 	f.validatorID, f.coverage, err = autofix.ValidateForRepoWithCoverage(f.validator, f.repo)
@@ -134,6 +143,14 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 		if f.prs != nil && !f.prs[p.PR] || d.AutofixHost != f.host || cmp.Or(d.AutofixRunner, "t3") != f.Runner() {
 			continue
 		}
+		if w != nil && !w.Acknowledged && w.Runner == "stack" {
+			if !f.propagate || !f.canConfirmStack(d) {
+				problem(p.PR, w.Receipt, errors.New("inspect the pending publication with crq-v3 propagate before continuing"))
+			} else {
+				batch.resume = append(batch.resume, d)
+			}
+			continue
+		}
 		if w != nil && !w.Acknowledged {
 			if w.Host == f.host && w.Runner == f.Runner() && w.Phase != "failed" && w.Phase != "canceled" {
 				if w.Key() != p.Key() {
@@ -162,6 +179,18 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 					}
 				}
 				batch.resume = append(batch.resume, d)
+			}
+			continue
+		}
+		if f.propagate && d.StackPlan != nil && d.PolicyRevision == revision && f.ownsStack(*d.StackPlan, p.Target) {
+			path := f.stackMarker(*d.StackPlan)
+			if exists, err := fixRecord(path, nil); err != nil {
+				problem(p.PR, 0, err)
+			} else if exists {
+				batch.problems = append(batch.problems, fixResult{Repo: p.Repo, PR: p.PR, Phase: "manual_review",
+					Problem: "a stack validation attempt already exists, inspect " + filepath.Base(path)})
+			} else {
+				batch.launch = append(batch.launch, d)
 			}
 			continue
 		}

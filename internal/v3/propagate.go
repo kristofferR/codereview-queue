@@ -194,6 +194,22 @@ func (s *State) checkPropagation(e Propagation, now time.Time) error {
 	return nil
 }
 
+// StackPublication returns the last grant for this child and its recorded
+// outcome. The caller may read the receipt only while holding the state lock.
+func (j *Job) StackPublication() (*Work, string) {
+	w := j.lastStack
+	switch {
+	case w == nil:
+		return nil, ""
+	case !w.Acknowledged:
+		return w, "pending"
+	case w.stackConfirmed:
+		return w, "confirmed"
+	default:
+		return w, "disposed"
+	}
+}
+
 func (s *State) acceptPropagation(e Propagation) {
 	j := s.Jobs[e.Key()]
 	parent := s.Jobs[e.Parent.Key()]
@@ -212,5 +228,5 @@ func (s *State) acceptPropagation(e Propagation) {
 		Commit: e.Commit, Stack: e.Stack, BaseHead: e.Parent.Head, Branch: e.Branch, BaseBranch: e.ParentBranch,
 		PolicyRevision: s.PolicyRevision, PublishUntil: s.Now.Add(PublishLease), Propagation: &e.StackGrant,
 	}
-	parent.childGrant = j.Work
+	j.lastStack, parent.childGrant = j.Work, j.Work
 }

@@ -28,10 +28,10 @@ func (c *fakeDiscovery) DiscoverRepos(_ context.Context, repos []string) (map[st
 		return nil, fmt.Errorf("unexpected lookup %v", repos)
 	}
 	return map[string]gh.RepoState{
-		"org/current": {Name: "Org/Current", PRs: []gh.SearchPR{{Number: 1}}, Next: "2", Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 42}},
+		"org/current": {Name: "Org/Current", OpenCount: 1090, PRs: []gh.SearchPR{{Number: 1}}, Next: "2", Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 42}},
 		"org/old":     {Name: "Org/Renamed"},
 		"org/missing": {Missing: true},
-		"org/other":   {Name: "Org/Other", PRs: []gh.SearchPR{{Number: 2}}},
+		"org/other":   {Name: "Org/Other", OpenCount: 1, PRs: []gh.SearchPR{{Number: 2}}},
 	}, nil
 }
 
@@ -63,7 +63,7 @@ func (c *fakeDiscovery) MoreDiscoveredPRs(_ context.Context, repo, cursor string
 			cursor = strconv.Itoa(n + 99)
 		}
 	}
-	return gh.RepoState{Name: repo, PRs: out, Next: cursor}
+	return gh.RepoState{Name: repo, OpenCount: 1090, PRs: out, Next: cursor}
 }
 
 func TestDiscoverChangedRepositoryOnEmptyLastPage(t *testing.T) {

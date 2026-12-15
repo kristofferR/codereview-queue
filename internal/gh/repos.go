@@ -33,6 +33,8 @@ type RepoState struct {
 	// PRs are the open pull requests, most recently updated first, for a
 	// repository that was listed with them.
 	PRs []SearchPR
+	// OpenCount is the total across all pages, requested only by discovery.
+	OpenCount int
 	// Next continues PRs past the first page through MoreOpenPRs; "" when the
 	// list is complete.
 	Next string
@@ -51,7 +53,7 @@ const (
 	repoNameChunk = 50
 )
 
-const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number%s}}`
+const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){%spageInfo{hasNextPage endCursor} nodes{number%s}}`
 
 // prLabelFields lists each pull request's labels. Asked for only on request:
 // a connection under every listed pull request multiplies the query's GraphQL
@@ -75,7 +77,8 @@ type repoNode struct {
 	PushedAt       time.Time
 	LicenseInfo    struct{ SPDXID string }
 	PullRequests   *struct {
-		PageInfo *struct {
+		TotalCount *int `json:"totalCount"`
+		PageInfo   *struct {
 			HasNextPage *bool  `json:"hasNextPage"`
 			EndCursor   string `json:"endCursor"`
 		} `json:"pageInfo"`
@@ -211,16 +214,16 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 		fields := ""
 		if lookup.prs {
 			fmt.Fprintf(&declared, "$c%d:String,", i)
-			details := " title body isDraft author{login}"
+			count, details := "", " title body isDraft author{login}"
 			if lookup.discovery {
-				details = ""
+				count, details = "totalCount ", ""
 				if lookup.signals {
 					fields = " visibility stargazerCount pushedAt licenseInfo{spdxId}"
 				}
 			} else if lookup.labels {
 				details += prLabelFields
 			}
-			fields += fmt.Sprintf(repoPRFields, i, details)
+			fields += fmt.Sprintf(repoPRFields, i, count, details)
 			if lookup.cursor != "" {
 				variables[fmt.Sprintf("c%d", i)] = lookup.cursor
 			}
@@ -313,11 +316,15 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			state.Signals = RepoSignals{Visibility: node.Visibility, Stars: *node.StargazerCount, License: node.LicenseInfo.SPDXID, PushedAt: node.PushedAt}
 		}
 		if lookup.prs && (node.PullRequests == nil || node.PullRequests.PageInfo == nil ||
+			lookup.discovery && (node.PullRequests.TotalCount == nil || *node.PullRequests.TotalCount < 0) ||
 			node.PullRequests.PageInfo.HasNextPage == nil || node.PullRequests.Nodes == nil ||
 			*node.PullRequests.PageInfo.HasNextPage && node.PullRequests.PageInfo.EndCursor == "") {
 			state.Err = fmt.Errorf("github returned an incomplete pull connection for %s", lookup.repo)
 			out[lookup.repo] = state
 			continue
+		}
+		if lookup.discovery {
+			state.OpenCount = *node.PullRequests.TotalCount
 		}
 		if lookup.prs {
 			for _, pr := range node.PullRequests.Nodes {

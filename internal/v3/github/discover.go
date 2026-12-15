@@ -73,6 +73,7 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 	cursors := map[string]bool{}
 	visited := map[int]bool{}
 	signals := page.Signals
+	total := page.OpenCount
 	var result Listing
 	for {
 		if name := strings.ToLower(page.Name); !strings.EqualFold(page.Name, repo) && v3.ValidRepo(name) {
@@ -92,6 +93,9 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 			result.Archived = true
 			return result
 		}
+		if page.OpenCount != total {
+			result.Err = errors.New("open pull count changed during discovery")
+		}
 		for _, pr := range page.PRs {
 			if ctx.Err() != nil {
 				result.Err = ctx.Err()
@@ -109,6 +113,11 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 			}
 		}
 		if page.Next == "" {
+			// UPDATED_AT can move an open PR across the cursor without
+			// changing totalCount. Duplicates cannot fill the missing slot.
+			if result.Err == nil && result.Open != total {
+				result.Err = fmt.Errorf("discovered %d of %d open pull requests", result.Open, total)
+			}
 			if result.Err == nil {
 				result.Signals = signals
 			}

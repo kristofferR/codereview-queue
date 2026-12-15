@@ -89,6 +89,36 @@ Other v2 metered commands will stop while this grant exists. Keep separate
 non-metered pilots out of that list. See [account handover](v3-account.md)
 for independent grants, recovery of ambiguous v2 commands and rollback.
 
+For a final comparison under the exact proposed policy, add `--observe`
+to `check`. Use the same scope, baseline and transfer flags you intend to
+use later. Check `crq repos list` on each host first. An enrollment from
+`CRQ_REPOS` can exist on only one host. Run the check there and include
+that host in the handover plan. Reserve `--new-repos` for repositories
+outside v2 on **every** host. Keep the output private.
+
+```sh
+repos=example/app
+crq-v3 --dir "$pilot" cutover check --observe --repos "$repos" "$baseline" > "$private/preview.json"
+jq '.observation | {command_offers, reports: [.reports[] | {repo, coverage, counts, alerts}]}' "$private/preview.json"
+```
+
+The command reads the current v2 revision, simulates the transfer in
+memory, then checks the open PRs through the shadow gateway caller.
+Each repository gets its own [shadow comparison](#compare-in-shadow-mode).
+Temporary queue barriers stay out of the comparison. Operator holds
+remain in force. An empty listing gives no evidence of a passing review.
+Investigate alerts, different heads and unverified jobs before transfer.
+Use repeated shadow samples for changes over time.
+
+`command_offers` shows at most one candidate per reviewer across the
+scope. A live send still requires the normal account reservation and
+final GitHub checks. The preview never claims a slot, posts a comment,
+writes a journal or changes v2. It requires the same open PR count on
+every page and that many distinct PRs. It stops on an incomplete read,
+a PR closing during observation, more than 120 open PRs or a two-minute
+observation timeout. Retry the check or use a smaller scope.
+`take` rejects `--observe` and repeats the ownership checks independently.
+
 ```sh
 repos=example/app
 crq-v3 --dir "$pilot" cutover check --repos "$repos" "$baseline"

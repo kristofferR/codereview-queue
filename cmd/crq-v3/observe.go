@@ -16,15 +16,14 @@ import (
 
 // All modes observe through the existing gateway. Ordinary shadow observation
 // needs no access to the v2 state repository.
-func (c *control) startIntake(opts intake.Config, active bool) error {
+func observationClient(active bool) (*gh.GitHub, crq.Config, error) {
 	cfg, err := crq.LoadGatewayConfig()
 	if err != nil {
-		return err
+		return nil, cfg, err
 	}
-	c.shadowSkip = cfg.ReviewExclusion
 	client, err := crq.NewGatewayClient()
 	if err != nil {
-		return err
+		return nil, cfg, err
 	}
 	caller := "crq-v3-shadow"
 	if active {
@@ -32,6 +31,15 @@ func (c *control) startIntake(opts intake.Config, active bool) error {
 	}
 	client.EnableRequestLog(caller + "@" + cfg.Host)
 	client.LimitThrottleWait(5 * time.Second)
+	return client, cfg, nil
+}
+
+func (c *control) startIntake(opts intake.Config, active bool) error {
+	client, cfg, err := observationClient(active)
+	if err != nil {
+		return err
+	}
+	c.shadowSkip = cfg.ReviewExclusion
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
 		defer quota()

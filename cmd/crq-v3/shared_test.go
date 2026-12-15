@@ -72,7 +72,7 @@ func sharedFixture(t *testing.T, unwatched bool) (*fleet, *sharedGateway, string
 	client := &sharedGateway{pilotGateway: g, fleet: f}
 	f.client = client
 	dir := filepath.Join(t.TempDir(), "pilot")
-	status, err := f.takeScoped(ctx, dir, false, policy, "", transfer)
+	status, err := f.takeScoped(ctx, dir, false, policy, "", transfer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

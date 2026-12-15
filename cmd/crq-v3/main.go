@@ -46,6 +46,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
                                Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
+  report REPO PR [--model NAME] [--apply DIGEST | --confirm DIGEST]
+                               Preview, authorize or reconcile one report action
   autofix REPO PR --head SHA --source PATH [--runner t3|codex] --provider NAME --model NAME
                                Start a local fix with an optional --effort or --prompt FILE
   autofix REPO PR --resume N   Reattach to receipt N, including pending questions
@@ -265,6 +267,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "autofix" {
 		return fixCommand(ctx, *dir, args, in, out)
+	}
+	if cmd == "report" {
+		return reportCommand(ctx, *dir, args, out)
 	}
 	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
 		args = args[:len(args)-1]
@@ -530,6 +535,9 @@ func exchange(ctx context.Context, tr http.RoundTripper, method, path string, bo
 	req.Header.Set("Content-Type", "application/json")
 	write := method != http.MethodGet && path != "/api/rule/preview" && path != "/api/plan"
 	uncertain := func(err error) error {
+		if path == "/api/report" {
+			return fmt.Errorf("report response lost, inspect the pending receipt and use --confirm before any further action: %w", err)
+		}
 		return fmt.Errorf("writer may have recorded the operation, check status or reuse the same take ID before retrying: %w", err)
 	}
 	resp, err := tr.RoundTrip(req)

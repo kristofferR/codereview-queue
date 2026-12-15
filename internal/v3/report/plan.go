@@ -33,7 +33,7 @@ type Comment struct {
 
 type Proposal struct {
 	v3.Target
-	Action          string          `json:"action"` // create, update or unchanged
+	Action          string          `json:"action"` // create, update, unchanged or unavailable
 	SummaryID       int64           `json:"summary_id,omitempty"`
 	Body            string          `json:"body"`
 	ArchiveComplete bool            `json:"archive_complete"`
@@ -97,9 +97,17 @@ func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string) (Prop
 	if d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || d.Hold != "" || d.Pull.Target != live.Target {
 		return Proposal{}, fmt.Errorf("need a verified, eligible open head")
 	}
+	// An edited or missing archive prevents every comment action. A
+	// workflow rerun has its own witnesses and needs no comment access.
+	withoutComments := func(err error) (Proposal, error) {
+		if live.Verified && live.Complete && live.Actor != "" && len(d.RetryChecks) > 0 {
+			return Proposal{Target: live.Target, Action: Unavailable, RetryChecks: d.RetryChecks}, nil
+		}
+		return Proposal{}, err
+	}
 	owned, err := live.OwnedSummary()
 	if err != nil {
-		return Proposal{}, err
+		return withoutComments(err)
 	}
 	// A cleanup preview compares against the already-published attribution.
 	// It has no new author and never needs to invent or remove a note.
@@ -120,7 +128,7 @@ func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string) (Prop
 			_, old, _ := summary.Parse(live.Key(), owned.Body)
 			_, next, ok := summary.Parse(live.Key(), body)
 			if !ok || !summary.PreservesArchive(old, next) {
-				return Proposal{}, fmt.Errorf("update would remove previously archived review evidence")
+				return withoutComments(fmt.Errorf("update would remove previously archived review evidence"))
 			}
 		}
 	}

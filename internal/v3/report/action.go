@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	Create   = "create"
-	Update   = "update"
-	Minimize = "minimize"
-	Delete   = "delete"
-	Rerun    = "rerun"
+	Create      = "create"
+	Update      = "update"
+	Minimize    = "minimize"
+	Delete      = "delete"
+	Rerun       = "rerun"
+	Unavailable = "unavailable"
 
 	Confirmed = "confirmed"
 	Blocked   = "blocked"

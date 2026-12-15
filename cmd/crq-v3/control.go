@@ -26,6 +26,8 @@ type control struct {
 	fixHosts   map[string]string
 	fixRunners map[string]string
 	active     *authority
+	reports    reportPermissions
+	reporting  sync.Map // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
 }
@@ -257,6 +259,7 @@ func (c *control) local() http.Handler {
 	c.registerV2Reconciliation(mux)
 	c.reads(mux)
 	c.agentRoutes(mux)
+	c.reportRoutes(mux)
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Policy, nil })
 	})
@@ -313,7 +316,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil || event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}

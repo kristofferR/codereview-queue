@@ -19,6 +19,20 @@ func PreviewReport(ctx context.Context, client ReportClient, live report.Snapsho
 	if !live.Verified || live.Target != p.Target {
 		return nil, errors.New("report requires a fresh GitHub snapshot for this head")
 	}
+	actions, err := commentActions(live, p)
+	if err != nil {
+		return nil, err
+	}
+	return appendChecks(ctx, client, live, p, actions)
+}
+
+func commentActions(live report.Snapshot, p report.Proposal) ([]report.Action, error) {
+	if p.Action == report.Unavailable {
+		if !live.Complete || live.Actor == "" || p.SummaryID != 0 || p.Body != "" || len(p.Cleanup) > 0 || p.ArchiveComplete {
+			return nil, errors.New("unexpected comments in a checks-only proposal")
+		}
+		return nil, nil
+	}
 	owned, err := live.OwnedSummary()
 	if err != nil {
 		return nil, err
@@ -61,6 +75,10 @@ func PreviewReport(ctx context.Context, client ReportClient, live report.Snapsho
 		}
 		slices.SortFunc(actions, func(a, b report.Action) int { return cmp.Compare(a.CommentID, b.CommentID) })
 	}
+	return actions, nil
+}
+
+func appendChecks(ctx context.Context, client ReportClient, live report.Snapshot, p report.Proposal, actions []report.Action) ([]report.Action, error) {
 	// A check's node ID, a check run's numeric ID, an Actions job ID and
 	// a workflow run ID are distinct. Never infer one from a check URL.
 	start := len(actions)

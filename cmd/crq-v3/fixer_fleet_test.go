@@ -140,6 +140,23 @@ func TestFixerFleetPropagationDisabled(t *testing.T) {
 	}
 }
 
+func TestMismatchedDependencyInputsDoNotStarveFleet(t *testing.T) {
+	f := fixer{repo: "o/a", host: "host", dir: t.TempDir()}
+	first := fleetJob(f.repo, f.host, 1)
+	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1, inputMismatch: map[string]fixResult{
+		first.Pull.Key(): {Repo: f.repo, PR: 1, Phase: "manual_review", skippedHead: first.Pull.Head},
+	}}
+	view := snapshot{PolicyRevision: 1, Active: []string{f.repo}, FixHosts: map[string]string{f.repo: f.host},
+		Jobs: []v3.Decision{first, fleetJob(f.repo, f.host, 2)}}
+	if got := fleet.selectJobs(view, nil); len(got.jobs) != 1 || got.jobs[0].Pull.PR != 2 || len(got.problems) != 1 || got.problems[0].PR != 1 {
+		t.Fatal("first PR consumed another slot", got)
+	}
+	view.Jobs[0].Pull.Head = strings.Repeat("c", 40)
+	if got := fleet.selectJobs(view, nil); len(got.jobs) != 1 || got.jobs[0].Pull.PR != 1 || len(got.problems) != 0 {
+		t.Fatal("new commit did not get its own check", got)
+	}
+}
+
 func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	fleet := fixerFleet{concurrency: 2}

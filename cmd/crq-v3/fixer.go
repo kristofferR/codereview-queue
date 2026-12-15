@@ -112,12 +112,13 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 }
 
 type fixResult struct {
-	Repo    string `json:"repo"`
-	PR      int    `json:"pr,omitempty"`
-	Receipt uint64 `json:"receipt,omitempty"`
-	Phase   string `json:"phase,omitempty"`
-	Next    string `json:"next,omitempty"`
-	Problem string `json:"error,omitempty"`
+	Repo        string `json:"repo"`
+	PR          int    `json:"pr,omitempty"`
+	Receipt     uint64 `json:"receipt,omitempty"`
+	Phase       string `json:"phase,omitempty"`
+	Next        string `json:"next,omitempty"`
+	Problem     string `json:"error,omitempty"`
+	skippedHead string
 }
 
 type fixCandidates struct {

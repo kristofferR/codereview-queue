@@ -18,11 +18,12 @@ import (
 )
 
 type fixerFleet struct {
-	repos        []fixer
-	concurrency  int
-	interval     time.Duration
-	single, once bool
-	cursor       int
+	repos         []fixer
+	concurrency   int
+	interval      time.Duration
+	single, once  bool
+	cursor        int
+	inputMismatch map[string]fixResult
 }
 
 func (fleet *fixerFleet) overview(ctx context.Context) (snapshot, error) {
@@ -54,6 +55,16 @@ func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fix
 	queues := make([]fixCandidates, len(fleet.repos))
 	for i, f := range fleet.repos {
 		q := f.candidates(jobs[f.repo], view.PolicyRevision, active)
+		// A pinned input mismatch cannot change until the commit or the
+		// fixer's configured profile changes. Leave the slot for other PRs.
+		q.launch = slices.DeleteFunc(q.launch, func(d v3.Decision) bool {
+			prior := fleet.inputMismatch[d.Pull.Key()]
+			if prior.skippedHead == "" || prior.skippedHead != d.Pull.Head || f.propagate && d.StackPlan != nil {
+				return false
+			}
+			q.problems = append(q.problems, prior)
+			return true
+		})
 		var problem string
 		switch {
 		case view.FixHosts[f.repo] != f.host || cmp.Or(view.FixRunners[f.repo], "t3") != f.Runner():
@@ -134,6 +145,7 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 	active := map[string]bool{}
 	results := make(chan fixResult, fleet.concurrency)
 	last := map[string]fixResult{}
+	fleet.inputMismatch = make(map[string]fixResult)
 	var failed error
 	report := func(r fixResult) error {
 		key := v3.Key(r.Repo, r.PR)
@@ -209,6 +221,11 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 			}
 		case r := <-results:
 			delete(active, v3.Key(r.Repo, r.PR))
+			if r.skippedHead != "" {
+				// Subsequent diagnostics may replace the displayed message.
+				// They do not change the inputs already checked for this PR.
+				fleet.inputMismatch[v3.Key(r.Repo, r.PR)] = r
+			}
 			if err := report(r); err != nil {
 				return err
 			}

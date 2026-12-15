@@ -217,10 +217,18 @@ the complete lowercase SHA-256 from the previous step.
 }
 ```
 
-The fixer checks the archive before claiming work and verifies the bytes it
-extracts again before running checks. By default (`"lock_source":"project"`)
-both project files must match the candidate byte for byte. A change needs
-a new reviewed bundle and profile.
+For a publishing fixer with a bundle, the host check verifies the archive.
+When the fixer selects a PR it also fetches the exact branch tip into private
+temporary storage and checks the inputs before claiming work. A mismatch
+reports `manual_review` without reserving a receipt or launching a worker.
+The running fixer skips that commit on later scans so other PRs can proceed.
+After updating the profile, restart the fixer to load it and reconsider the
+commit. Neither `--check` nor `--check-host` fetches PR source.
+
+The receipt checkout uses the same fetched commit. Publication repeats the
+archive verification and checks the finished tree before running its tests.
+By default (`"lock_source":"project"`) both project files must match the
+bundle byte for byte. A change needs a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
 only, with no links, duplicate paths or extra top-level entries. See below

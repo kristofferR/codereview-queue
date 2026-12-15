@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -85,10 +86,52 @@ assert not os.path.exists('/site-packages/uv.lock')
 		}
 	}
 	check(w.Commit, "")
+	v := Validator{Path: profile}
+	var err error
+	if v.ID, err = ValidateForRepo(profile, p.Repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CheckSource(t.Context(), dir, p); !errors.Is(err, ErrDependencyInputs) {
+		t.Fatal("original PR without the bundle's manifests must not be claimed", err)
+	}
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	p.Head = w.Commit
+	source, err := v.CheckSource(t.Context(), dir, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	assigned, err := Local(dir, 43)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := p
+	other.Branch = "other"
+	if err := source.Prepare(t.Context(), assigned, other); err == nil {
+		t.Fatal("reused inputs for another branch")
+	}
 	write("uv.lock", "changed\n")
 	git(t, c.Path, "add", "uv.lock")
 	commit(t, c.Path)
 	check(git(t, c.Path, "rev-parse", "HEAD"), "uv.lock")
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	next := p
+	next.Head = git(t, c.Path, "rev-parse", "HEAD")
+	if _, err := v.CheckSource(t.Context(), dir, next); !errors.Is(err, ErrDependencyInputs) || !strings.Contains(err.Error(), "uv.lock") {
+		t.Fatal("changed lock must fail before claiming", err)
+	}
+	if err := source.Prepare(t.Context(), assigned, p); err != nil {
+		t.Fatal("receipt checkout must use the inspected object without another remote fetch", err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, ".crq-inputs-*")); err != nil || len(matches) > 0 {
+		t.Fatal("left temporary source after preflight", matches, err)
+	}
+	if err := assigned.Ready(t.Context(), p.Head); err != nil {
+		t.Fatal("assigned checkout depended on removed preflight directory", err)
+	}
 	if err := os.WriteFile(archive, append(buf.Bytes(), 0), 0600); err != nil {
 		t.Fatal(err)
 	}

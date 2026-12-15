@@ -69,8 +69,12 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 
 const maxDependencyBytes = 512 << 20
 
-// Exercise the same extraction before claiming work and before publication.
-// Only the latter has a candidate to compare with the packaged inputs.
+// ErrDependencyInputs is a property of the commit and the pinned bundle.
+// The fixer can skip the same head without retrying a network fetch.
+var ErrDependencyInputs = errors.New("dependency inputs differ from the profile")
+
+// Host checks exercise extraction. Claim and publication also compare the
+// project's inputs against the bundle, each on its own verified commit.
 func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp string) error {
 	d := p.dependencies
 	if d.archive == "" {
@@ -89,8 +93,8 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 		return errors.New("dependency archive changed while opening")
 	}
 	if candidate != "" {
-		if _, err := os.Lstat(filepath.Join(candidate, d.folder)); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("candidate must not provide %s alongside pinned dependencies", d.folder)
+		if err := noLocalPackages(candidate, d.folder); err != nil {
+			return err
 		}
 	}
 	dest := filepath.Join(temp, "packages")
@@ -144,19 +148,25 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 }
 
 func (d testDependencies) checkInputs(candidate, dest string) error {
-	match := func(name string) error {
-		if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
-			return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
-		}
-		return nil
-	}
-	if err := match(d.manifest); err != nil {
+	if err := matchInput(candidate, dest, d.manifest); err != nil {
 		return err
 	}
 	if d.lockSource != "operator" {
-		return match(d.lock)
+		return matchInput(candidate, dest, d.lock)
 	}
 	return checkNoLock(candidate, d.folder)
+}
+
+func noLocalPackages(candidate, folder string) error {
+	_, err := os.Lstat(filepath.Join(candidate, folder))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return fmt.Errorf("%w: candidate must not provide %s alongside pinned dependencies", ErrDependencyInputs, folder)
+	}
 }
 
 // Stop even on a dangling symlink or a switch to another package manager.
@@ -173,7 +183,7 @@ func checkNoLock(candidate, folder string) error {
 		name := entry.Name()
 		namedLock := folder == "site-packages" && strings.HasPrefix(name, "pylock.") && strings.HasSuffix(name, ".toml")
 		if namedLock || slices.Contains(names, name) {
-			return fmt.Errorf("unexpected candidate lockfile %s", name)
+			return fmt.Errorf("%w: unexpected candidate lockfile %s", ErrDependencyInputs, name)
 		}
 	}
 	return nil
@@ -244,18 +254,22 @@ func (d testDependencies) checkWorkspaces(bundle *os.Root, members map[string]bo
 			}
 			// Never follow candidate directory links during host-side checks.
 			parent = filepath.Join(parent, part)
-			if info, err := os.Lstat(parent); err != nil || !info.IsDir() {
-				return fmt.Errorf("missing or linked workspace directory in %s", dir)
+			if info, err := os.Lstat(parent); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			} else if err != nil || !info.IsDir() {
+				return fmt.Errorf("%w: missing or linked workspace directory in %s", ErrDependencyInputs, dir)
 			}
-			if _, err := os.Lstat(filepath.Join(parent, d.folder)); !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("candidate must not supply local node_modules for workspace %s", dir)
+			if err := noLocalPackages(parent, d.folder); err != nil {
+				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
 			if err := checkNoLock(parent, d.folder); err != nil {
 				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
 		}
-		if candidate != "" && !sameInput(filepath.Join(candidate, manifest), filepath.Join(bundle.Name(), manifest)) {
-			return fmt.Errorf("candidate %s does not match the validated dependency archive", manifest)
+		if candidate != "" {
+			if err := matchInput(candidate, bundle.Name(), manifest); err != nil {
+				return err
+			}
 		}
 	}
 	if len(members) != 0 {
@@ -342,16 +356,25 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	return nil
 }
 
-func sameInput(a, b string) bool {
+func matchInput(candidate, dest, name string) error {
+	mismatch := fmt.Errorf("%w: candidate %s does not match the validated dependency archive", ErrDependencyInputs, name)
+	a, b := filepath.Join(candidate, name), filepath.Join(dest, name)
 	for _, path := range []string{a, b} {
-		if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() || st.Size() > 8<<20 {
-			return false
+		st, err := os.Lstat(path)
+		if err != nil && !(path == a && errors.Is(err, os.ErrNotExist)) {
+			return err
+		}
+		if err != nil || !st.Mode().IsRegular() || st.Size() > 8<<20 {
+			return mismatch
 		}
 	}
 	want, err := os.ReadFile(a)
 	if err != nil {
-		return false
+		return err
 	}
 	got, err := os.ReadFile(b)
-	return err == nil && bytes.Equal(want, got)
+	if err == nil && !bytes.Equal(want, got) {
+		return mismatch
+	}
+	return err
 }

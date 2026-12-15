@@ -72,13 +72,13 @@ func ValidateForRepoWithCoverage(path, repo string) (string, Coverage, error) {
 	if err != nil {
 		return "", Coverage{}, err
 	}
-	if err := p.probe(); err != nil {
+	if err := p.probe(context.Background(), ""); err != nil {
 		return "", Coverage{}, err
 	}
 	return id, p.coverage, nil
 }
 
-func (p validationProfile) probe() error {
+func (p validationProfile) probe(ctx context.Context, candidate string) error {
 	// A host may have Bubblewrap installed while user namespaces are
 	// disabled. Check an empty sandbox before claiming billable work.
 	temp, err := os.MkdirTemp("", "crq-probe-")
@@ -90,10 +90,10 @@ func (p validationProfile) probe() error {
 	if err := os.Mkdir(tree, 0700); err != nil {
 		return err
 	}
-	if err := p.preparePackages(context.Background(), "", temp); err != nil {
+	if err := p.preparePackages(ctx, candidate, temp); err != nil {
 		return err
 	}
-	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	if err := p.run(ctx, tree, []string{"true"}); err != nil {
 		return fmt.Errorf("isolated validation unavailable: %w", err)

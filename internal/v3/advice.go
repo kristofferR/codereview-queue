@@ -5,8 +5,9 @@ import "time"
 // Advice describes a saved review decision. It carries no authority to change
 // policy, label the PR, publish work or acknowledge a receipt.
 type Advice struct {
-	AdvisoryLabels []string        `json:"advisory_labels,omitempty"`
-	DecisionPacket *DecisionPacket `json:"decision_packet,omitempty"`
+	AdvisoryLabels  []string         `json:"advisory_labels,omitempty"`
+	DecisionPacket  *DecisionPacket  `json:"decision_packet,omitempty"`
+	SuggestedChecks []SuggestedCheck `json:"suggested_checks,omitempty"`
 }
 
 // Only fixed text and reviewer identifiers may appear in the inspection API.
@@ -20,6 +21,9 @@ type DecisionPacket struct {
 
 func (s *State) describe(j *Job, now time.Time, used map[string]occupancy) Decision {
 	d := s.decide(j, now, used)
+	if !d.Unverified && !j.Pull.Closed && !j.Pull.Draft && j.Pull.SkipReason == "" {
+		d.SuggestedChecks = s.Policy.suggestChecks(j.Pull, now)
+	}
 	switch d.Action {
 	case "done":
 		d.AdvisoryLabels = []string{"crq:ready"}

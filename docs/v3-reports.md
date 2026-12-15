@@ -56,6 +56,11 @@ number and the operation's result.
 Cleanup and reruns do not require a model. Preview them without `--model`
 to retain the attribution on an existing summary.
 
+[Path-based check suggestions](v3.md#suggest-checks-for-changed-files) show
+the observed results for this change. Published summaries omit paths and
+count unseen checks without naming them. Suggesting a check grants no
+permission to run it.
+
 * Cleanup needs a finished review, a complete visible archive and an exact
   match on the bot's login, comment ID and body. The reviewer policy defaults
   to `keep`. Deletion cannot remove evidence still used on the current head

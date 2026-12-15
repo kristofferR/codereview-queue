@@ -191,6 +191,8 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 
 func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decision {
 	p := j.Pull
+	// The diff is private journal input. Only the selected checks leave it.
+	p.ChangedPaths = nil
 	r := j.Rounds[p.Head]
 	e := s.Policy.resolve(p, now)
 	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,

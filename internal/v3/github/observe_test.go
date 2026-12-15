@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 )
@@ -43,12 +46,16 @@ func pullPage() fields {
 
 type fakeObserver struct {
 	pages      []fields
+	fileReads  int
 	calls      int
 	noStacks   bool
 	permission string
 }
 
 func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any, out any) error {
+	if strings.Contains(q, "files(first:100)") {
+		c.fileReads++
+	}
 	if !strings.HasPrefix(q, "query ") || c.calls >= len(c.pages) || vars["owner"] != "org" || vars["name"] != "app" || vars["number"] != 7 {
 		return fmt.Errorf("unexpected query %v", vars)
 	}
@@ -67,6 +74,109 @@ func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any,
 		return err
 	}
 	return json.Unmarshal(data, out)
+}
+
+func TestObserveFileCoverage(t *testing.T) {
+	rule := v3.Rule{ID: "ui", Scope: v3.Scope{Repo: "org/app"}, SuggestChecks: []v3.CheckSuggestion{{
+		CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "UI"}, Paths: []string{"web/"},
+	}}}
+	observe := func(p fields, rules ...v3.Rule) (v3.Pull, int) {
+		t.Helper()
+		c := &fakeObserver{pages: []fields{p}}
+		got, _, err := Observe(t.Context(), c, v3.Policy{Rules: rules}, "org/app", 7, at)
+		if err != nil || got.Merge != "ready" || c.calls != 1 {
+			t.Fatal(err, got)
+		}
+		return got, c.fileReads
+	}
+	p := pullPage()
+	first, second := fields{"changeType": "DELETED", "path": "web/old"}, fields{"changeType": "ADDED", "path": "api/new"}
+	files := connectionOf(first, second)
+	p["changedFiles"], p["files"] = 2, files
+	if got, n := observe(p); n != 0 || got.ChangedPaths != nil {
+		t.Fatal("unrequested diff", got)
+	}
+	if got, n := observe(p, rule); n != 1 || !slices.Equal(got.ChangedPaths, []string{"api/new", "web/old"}) {
+		t.Fatal(got)
+	}
+	for _, conclusion := range []string{"SKIPPED", "NEUTRAL"} {
+		p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
+			"__typename": "CheckRun", "name": "UI", "status": "COMPLETED", "conclusion": conclusion,
+			"checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}},
+		})}
+		if got, _ := observe(p, rule); len(got.Checks) != 1 || got.Checks[0].State != "pass" || got.Checks[0].Outcome() != strings.ToLower(conclusion) {
+			t.Fatal("a skipped or neutral check did not retain its outcome", got)
+		}
+	}
+	for _, edit := range []func(){
+		func() { first["changeType"] = "RENAMED" },
+		func() { first["changeType"] = "COPIED" },
+		func() { first["changeType"] = "MODIFIED"; first["path"] = second["path"] },
+		func() { first["path"] = "web/old"; p["changedFiles"] = 3 },
+		func() { p["changedFiles"] = 2; files["pageInfo"] = fields{"hasNextPage": true} },
+		func() { delete(p, "files") },
+	} {
+		edit()
+		if got, n := observe(p, rule); n != 1 || got.ChangedPaths != nil {
+			t.Fatal("incomplete diff may not select a subset", got)
+		}
+	}
+}
+
+func TestObserveOptionalFileErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fields  []string
+		missing bool
+		wantErr bool
+	}{
+		{"files", []string{"files"}, false, false},
+		{"missing PR", []string{"changedFiles"}, true, false},
+		{"required field", []string{"files", "reviews"}, false, true},
+		{"no error path", []string{""}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct{ Query string }
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				page := pullPage()
+				var problems []fields
+				if strings.Contains(request.Query, "files(first:100)") {
+					for _, key := range tc.fields {
+						problem := fields{"message": "partial response"}
+						if key != "" {
+							problem["path"] = []string{"repository", "pullRequest", key}
+						}
+						problems = append(problems, problem)
+					}
+					page["changedFiles"] = 1
+					page["files"] = connectionOf(fields{"changeType": "ADDED", "path": "other"})
+					if tc.missing {
+						page = nil
+					}
+				}
+				data := fields{"repository": fields{"nameWithOwner": "org/app", "isArchived": false, "pullRequest": page}}
+				if err := json.NewEncoder(w).Encode(fields{"data": data, "errors": problems}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, err := gh.NewGitHubViaServer(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := v3.Policy{Rules: []v3.Rule{{ID: "ui", Scope: v3.Scope{Repo: "org/app"}, SuggestChecks: []v3.CheckSuggestion{{
+				CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "UI"}, Paths: []string{"web/"},
+			}}}}}
+			p, _, err := Observe(t.Context(), client, policy, "org/app", 7, at)
+			if (err != nil) != tc.wantErr || !tc.wantErr && (p.Head != head || p.ChangedPaths != nil || p.Merge != "ready") {
+				t.Fatal(p, err)
+			}
+		})
+	}
 }
 
 func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
@@ -435,7 +545,7 @@ func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 	}
 	want := []v3.Check{
 		{Name: "build", AppSlug: "ci-app", ID: "CR_a", State: "fail", URL: "https://github.com/org/app/runs/CR_a"},
-		{Name: "build", AppSlug: "ci-app", ID: "CR_b", State: "pass", URL: "https://github.com/org/app/runs/CR_b"},
+		{Name: "build", AppSlug: "ci-app", ID: "CR_b", State: "pass", PassReason: "neutral", URL: "https://github.com/org/app/runs/CR_b"},
 		{Name: "deploy", State: "pending", URL: "https://ci.example/deploy"},
 	}
 	for range 2 {

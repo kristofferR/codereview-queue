@@ -128,6 +128,7 @@ type Rule struct {
 	MaxReviewRounds *int                 `json:"max_review_rounds,omitempty"`
 	OnePass         *bool                `json:"one_pass,omitempty"`
 	RetryChecks     []CheckRef           `json:"retry_checks,omitempty"`
+	SuggestChecks   []CheckSuggestion    `json:"suggest_checks,omitempty"`
 }
 
 func (r *Rule) UnmarshalJSON(data []byte) error {
@@ -253,7 +254,17 @@ func (r Rule) validate(known map[string]Reviewer) error {
 			return fmt.Errorf("check retry suggestions need a repository, app slug and check name")
 		}
 	}
-	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && r.MaxReviewRounds == nil && len(r.RetryChecks) == 0 && r.OnePass == nil {
+	for _, check := range r.SuggestChecks {
+		if s.Repo == "" || !nameRE.MatchString(check.AppSlug) || strings.TrimSpace(check.Name) == "" || len(check.Paths) == 0 {
+			return fmt.Errorf("check suggestions need a repository, app slug, check name and paths")
+		}
+		for _, pattern := range check.Paths {
+			if !validCheckPath(pattern) {
+				return fmt.Errorf("expected a literal repository file or directory prefix, got %q", pattern)
+			}
+		}
+	}
+	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && r.MaxReviewRounds == nil && len(r.RetryChecks) == 0 && len(r.SuggestChecks) == 0 && r.OnePass == nil {
 		return fmt.Errorf("empty rule")
 	}
 	if r.Deadline != nil && *r.Deadline < 0 || r.BudgetCents != nil && *r.BudgetCents < 0 || r.MaxReviewRounds != nil && *r.MaxReviewRounds < 0 {

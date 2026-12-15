@@ -71,7 +71,7 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	c.dispatchStatus(&d)
 	p := d.Pull
 	v := agentInspection{
-		Advice: d.Advice,
+		Advice: v3.Advice{AdvisoryLabels: d.AdvisoryLabels, DecisionPacket: d.DecisionPacket},
 		Target: p.Target, Branch: p.Branch, Enabled: c.agentEnabled(repo), Action: d.Action, Reason: d.Reason,
 		CheckedAt: d.PullUpdatedAt, Unverified: d.Unverified, Merge: p.Merge,
 		Behind: p.Behind, OpenFindings: len(d.Findings), Sequence: d.Sequence, PolicyRevision: d.PolicyRevision,

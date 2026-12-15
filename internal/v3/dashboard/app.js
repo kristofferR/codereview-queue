@@ -143,8 +143,16 @@ function detail(job) {
   }
   if (parent) body.append(el("p", "", "Suggested restack onto ", link(pullURL(parent), key(parent)), " at ", commit(parent)));
   if (p.checks?.length) {
-    const checks = p.checks.map(c => el("li", "", badge(c.state, c.state), " · ", [c.app_slug, c.name].filter(Boolean).join(" / ")));
+    const checks = p.checks.map(c => el("li", "", badge(c.pass_reason ?? c.state, c.pass_reason ?? c.state), " · ", [c.app_slug, c.name].filter(Boolean).join(" / ")));
     body.append(el("h3", "", "CI checks"), el("ul", "ci", ...checks));
+  }
+  if (job.suggested_checks?.length) {
+    body.append(el("h3", "", "Suggested checks"));
+    if (job.suggested_checks[0].reason === "incomplete_diff") {
+      body.append(el("p", "", "File list incomplete. Showing all checks suggested by matching rules."));
+    }
+    body.append(el("ul", "ci", ...job.suggested_checks.map(c =>
+      el("li", "", badge(c.state, c.state.replace("_", " ")), " · ", c.app_slug, " / ", c.name, " · ", c.rule))));
   }
   for (const retry of job.retry_checks ?? []) {
     body.append(el("p", "orange", `Suggested rerun · ${retry.app_slug} / ${retry.name} (rule ${retry.rule})`));

@@ -115,7 +115,7 @@ func dispatchComments(rows []message, viewer string, now time.Time) ([]DispatchC
 // can have engaged with this head even without a classifiable clean answer.
 // This suppresses another trigger, but never makes the PR ready.
 func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirmationAfter time.Time, skip func(author, body string, labels []string) string) (DispatchView, error) {
-	s, err := read(ctx, client, offer.Repo, offer.PR, false)
+	s, err := read(ctx, client, offer.Repo, offer.PR, false, false)
 	if err != nil {
 		return DispatchView{}, err
 	}

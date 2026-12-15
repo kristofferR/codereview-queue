@@ -157,6 +157,21 @@ func TestWorkerReattachesToJournal(t *testing.T) {
 	}
 }
 
+func TestSuggestedChecksCLI(t *testing.T) {
+	dir := t.TempDir()
+	start(t, dir)
+	cli(t, dir, "rule", "set", "web", "o/r", "--suggest-check", "github-actions:UI tests", "--paths", "web/,bun.lock")
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"a","changed_paths":["web/private.ts"]}}`)
+	got := cli(t, dir, "why", "o/r", "1")
+	if !strings.Contains(got, `"suggested_checks"`) || !strings.Contains(got, `"path_match"`) || strings.Contains(got, "private.ts") {
+		t.Fatal(got)
+	}
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"b","changed_paths":["api/server.go"]}}`)
+	if out := cli(t, dir, "replay", filepath.Join(dir, "events.jsonl")); strings.Contains(out, "suggested_checks") || !strings.Contains(out, `"head": "b"`) {
+		t.Fatal(out)
+	}
+}
+
 func TestRulePreviewBacklog(t *testing.T) {
 	dir := t.TempDir()
 	start(t, dir)

@@ -38,11 +38,20 @@ func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo st
 	needsStack := slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
 		return rule.Scope.Repo == repo && rule.Scope.Stack != "" && (rule.Expires == nil || now.Before(*rule.Expires))
 	})
-	s, err := read(ctx, client, repo, pr, needsStack)
+	withFiles := slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
+		return len(rule.SuggestChecks) != 0 && rule.Scope.Repo == repo &&
+			(len(rule.Scope.PRs) == 0 || slices.Contains(rule.Scope.PRs, pr)) && (rule.Expires == nil || now.Before(*rule.Expires))
+	})
+	s, err := read(ctx, client, repo, pr, needsStack, withFiles)
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
 	p, reviews, err := s.observe(repo, policy, now, opts.Skip)
+	if err == nil && s.paths != nil && !p.Draft && !p.Closed && p.SkipReason == "" && slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
+		return len(rule.SuggestChecks) != 0 && rule.Matches(p, now)
+	}) {
+		p.ChangedPaths = s.paths
+	}
 	if err == nil && len(opts.Pending) != 0 {
 		s.verifyRefusals(ctx, client, reviews, opts.Pending, now)
 	}
@@ -125,6 +134,9 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 				continue
 			}
 			fact.AppSlug, fact.ID = run.App.Slug, c.ID
+			if c.Status == "COMPLETED" && (c.Conclusion == "NEUTRAL" || c.Conclusion == "SKIPPED") {
+				fact.PassReason = strings.ToLower(c.Conclusion)
+			}
 		} else if c.Type == "StatusContext" && catalog.ReviewerCheck(policy, gh.CheckRun{Name: c.Context}) {
 			continue
 		}
@@ -135,7 +147,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	}
 	slices.SortFunc(p.Checks, func(a, b v3.Check) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.AppSlug, b.AppSlug), cmp.Compare(a.ID, b.ID),
-			cmp.Compare(a.URL, b.URL), cmp.Compare(a.State, b.State))
+			cmp.Compare(a.URL, b.URL), cmp.Compare(a.Outcome(), b.Outcome()))
 	})
 	// A bot may have answered while a PR was closing. Keep authenticating
 	// those replies so a closed PR can retire its outstanding receipt.

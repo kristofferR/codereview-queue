@@ -53,6 +53,8 @@ type Pull struct {
 	Merge           string   `json:"merge,omitempty"` // ready, wait, fix or blocked
 	Reason          string   `json:"reason,omitempty"`
 	Checks          []Check  `json:"checks,omitempty"`
+	// Nil means unavailable. A complete, empty diff survives replay as [].
+	ChangedPaths []string `json:"changed_paths,omitzero"`
 	// Explicit thread states only. A missing thread never proves resolution.
 	Threads map[string]bool `json:"threads,omitempty"`
 	// Resolved thread ID to reviewer, only for authenticated submissions
@@ -89,12 +91,15 @@ func (r Review) Summary() ReviewSummary {
 
 // Legacy commit statuses have no app identity or check-run ID.
 type Check struct {
-	Name    string `json:"name"`
-	AppSlug string `json:"app_slug,omitempty"`
-	State   string `json:"state"`
-	URL     string `json:"url,omitempty"`
-	ID      string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	AppSlug    string `json:"app_slug,omitempty"`
+	State      string `json:"state"`
+	PassReason string `json:"pass_reason,omitempty"` // skipped or neutral clears the gate without a successful test
+	URL        string `json:"url,omitempty"`
+	ID         string `json:"id,omitempty"`
 }
+
+func (c Check) Outcome() string { return cmp.Or(c.PassReason, c.State) }
 
 // Request records a handoff, not an attempt to execute a command. Once a
 // worker takes it, silence or a lost response must never cause a second post.
@@ -654,13 +659,18 @@ func (s *State) Check(e Event) error {
 			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
 		}
 	}
-	if e.Version < 11 && (e.Policy != nil || e.Import != nil) {
+	if e.Version < 14 && (e.Policy != nil || e.Import != nil) {
 		p := e.Policy
 		if e.Import != nil {
 			p = &e.Import.Policy
 		}
+		for _, r := range p.Rules {
+			if len(r.SuggestChecks) > 0 {
+				return fmt.Errorf("check suggestions require journal version 14 or later")
+			}
+		}
 		for _, reviewer := range p.Reviewers {
-			if reviewer.OSS != nil && reviewer.OSS.PushedWithin != 0 {
+			if e.Version < 11 && reviewer.OSS != nil && reviewer.OSS.PushedWithin != 0 {
 				return fmt.Errorf("reviewer activity windows require journal version 11 or later")
 			}
 		}
@@ -726,6 +736,9 @@ func (s *State) Check(e Event) error {
 			return s.checkV2Reconciliation(j, h)
 		}
 	case e.RuleEdit != nil:
+		if e.Version < 14 && e.RuleEdit.Set != nil && len(e.RuleEdit.Set.SuggestChecks) > 0 {
+			return fmt.Errorf("check suggestions require journal version 14 or later")
+		}
 		if e.Version < 9 {
 			return fmt.Errorf("individual rule edits require journal version 9 or later")
 		}
@@ -753,12 +766,18 @@ func (s *State) Check(e Event) error {
 			p.BaseHead != "" && !nameRE.MatchString(p.BaseHead) {
 			return fmt.Errorf("invalid pull target or repository metadata")
 		}
+		if p.ChangedPaths != nil && (e.Version < 14 || !ValidChangedPaths(p.ChangedPaths)) {
+			return fmt.Errorf("expected a complete changed file list at journal version 14 or later")
+		}
 		switch p.Merge {
 		case "", "ready", "wait", "fix", "blocked":
 		default:
 			return fmt.Errorf("invalid merge verdict %q", p.Merge)
 		}
 		for _, check := range p.Checks {
+			if check.PassReason != "" && (e.Version < 14 || check.State != "pass" || check.PassReason != "skipped" && check.PassReason != "neutral") {
+				return fmt.Errorf("invalid passing check outcome for %q", check.Name)
+			}
 			if (check.State != "pass" && check.State != "pending" && check.State != "fail") ||
 				p.Merge == "ready" && check.State != "pass" {
 				return fmt.Errorf("invalid or contradictory check evidence for %q", check.Name)

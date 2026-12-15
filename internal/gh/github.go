@@ -502,8 +502,13 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &APIError{Method: http.MethodPost, URL: g.graphBase, Status: resp.StatusCode, Body: string(b)}
 	}
-	if len(envelope.Errors) > 0 {
-		return errors.New(envelope.Errors[0].Message)
+	// A result may explicitly opt into partial data for named optional
+	// fields. Every error must be accepted. Throttling was handled above.
+	for _, problem := range envelope.Errors {
+		partial, ok := out.(interface{ AcceptGraphQLError([]any) bool })
+		if !ok || !partial.AcceptGraphQLError(problem.Path) {
+			return errors.New(problem.Message)
+		}
 	}
 	if out == nil {
 		return nil
@@ -515,6 +520,7 @@ type graphQLEnvelope struct {
 	Data   json.RawMessage `json:"data"`
 	Errors []struct {
 		Type    string `json:"type"`
+		Path    []any  `json:"path"`
 		Message string `json:"message"`
 	} `json:"errors"`
 }

@@ -170,6 +170,7 @@ func TestAgentInspectionMovedStackParent(t *testing.T) {
 
 func TestAgentInspectionOmitsPrivateReasons(t *testing.T) {
 	f := newAgentFixture(t, true)
+	cli(t, f.dir, "rule", "set", "web", "o/r", "--suggest-check", "github-actions:PRIVATE", "--paths", "web/")
 	f.p.Merge, f.p.Reason = "fix", "unresolved thread at https://example.invalid/PRIVATE"
 	f.p.Threads = map[string]bool{"thread:one": false, "thread:two": true}
 	f.seed(f.snapshot("clean"))

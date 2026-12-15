@@ -12,19 +12,31 @@ const defaultReviewRounds = 10
 type ReviewerStatus struct {
 	Name string `json:"name"`
 	Selection
-	Rule          string     `json:"rule"`
-	Status        string     `json:"status"`
-	Reason        string     `json:"reason,omitempty"`
-	EstimateCents *int64     `json:"estimate_cents,omitempty"`
-	RequestedAt   time.Time  `json:"requested_at,omitzero"`
-	ObservedAt    time.Time  `json:"observed_at,omitzero"`
-	Notice        *Notice    `json:"notice,omitempty"`
-	RetryAfter    time.Time  `json:"retry_after,omitzero"`
-	Deadline      *time.Time `json:"deadline,omitempty"` // overrides the round deadline after a deferred primary becomes required again
-	Window        string     `json:"window,omitempty"`
-	AnsweredHead  string     `json:"answered_head,omitempty"`
-	Handoff       uint64     `json:"handoff,omitempty"`
-	InFlight      bool       `json:"in_flight,omitempty"`
+	Rule          string        `json:"rule"`
+	Status        string        `json:"status"`
+	Reason        string        `json:"reason,omitempty"`
+	EstimateCents *int64        `json:"estimate_cents,omitempty"`
+	RequestedAt   time.Time     `json:"requested_at,omitzero"`
+	ObservedAt    time.Time     `json:"observed_at,omitzero"`
+	Notice        *Notice       `json:"notice,omitempty"`
+	RetryAfter    time.Time     `json:"retry_after,omitzero"`
+	Deadline      *time.Time    `json:"deadline,omitempty"` // reviewer-specific override of the round deadline
+	DeadlineRule  string        `json:"deadline_rule,omitempty"`
+	NoDeadline    bool          `json:"no_deadline,omitempty"`
+	OnTimeout     TimeoutAction `json:"on_timeout,omitempty"`
+	Window        string        `json:"window,omitempty"`
+	AnsweredHead  string        `json:"answered_head,omitempty"`
+	Handoff       uint64        `json:"handoff,omitempty"`
+	InFlight      bool          `json:"in_flight,omitempty"`
+}
+
+// Due returns this reviewer's effective deadline, including a permanent
+// exemption or a later start after an account cooldown.
+func (r ReviewerStatus) Due(round *time.Time) *time.Time {
+	if r.NoDeadline || r.Deadline != nil {
+		return r.Deadline
+	}
+	return round
 }
 
 type Notice struct {
@@ -198,7 +210,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
 		ConfirmationAfter: r.ConfirmationAfter, OnePass: e.onePass, Resolutions: j.Resolutions,
 		ReviewedHeads: j.ReviewedHeads,
-		DeadlineRule:  e.deadlineRule, MatchedRules: e.matched, RecheckAt: e.expires,
+		DeadlineRule:  e.window.rule, MatchedRules: e.matched, RecheckAt: e.expires,
 		Reviewers: make([]ReviewerStatus, 0, len(e.reviewers)), Findings: []Finding{}}
 	for _, rule := range e.budgets {
 		d.Budgets = append(d.Budgets, Budget{Rule: rule.ID, LimitCents: *rule.BudgetCents, SpentCents: s.Usage[rule.ID]})
@@ -226,8 +238,8 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	}
 	if !r.Started.IsZero() && !r.Started.After(now) {
 		d.StartedAt = r.Started
-		if e.deadline > 0 {
-			end := r.Started.Add(time.Duration(e.deadline))
+		if e.window.duration > 0 {
+			end := r.Started.Add(time.Duration(e.window.duration))
 			d.Deadline = &end
 		}
 	}
@@ -268,7 +280,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		return cmp.Or(cmp.Compare(a.Stage, b.Stage), cmp.Compare(a.Name, b.Name))
 	})
 
-	var required, pending, ready, expired, hard, denied bool
+	var required, pending, ready, expired, hard, denied, skipped bool
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
 	pendingStage := -1
 	for i := range d.Reviewers {
@@ -285,9 +297,17 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		}
 		needs := status.Mode == "required"
 		required = required || needs
+		w := e.windowFor(status.Name)
+		status.OnTimeout = w.action
+		status.MustAnswer = w.mustAnswer(status.Selection)
 		deadline := d.Deadline
-		if r.early != nil && deadline != nil {
-			if end := s.reviewDeadline(r, status.Name, e); end.After(*deadline) {
+		if w.rule != e.window.rule {
+			status.DeadlineRule = w.rule
+		}
+		if w.duration == 0 {
+			deadline, status.NoDeadline = nil, true
+		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "") {
+			if end := s.reviewDeadline(r, status.Name, w.duration); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}
 		}
@@ -299,9 +319,15 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			}
 		}
 		switch {
-		case !review.answered.IsZero() && (deadline == nil || review.answered.Before(*deadline)):
+		case !review.answered.IsZero() && (deadline == nil || review.answered.Before(*deadline) || w.action == TimeoutSkip):
 			status.Status = review.result
 			status.AnsweredHead = p.Head
+			continue
+		case needs && w.action == TimeoutSkip && deadline != nil && !now.Before(*deadline):
+			// Retain any handoff and its charge. Only this round's gate is waived.
+			status.Mode = "optional"
+			status.Status, status.Reason = "skipped", "review deadline passed, continuing without this answer"
+			skipped = true
 			continue
 		case deadline != nil && !now.Before(*deadline):
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
@@ -378,6 +404,9 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		d.Action, d.Reason = "wait", "awaiting required reviews"
 	case p.Merge == "ready":
 		d.Action, d.Reason = "done", "required reviews complete and merge gate passed"
+		if skipped {
+			d.Reason = "merge gate passed with reviews skipped at the deadline"
+		}
 	case p.Merge == "blocked" || p.Merge == "fix":
 		d.Action, d.Reason = p.Merge, cmp.Or(p.Reason, "merge gate needs attention")
 	default:
@@ -409,12 +438,34 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	}
 	// A later rule can require an extra answer, but cannot turn it into
 	// permission to waive the original review.
+	round := j.Rounds[j.Pull.Head]
 	for other, sel := range m.Policy.resolve(j.Pull, now).reviewers {
-		if other != name && sel.requiresCurrentAnswer() {
-			return name, mode == "required"
+		if other == name || !sel.requiresCurrentAnswer() {
+			continue
 		}
+		// Until the stand-in is actually skipped, keep its stage open.
+		// A real answer still qualifies after a skip deadline.
+		if w := e.windowFor(other); w.action == TimeoutSkip && !round.Started.IsZero() &&
+			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w.duration)) {
+			continue
+		}
+		return name, mode == "required"
 	}
 	return "", false
+}
+
+// A timeout waiver can explain a missing gate in a shadow comparison.
+// It cannot supply a review witness.
+func (p Policy) TimeoutWaiver(d Decision, r ReviewerStatus, at time.Time) bool {
+	if r.Mode != "optional" || r.Status != "skipped" || r.OnTimeout != TimeoutSkip || r.AnsweredHead != "" {
+		return false
+	}
+	e := p.resolve(d.Pull, at)
+	w := e.windowFor(r.Name)
+	end := r.Due(d.Deadline)
+	return e.reviewers[r.Name].Mode == "required" && e.reviewerRule(r.Name) == r.Rule &&
+		w.action == TimeoutSkip && w.rule == cmp.Or(r.DeadlineRule, d.DeadlineRule) &&
+		!d.StartedAt.IsZero() && end != nil && !end.Before(d.StartedAt.Add(time.Duration(w.duration))) && !at.Before(*end)
 }
 
 func (s Selection) requiresCurrentAnswer() bool {
@@ -430,7 +481,12 @@ func (p Policy) SummaryWaiver(d Decision, primary ReviewerStatus, at time.Time) 
 	e := p.resolve(d.Pull, at)
 	return e.reviewers[primary.Name].Mode == "required" && e.reviewerRule(primary.Name) == primary.Rule &&
 		slices.ContainsFunc(d.Reviewers, func(other ReviewerStatus) bool {
-			return other.Name != primary.Name && other.requiresCurrentAnswer() && e.reviewers[other.Name] == other.Selection
+			sel := e.reviewers[other.Name]
+			if other.Name == primary.Name || !sel.requiresCurrentAnswer() {
+				return false
+			}
+			sel.MustAnswer = e.windowFor(other.Name).mustAnswer(sel)
+			return sel == other.Selection
 		})
 }
 

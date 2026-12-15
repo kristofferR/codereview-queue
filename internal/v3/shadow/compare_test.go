@@ -197,6 +197,27 @@ func TestCompareExplicitRequirements(t *testing.T) {
 	compare(t, old, snap, "reviews_agree")
 }
 
+func TestCompareExplicitDeadlineSkip(t *testing.T) {
+	old, snap := pair(t)
+	old.Fleet.SetRequired, old.Fleet.Required = true, []string{"checker"}
+	window := v3.Duration(time.Minute)
+	snap.Policy.Rules = append(snap.Policy.Rules, v3.Rule{ID: "busy", DeadlineFor: "checker", Deadline: &window, OnTimeout: v3.TimeoutSkip})
+	s := v3.New()
+	start := snap.Now.Add(-time.Minute)
+	for _, e := range []v3.Event{{Version: v3.JournalVersion, At: start, Policy: &snap.Policy}, {At: start, Pull: &snap.Jobs[0].Pull, Snapshot: true}} {
+		if _, err := s.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap.Jobs = s.Decisions(snap.Now)
+	if snap.Jobs[0].Action != "done" {
+		t.Fatal(snap.Jobs[0])
+	}
+	compare(t, old, snap, "policy_difference")
+	snap.Policy.Rules = snap.Policy.Rules[:1]
+	compare(t, old, snap, "no_review_gate", "missing_v3_requirement", "inconsistent_done")
+}
+
 func TestCompareSummaryOnlyPrimary(t *testing.T) {
 	old, snap := pair(t)
 	old.Fleet.SetRequired = true

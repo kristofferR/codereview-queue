@@ -15,7 +15,8 @@ The [rollout guide](v3-rollout.md) has the commands for each step.
 2. **Check capacity.** [Measure gateway traffic](v3-rollout.md#verify-a-day-of-gateway-traffic)
    while all intended consumers are running. Check the metered reviewer's
    [account window](v3-account.md) separately. A long queue can exhaust a
-   mandatory review deadline before dispatch. Use
+   mandatory review deadline before dispatch. Choose a [deadline policy](v3.md#review-deadlines)
+   for that reviewer. Keep a required fallback if a timed skip is acceptable. Use
    [offline replay](v3.md#replay-and-cutover) to compare a proposed window
    with the current rules and preserve evidence of the original decision.
 3. **Preview ownership.** Run [cutover check](v3-rollout.md#transfer-a-pilot)

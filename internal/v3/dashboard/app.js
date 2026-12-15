@@ -8,7 +8,7 @@ const byAction = {review: "progress", wait: "progress", fix: "attention", blocke
 const colors = {
   review: "purple", wait: "blue", fix: "orange", blocked: "red", advance: "orange", done: "green",
   clean: "green", answered_once: "green", findings: "orange", running: "blue", requested: "blue", timed_out: "red",
-  unavailable: "red", budget: "red", cooldown: "orange", capacity: "purple", ready: "purple",
+  unavailable: "red", budget: "red", cooldown: "orange", capacity: "purple", ready: "purple", skipped: "orange",
   pass: "green", fail: "red", pending: "blue",
 };
 const search = $("input");
@@ -54,6 +54,20 @@ function remaining(deadline) {
 function statusLabel(job, status) {
   if (status === "ready") return job.action === "review" ? "proposed" : "available";
   return status.replaceAll("_", " ");
+}
+
+function reviewDeadline(job, reviewer) {
+  return reviewer.no_deadline ? null : reviewer.deadline ?? job.deadline;
+}
+
+function nextDeadline(job) {
+  let next;
+  for (const r of job.reviewers) {
+    if (r.mode !== "required" || r.answered_head) continue;
+    const due = reviewDeadline(job, r);
+    if (due && (!next || Date.parse(due) < Date.parse(next))) next = due;
+  }
+  return next;
 }
 
 // Construct destinations from the job identity. Never navigate to a supplied check or comment URL.
@@ -107,8 +121,8 @@ function detail(job) {
       Started: job.started_at && date(job.started_at),
       Updated: job.pull_updated_at && date(job.pull_updated_at),
       Priority: job.priority && `Event ${job.priority}`,
-      Deadline: job.deadline && date(job.deadline),
-      "Deadline rule": job.deadline_rule,
+      "Round default": job.deadline && date(job.deadline),
+      "Default deadline rule": job.deadline_rule,
       "Confirm after": job.confirmation_after && date(job.confirmation_after),
       "One pass": job.one_pass ? "Yes" : null,
       "Reviewed heads": job.reviewed_heads == null ? null : `${job.reviewed_heads} / ${job.max_review_rounds || "unlimited"}`,
@@ -172,13 +186,17 @@ function detail(job) {
   if (job.reviewers.length) body.append(el("h3", "", "Reviewers"));
   for (const r of job.reviewers) {
     const times = [];
+    const due = reviewDeadline(job, r);
+    const timeout = r.on_timeout ?? (r.must_answer ? "halt" : "advance");
+    if (r.no_deadline) times.push(small("No deadline"));
+    else if (due && (r.mode === "required" || r.status === "skipped")) times.push(small(`Deadline ${date(due)} · ${timeout}`));
     if (r.requested_at) times.push(small(`Receipt ${r.handoff} · ${date(r.requested_at)}`));
     if (r.in_flight) times.push(small("Worker holds a slot"));
     if (r.observed_at) times.push(small(`Observed ${date(r.observed_at)}`));
     body.append(el("div", "reviewer",
       el("div", "", el("strong", "", r.name), small(`Stage ${r.stage ?? 0} · ${r.mode}`)),
       el("div", "", badge(r.status, statusLabel(job, r.status)), r.reason && small(r.reason)),
-      el("div", "", `Rule · ${r.rule}`, r.must_answer && job.deadline ? small("Must answer by deadline") : null),
+      el("div", "", `Rule · ${r.rule}`, r.deadline_rule && small(`Deadline rule · ${r.deadline_rule}`)),
       el("div", "", `Estimate ${money(r.estimate_cents)}`, ...times),
     ));
     if (r.notice) body.append(el("p", "orange", `${r.name} · Unconfirmed notice at ${date(r.notice.observed)} · ${r.notice.message}`));
@@ -207,7 +225,8 @@ function jobRow(job) {
     small(`${p.repo} #${p.pr}`, el("span", "reason", ` · ${reason}`)));
   name.title = title;
   const time = el("code", "time");
-  time.title = job.deadline ? `Deadline ${date(job.deadline)}` : "No deadline";
+  const due = nextDeadline(job);
+  time.title = due ? `Deadline ${date(due)}` : "No pending review deadline";
   const tint = p.repo.charCodeAt(p.repo.length - 1) % 4;
   const summary = el("summary", "",
     el("span", `square tint-${tint}`, icon("branch")),
@@ -326,9 +345,10 @@ function metrics(jobs) {
   for (const job of jobs) {
     counts[byAction[job.action]]++;
     if (job.action === "closed") continue;
-    const due = Date.parse(job.deadline);
-    if (job.action !== "done" && due > Date.parse(snapshot.now) && (!next || due < Date.parse(next))) next = job.deadline;
     for (const r of job.reviewers) {
+      const deadline = reviewDeadline(job, r);
+      if (r.mode === "required" && !r.answered_head && Date.parse(deadline) > Date.parse(snapshot.now) &&
+          (!next || Date.parse(deadline) < Date.parse(next))) next = deadline;
       const stats = activity.get(r.name) ?? new Map();
       const label = ["clean", "findings"].includes(r.status) ? "complete" : statusLabel(job, r.status);
       stats.set(label, (stats.get(label) ?? 0) + 1);
@@ -385,7 +405,7 @@ function queue(jobs) {
       old.node.remove();
       if (focused) row.node.firstChild.focus({preventScroll: true});
     }
-    row.time.textContent = job.action === "closed" || job.action === "done" ? "—" : remaining(job.deadline);
+    row.time.textContent = job.action === "closed" || job.action === "done" ? "—" : remaining(nextDeadline(job));
   }
   for (const [id, row] of rows) {
     if (!seen.has(id)) {
@@ -421,6 +441,8 @@ function rule(r) {
     el("h2", "", r.id, expired ? small("Expired") : null),
     facts({ Scope: scope || "All pull requests", Budget: budget,
       Deadline: r.deadline === "0s" ? "No deadline" : r.deadline,
+      "Deadline for": r.deadline_for,
+      "On timeout": r.on_timeout,
       "Reviewed head limit": r.max_review_rounds === 0 ? "Unlimited" : r.max_review_rounds,
       Confirmation: r.one_pass == null ? null : r.one_pass ? "One pass" : "Required after dismissal",
       Expires: r.expires && date(r.expires),

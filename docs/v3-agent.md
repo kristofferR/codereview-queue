@@ -173,6 +173,9 @@ publication. In that case `next` and `wait --agent` stop with `blocked`
 and retain your receipt. Inspect the reviewer and applicable policy.
 Waiting longer cannot change the deadline. If a review is still running,
 the writer can keep waiting for its findings even after the deadline.
+With an explicit [timeout skip](v3.md#review-deadlines), the unanswered
+reviewer shows `skipped` and drops out of `pending` for that round.
+The skip is not an approval. A late finding still requires attention.
 
 Honor the top-level `action`. The `status` field describes the writer's
 review decision before local checks. A zero exit code means the command

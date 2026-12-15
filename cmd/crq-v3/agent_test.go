@@ -395,6 +395,38 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.report("push", "next")
 }
 
+func TestAgentDeadlineSkip(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	selection, err := parseRule([]string{"review", "o/r", "--must-answer", "coderabbit,codex", "--deadline", "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newAgentWriter(t, true, &v3.Event{At: at, Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{selection}}})
+	first := f.snapshot("")
+	first.At = at
+	if err := f.c.store.Apply(first); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"busy", "o/r", "--deadline-for", "coderabbit", "--deadline", "30m", "--on-timeout", "skip"}
+	cli(t, f.dir, append([]string{"rule", "preview"}, args...)...)
+	if r := f.report("wait", "next"); len(r.Pending) != 2 {
+		t.Fatal("preview changed the active policy", r)
+	}
+	cli(t, f.dir, append([]string{"rule", "set"}, args...)...)
+	r := f.report("wait", "next")
+	if len(r.Pending) != 1 || r.Pending[0] != "codex" || r.Reviewers[0].Status != "skipped" || r.Reviewers[0].AnsweredHead != "" {
+		t.Fatal("only the expired reviewer should be skipped", r)
+	}
+	f.seed(f.findings("Actionable late feedback", "one"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	r = f.report("push", "next")
+	if r.Receipt != claim.Receipt || r.Push.Commit != commit || len(r.Pending) != 0 ||
+		len(r.Findings) != 1 || len(r.ReviewedBy) != 1 || r.Reviewers[0].Status != "skipped" {
+		t.Fatal("skip hid feedback or fabricated approval", r)
+	}
+}
+
 func TestAgentStopsAfterFixingALateReview(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	rule, err := parseRule([]string{"review", "o/r", "--must-answer", "codex", "--deadline", "30m"})

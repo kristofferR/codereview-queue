@@ -97,6 +97,25 @@ func TestCancellationInterruptsStdin(t *testing.T) {
 	}
 }
 
+func TestDeadlineRuleOptions(t *testing.T) {
+	base := []string{"timer", "o/r"}
+	for _, args := range [][]string{
+		{"--deadline", "none", "--on-timeout", "skip"},
+		{"--deadline", "-5m"}, {"--deadline", "soon"},
+		{"--deadline", "3h", "--on-timeout", "ignore"},
+		{"--on-timeout", "halt"}, {"--deadline-for", "codex"},
+		{"--deadline", "3h", "--deadline-for", ""},
+	} {
+		if _, err := parseRule(append(base, args...)); err == nil {
+			t.Errorf("accepted %q", args)
+		}
+	}
+	r, err := parseRule(append(base, "--deadline", "3h", "--on-timeout", "halt", "--deadline-for", "codex"))
+	if err != nil || r.DeadlineFor != "codex" || r.OnTimeout != v3.TimeoutHalt || r.Deadline == nil || *r.Deadline != v3.Duration(3*time.Hour) {
+		t.Fatalf("bad deadline rule %+v, %v", r, err)
+	}
+}
+
 func TestWorkerReattachesToJournal(t *testing.T) {
 	dir := t.TempDir()
 	_, stop := start(t, dir)

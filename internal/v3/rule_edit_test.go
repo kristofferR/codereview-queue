@@ -100,10 +100,15 @@ func TestExtendDeadlineDuringManualFix(t *testing.T) {
 	tight, mixed, cleared, scoped := r, r, r, r
 	tight.Deadline, mixed.Reviewers, cleared.Deadline = &shorter, m.Policy.Rules[0].Reviewers, &off
 	scoped.Scope.PRs = []int{p.PR, queued.PR}
-	for _, e := range []Event{old, edit(tight), edit(mixed), edit(cleared)} {
+	preUnlimited := edit(cleared)
+	preUnlimited.Version = 15
+	for _, e := range []Event{old, edit(tight), edit(mixed), preUnlimited} {
 		if err := s.Check(e); err == nil || !strings.Contains(err.Error(), "settle work receipt") {
 			t.Fatalf("expected active receipt to prevent edit, got %v", err)
 		}
+	}
+	if err := s.Check(edit(cleared)); err != nil {
+		t.Fatal("disabling the deadline shortened an active owner's window", err)
 	}
 	if err := s.Check(edit(scoped)); err != nil {
 		t.Fatal("unrelated manual claim blocked scoped extension", err)

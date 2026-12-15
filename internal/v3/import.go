@@ -527,14 +527,14 @@ func (s *State) extendCooldown(name string, until time.Time) {
 func (s *State) updateEarlyReview(j *Job, r *Round) {
 	w := r.early
 	e := s.Policy.resolve(j.Pull, s.Now)
-	if !w.primary.After(s.Now) || e.deadline <= 0 {
+	if !w.primary.After(s.Now) {
 		return
 	}
 	_, waived := s.summaryOnlyPrimary(j, e, s.Now)
 	primary := s.Imported.Primary
 	gate := e.reviewers[primary]
 	for name, sel := range e.reviewers {
-		if name == primary || sel.Mode == "off" {
+		if name == primary || sel.Mode == "off" || e.windowFor(name).duration == 0 {
 			continue
 		}
 		a := r.attempts[name]
@@ -557,14 +557,14 @@ func (s *State) updateEarlyReview(j *Job, r *Round) {
 	}
 }
 
-func (s *State) reviewDeadline(r *Round, name string, e effective) time.Time {
-	end := r.Started.Add(time.Duration(e.deadline))
+func (s *State) reviewDeadline(r *Round, name string, window Duration) time.Time {
+	end := r.Started.Add(time.Duration(window))
 	w := r.early
 	if w == nil {
 		return end
 	}
 	if name == s.Imported.Primary {
-		return w.primary.Add(time.Duration(e.deadline))
+		return w.primary.Add(time.Duration(window))
 	}
 	// A lost POST can be adopted after a pause ended. A completed check
 	// may also be the first observation of its start. In both cases only

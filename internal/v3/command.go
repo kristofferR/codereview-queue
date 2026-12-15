@@ -132,9 +132,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			}
 			if r.Name == name && r.Status == "ready" {
 				eligible, once = true, r.Once
-				if r.Deadline != nil {
-					deadline = r.Deadline
-				}
+				deadline = r.Due(d.Deadline)
 			}
 		}
 		if !eligible || !need {
@@ -212,6 +210,12 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 
 func (s *State) reserveCommand(req Request) {
 	c := s.NextCommand(req.Reviewer, s.Now)
+	if s.version >= 16 && c.Deadline == nil {
+		j := s.Jobs[req.Key()]
+		if until := s.reviewLease(j, req.Reviewer, s.Policy.resolve(j.Pull, s.Now)); !until.IsZero() {
+			c.Deadline = &until
+		}
+	}
 	c.Handoff = s.Seq
 	s.commands[c.Handoff] = *c
 	s.latestCommand[req] = c.Handoff

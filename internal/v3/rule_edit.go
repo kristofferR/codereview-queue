@@ -68,6 +68,7 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 		if w := j.Work; w != nil && !w.Acknowledged {
 			owned := Pull{Target: w.Target, Branch: w.Branch, Stack: w.Stack}
 			if version < 15 || i >= 0 || w.Runner != "manual" || w.PolicyRevision != s.PolicyRevision ||
+				version == 15 && r != nil && r.Deadline != nil && *r.Deadline == 0 ||
 				!s.Policy.preservesManualDeadline(r, owned, at) {
 				return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
 			}
@@ -88,13 +89,13 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 // the current decision again before pushing. Allow only an added, fixed
 // repository or PR deadline that cannot shorten this owner's window.
 func (p Policy) preservesManualDeadline(r *Rule, pull Pull, at time.Time) bool {
-	if r == nil || r.Deadline == nil || *r.Deadline <= 0 || r.Expires != nil ||
+	if r == nil || r.Deadline == nil || *r.Deadline < 0 || r.Expires != nil ||
 		r.BudgetCents != nil || r.MaxReviewRounds != nil || r.OnePass != nil ||
 		len(r.Reviewers) != 0 || len(r.SuggestChecks) != 0 || len(r.RetryChecks) != 0 ||
 		r.Scope.Label != "" || r.Scope.Branch != "" || r.Scope.Author != "" || r.Scope.Stack != "" {
 		return false
 	}
-	if !r.Matches(pull, at) {
+	if !r.Matches(pull, at) || *r.Deadline == 0 {
 		return true
 	}
 	// A claim pins its branch and stack. Labels and author logins can
@@ -111,8 +112,13 @@ func (p Policy) preservesManualDeadline(r *Rule, pull Pull, at time.Time) bool {
 		pull.Author, pull.Labels = c.author, []string{c.label}
 		for when := at; ; {
 			old := p.resolve(pull, when)
-			if old.deadline == 0 || old.deadline > *r.Deadline {
-				return false
+			for name := range p.Reviewers {
+				if r.DeadlineFor != "" && name != r.DeadlineFor {
+					continue
+				}
+				if d := old.windowFor(name).duration; d == 0 || d > *r.Deadline {
+					return false
+				}
 			}
 			if old.expires == nil {
 				break

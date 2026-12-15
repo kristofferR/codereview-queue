@@ -659,14 +659,14 @@ func (s *State) Check(e Event) error {
 			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
 		}
 	}
-	if e.Version < 14 && (e.Policy != nil || e.Import != nil) {
+	if e.Version < 16 && (e.Policy != nil || e.Import != nil) {
 		p := e.Policy
 		if e.Import != nil {
 			p = &e.Import.Policy
 		}
 		for _, r := range p.Rules {
-			if len(r.SuggestChecks) > 0 {
-				return fmt.Errorf("check suggestions require journal version 14 or later")
+			if err := r.checkVersion(e.Version); err != nil {
+				return err
 			}
 		}
 		for _, reviewer := range p.Reviewers {
@@ -736,8 +736,10 @@ func (s *State) Check(e Event) error {
 			return s.checkV2Reconciliation(j, h)
 		}
 	case e.RuleEdit != nil:
-		if e.Version < 14 && e.RuleEdit.Set != nil && len(e.RuleEdit.Set.SuggestChecks) > 0 {
-			return fmt.Errorf("check suggestions require journal version 14 or later")
+		if e.RuleEdit.Set != nil {
+			if err := e.RuleEdit.Set.checkVersion(e.Version); err != nil {
+				return err
+			}
 		}
 		if e.Version < 9 {
 			return fmt.Errorf("individual rule edits require journal version 9 or later")
@@ -1113,23 +1115,7 @@ func (s *State) Accept(e Event) uint64 {
 				delete(s.inFlight, request)
 			}
 		}
-		var until time.Time
-		// Finite handoffs keep their lease; exemptions follow known expirations.
-		for at, future := e.At, effective; ; {
-			until = time.Time{}
-			if future.deadline > 0 {
-				until = s.reviewDeadline(round, req.Reviewer, future)
-				if until.Before(at) {
-					until = at
-				}
-			}
-			if effective.deadline > 0 || future.expires == nil || !until.IsZero() && until.Before(*future.expires) {
-				break
-			}
-			at = *future.expires
-			future = s.Policy.resolve(j.Pull, at)
-		}
-		s.inFlight[*req] = until
+		s.inFlight[*req] = s.reviewLease(j, req.Reviewer, effective)
 		s.pending[s.Seq] = *req
 		s.Last[req.Reviewer] = e.At
 		s.noteImportedFire(*req)
@@ -1149,6 +1135,27 @@ func (s *State) Accept(e Event) uint64 {
 		s.confirm(j)
 	}
 	return s.Seq
+}
+
+// Finite handoffs keep their lease. A temporary exemption only reserves
+// capacity until the first applicable deadline after the exemption ends.
+func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
+	round := j.Rounds[j.Pull.Head]
+	finite := e.windowFor(name).duration > 0
+	for at := s.Now; ; {
+		var until time.Time
+		if w := e.windowFor(name); w.duration > 0 {
+			until = s.reviewDeadline(round, name, w.duration)
+			if until.Before(at) {
+				until = at
+			}
+		}
+		if finite || e.expires == nil || !until.IsZero() && until.Before(*e.expires) {
+			return until
+		}
+		at = *e.expires
+		e = s.Policy.resolve(j.Pull, at)
+	}
 }
 
 // Settling the last finding without a push buys at most one confirmation.

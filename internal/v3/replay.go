@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 15 can extend a transferred review deadline during a manual fix.
-const JournalVersion = 15
+// Version 16 supports reviewer-specific deadlines and explicit timeout actions.
+const JournalVersion = 16
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

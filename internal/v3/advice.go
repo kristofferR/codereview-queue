@@ -68,6 +68,9 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 	var required bool
 	var mandatory, expired, denied []string
 	for _, r := range d.Reviewers {
+		if r.Status == "skipped" {
+			required = true
+		}
 		if r.Mode != "required" {
 			continue
 		}

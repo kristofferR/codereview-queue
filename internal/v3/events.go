@@ -742,7 +742,7 @@ func (s *State) Check(e Event) error {
 		if e.Version < 9 {
 			return fmt.Errorf("individual rule edits require journal version 9 or later")
 		}
-		return s.checkRuleEdit(*e.RuleEdit, e.At)
+		return s.checkRuleEdit(*e.RuleEdit, e.At, e.Version)
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			return fmt.Errorf("the active baseline is bound to the transfer, use rule set or rule remove")
@@ -933,6 +933,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		s.PolicyRevision = s.Seq
 		for _, j := range s.Jobs {
+			// checkRuleEdit only admits an added deadline while a manual
+			// claim is open on a transferred writer. Keep its receipt valid.
+			if e.RuleEdit != nil && s.Imported != nil && s.Imported.FenceID != "" &&
+				j.Work != nil && !j.Work.Acknowledged && j.Work.Runner == "manual" {
+				j.Work.PolicyRevision = s.PolicyRevision
+			}
 			s.activate(j)
 		}
 	case e.Invalidate != nil:

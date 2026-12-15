@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 14 records optional changed files and path-based check suggestions.
-const JournalVersion = 14
+// Version 15 can extend a transferred review deadline during a manual fix.
+const JournalVersion = 15
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

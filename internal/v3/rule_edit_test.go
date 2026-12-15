@@ -3,10 +3,140 @@ package v3
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestManualDeadlineFallback(t *testing.T) {
+	m, p := dispatchFixture()
+	hour, temporary, proposed := Duration(time.Hour), Duration(15*time.Minute), Duration(20*time.Minute)
+	expires := base.Add(10 * time.Minute)
+	m.Policy.Rules[0].Deadline = &hour
+	m.Policy.Rules = append(m.Policy.Rules, Rule{ID: "quick", Scope: Scope{Repo: p.Repo}, Deadline: &temporary, Expires: &expires})
+	next := &Rule{ID: "slower", Scope: Scope{Repo: p.Repo}, Deadline: &proposed}
+	if m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("permanent edit shortened the deadline after the temporary rule expired")
+	}
+	next.Deadline = &hour
+	if !m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("extension covering both windows rejected")
+	}
+	off := Duration(0)
+	m.Policy.Rules = append(m.Policy.Rules, Rule{ID: "release", Scope: Scope{Repo: p.Repo, Label: "release"}, Deadline: &off})
+	if m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("adding a label could now shorten an unlimited deadline")
+	}
+	m.Policy.Rules[2].Scope.PRs = []int{p.PR + 1}
+	if !m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("a rule for a different PR blocked the extension")
+	}
+	// Both rules match exactly the same label. The unlimited one
+	// cannot take effect until the later one expires.
+	m.Policy.Rules[2].Scope.PRs = nil
+	m.Policy.Rules = append(m.Policy.Rules, Rule{ID: "override", Scope: Scope{Repo: p.Repo, Label: "Release"}, Deadline: &temporary})
+	if !m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("a permanently shadowed deadline blocked the extension")
+	}
+	m.Policy.Rules[3].Expires = &expires
+	if m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("unlimited fallback after a temporary label rule was ignored")
+	}
+	p.Author = "first"
+	m.Policy.Rules = append(m.Policy.Rules, Rule{ID: "author", Scope: Scope{Repo: p.Repo, Author: p.Author}, Deadline: &temporary})
+	next.Deadline = &proposed
+	if m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("a login change could shorten the default window")
+	}
+	next.Deadline = &hour
+	m.Policy.Rules[2].Scope.Author = "second"
+	if m.Policy.preservesManualDeadline(next, p, base) {
+		t.Fatal("a login and label change could shorten an unlimited window")
+	}
+}
+
+func TestExtendDeadlineDuringManualFix(t *testing.T) {
+	m, p := dispatchFixture()
+	m.Policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: true}
+	queued, fixing := p, p
+	queued.PR, fixing.PR = 2, 3
+	req := Request{p.Target, "bot"}
+	review := Review{Request: Request{fixing.Target, "bot"}, Result: "findings", Observed: base,
+		Findings: []Finding{{ID: "one", Title: "Check this", Head: fixing.Head}}}
+	s := New()
+	var log bytes.Buffer
+	record := func(e Event) {
+		t.Helper()
+		if err := json.NewEncoder(&log).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+		apply(t, s, e)
+	}
+	clean := false
+	for i, e := range []Event{
+		{Import: &m}, {Pull: &p, Snapshot: true}, {Pull: &queued, Snapshot: true},
+		{Reserve: &req},
+		{Delivery: &Delivery{Status: "posted", Handoff: 4, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}},
+		{Pull: &p, Snapshot: true, Reviews: []Review{{Request: req, Result: "running", Observed: base.Add(5 * time.Second)}}},
+		{Pull: &fixing, Snapshot: true, Reviews: []Review{review}},
+		{Work: &WorkEvent{Target: fixing.Target, Action: "claim", Runner: "manual", Host: "mine", FixBase: fixing.Head, Lease: Duration(ManualLease)}},
+		{Work: &WorkEvent{Target: fixing.Target, Action: "checkpoint", Host: "mine", Receipt: 8, Commit: strings.Repeat("c", 40), Dirty: &clean}},
+	} {
+		e.At, e.Version = base.Add(time.Duration(i)*time.Second), 6
+		record(e)
+	}
+	now := base.Add(31 * time.Minute)
+	why(t, s, p.Target, now, "blocked")
+	why(t, s, queued.Target, now, "blocked")
+	before := *s.Jobs[fixing.Key()].Work
+	shorter, longer, off := Duration(time.Minute), Duration(time.Hour), Duration(0)
+	r := Rule{ID: "slower", Scope: Scope{Repo: p.Repo}, Deadline: &longer}
+	edit := func(r Rule) Event {
+		return Event{At: now, Version: JournalVersion, RuleEdit: &RuleEdit{ID: r.ID, Set: &r}}
+	}
+	old := edit(r)
+	old.Version = 14
+	tight, mixed, cleared, scoped := r, r, r, r
+	tight.Deadline, mixed.Reviewers, cleared.Deadline = &shorter, m.Policy.Rules[0].Reviewers, &off
+	scoped.Scope.PRs = []int{p.PR, queued.PR}
+	for _, e := range []Event{old, edit(tight), edit(mixed), edit(cleared)} {
+		if err := s.Check(e); err == nil || !strings.Contains(err.Error(), "settle work receipt") {
+			t.Fatalf("expected active receipt to prevent edit, got %v", err)
+		}
+	}
+	if err := s.Check(edit(scoped)); err != nil {
+		t.Fatal("unrelated manual claim blocked scoped extension", err)
+	}
+	claim := s.Jobs[fixing.Key()].Work
+	claim.Runner = "codex"
+	if err := s.Check(edit(scoped)); err == nil {
+		t.Fatal("automated work must still block policy changes")
+	}
+	claim.Runner = "manual"
+	record(edit(r))
+	replayed, err := Replay(&log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []*State{s, replayed} {
+		before.PolicyRevision = state.PolicyRevision
+		if !reflect.DeepEqual(&before, state.Jobs[fixing.Key()].Work) {
+			t.Fatal("manual checkpoint, lease or assignment changed")
+		}
+		d, err := state.ManualDecision(fixing.Repo, fixing.PR, now, "mine", 8)
+		if err != nil || d.Action != "fix" || d.Work == nil || !d.Work.CoversFindings {
+			t.Fatalf("lost manual ownership: %+v, %v", d, err)
+		}
+		wait := why(t, state, p.Target, now, "wait")
+		if wait.Reviewers[0].Status != "running" || wait.Deadline == nil || !wait.Deadline.Equal(base.Add(time.Hour+time.Second)) || len(state.PendingReviews()) != 1 {
+			t.Fatal("lost original review or reset its start time")
+		}
+		if c := state.NextCommand("bot", now); c == nil || c.PR != queued.PR {
+			t.Fatal("expected only the unsent request to be eligible", c)
+		}
+	}
+}
 
 func TestTransferredRuleCostAndExpiry(t *testing.T) {
 	m, p := dispatchFixture()

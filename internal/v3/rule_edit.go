@@ -32,7 +32,7 @@ func (p Policy) edited(edit RuleEdit) Policy {
 	return p
 }
 
-func (s *State) checkRuleEdit(edit RuleEdit, at time.Time) error {
+func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error {
 	i := s.Policy.ruleIndex(edit.ID)
 	r := edit.Set
 	switch {
@@ -61,11 +61,16 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time) error {
 			return err
 		}
 	}
-	// The revision is writer-wide. Never orphan a grant that checks the
-	// original policy on completion, even if this edit names another PR.
+	// The revision is writer-wide. Never orphan an existing grant, even
+	// when the proposed rule names another PR.
 	for _, key := range s.Keys() {
-		if w := s.Jobs[key].Work; w != nil && !w.Acknowledged {
-			return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
+		j := s.Jobs[key]
+		if w := j.Work; w != nil && !w.Acknowledged {
+			owned := Pull{Target: w.Target, Branch: w.Branch, Stack: w.Stack}
+			if version < 15 || i >= 0 || w.Runner != "manual" || w.PolicyRevision != s.PolicyRevision ||
+				!s.Policy.preservesManualDeadline(r, owned, at) {
+				return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
+			}
 		}
 		if s.PendingReport(key) != nil {
 			return fmt.Errorf("settle the report on %s before changing policy", key)
@@ -77,6 +82,45 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time) error {
 		}
 	}
 	return nil
+}
+
+// A manual owner has no unattended publication grant. It will verify
+// the current decision again before pushing. Allow only an added, fixed
+// repository or PR deadline that cannot shorten this owner's window.
+func (p Policy) preservesManualDeadline(r *Rule, pull Pull, at time.Time) bool {
+	if r == nil || r.Deadline == nil || *r.Deadline <= 0 || r.Expires != nil ||
+		r.BudgetCents != nil || r.MaxReviewRounds != nil || r.OnePass != nil ||
+		len(r.Reviewers) != 0 || len(r.SuggestChecks) != 0 || len(r.RetryChecks) != 0 ||
+		r.Scope.Label != "" || r.Scope.Branch != "" || r.Scope.Author != "" || r.Scope.Stack != "" {
+		return false
+	}
+	if !r.Matches(pull, at) {
+		return true
+	}
+	// A claim pins its branch and stack. Labels and author logins can
+	// change. Any winning deadline still wins if we keep only its own
+	// author and label selectors, or neither for the default.
+	type selectors struct{ author, label string }
+	cases := map[selectors]bool{{}: true}
+	for _, old := range p.Rules {
+		if old.Deadline != nil && (*old.Deadline == 0 || *old.Deadline > *r.Deadline) {
+			cases[selectors{old.Scope.Author, old.Scope.Label}] = true
+		}
+	}
+	for c := range cases {
+		pull.Author, pull.Labels = c.author, []string{c.label}
+		for when := at; ; {
+			old := p.resolve(pull, when)
+			if old.deadline == 0 || old.deadline > *r.Deadline {
+				return false
+			}
+			if old.expires == nil {
+				break
+			}
+			when = *old.expires
+		}
+	}
+	return true
 }
 
 // The frozen transfer is a floor for every possible match, including PRs

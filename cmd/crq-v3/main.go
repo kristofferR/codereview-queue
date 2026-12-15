@@ -41,6 +41,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   event FILE                   Submit one pull, review, resolution or priority
   hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
   unhold REPO PR HEAD          Lift a PR hold at its current head
+  reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
+                               Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
   autofix REPO PR --head SHA --source PATH --provider NAME --model NAME
                                Start a local T3 fix with an optional --effort or --prompt FILE
@@ -380,6 +382,8 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 		cmd = "why"
 	}
 	switch cmd {
+	case "reconcile-v2":
+		return reconcileV2Command(args)
 	case "status", "policy":
 		if len(args) == 0 {
 			if cmd == "status" {

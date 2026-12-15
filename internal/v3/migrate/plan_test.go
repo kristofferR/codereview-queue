@@ -95,6 +95,44 @@ func TestPlanPreservesAccountCooldownWithoutEnforcingWeeklyForecast(t *testing.T
 	}
 }
 
+func TestPlanReconciliationPreservesDatedRequest(t *testing.T) {
+	pilot, _, _ := rollbackPilot(t)
+	p := pilotPull(8)
+	requested := pilot.Now.Add(-time.Minute)
+	// An old journal can contain a real request and an undated comment
+	// from the same reviewer, both bound to the same abbreviated head.
+	m := *pilot.Imported
+	m.Jobs = map[string]v3.ImportedJob{p.Key(): {Uncertain: true, Commands: []v3.ImportedCommand{
+		{Reviewer: "assistant", Head: p.Head[:9], ID: 1},
+		{Reviewer: "assistant", Head: p.Head[:9], ID: 2, At: requested},
+	}}}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: pilot.Now, Version: v3.JournalVersion, Import: &m}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := v3.Event{Snapshot: true, Pull: &p, Reviews: []v3.Review{{
+		Request: v3.Request{Target: p.Target, Reviewer: "assistant"}, Result: "clean", Observed: requested.Add(-time.Second),
+	}}}
+	record(t, s, snapshot)
+	legacyRelease := v3.Event{At: s.Now, Hold: &v3.Hold{Target: p.Target, Release: true}}
+	if err := s.Check(legacyRelease); err != nil {
+		t.Fatal("a pre-upgrade unhold became unreplayable", err)
+	}
+	record(t, s, v3.Event{Hold: &v3.Hold{Target: p.Target, Reason: v3.ImportedCommandHold, ReconciledV2: true}})
+	if s.Jobs[p.Key()].VerifiedHead() || s.NeedsV2Refresh(p.Key()) {
+		t.Fatal("legacy repair must force another snapshot exactly once")
+	}
+	record(t, s, snapshot)
+	record(t, s, v3.Event{Hold: &v3.Hold{Target: p.Target, Reason: "checked both IDs", ReconciledV2: true}})
+	record(t, s, legacyRelease)
+	d, err := s.Why(p.Repo, p.PR, s.Now)
+	if err != nil || d.Action == "done" || !slices.ContainsFunc(d.Reviewers, func(r v3.ReviewerStatus) bool {
+		return r.Name == "assistant" && r.RequestedAt.Equal(requested)
+	}) {
+		t.Fatalf("accepted an answer before the dated v2 request: %+v %v", d, err)
+	}
+}
+
 func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	const private = "private-metadata"
 	now := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
@@ -304,5 +342,69 @@ func TestPlanDiscountsOnlyTheVerifiedPrimaryReservation(t *testing.T) {
 		if _, err := plan(candidate); err == nil {
 			t.Fatal("accepted an inconsistent primary reservation")
 		}
+	}
+}
+
+func TestPlanAllowsDisjointPrimaryOffGrantOnly(t *testing.T) {
+	now := time.Unix(500000, 0).UTC()
+	since, sentinel := now.Add(-time.Hour), state.V3PrimaryHoldUntil()
+	st := state.New()
+	st.V3PrimaryOwner, st.V3PrimaryEpoch, st.V3PrimarySince = "metered-writer", 5, &since
+	st.V3PrimaryRepos, st.FireSlotHoldUntil = []string{"o/account", "o/also"}, &sentinel
+	for _, repo := range st.V3PrimaryRepos {
+		st.SetEnrollment(repo, state.RepoEnrollment{Reason: state.V3FencePrefix + st.V3PrimaryOwner})
+	}
+	for _, repo := range []string{"o/also", "o/free"} {
+		st.SetRepoOverride(repo, state.RepoReviewers{PrimaryOff: true, SetRequired: true, Required: []string{dialect.CodexBotLogin}})
+	}
+	st.SetEnrollment("o/free", state.RepoEnrollment{Reason: state.V3FencePrefix + "free-writer"})
+	plan := func(repos ...string) (v3.Import, error) {
+		data, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Plan(data, baseline(), "", now, repos)
+	}
+	m, err := plan("o/free")
+	if err != nil || m.PrimaryEpoch != 0 || !m.Until.IsZero() {
+		t.Fatalf("independent pilot inherited another writer's account grant: %+v %v", m, err)
+	}
+	if _, err := plan("o/also"); err == nil {
+		t.Fatal("accepted a subset of the account owner's repositories")
+	}
+	if _, err := plan("o/other"); err == nil {
+		t.Fatal("accepted another metered writer")
+	}
+	st.FireSlotHoldUntil = nil
+	if _, err := plan("o/free"); err == nil {
+		t.Fatal("ignored an inconsistent foreign grant")
+	}
+}
+
+func TestPlanScopesPendingV2Work(t *testing.T) {
+	now := time.Unix(500000, 0).UTC()
+	st := state.New()
+	st.SetRepoOverride("o/free", state.RepoReviewers{PrimaryOff: true, SetRequired: true, Required: []string{dialect.CodexBotLogin}})
+	st.V2PendingWrites = map[string]state.V2PendingWrite{"delivery": {Action: "primary", Repo: "o/elsewhere", PR: 8, At: now.Add(-24 * time.Hour)}}
+	plan := func(repo string) error {
+		data, err := json.Marshal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Plan(data, baseline(), "", now, []string{repo})
+		return err
+	}
+	if err := plan("o/free"); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan("o/metered"); err == nil || !strings.Contains(err.Error(), "recover-v2-write delivery") {
+		t.Fatalf("unsettled account POST did not block takeover: %v", err)
+	}
+	st.V2PendingWrites["delivery"] = state.V2PendingWrite{Repo: "o/free", PR: 8, Action: "co-review", At: now.Add(-24 * time.Hour)}
+	if err := plan("o/free"); err == nil || !strings.Contains(err.Error(), "recover-v2-write delivery") {
+		t.Fatalf("unsettled repository POST did not block takeover: %v", err)
+	}
+	if err := plan("o/metered"); err != nil {
+		t.Fatal(err)
 	}
 }

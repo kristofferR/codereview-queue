@@ -245,3 +245,43 @@ func TestRollbackRoundTripRetainsDistinctCommitsSharingV2Prefix(t *testing.T) {
 		t.Fatal("re-import charged a previously reviewed commit twice")
 	}
 }
+
+func TestRestoreChargesKeepsNewestReceipts(t *testing.T) {
+	st := state.New()
+	var commands []v3.Command
+	for id := int64(state.FireLogMax + 1); id > 0; id-- {
+		c := v3.Command{ChargedAt: time.Unix(id, 0), Outcome: &v3.Delivery{CommentID: id}}
+		c.Reviewer = "bot"
+		commands = append(commands, c)
+	}
+	restoreCharges(&st, "bot", commands)
+	if st.RecordPrimaryCharge(state.FireLogMax+1) || !st.RecordPrimaryCharge(1) {
+		t.Fatal("out-of-order handback evicted a newer charge")
+	}
+}
+
+func TestRollbackBlocksActivityMaskedByUndatedImport(t *testing.T) {
+	old, st, _ := rollbackPilot(t)
+	p := pilotPull(1)
+	m := *old.Imported
+	m.Jobs[p.Key()] = v3.ImportedJob{Uncertain: true, Commands: []v3.ImportedCommand{{Reviewer: "assistant", Head: p.Head, ID: 17}}}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: old.Now, Import: &m}); err != nil {
+		t.Fatal(err)
+	}
+	record(t, s, v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "assistant"}, CheckID: "prior", Result: "running", Observed: old.Now}}})
+	next := p
+	next.Head = strings.Repeat("b", 40)
+	record(t, s, v3.Event{Pull: &next, Snapshot: true})
+	if err := Rollback(s, st, s.Now); err == nil || !strings.Contains(err.Error(), "outstanding imported") {
+		t.Fatalf("released a hidden prior review: %v", err)
+	}
+	_, digest, err := s.V2Cancellation(next.Key())
+	if err != nil || digest == "" {
+		t.Fatal("missing cancellation evidence")
+	}
+	record(t, s, v3.Event{Hold: &v3.Hold{Target: next.Target, Reason: "verified", ReconciledV2: true, CancelPrior: digest}})
+	if err := Rollback(s, st, s.Now); err != nil {
+		t.Fatal(err)
+	}
+}

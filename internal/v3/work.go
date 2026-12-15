@@ -13,8 +13,10 @@ import (
 // operator inspected, so an old client cannot silently lift a newer hold.
 type Hold struct {
 	Target
-	Reason  string `json:"reason,omitempty"`
-	Release bool   `json:"release,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Release      bool   `json:"release,omitempty"`
+	ReconciledV2 bool   `json:"reconciled_v2,omitempty"`
+	CancelPrior  string `json:"cancel_prior,omitempty"`
 }
 
 // Only the private writer endpoint admits work events. No credentials,

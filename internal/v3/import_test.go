@@ -3,6 +3,7 @@ package v3
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -232,5 +233,70 @@ func TestImportOnlyExplicitRetryCanReplaceAnOutstandingCommand(t *testing.T) {
 	}
 	if next := s.Next("bot", at); next == nil || next.PR != 2 {
 		t.Fatalf("retry did not survive the response deadline: %+v", next)
+	}
+}
+
+func TestReconcileV2SupersededChecksAndUndatedReceipts(t *testing.T) {
+	m := pilotSeed()
+	m.FenceID, m.WriterHost, m.PrimaryEpoch = "pilot", "test", 1
+	m.Jobs["o/r#1"] = ImportedJob{Uncertain: true, Commands: []ImportedCommand{
+		{Reviewer: "bot", ID: 11, Head: "a"}, {Reviewer: "bot", ID: 12, Head: "c"},
+	}}
+	s := New()
+	apply(t, s, Event{At: base, Import: &m})
+	read := func(head, result string, when time.Time) Target {
+		p := Pull{Target: Target{"o/r", 1, head}, Merge: "ready"}
+		e := Event{Snapshot: true, Pull: &p}
+		if result != "" {
+			e.Reviews = []Review{{Request: Request{p.Target, "bot"}, Result: result, Observed: when}}
+		}
+		apply(t, s, e)
+		return p.Target
+	}
+	read("a", "running", base)
+	if _, _, err := s.V2Cancellation("o/r#1"); err == nil {
+		t.Fatal("allowed a current check to be canceled")
+	}
+	b := read("b", "", s.Now)
+	runs, first, err := s.V2Cancellation(b.Key())
+	if err != nil || first == "" || len(runs) != 1 {
+		t.Fatalf("undated receipt hid prior activity: %q %v", first, err)
+	}
+	p := Pull{Target: Target{"o/r", 1, "a"}, Merge: "ready"}
+	q := Request{p.Target, "bot"}
+	var stop string
+	for _, id := range []string{"check-2", "check-3"} {
+		apply(t, s, Event{Snapshot: true, Pull: &p, Reviews: []Review{
+			{Request: q, Result: "running", Observed: base},
+			{Request: q, Result: "running", Observed: base.Add(-time.Minute), CheckID: id},
+		}})
+		read("b", "", s.Now)
+		runs, stop, err = s.V2Cancellation(b.Key())
+		if err != nil || stop == first || len(runs) != 2 || !slices.ContainsFunc(runs, func(r ImportedRun) bool { return r.CheckID == id }) {
+			t.Fatalf("earlier run missing from cancellation: %v %s %v", runs, stop, err)
+		}
+		if id == "check-2" {
+			first = stop
+		}
+	}
+	h := Hold{Target: b, Reason: "verified", ReconciledV2: true}
+	for _, digest := range []string{"", first} {
+		h.CancelPrior = digest
+		if err := s.Check(Event{At: s.Now, Hold: &h}); err == nil {
+			t.Fatal("accepted a missing or changed cancellation witness")
+		}
+	}
+	h.CancelPrior = stop
+	apply(t, s, Event{Hold: &h})
+	if len(s.PendingReviews()) != 0 || s.Jobs[b.Key()].Hold != "verified" {
+		t.Fatal("cancellation failed to preserve the hold or retire the old run")
+	}
+	apply(t, s, Event{Hold: &Hold{Target: b, Release: true}})
+	for _, head := range []string{"a", "c"} {
+		read(head, "clean", base)
+		d, err := s.Why("o/r", 1, s.Now)
+		if err != nil || d.Action != "done" {
+			t.Fatalf("undated receipt masked review on %s: %+v %v", head, d, err)
+		}
 	}
 }

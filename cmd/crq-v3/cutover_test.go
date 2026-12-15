@@ -228,3 +228,108 @@ func TestMeteredTransferRollsBackAtomically(t *testing.T) {
 		t.Fatal("an older writer released a restored fleet")
 	}
 }
+
+func TestCutoverIndependentPilotsAndMeteredRollback(t *testing.T) {
+	ctx := t.Context()
+	f, _, baseline := pilotFleet(t)
+	now := time.Now().UTC()
+	first := now.Add(-2 * time.Hour)
+	if _, err := f.store.Update(ctx, func(st *crq.State) error {
+		st.SetEnrollment("o/free", crq.RepoEnrollment{Enabled: true, Reason: "explicit enrollment"})
+		st.SetRepoOverride("o/free", st.Repos["o/r"])
+		st.LastFired = &first
+		st.NoteFire(first)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	take := func(name, repo string, metered bool) rolloutStatus {
+		t.Helper()
+		dir := filepath.Join(root, name)
+		result, err := f.take(ctx, dir, false, baseline, "", []string{repo}, metered)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	one := take("first", "o/r", false)
+	owner := take("account", "o/other", true)
+	two := take("second", "o/free", false)
+	check := func(wantOwner, wantFirst, wantSecond bool) crq.State {
+		t.Helper()
+		st, err := f.load(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().UTC()
+		if st.HasV3PrimaryGrant(owner.ID, owner.Epoch, owner.Repos, now) != wantOwner ||
+			(crq.CheckV3Fence(st, "o/r", one.ID, now) == nil) != wantFirst ||
+			(crq.CheckV3Fence(st, "o/free", two.ID, now) == nil) != wantSecond {
+			t.Fatalf("a transfer affected an independent writer: owner %q, enrollments %+v", st.V3PrimaryOwner, st.Enrolled)
+		}
+		return st
+	}
+	check(true, true, true)
+	for _, preview := range []bool{true, false} {
+		if _, err := f.restore(ctx, filepath.Join(root, "first"), preview); err != nil {
+			t.Fatal(err)
+		}
+		check(true, preview, true)
+	}
+	dir := filepath.Join(root, "account")
+	store, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Read(func(s *v3.State) {
+		if !s.Last["coderabbit"].Equal(first) || len(s.Imported.Fires) != 1 || !s.Imported.Fires[0].Equal(first) {
+			t.Fatal("lost the preexisting fire or pacing anchor")
+		}
+	})
+	p := v3.Pull{Target: v3.Target{Repo: "o/other", PR: 9, Head: strings.Repeat("b", 40)}, HeadRepo: "o/other", ManagedHead: true, Merge: "ready"}
+	apply := func(e v3.Event) {
+		t.Helper()
+		if err := store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply(v3.Event{Pull: &p, Snapshot: true})
+	req := v3.Request{Target: p.Target, Reviewer: "coderabbit"}
+	apply(v3.Event{Reserve: &req})
+	var receipt uint64
+	store.Read(func(s *v3.State) { receipt = s.Seq })
+	apply(v3.Event{Delivery: &v3.Delivery{Handoff: receipt, Status: "posted", Actor: "operator", CommentID: 81, CreatedAt: time.Now().UTC()}})
+	reset := time.Now().UTC().Add(90 * time.Minute)
+	apply(v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{
+		{Request: req, Result: "clean", Observed: time.Now().UTC()},
+		{Request: req, Result: "retry", Observed: time.Now().UTC(), RetryAt: &reset, Unbound: true},
+	}})
+	var charged time.Time
+	store.Read(func(s *v3.State) { charged = s.Commands()[0].ChargedAt })
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.restore(ctx, dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if st := check(true, false, true); len(st.Account.Fires) != 1 {
+		t.Fatal("rollback preview charged the account")
+	}
+	if _, err := f.restore(ctx, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	st := check(false, false, true)
+	if st.LastFired == nil || !st.LastFired.Equal(charged) || st.Account.BlockedUntil == nil ||
+		!st.Account.BlockedUntil.Equal(reset) || st.WeeklyFires(time.Now()) != 2 || st.RecordPrimaryCharge(81) {
+		t.Fatalf("duplicate or missing account spend, cooldown or charge receipt: %+v", st.Account)
+	}
+	if _, err := f.restore(ctx, filepath.Join(root, "second"), false); err != nil {
+		t.Fatal(err)
+	}
+	st = check(false, false, false)
+	if enrolled, ok := st.Enrollment("o/free"); !ok || !enrolled.Enabled || enrolled.Reason != "explicit enrollment" ||
+		st.WeeklyFires(time.Now()) != 2 || st.Account.BlockedUntil == nil || !st.Account.BlockedUntil.Equal(reset) {
+		t.Fatal("primary-off handback disturbed existing enrollment or account history")
+	}
+}

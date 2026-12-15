@@ -236,6 +236,7 @@ func (c *control) reads(mux *http.ServeMux) {
 
 func (c *control) local() http.Handler {
 	mux := http.NewServeMux()
+	c.registerV2Reconciliation(mux)
 	c.reads(mux)
 	c.agentRoutes(mux)
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
@@ -310,6 +311,9 @@ func (c *control) local() http.Handler {
 			}
 			if event.Review != nil && event.Review.Handoff == 0 && watched(event.Review.Target) {
 				return v3.Event{}, errors.New("a watched job requires a worker receipt or an authenticated observation")
+			}
+			if err := checkV2Hold(s, event.Hold); err != nil {
+				return v3.Event{}, err
 			}
 			return event, nil
 		}))

@@ -2,9 +2,12 @@ package v3
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -194,6 +197,10 @@ func (s *State) acceptImport(m *Import) {
 	s.weeklyFires = slices.Clone(m.Fires)
 }
 
+// ImportedCommandHold identifies the initial hold paired with an uncertain
+// import. It is not an administrative hold or a reviewer verdict.
+const ImportedCommandHold = "verify outstanding v2 commands before releasing"
+
 func (s *State) importJob(j *Job, p Pull) {
 	if s.Imported == nil {
 		return
@@ -205,7 +212,7 @@ func (s *State) importJob(j *Job, p Pull) {
 		j.Hold = "preserved v2 hold, inspect the frozen export before releasing"
 	}
 	if old.Uncertain {
-		j.Hold = "verify outstanding v2 commands before releasing"
+		j.Hold = ImportedCommandHold
 	}
 }
 
@@ -247,19 +254,167 @@ func (s *State) newRound(j *Job, head string) *Round {
 	if current && !old.ConfirmationAfter.IsZero() {
 		r.ConfirmationAfter, r.confirmationSeq = old.ConfirmationAfter, s.Seq
 	}
+	var fallback time.Time
+	if !j.v2Repaired {
+		fallback = s.Now
+	}
+	r.importRequests(old, head, s.Imported.Primary, fallback)
+	return r
+}
+
+func (r *Round) importRequests(old ImportedJob, head, primary string, fallback time.Time) {
+	current := sameImportedHead(old.Head, head)
 	for _, c := range old.Commands {
-		if !sameImportedHead(c.Head, head) || current && c.Reviewer == s.Imported.Primary && !old.RetryAt.IsZero() {
+		if !sameImportedHead(c.Head, head) || current && c.Reviewer == primary && !old.RetryAt.IsZero() {
 			continue
 		}
 		at := c.At
 		if at.IsZero() {
-			at = s.Now
+			at = fallback
 		}
 		if !at.Before(r.ConfirmationAfter) && at.After(r.attempts[c.Reviewer].requested) {
 			r.attempts[c.Reviewer] = attempt{requested: at}
 		}
 	}
-	return r
+}
+
+// Older imports used discovery time for an undated, head-bound comment.
+// Only an explicit reconciliation may replace that cutoff, and only with
+// the latest dated v2 request. A v3 handoff always owns its own clock.
+func (s *State) v2RequestRepair(j *Job, head string) map[string]time.Time {
+	old := s.Imported.Jobs[j.Pull.Key()]
+	r := j.Rounds[head]
+	dated := Round{ConfirmationAfter: r.ConfirmationAfter, attempts: map[string]attempt{}}
+	dated.importRequests(old, head, s.Imported.Primary, time.Time{})
+	repair := map[string]time.Time{}
+	for _, c := range old.Commands {
+		if !c.At.IsZero() || !sameImportedHead(c.Head, head) {
+			continue
+		}
+		a, prior := r.attempts[c.Reviewer], dated.attempts[c.Reviewer].requested
+		if a.handoff == 0 && a.requested.After(prior) {
+			repair[c.Reviewer] = prior
+		}
+	}
+	return repair
+}
+
+func (s *State) NeedsV2Refresh(key string) bool {
+	j := s.Jobs[key]
+	return j != nil && s.Imported != nil && s.Imported.Jobs[key].Uncertain && len(s.v2RequestRepair(j, j.Pull.Head)) > 0
+}
+
+// ImportedRun identifies an observed GitHub run without retaining the body.
+// The fingerprint also distinguishes old records without an external ID.
+type ImportedRun struct {
+	Request
+	Observed    time.Time `json:"observed"`
+	CommentID   int64     `json:"comment_id,omitempty"`
+	CheckID     string    `json:"check_id,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	Fingerprint string    `json:"fingerprint"`
+}
+
+func importedRun(r Review) ImportedRun {
+	data, _ := json.Marshal(r)
+	return ImportedRun{r.Request, r.Observed, r.CommentID, r.CheckID, r.URL, fmt.Sprintf("%x", sha256.Sum256(data))}
+}
+
+// Unfiltered activity is still a handback obligation even if a legacy
+// synthetic cutoff kept it out of the normal pending review projection.
+func (j *Job) HasImportedRuns() bool {
+	for _, r := range j.Rounds {
+		if len(r.importRuns) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// V2Cancellation covers every run in each prior head's last complete read.
+// A fresh scan of the current head cannot see their cancellations.
+func (s *State) V2Cancellation(key string) ([]ImportedRun, string, error) {
+	j := s.Jobs[key]
+	if j == nil {
+		return nil, "", errors.New("unknown pull request")
+	}
+	blocked := errors.New("a review is still outstanding on this PR")
+	var runs []ImportedRun
+	for _, head := range slices.Sorted(maps.Keys(j.Rounds)) {
+		for _, run := range j.Rounds[head].importRuns {
+			if run.Head == j.Pull.Head {
+				return nil, "", blocked
+			}
+			runs = append(runs, run)
+		}
+	}
+	for _, p := range s.PendingReviews() {
+		if p.Key() != key {
+			continue
+		}
+		a := j.Rounds[p.Head].attempts[p.Reviewer]
+		if p.Handoff != 0 || a.handoff != 0 || p.Head == j.Pull.Head ||
+			!slices.ContainsFunc(runs, func(r ImportedRun) bool { return r.Request == p.Request }) ||
+			slices.ContainsFunc(a.updates, func(u reviewUpdate) bool { return !u.github }) {
+			return nil, "", blocked
+		}
+	}
+	if len(runs) == 0 {
+		return nil, "", nil
+	}
+	slices.SortFunc(runs, func(a, b ImportedRun) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
+	data, _ := json.Marshal(runs)
+	return runs, fmt.Sprintf("%x", sha256.Sum256(append([]byte(j.Pull.Head+"\x00"), data...))), nil
+}
+
+func (s *State) checkV2Reconciliation(j *Job, h *Hold) error {
+	if !h.ReconciledV2 || h.Release || !j.VerifiedHead() || j.Hold != ImportedCommandHold || s.Imported == nil ||
+		s.Imported.FenceID == "" || !s.Imported.Jobs[h.Key()].Uncertain {
+		return errors.New("reconciliation needs a verified import with an outstanding command hold")
+	}
+	if s.NeedsV2Refresh(h.Key()) != (strings.TrimSpace(h.Reason) == ImportedCommandHold) {
+		return errors.New("refresh the imported command history before reconciling")
+	}
+	if s.NeedsV2Refresh(h.Key()) && h.CancelPrior == "" {
+		// The hold remains in force and the next read verifies activity.
+		return nil
+	}
+	_, cancel, err := s.V2Cancellation(h.Key())
+	if err != nil {
+		return err
+	}
+	if cancel != h.CancelPrior {
+		return errors.New("inspect the outstanding reviews and confirm their exact cancellation digest")
+	}
+	return nil
+}
+
+func (s *State) restoreV2Requests(j *Job, cancel bool) {
+	j.v2Repaired = true
+	if cancel {
+		for _, p := range s.PendingReviews() {
+			if p.Key() == j.Pull.Key() {
+				r := j.Rounds[p.Head]
+				a := r.attempts[p.Reviewer]
+				a.current, a.updates = verdict{result: "unavailable"}, nil
+				r.attempts[p.Reviewer] = a
+			}
+		}
+	}
+	for head, r := range j.Rounds {
+		if cancel {
+			r.importRuns = nil
+		}
+		for name, at := range s.v2RequestRepair(j, head) {
+			a := r.attempts[name]
+			a.requested = at
+			r.attempts[name] = a
+			if head == j.Pull.Head {
+				// A previously masked running review must block acknowledgement.
+				j.Revision, j.Unverified = s.Seq, true
+			}
+		}
+	}
 }
 
 // A new explicit priority overrides old queue order. Otherwise the old

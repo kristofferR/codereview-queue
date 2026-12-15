@@ -39,7 +39,8 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 		}
 	}
 	delivered := map[string][]v3.Command{}
-	for _, c := range s.Commands() {
+	commands := s.Commands()
+	for _, c := range commands {
 		if !m.Contains(c.Repo) || c.Unconfirmed() {
 			return errors.New("reconcile every outstanding v3 delivery before rollback")
 		}
@@ -67,6 +68,9 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 		if !m.Contains(p.Repo) {
 			continue
 		}
+		if j.HasImportedRuns() {
+			return fmt.Errorf("%s has an outstanding imported review, reconcile before rollback", key)
+		}
 		if !j.VerifiedHead() || j.Work != nil && !j.Work.Acknowledged {
 			return fmt.Errorf("%s needs a verified head and all fix receipts acknowledged", key)
 		}
@@ -74,8 +78,20 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 			return fmt.Errorf("%s: %w", key, err)
 		}
 	}
+	restoreCharges(&next, m.Primary, commands)
 	*st = next
 	return nil
+}
+
+// The account handback already counted these deliveries. Preserve their
+// exact IDs in charge order so the bounded ledger retains the newest ones.
+func restoreCharges(st *state.State, primary string, commands []v3.Command) {
+	slices.SortStableFunc(commands, func(a, b v3.Command) int { return a.ChargedAt.Compare(b.ChargedAt) })
+	for _, c := range commands {
+		if c.Reviewer == primary && !c.ChargedAt.IsZero() {
+			st.RecordPrimaryCharge(c.Outcome.CommentID)
+		}
+	}
 }
 
 func restoreJob(st *state.State, m *v3.Import, j *v3.Job, commands []v3.Command, now time.Time) error {

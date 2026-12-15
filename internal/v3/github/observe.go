@@ -102,6 +102,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 					return v3.Pull{}, nil, fmt.Errorf("unverifiable reviewer check time")
 				}
 				if r, ok := catalog.Check(policy, p.Target, run); ok {
+					r.CheckID = c.ID
 					reviews = append(reviews, r)
 				}
 				continue

@@ -92,7 +92,7 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 		"createdAt": at.Add(-time.Hour), "updatedAt": at, "body": string(body), "url": reportURL,
 	})
 	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
-		"__typename": "CheckRun", "name": "Audit", "checkSuite": fields{"app": fields{"slug": "audit-ci"}, "commit": fields{"oid": head}},
+		"__typename": "CheckRun", "id": "audit-run", "name": "Audit", "checkSuite": fields{"app": fields{"slug": "audit-ci"}, "commit": fields{"oid": head}},
 		"status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": at.Add(-30 * time.Second),
 	})}
 	cfg := v3.Policy{Reviewers: catalog.Reviewers()}
@@ -108,7 +108,7 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 		pull.License != "MIT" || !pull.Public || pull.Stars != 121 || !reflect.DeepEqual(pull.Labels, []string{"release"}) {
 		t.Fatalf("calls=%d pull=%+v", client.calls, pull)
 	}
-	if len(reviews) != 3 || reviews[0].Reviewer != "reviewer" || reviews[1].Reviewer != "audit" ||
+	if len(reviews) != 3 || reviews[0].Reviewer != "reviewer" || reviews[1].Reviewer != "audit" || reviews[1].CheckID != "audit-run" ||
 		reviews[2].Reviewer != "codex" || reviews[2].CommentID != 4567891234 || reviews[2].Body != string(body) ||
 		reviews[2].URL != reportURL || !reviews[2].Observed.Equal(at) {
 		t.Fatalf("evidence=%+v", reviews)

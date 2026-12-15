@@ -122,6 +122,7 @@ type Review struct {
 	CommentCreatedAt time.Time `json:"comment_created_at,omitzero"`
 	// Observed comes from an exact, commit-bound run, not an edit time.
 	DatedSummary   bool       `json:"dated_summary,omitempty"`
+	CheckID        string     `json:"check_id,omitempty"`
 	CheckStartedAt time.Time  `json:"check_started_at,omitzero"`
 	Result         string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
 	Notice         string     `json:"notice,omitempty"`
@@ -193,6 +194,7 @@ type Round struct {
 	repeatedDismissal bool
 	reviewed          bool
 	attempts          map[string]attempt
+	importRuns        []ImportedRun
 }
 
 type attempt struct {
@@ -323,6 +325,7 @@ type findingKey struct{ head, id string }
 type Job struct {
 	Pull          Pull
 	Hold          string
+	v2Repaired    bool
 	Work          *Work
 	observedHead  string
 	readStartedAt time.Time
@@ -638,6 +641,9 @@ func (s *State) Check(e Event) error {
 		if owner := s.workOwner(j.Pull); owner != nil && owner.publishing(e.At) {
 			return fmt.Errorf("publication already in progress on %s, recheck after the push", owner.Key())
 		}
+		if h.ReconciledV2 || h.CancelPrior != "" {
+			return s.checkV2Reconciliation(j, h)
+		}
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			return fmt.Errorf("the active policy is bound to the fenced import")
@@ -793,6 +799,9 @@ func (s *State) Accept(e Event) uint64 {
 		s.acceptWork(*e.Work)
 	case e.Hold != nil:
 		j := s.Jobs[e.Hold.Key()]
+		if e.Hold.ReconciledV2 {
+			s.restoreV2Requests(j, e.Hold.CancelPrior != "")
+		}
 		j.Hold = strings.TrimSpace(e.Hold.Reason)
 		s.activate(j)
 	case e.Policy != nil:
@@ -892,6 +901,16 @@ func (s *State) Accept(e Event) uint64 {
 		s.activate(j)
 		if e.Snapshot {
 			j.observed = e.Reviews
+			// A legacy undated request can mask a running check. Keep
+			// each head's last authenticated set until reconciliation.
+			round.importRuns = nil
+			if s.Imported != nil && s.Imported.Jobs[p.Key()].Uncertain && j.Hold == ImportedCommandHold {
+				for _, review := range e.Reviews {
+					if review.Result == "running" && !review.Unbound {
+						round.importRuns = append(round.importRuns, importedRun(review))
+					}
+				}
+			}
 			s.settlePrior(j)
 			// A dismissed approval or edited check must not keep a PR
 			// green. Keep its receipt and history to prevent another fire.

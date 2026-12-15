@@ -21,6 +21,7 @@ type fixerReceipt struct {
 	Host      string
 	Receipt   uint64
 	Validator string
+	Runner    string `json:",omitempty"`
 }
 
 func (f fixer) markerPath(t v3.Target) string {
@@ -31,6 +32,12 @@ func (f fixer) marker(w v3.Work) (*fixerReceipt, error) {
 	m, err := f.readMarker(w.Target)
 	if err != nil || m == nil || m.Host != w.Host || m.Receipt != w.Receipt {
 		return nil, err
+	}
+	if m.Runner == "" {
+		m.Runner = "t3"
+	}
+	if m.Runner != w.Runner || m.Runner != f.Runner() {
+		return nil, errors.New("automatic receipt runner changed, inspect the original configuration")
 	}
 	return m, nil
 }
@@ -94,8 +101,19 @@ func reserveFix(path string, value any) error {
 func sameFix(d v3.Decision, w v3.Work) bool {
 	p := d.Pull
 	return d.Work != nil && !d.Work.Acknowledged && !d.Work.CancelRequested && d.Work.Host == w.Host && d.Work.Receipt == w.Receipt &&
-		d.Work.Runner == "t3" && d.AutofixHost == w.Host && d.PolicyRevision == w.PolicyRevision && p.Target == w.Target &&
+		v3.AutomatedRunner(w.Runner) && d.Work.Runner == w.Runner && (d.AutofixRunner == w.Runner || d.AutofixRunner == "" && w.Runner == "t3") &&
+		d.AutofixHost == w.Host && d.PolicyRevision == w.PolicyRevision && p.Target == w.Target &&
 		p.Stack == w.Stack && p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch && eligibleFix(d)
+}
+
+func resumeProblem(w v3.Work) error {
+	if w.Phase == "claimed" {
+		return errors.New("claim interrupted before launch, inspect and cancel it before manual retry")
+	}
+	if w.Runner == "codex" && w.Phase != "finished" {
+		return errors.New("local worker interrupted, inspect the original receipt before recovery")
+	}
+	return nil
 }
 
 func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
@@ -108,18 +126,23 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 			return errors.New("validator changed since startup, inspect it before launch")
 		}
 		revision := d.PolicyRevision
-		d, err = c.send(ctx, v3.WorkEvent{Action: "claim", Target: d.Pull.Target, Host: f.host, Runner: "t3"})
+		d, err = c.send(ctx, v3.WorkEvent{Action: "claim", Target: d.Pull.Target, Host: f.host, Runner: f.Runner()})
 		if err != nil {
 			return err
 		}
 		r.Receipt, r.Phase = d.Work.Receipt, d.Work.Phase
-		if d.Work.Phase != "claimed" || d.Work.Receipt == 0 || d.Work.Attempts != 0 ||
+		if d.Work.Phase != "claimed" || d.Work.Receipt == 0 || d.Work.Attempts != 0 || d.Work.Runner != f.Runner() ||
 			d.PolicyRevision != revision || !sameFix(d, d.Work.Work) {
 			return errors.New("claim changed or no longer eligible, inspect the receipt before starting")
 		}
-		if err := reserveFix(f.markerPath(d.Work.Target), fixerReceipt{d.Work.Target, f.host, d.Work.Receipt, validator}); err != nil {
+		if err := reserveFix(f.markerPath(d.Work.Target), fixerReceipt{d.Work.Target, f.host, d.Work.Receipt, validator, f.Runner()}); err != nil {
 			return fmt.Errorf("cannot record this attempt, reconcile the claim: %w", err)
 		}
+	} else if err := resumeProblem(d.Work.Work); err != nil {
+		return err
+	}
+	if d.Work.Runner != f.Runner() {
+		return errors.New("resume the original runner on the owning host")
 	}
 	c.owner = d.Work.Work
 	r.Receipt, r.Phase = c.owner.Receipt, c.owner.Phase
@@ -127,14 +150,14 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	if err != nil {
 		return err
 	}
-	switch {
-	case launch:
+	if launch {
 		p := d.Pull
-		d, err = c.launch(ctx, func(ctx context.Context) error { return c.checkout.PrepareRemote(ctx, p) },
-			f.model, "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread.")
-	case c.owner.Phase == "claimed":
-		return errors.New("claim interrupted before launch, inspect and cancel it before manual retry")
-	case c.owner.Phase == "starting":
+		var instructions string
+		if c.owner.Runner == "t3" {
+			instructions = "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread."
+		}
+		d, err = c.launch(ctx, func(ctx context.Context) error { return c.checkout.PrepareRemote(ctx, p) }, f.model, instructions)
+	} else if c.owner.Phase == "starting" {
 		id, recoverErr := c.checkout.Recover(ctx, c.owner)
 		if recoverErr != nil {
 			return fmt.Errorf("launch unconfirmed, keep the receipt for recovery: %w", recoverErr)
@@ -143,7 +166,7 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	}
 	if err != nil {
 		r.Phase = "needs_recovery"
-		return fmt.Errorf("inspect this receipt and recover any existing T3 thread before retrying: %w", err)
+		return fmt.Errorf("inspect this receipt and recover any existing worker before retrying: %w", err)
 	}
 	switch d.Work.Phase {
 	case "running", "question", "draining", "recovery":
@@ -156,7 +179,7 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	c.owner = d.Work.Work
 	r.Phase, r.Next = c.owner.Phase, d.Work.Next
 	if c.owner.Phase == "failed" {
-		return errors.New("T3 failed, inspect the retained receipt before any manual retry")
+		return errors.New("fix failed, inspect the retained receipt before any manual retry")
 	}
 	if c.owner.Phase != "finished" || f.validator == "" {
 		return nil
@@ -192,9 +215,8 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 			if err != nil || id != m.Validator {
 				return time.Time{}, errors.New("validator changed during verification")
 			}
-			phase, err := c.checkout.Progress(ctx, w)
-			if err != nil || phase != "finished" {
-				return time.Time{}, errors.New("worker is no longer confirmed finished")
+			if err := c.confirmFinished(ctx); err != nil {
+				return time.Time{}, err
 			}
 			if err := reserveFix(path+".validated", w.Commit); err != nil {
 				return time.Time{}, err
@@ -229,8 +251,8 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 		current.Work.CancelRequested || current.Work.Dirty || current.Work.Phase != "finished" {
 		return errors.New("publication unconfirmed, retaining the receipt and checkout")
 	}
-	if phase, err := c.checkout.Progress(ctx, w); err != nil || phase != "finished" {
-		return errors.New("worker no longer confirmed finished, keeping receipt")
+	if err := c.confirmFinished(ctx); err != nil {
+		return err
 	}
 	if err := c.checkout.VerifyResult(ctx, w); err != nil {
 		return err
@@ -242,4 +264,14 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 	c.owner = ack.Work.Work
 	r.Phase, r.Next = "published", ""
 	return c.cleanup(ctx)
+}
+
+func (c coordinator) confirmFinished(ctx context.Context) error {
+	if c.owner.Runner == "codex" && c.owner.Phase == "finished" {
+		return c.requireStopped(ctx)
+	}
+	if phase, err := c.checkout.Progress(ctx, c.owner); err != nil || phase != "finished" {
+		return errors.New("worker no longer confirmed finished, keeping receipt")
+	}
+	return nil
 }

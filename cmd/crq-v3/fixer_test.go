@@ -54,7 +54,11 @@ func TestFixerOwnsOneLoopPerRepo(t *testing.T) {
 }
 
 func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
-	f := fixer{dir: t.TempDir(), repo: "o/r", host: "local", prs: map[int]bool{2: true, 3: true}, concurrency: 2}
+	f := fixer{dir: t.TempDir(), repo: "o/r", host: "local", prs: map[int]bool{2: true, 3: true}}
+	fleet := fixerFleet{repos: []fixer{f}, concurrency: 2, single: true}
+	selectJobs := func(jobs ...v3.Decision) fixBatch {
+		return fleet.selectJobs(snapshot{Jobs: jobs, PolicyRevision: 1, FixHosts: map[string]string{f.repo: f.host}}, nil)
+	}
 	job := func(pr int) v3.Decision {
 		p := v3.Pull{Target: v3.Target{Repo: f.repo, PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: f.repo, ManagedHead: true,
 			BaseHead: strings.Repeat("b", 40), BaseBranch: "main", DefaultBranch: "main", Branch: "fix", Merge: "fix"}
@@ -64,7 +68,7 @@ func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 	first.Work = &v3.WorkStatus{Work: v3.Work{Target: first.Pull.Target, Host: f.host, Receipt: 7, Runner: "t3", Phase: "recovery"}}
 	selected := func(jobs ...v3.Decision) []v3.Decision {
 		t.Helper()
-		batch := f.selectJobs(snapshot{Jobs: jobs, PolicyRevision: 1}, nil)
+		batch := selectJobs(jobs...)
 		if len(batch.problems) != 0 {
 			t.Fatal(batch.problems)
 		}
@@ -92,7 +96,7 @@ func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 	if err := os.Mkdir(f.markerPath(unreadable.Pull.Target), 0700); err != nil {
 		t.Fatal(err)
 	}
-	batch := f.selectJobs(snapshot{Jobs: []v3.Decision{broken, unreadable, third}, PolicyRevision: 1}, nil)
+	batch := selectJobs(broken, unreadable, third)
 	if len(batch.jobs) != 1 || batch.jobs[0].Pull.PR != 3 || len(batch.problems) != 2 || batch.problems[0].Receipt != 8 || batch.problems[1].PR != 5 {
 		t.Fatal("marker failures were not scoped to their PRs", batch)
 	}
@@ -272,6 +276,14 @@ test %t = false
 		t.Fatal(err)
 	}
 	args := []string{"o/r", "--provider", "local-test", "--model", "test", "--once", "--publish", "--validate", filepath.Join(dir, "validate")}
+	if mode == "sent" {
+		path := filepath.Join(dir, "fleet.json")
+		config := fmt.Sprintf(`{"repos":[{"repo":"o/r","prs":[1],"provider":"local-test","model":"test","publish":true,"validate":%q}]}`, filepath.Join(dir, "validate"))
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = []string{"--fleet", path, "--once"}
+	}
 	once := func(problem string) fixResult {
 		t.Helper()
 		var b bytes.Buffer

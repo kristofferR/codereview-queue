@@ -8,13 +8,26 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 )
+
+// Keep review bodies inside the writer while screening possible launches.
+func proposalSources(s *v3.State, d v3.Decision) error {
+	d.FixEvidence = s.Jobs[d.Pull.Key()].FixEvidence()
+	if d.FixEvidence == nil {
+		d.FixEvidence = []v3.Review{}
+	}
+	return autofix.CheckSources(d)
+}
 
 // Preparation and launch are two different operations. The source checkout
 // may take a while to materialize. Revalidate after it is ready, through the
 // same serialized and budgeted observer that serves signed hints.
 func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error) {
-	if e.Action == "claim" || e.Action == "auto_claim" || e.Action == "start" || e.Action == "auto_start" {
+	// A local bind still precedes execution. A T3 bind records a thread
+	// already launched and must remain possible after authorization changes.
+	localBind := e.Action == "bind" && e.ThreadID == ""
+	if e.Action == "claim" || e.Action == "auto_claim" || e.Action == "start" || e.Action == "auto_start" || localBind {
 		var fenced bool
 		c.store.Read(func(s *v3.State) { fenced = s.Imported != nil && s.Imported.FenceID != "" })
 		if fenced && (!c.agentEnabled(e.Repo) || e.Runner == "manual") {
@@ -22,10 +35,24 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		}
 	}
 	if e.Action == "auto_claim" || e.Action == "auto_start" {
-		if !c.agentEnabled(e.Repo) || e.Action == "auto_claim" && e.Runner != "t3" {
+		if !c.agentEnabled(e.Repo) || e.Action == "auto_claim" && !v3.AutomatedRunner(e.Runner) {
 			return v3.Decision{}, errors.New("automatic fixes need an active writer")
 		}
 		e.Action = strings.TrimPrefix(e.Action, "auto_")
+	}
+	launch := e.Action == "start" || localBind
+	if launch || e.Action == "claim" && v3.AutomatedRunner(e.Runner) || e.Action == "begin_publish" || e.Action == "verify_publish" {
+		runner := e.Runner
+		if e.Action != "claim" {
+			c.store.Read(func(s *v3.State) {
+				if j := s.Jobs[e.Key()]; j != nil && j.Work != nil {
+					runner = j.Work.Runner
+				}
+			})
+		}
+		if c.intake == nil || !c.intake.Watches(e.Repo) || e.Host == "" || c.fixHosts[e.Repo] != e.Host || runner != c.runner(e.Repo) {
+			return v3.Decision{}, errors.New("autofix is not enabled for this watched repository, host and runner")
+		}
 	}
 	if e.Action == "verify_publish" || e.Action == "begin_publish" {
 		if !c.agentEnabled(e.Repo) || e.Host == "" || c.fixHosts[e.Repo] != e.Host {
@@ -36,12 +63,25 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 			return v3.Decision{}, err
 		}
 		if e.Action == "begin_publish" {
-			verified, err = c.commit(func(s *v3.State, _ time.Time) (v3.Event, error) {
+			verified, err = c.commit(func(s *v3.State, now time.Time) (v3.Event, error) {
 				if err := ctx.Err(); err != nil {
 					return v3.Event{}, err
 				}
 				if verified != s.Seq {
 					return v3.Event{}, errors.New("writer changed while verifying publication")
+				}
+				if c.runner(e.Repo) == "codex" {
+					current, err := s.Why(e.Repo, e.PR, now)
+					if err != nil {
+						return v3.Event{}, err
+					}
+					// An assigned thread can become outdated without moving or
+					// changing its text. A resolved thread needs no location.
+					if len(current.Findings) > 0 {
+						if err := proposalSources(s, current); err != nil {
+							return v3.Event{}, err
+						}
+					}
 				}
 				return v3.Event{Work: &e}, nil
 			})
@@ -77,12 +117,6 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		}
 		return d, nil
 	}
-	launch := e.Action == "start"
-	if launch || e.Action == "claim" && e.Runner == "t3" {
-		if c.intake == nil || !c.intake.Watches(e.Repo) || c.fixHosts[e.Repo] == "" || c.fixHosts[e.Repo] != e.Host {
-			return v3.Decision{}, errors.New("T3 autofix is not enabled for this watched repository and host")
-		}
-	}
 	var verified uint64
 	if launch {
 		var err error
@@ -97,18 +131,30 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 			return v3.Decision{}, err
 		}
 	} else if e.Action == "claim" && c.active != nil {
-		if err := c.active.check(ctx, e.Target, e.Runner == "t3"); err != nil {
+		if err := c.active.check(ctx, e.Target, v3.AutomatedRunner(e.Runner)); err != nil {
 			return v3.Decision{}, fmt.Errorf("check writer ownership: %w", err)
 		}
 	}
 	var d v3.Decision
 	var readErr error
-	seq, err := c.commitAndRead(func(s *v3.State, _ time.Time) (v3.Event, error) {
+	seq, err := c.commitAndRead(func(s *v3.State, now time.Time) (v3.Event, error) {
 		if err := ctx.Err(); err != nil {
 			return v3.Event{}, err
 		}
 		if launch && verified != s.Seq {
 			return v3.Event{}, errors.New("stack or policy changed during verification")
+		}
+		if localBind && !s.Jobs[e.Key()].ProposalCurrent() {
+			return v3.Event{}, errors.New("local worker assignment changed before execution")
+		}
+		if e.Action == "claim" && e.Runner == "codex" || launch && c.runner(e.Repo) == "codex" {
+			current, err := s.Why(e.Repo, e.PR, now)
+			if err != nil {
+				return v3.Event{}, err
+			}
+			if err := proposalSources(s, current); err != nil {
+				return v3.Event{}, err
+			}
 		}
 		return v3.Event{Work: &e}, nil
 	}, func(s *v3.State) {

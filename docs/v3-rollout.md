@@ -138,24 +138,37 @@ For a transferred repository, `crq autofix list` shows `v3_owner: true`
 and `enabled: false` because v2 cannot launch a fix. Check
 `configured_enabled` for the shared switch. V3 also requires permission
 in the import and a host on the active writer's allowlist.
-Add `--allow-autofix "example/app@buildhost"` to the active writer after
-checking those settings. Run the fixer on the same host, with an
-explicit provider instance, model and PR scope. Start with one worker.
+Pick a runner before allowing a host to claim work. The writer enforces the
+choice for both explicit and unattended fixes.
+
+- `--allow-autofix "example/app@buildhost:codex"` permits the
+  [bounded proposal runner](v3-codex.md). It receives excerpts for located
+  findings. Only the coordinator can edit the checkout.
+- `--allow-autofix "example/app@buildhost:t3"` permits a T3 session. An omitted
+  suffix also selects T3. Verify the actual provider permissions first.
+
+Run the [fleet readiness check](v3-fixer-fleet.md) and inspect active
+claims before transferring any more repositories. Start with one eligible
+PR and one worker. This example launches a T3 worker and keeps its result local.
 
 ```sh
 crq-v3 --dir "$pilot" fixer example/app --provider "$provider" --model "$model" \
-  --effort high --prs 12 --concurrency 1 --once \
-  --publish --validate "$validator"
+  --effort high --prs 12 --concurrency 1 --once
 ```
 
-Omit both publication flags to retain the result locally. Omit `--once`
-for continuous operation. Each attempt owns its receipt, T3 thread and
+Omit `--once` for continuous operation. Each attempt owns its receipt and
 private detached checkout. A question, ambiguous push, failed validation or
 recoverable interruption leaves the work available for inspection. Use the
 [receipt recovery commands](v3.md#opt-in-t3-fixes). A cancellation request
 alone cannot prove T3 stopped.
 
-The validator is a trusted absolute executable outside the checkout. A
+Only enable `--publish --validate "$validator"` after reviewing a real
+result, testing a known failure and checking deployment triggers. Use an
+[isolated JSON validation profile](v3-validation.md) for either runner.
+The proposal runner requires one. Keep the approved profile, optional
+dependency archive and toolchains outside the checkout.
+
+For compatibility T3 can also use an operator-trusted absolute executable. A
 private copy of the verified bytes runs each time. Use absolute paths to
 any companion files. The validator
 receives no arguments and runs in a disposable worktree at the proposed
@@ -164,10 +177,11 @@ commit with a temporary home, `PATH`, `CRQ_REPO`, `CRQ_PR`, `CRQ_BASE`
 30 minutes and leave a clean worktree. The executable must stay unchanged.
 This process runs as the operator. A temporary home and a clean environment
 do not isolate the filesystem. Sandbox tests that execute repository code.
-The worker also needs a trusted project and a restricted T3 provider profile.
+The T3 worker also needs a trusted project and a restricted provider profile.
 Check its actual permissions. A checkout path and a prompt cannot restrict
-an agent's access to the host. Review deployment triggers before enabling
-publication. The publisher verifies
+an agent's access to the host.
+
+For both runners the publisher verifies
 the receipt, branch, base, current remote head and fast-forward ancestry.
 It never force-pushes. A single-use publication grant lasts six minutes.
 The writer refuses a conflicting hold or acknowledgement while Git is

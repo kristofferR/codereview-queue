@@ -32,8 +32,8 @@ import (
 
 const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
-  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host]
-                               Own the journal, optionally permit local T3 fixes
+  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host[:t3|codex]]
+                               Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
   refresh REPO PR              Read a watched PR through the writer's intake budget
   policy [FILE]                Read or replace the ordered policy
@@ -46,8 +46,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
                                Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
-  autofix REPO PR --head SHA --source PATH --provider NAME --model NAME
-                               Start a local T3 fix with an optional --effort or --prompt FILE
+  autofix REPO PR --head SHA --source PATH [--runner t3|codex] --provider NAME --model NAME
+                               Start a local fix with an optional --effort or --prompt FILE
   autofix REPO PR --resume N   Reattach to receipt N, including pending questions
   autofix REPO PR --cancel N   Request cancellation, keep ownership until confirmed
   autofix REPO PR --ack N      Acknowledge the result (use --reason for local work)
@@ -60,8 +60,10 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   feedback [REPO PR]           Inspect findings without claiming a job
   dismiss REPO PR ID... --reason TEXT   Record a ruling on assigned threadless findings
   unclaim [REPO PR]            Release the current checkout's manual claim
-  fixer REPO --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
-                               Run the bounded T3 fixer for an enabled repository
+  fixer REPO [--runner t3|codex] --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
+                               Run the bounded fixer for an enabled repository
+  fixer --fleet ABSOLUTE_PATH [--once | --check]
+                               Share a concurrency limit or inspect readiness without claiming
   cutover check|take --repos owner/repo,... [--metered | --shared-primary]
                                [--carry-queue] [--new-repos owner/repo,...] BASELINE
                                Check or transfer idle v2 repositories into a fresh journal

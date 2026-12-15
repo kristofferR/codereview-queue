@@ -111,7 +111,7 @@ function detail(job) {
       Hold: job.hold && (p.closed ? `Dormant · ${job.hold}` : job.hold),
       "Fix host": job.autofix_host ?? snapshot.autofix_hosts?.[p.repo] ?? "Disabled",
       "GitHub access": p.observation_only ? "Observation only" : null,
-      "Fix paused": job.autofix_blocked,
+      "Fix paused": job.autofix_blocked ?? job.proposal_blocked,
       Recheck: job.recheck_at && date(job.recheck_at),
       "Matched rules": job.matched_rules?.join(" → ") || "None",
       Disabled: job.disabled && Object.entries(job.disabled).map(([name, rule]) => `${name} (${rule})`).join(", "),

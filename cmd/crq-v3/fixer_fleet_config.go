@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
+)
+
+type fixerFile struct {
+	Concurrency int               `json:"concurrency"`
+	Interval    string            `json:"interval"`
+	Repos       []json.RawMessage `json:"repos"`
+}
+
+type fixerRepo struct {
+	Repo     string `json:"repo"`
+	PRs      []int  `json:"prs"`
+	Runner   string `json:"runner"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Effort   string `json:"effort"`
+	Publish  bool   `json:"publish"`
+	Validate string `json:"validate"`
+}
+
+func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("fixer --fleet", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var path string
+	fs.Func("fleet", "absolute path to a fixer allowlist", func(value string) error {
+		if path != "" || !filepath.IsAbs(value) {
+			return errors.New("supply exactly one absolute fleet file path")
+		}
+		path = value
+		return nil
+	})
+	once := fs.Bool("once", false, "run one bounded batch")
+	check := fs.Bool("check", false, "inspect readiness without starting workers")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 || path == "" {
+		return errors.New("usage: crq-v3 fixer --fleet /absolute/file.json [--once] [--check]")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
+		return errors.New("fixer fleet configuration must be a regular file not writable by group or others")
+	}
+	data, err := readInput(path, nil)
+	if err != nil {
+		return err
+	}
+	fleet, err := parseFixerFleet(data, dir, host)
+	if err != nil {
+		return fmt.Errorf("fixer fleet %s: %w", path, err)
+	}
+	fleet.once = *once
+	if *check {
+		return fleet.check(ctx, out)
+	}
+	return fleet.run(ctx, out)
+}
+
+// encoding/json normally merges duplicate keys and treats null like an
+// omitted field. Neither is safe for a PR allowlist or a publication grant.
+func fixerObject(data []byte, dst any) error {
+	if err := v3.Decode(data, dst); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return errors.New("expected a JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name := key.(string)
+		if seen[name] || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz") != "" {
+			return fmt.Errorf("expected a unique lowercase field, got %q", name)
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+		if bytes.Equal(value, []byte("null")) {
+			return fmt.Errorf("omit %q instead of setting it to null", name)
+		}
+	}
+	return nil
+}
+
+func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
+	cfg := fixerFile{Concurrency: 1, Interval: "1m"}
+	if err := fixerObject(data, &cfg); err != nil {
+		return nil, err
+	}
+	interval, err := time.ParseDuration(cfg.Interval)
+	if err != nil || interval < time.Second || cfg.Concurrency < 1 || cfg.Concurrency > 4 || len(cfg.Repos) == 0 {
+		return nil, errors.New("expected nonempty repos, concurrency 1 to 4 and an interval of at least a second")
+	}
+	fleet := &fixerFleet{interval: interval, concurrency: cfg.Concurrency}
+	seen := map[string]bool{}
+	for i, raw := range cfg.Repos {
+		var entry fixerRepo
+		if err := fixerObject(raw, &entry); err != nil {
+			return nil, fmt.Errorf("repos[%d]: %w", i, err)
+		}
+		repo := strings.ToLower(entry.Repo)
+		if !v3.ValidRepo(repo) || seen[repo] {
+			return nil, fmt.Errorf("repos[%d]: expected a unique owner/repo, got %q", i, entry.Repo)
+		}
+		seen[repo] = true
+		f := fixer{dir: dir, host: host, repo: repo, runner: entry.Runner, validator: entry.Validate,
+			model: autofix.Model{Provider: entry.Provider, Name: entry.Model, Effort: entry.Effort}}
+		if entry.PRs != nil {
+			if len(entry.PRs) == 0 {
+				return nil, fmt.Errorf("%s: prs must contain at least one PR number", repo)
+			}
+			f.prs = make(map[int]bool, len(entry.PRs))
+			for _, pr := range entry.PRs {
+				if pr <= 0 || f.prs[pr] {
+					return nil, fmt.Errorf("%s: expected unique positive PR numbers, got %d", repo, pr)
+				}
+				f.prs[pr] = true
+			}
+		}
+		if err := f.validate(entry.Publish); err != nil {
+			return nil, fmt.Errorf("%s: %w", repo, err)
+		}
+		fleet.repos = append(fleet.repos, f)
+	}
+	return fleet, nil
+}

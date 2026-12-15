@@ -1,0 +1,85 @@
+# Run one fixer across repositories
+
+Use one process on the designated fix host to share a limit across an explicit
+list of repositories. Start with the [rollout checklist](v3-rollout.md). Each
+repository needs an active v3 writer, an enabled autofix policy and a matching
+`--allow-autofix` entry such as `example/app@buildhost,example/tools@buildhost:codex`.
+The default writer permission is T3 only. The [Codex runner](v3-codex.md) requires an explicit `:codex`
+on the writer and `"runner": "codex"` in the fixer configuration. The file
+cannot transfer ownership from v2.
+
+Copy [the example](../examples/v3/fixer-fleet.json) outside any worker
+checkout. Replace the repository names, PR numbers, provider and model names.
+The example keeps results local. Its second entry uses the Linux-only Codex
+runner. Use an absolute path and keep the file writable only by its owner.
+Keep credentials out of this file.
+
+```sh
+config="$HOME/.config/crq/fixer-fleet.json"
+crq-v3 --dir "$pilot" fixer --fleet "$config" --check
+```
+
+The check reads the configuration, validator, local tool paths, existing locks
+and automatic fix records, and fetches one writer overview. For JSON
+profiles it checks any dependency archive and probes an empty sandbox.
+The Codex check runs its offline CLI probe and verifies local login status.
+It never claims work, invokes a model, runs project tests or publishes.
+A configuration or connection
+error exits with a diagnostic. The readiness report lists each repository's
+eligible PR count, resumable receipts, occupied slots and local problems. The
+command exits nonzero for a failed check. A ready host may have zero eligible
+PRs. Provider authentication, quota, runtime permissions and authorization to
+publish still need verification at execution time.
+
+## Choose what the fixer can do
+
+- Set `concurrency` to 1 through 4, default 1. Set `interval` to a duration
+  of at least one second, default `1m`.
+- List each `owner/repo` once under `repos`. Omit `prs` to include all eligible
+  PRs there, or give a nonempty list of unique positive numbers. The command
+  rejects unknown fields, duplicate fields and `null`.
+- Each entry needs a `provider` and `model`. The default `t3` runner takes a
+  T3 provider instance and optional `effort` level or `option=value`. For
+  `"runner": "codex"` use `"provider": "codex"`, a model slug and optional
+  `minimal`, `low`, `medium`, `high` or `xhigh` effort.
+- To enable publishing in one entry, set both `"publish": true` and
+  `"validate": "/absolute/path/to/profile.json"` there. Use a trusted JSON
+  [validation profile](v3-validation.md) bound to that exact repository. The T3 runner also
+  accepts a [trusted executable](v3-rollout.md#unattended-fixes). Inspect the
+  tests, worker permissions and deployment triggers before allowing pushes.
+
+## Start and recover
+
+```sh
+# Run one batch of up to the shared limit. This can spend provider quota.
+crq-v3 --dir "$pilot" fixer --fleet "$config" --once
+
+# For continuous operation, omit --once.
+crq-v3 --dir "$pilot" fixer --fleet "$config"
+```
+
+The fixer reads the file at startup and locks all listed repositories in the
+private v3 directory before running. The single-repository `fixer`, an
+explicit `autofix` launch and another fleet all take the same repository
+locks. Existing receipt recovery remains available. Use one directory per
+writer and fix host. Stop the fixer before changing its scope or settings.
+
+Each scan fetches one overview and rotates through the list, giving each
+repository a turn before returning to a busy one. The next scan continues the
+rotation. A waiting question, provider recovery or lost heartbeat still
+reserves capacity while the worker can resume. This includes existing
+automated workers on the same host in a listed repository, even on PRs
+outside the filter. The fixer only follows receipts matching the configured
+runner, host, PR scope and local attempt record.
+
+An interrupted claim, an interrupted Codex process or a policy change
+after a publication grant requires operator recovery. The readiness check
+identifies the receipt. A claim that expired before launch and a finished
+worker keep their stacks reserved without occupying a worker slot.
+
+Output is one JSON result per line. A failed claim or damaged attempt record
+leaves other eligible PRs available. Use `crq-v3 status OWNER/REPO PR` to
+inspect a receipt and [reconcile outstanding work](v3.md#opt-in-t3-fixes)
+before changing runners or rolling back. Keep attempt records and checkouts
+after an interruption. A missing launch or push response can still mean the
+operation succeeded.

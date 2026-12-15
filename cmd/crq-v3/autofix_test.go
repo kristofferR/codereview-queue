@@ -159,16 +159,42 @@ esac`
 }
 
 func TestLaunchRefreshSeesPendingCI(t *testing.T) {
+	for _, runner := range []string{"t3", "codex"} {
+		t.Run(runner, func(t *testing.T) {
+			testLaunchRefresh(t, runner, "pending CI")
+		})
+	}
+}
+
+func TestCodexBindRequiresUnchangedFindings(t *testing.T) {
+	testLaunchRefresh(t, "codex", "assignment changed")
+}
+
+func testLaunchRefresh(t *testing.T, runner, want string) {
+	var changed atomic.Bool
+	changed.Store(runner == "t3")
 	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: strings.Repeat("a", 40)}, ManagedHead: true, Merge: "fix"}
-	seen := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "clean", Observed: time.Now().UTC()}}}
+	p.Threads = map[string]bool{"thread:1": false, "thread:2": false}
+	seen := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "findings",
+		Observed: time.Now().UTC(), Findings: []v3.Finding{{ID: "thread:1", Title: "fix", Path: "main.go"}, {ID: "thread:2", Title: "other", Path: "check.go"}}}}}
 	dir := t.TempDir()
 	c, _ := startWith(t, dir, func(c *control) {
 		c.fixHosts = map[string]string{"o/r": "local"}
-		scheduler, err := intake.New(intake.Config{Repos: []string{"o/r"}},
+		c.fixRunners = map[string]string{"o/r": runner}
+		scheduler, err := intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
 			func(context.Context, string, int) error {
 				next := p
-				next.Checks = []v3.Check{{Name: "test", State: "pending"}}
+				if changed.Load() && want == "assignment changed" {
+					// The remaining work still qualifies for a fix on this head.
+					next.Threads = map[string]bool{"thread:1": true, "thread:2": false}
+					remaining := seen.Reviews[0]
+					remaining.Findings = remaining.Findings[1:]
+					return c.store.Apply(v3.Event{Pull: &next, Snapshot: true, Reviews: []v3.Review{remaining}})
+				}
+				if changed.Load() {
+					next.Checks = []v3.Check{{Name: "test", State: "pending"}}
+				}
 				return c.store.Apply(v3.Event{Pull: &next, Snapshot: true, Reviews: seen.Reviews})
 			})
 		if err != nil {
@@ -182,16 +208,27 @@ func TestLaunchRefreshSeesPendingCI(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	d, err := c.work(ctx, v3.WorkEvent{Target: p.Target, Host: "local", Runner: "t3", Action: "claim"})
+	d, err := c.work(ctx, v3.WorkEvent{Target: p.Target, Host: "local", Runner: runner, Action: "claim"})
 	if err != nil || d.Work == nil || d.AutofixHost != "local" {
 		t.Fatal(d, err)
 	}
-	_, err = c.work(ctx, v3.WorkEvent{Target: p.Target, Host: "local", Receipt: d.Work.Receipt, Action: "start", ProjectID: "test"})
-	if err == nil || !strings.Contains(err.Error(), "pending CI") {
-		t.Fatal("accepted a launch during pending CI", err)
+	launch := v3.WorkEvent{Target: p.Target, Host: "local", Receipt: d.Work.Receipt, Action: "start"}
+	wantPhase := "claimed"
+	if runner == "codex" {
+		if _, err := c.work(ctx, launch); err != nil {
+			t.Fatal(err)
+		}
+		changed.Store(true)
+		launch.Action, wantPhase = "bind", "starting"
+	} else {
+		launch.ProjectID = "test"
+	}
+	_, err = c.work(ctx, launch)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected launch to stop on %q, got %v", want, err)
 	}
 	d, err = c.decision(ctx, p.Repo, p.PR, false)
-	if err != nil || d.Work.Phase != "claimed" || d.Work.MayStart || d.Work.Attempts != 0 {
+	if err != nil || d.Work.Phase != wantPhase || d.Work.MayStart || d.Work.Attempts != 0 {
 		t.Fatal("a rejected launch spent an attempt", d.Work, err)
 	}
 }

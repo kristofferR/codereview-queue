@@ -26,7 +26,7 @@ func serve(ctx context.Context, dir string, args []string) error {
 	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
 	repos := fs.String("watch", "", "comma-separated owner/repo list to observe through the GitHub gateway")
-	allowed := fs.String("allow-autofix", "", "permit explicit T3 checkouts for watched owner/repo@host pairs")
+	allowed := fs.String("allow-autofix", "", "permit a worker for watched owner/repo@host[:t3|codex] pairs")
 	active := fs.String("active", "", "enable dispatch on the exact imported ownership ID")
 	var opts intake.Config
 	fs.DurationVar(&opts.SweepInterval, "sweep", 15*time.Minute, "fallback discovery interval")
@@ -59,12 +59,17 @@ func serve(ctx context.Context, dir string, args []string) error {
 	}
 	if *allowed != "" {
 		c.fixHosts = map[string]string{}
+		c.fixRunners = map[string]string{}
 		for _, pair := range strings.Split(*allowed, ",") {
 			repo, host, ok := strings.Cut(strings.ToLower(pair), "@")
-			if !ok || host == "" || c.intake == nil || !c.intake.Watches(repo) || c.fixHosts[repo] != "" {
-				return errors.New("--allow-autofix needs exactly one owner/repo@host per permitted watched repository")
+			host, runner, named := strings.Cut(host, ":")
+			if !named {
+				runner = "t3"
 			}
-			c.fixHosts[repo] = host
+			if !ok || host == "" || !v3.AutomatedRunner(runner) || c.intake == nil || !c.intake.Watches(repo) || c.fixHosts[repo] != "" {
+				return errors.New("--allow-autofix needs one owner/repo@host[:t3|codex] per permitted watched repository")
+			}
+			c.fixHosts[repo], c.fixRunners[repo] = host, runner
 		}
 	}
 	if err := c.activate(ctx, dir, *active, opts.Repos, openFleet); err != nil {

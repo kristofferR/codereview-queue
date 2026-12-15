@@ -248,7 +248,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			if d.Disabled == nil {
 				d.Disabled = map[string]string{}
 			}
-			d.Disabled[name] = e.source[name]
+			d.Disabled[name] = e.reviewerRule(name)
 		}
 		if !selected || sel.Mode == "off" {
 			continue
@@ -259,7 +259,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		}
 		_, live := s.ReviewSlot(Request{p.Target, name}, now)
 		d.Reviewers = append(d.Reviewers, ReviewerStatus{
-			Name: name, Selection: sel, Rule: e.source[name], EstimateCents: cfg.EstimateCents,
+			Name: name, Selection: sel, Rule: e.reviewerRule(name), EstimateCents: cfg.EstimateCents,
 			RequestedAt: a.requested, ObservedAt: a.current.observed, Handoff: a.handoff, InFlight: live,
 		})
 	}
@@ -428,7 +428,7 @@ func (p Policy) SummaryWaiver(d Decision, primary ReviewerStatus, at time.Time) 
 		return false
 	}
 	e := p.resolve(d.Pull, at)
-	return e.reviewers[primary.Name].Mode == "required" && e.source[primary.Name] == primary.Rule &&
+	return e.reviewers[primary.Name].Mode == "required" && e.reviewerRule(primary.Name) == primary.Rule &&
 		slices.ContainsFunc(d.Reviewers, func(other ReviewerStatus) bool {
 			return other.Name != primary.Name && other.requiresCurrentAnswer() && e.reviewers[other.Name] == other.Selection
 		})

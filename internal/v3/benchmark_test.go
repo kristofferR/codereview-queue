@@ -10,7 +10,7 @@ import (
 
 // Match the baseline population sizes. Queries act on the writer's
 // projection. Only the cold path reads JSONL.
-func benchmarkTrace(b *testing.B, repos, jobs int) []byte {
+func benchmarkTrace(b *testing.B, repos, jobs int, version uint8) []byte {
 	b.Helper()
 	var log bytes.Buffer
 	enc := json.NewEncoder(&log)
@@ -18,6 +18,7 @@ func benchmarkTrace(b *testing.B, repos, jobs int) []byte {
 	record := func(e Event) {
 		now = now.Add(time.Second)
 		e.At = now
+		e.Version = version
 		if err := enc.Encode(e); err != nil {
 			b.Fatal(err)
 		}
@@ -46,7 +47,7 @@ func benchmarkTrace(b *testing.B, repos, jobs int) []byte {
 func BenchmarkV3(b *testing.B) {
 	for _, size := range []struct{ repos, jobs int }{{30, 60}, {80, 250}} {
 		b.Run(fmt.Sprintf("%d-jobs", size.jobs), func(b *testing.B) {
-			data := benchmarkTrace(b, size.repos, size.jobs)
+			data := benchmarkTrace(b, size.repos, size.jobs, JournalVersion)
 			s, err := Replay(bytes.NewReader(data))
 			if err != nil {
 				b.Fatal(err)
@@ -70,13 +71,17 @@ func BenchmarkV3(b *testing.B) {
 					_ = s.Decisions(s.Now)
 				}
 			})
-			b.Run("Recovery", func(b *testing.B) {
+			recoverTrace := func(b *testing.B, data []byte) {
 				b.SetBytes(int64(len(data)))
 				for b.Loop() {
 					if _, err := Replay(bytes.NewReader(data)); err != nil {
 						b.Fatal(err)
 					}
 				}
+			}
+			b.Run("Recovery", func(b *testing.B) { recoverTrace(b, data) })
+			b.Run("RecoveryLegacy", func(b *testing.B) {
+				recoverTrace(b, benchmarkTrace(b, size.repos, size.jobs, 0))
 			})
 		})
 	}

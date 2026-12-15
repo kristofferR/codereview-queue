@@ -301,23 +301,31 @@ func (r Rule) Matches(p Pull, now time.Time) bool {
 }
 
 type effective struct {
-	matched         []string
-	expires         *time.Time
-	deadline        Duration
-	deadlineRule    string
-	onePass         bool
-	maxReviewRounds *int
-	reviewers       map[string]Selection
-	source          map[string]string
-	budgets         []Rule
-	retries         map[CheckRef]string
+	matched           []string
+	expires           *time.Time
+	deadline          Duration
+	deadlineRule      string
+	onePass           bool
+	maxReviewRounds   *int
+	reviewers         map[string]Selection
+	firstReviewerRule string
+	reviewerOverrides map[string]string
+	budgets           []Rule
+	retries           map[CheckRef]string
+}
+
+func (e *effective) reviewerRule(name string) string {
+	if rule, ok := e.reviewerOverrides[name]; ok {
+		return rule
+	}
+	return e.firstReviewerRule
 }
 
 // Order is part of the policy, so contradictory rules are inspectable.
 // Later rules replace an individual selection or deadline. Budget caps
 // accumulate across scopes and cannot be waived by a more specific rule.
 func (p Policy) resolve(pr Pull, now time.Time) effective {
-	e := effective{deadline: Duration(30 * time.Minute), matched: []string{}, reviewers: map[string]Selection{}, source: map[string]string{}}
+	e := effective{deadline: Duration(30 * time.Minute), matched: []string{}}
 	for _, rule := range p.Rules {
 		if !rule.Matches(pr, now) {
 			continue
@@ -345,8 +353,21 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 			}
 			e.retries[check] = rule.ID
 		}
+		if len(rule.Reviewers) == 0 {
+			continue
+		}
+		// A transferred repository usually has one matching reviewer rule.
+		// Borrow its immutable selections until a second rule needs a merge.
+		if e.reviewers == nil {
+			e.reviewers, e.firstReviewerRule = rule.Reviewers, rule.ID
+			continue
+		}
+		if e.reviewerOverrides == nil {
+			e.reviewers = maps.Clone(e.reviewers)
+			e.reviewerOverrides = map[string]string{}
+		}
 		for name, sel := range rule.Reviewers {
-			e.reviewers[name], e.source[name] = sel, rule.ID
+			e.reviewers[name], e.reviewerOverrides[name] = sel, rule.ID
 		}
 	}
 	return e

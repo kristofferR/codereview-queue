@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// CommentRefusal is proof that a command was not created. A transport error
+// CommentRefusal is proof that a write did not occur. A transport error
 // or an unexpected reply can never be converted into this result.
 type CommentRefusal struct {
 	Status int  `json:"status"`
@@ -25,12 +25,12 @@ type CommentRefusal struct {
 
 func (e *CommentRefusal) Error() string {
 	if !e.RetryAt.IsZero() {
-		return "GitHub comment writes throttled"
+		return "GitHub writes throttled"
 	}
 	if e.Local {
-		return fmt.Sprintf("gateway declined to send the comment (HTTP %d)", e.Status)
+		return fmt.Sprintf("gateway declined to send the request (HTTP %d)", e.Status)
 	}
-	return fmt.Sprintf("GitHub rejected the comment (HTTP %d)", e.Status)
+	return fmt.Sprintf("GitHub rejected the request (HTTP %d)", e.Status)
 }
 
 // Valid accepts only definitive rejection statuses. Ambiguous transport
@@ -44,6 +44,8 @@ func (e *CommentRefusal) Valid() bool {
 		return !e.RetryAt.IsZero()
 	case http.StatusForbidden:
 		return true // permission denial or a documented throttle
+	case http.StatusConflict:
+		return e.Local && e.RetryAt.IsZero() // stale gateway precondition
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity:
 		return e.RetryAt.IsZero()
 	}
@@ -65,7 +67,7 @@ func (g *GitHub) commentGateway(ctx context.Context, method string, payload []by
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	address := strings.TrimSuffix(g.gatewayURL, "/api/github") + "/api/gateway/comment"
-	r, err := g.once(ctx, method, address, payload)
+	r, err := g.once(ctx, method, address, payload, "")
 	if err != nil {
 		return ForwardResponse{}, err
 	}
@@ -118,23 +120,44 @@ func (g *GitHub) ForwardIssueCommentOnce(ctx context.Context, repo string, pr in
 		return ForwardResponse{}, &CommentRefusal{Status: http.StatusBadRequest, Local: true}
 	}
 	url := fmt.Sprintf("%s/repos/%s/issues/%d/comments", g.apiBase, repoPath(repo), pr)
-	const method = http.MethodPost
+	payload, err := json.Marshal(map[string]string{"body": body})
+	if err != nil {
+		return ForwardResponse{}, err
+	}
+	return g.writeOnce(ctx, http.MethodPost, url, payload, "")
+}
+
+// writeOnce is only used by the direct gateway client. Keep throttle
+// accounting shared with ordinary GitHub calls, but never replay a write.
+func (g *GitHub) writeOnce(ctx context.Context, method, url string, payload []byte, credential string) (ForwardResponse, error) {
 	bucket := quotaBucket(url)
 	if rl := g.throttled(bucket, method, url); rl != nil {
 		g.countRequest(ctx, method, url, outcomeThrottled)
 		return ForwardResponse{}, &CommentRefusal{Status: http.StatusTooManyRequests, Local: true, RetryAt: rl.Until.UTC()}
 	}
-	payload, err := json.Marshal(map[string]string{"body": body})
-	if err != nil {
-		return ForwardResponse{}, err
-	}
 	sent := time.Now()
-	r, err := g.once(ctx, method, url, payload)
+	r, err := g.once(ctx, method, url, payload, credential)
 	if err != nil {
 		g.countRequest(ctx, method, url, outcomeError)
 		return ForwardResponse{}, err
 	}
 	g.noteQuota(r.Header)
+	if bucket == "graphql" && r.Status == http.StatusOK {
+		// GraphQL may return both data and errors. Remember an exhausted
+		// allowance, but never infer that a mutation was not delivered.
+		var envelope graphQLEnvelope
+		if json.Unmarshal(r.Body, &envelope) == nil && len(envelope.Errors) > 0 {
+			first := envelope.Errors[0]
+			msg := strings.ToLower(first.Message)
+			if strings.EqualFold(first.Type, "RATE_LIMITED") || strings.Contains(msg, "rate limit") {
+				g.countRequest(ctx, method, url, outcomeLimited)
+				if r.Header.Get("X-RateLimit-Remaining") == "0" {
+					g.noteThrottle(bucket, graphQLRateLimit(r.Header, msg))
+				}
+				return r, nil
+			}
+		}
+	}
 	rl := rateLimitFrom(&http.Response{StatusCode: r.Status, Header: r.Header}, string(r.Body))
 	retry, _ := http.ParseTime(r.Header.Get("Retry-After"))
 	if rl == nil && (r.Status == http.StatusTooManyRequests || r.Status == http.StatusForbidden && !retry.IsZero()) {
@@ -153,7 +176,7 @@ func (g *GitHub) ForwardIssueCommentOnce(ctx context.Context, repo string, pr in
 		return ForwardResponse{}, &CommentRefusal{Status: r.Status, RetryAt: until.UTC()}
 	}
 	g.countRequest(ctx, method, url, strconv.Itoa(r.Status))
-	if r.Status == http.StatusCreated {
+	if r.Status >= 200 && r.Status < 300 {
 		g.clearThrottle(bucket, sent)
 	} else if refusal := (&CommentRefusal{Status: r.Status}); refusal.Valid() {
 		return ForwardResponse{}, refusal
@@ -161,13 +184,16 @@ func (g *GitHub) ForwardIssueCommentOnce(ctx context.Context, repo string, pr in
 	return r, nil
 }
 
-func (g *GitHub) once(ctx context.Context, method, address string, payload []byte) (ForwardResponse, error) {
+func (g *GitHub) once(ctx context.Context, method, address string, payload []byte, credential string) (ForwardResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(payload))
 	if err != nil {
 		return ForwardResponse{}, err
 	}
 	req.GetBody = nil
 	g.decorate(req)
+	if credential != "" && req.Header.Get("Authorization") != "Bearer "+credential {
+		return ForwardResponse{}, &CommentRefusal{Status: http.StatusUnauthorized, Local: true}
+	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -181,7 +207,7 @@ func (g *GitHub) once(ctx context.Context, method, address string, payload []byt
 	const limit = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || len(data) > limit {
-		return ForwardResponse{}, errors.New("incomplete GitHub comment response")
+		return ForwardResponse{}, errors.New("incomplete GitHub response")
 	}
 	return ForwardResponse{Status: resp.StatusCode, Header: resp.Header, Body: data}, nil
 }

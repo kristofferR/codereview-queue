@@ -235,6 +235,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/gateway/health", s.handleGatewayHealth)
 	mux.HandleFunc("GET /api/gateway/comment", s.handleCommentOnce)
 	mux.HandleFunc("POST /api/gateway/comment", s.handleCommentOnce)
+	mux.HandleFunc("GET /api/gateway/report", s.handleReportOnce)
+	mux.HandleFunc("POST /api/gateway/report", s.handleReportOnce)
 	mux.HandleFunc("/api/gateway/agent", s.handleV3Agent)
 	mux.HandleFunc("/api/gateway/agent/", s.handleV3Agent)
 	mux.HandleFunc("GET /api/requests", s.handleRequests)

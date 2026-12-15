@@ -117,7 +117,34 @@ writes a journal or changes v2. It requires the same open PR count on
 every page and that many distinct PRs. It stops on an incomplete read,
 a PR closing during observation, more than 120 open PRs or a two-minute
 observation timeout. Retry the check or use a smaller scope.
-`take` rejects `--observe` and repeats the ownership checks independently.
+`take` rejects `--observe` and `--fixer-report` and repeats the ownership
+checks independently.
+
+### Compare finding locations with the proposed worker
+
+`observation.fix_checks` lists the PRs that reached `fix` in the simulation.
+`automatic_blocked` covers the queue and managed-branch checks. A
+`codex_problem` describes missing or unsuitable evidence for the proposal
+runner. Neither field contains the review body or its file path.
+
+For file coverage, save the [host check](v3-fixer-fleet.md#before-transferring-a-repository)
+on the intended worker. Pass that private JSON report to the observing host.
+
+```sh
+crq-v3 fixer --fleet "$config" --check-host > "$private/host.json"
+crq-v3 --dir "$pilot" cutover check --observe --fixer-report "$private/host.json" \
+  --repos "$repos" "$baseline" | jq '.observation.fix_checks'
+```
+
+A failed host check can still supply a report. Each matching entry shows
+the configured `runner`, any `host_problems` count, `excluded_pr` if the
+PR is outside the worker's list, and the validator digest when configured.
+Only profiles with explicit `allowed_paths` give an `in_scope` count out of
+`findings`. Zero matches and missing coverage are distinct. A matching file
+can still have stale evidence. Refresh the report after any change.
+This comparison reads no checkout and grants no launch or publication rights.
+
+### Transfer and activate the writer
 
 ```sh
 repos=example/app

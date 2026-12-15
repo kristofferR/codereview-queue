@@ -39,15 +39,17 @@ type fixerHostRepo struct {
 	Problems        []string          `json:"problems,omitempty"`
 }
 
+type fixerHostReport struct {
+	Passed      bool            `json:"host_checks_passed"`
+	Host        string          `json:"host"`
+	Concurrency int             `json:"concurrency"`
+	Repos       []fixerHostRepo `json:"repos"`
+}
+
 // Host checks deliberately have no ready flag or queue counts. There may
 // be no writer, journal or transfer yet.
 func (fleet *fixerFleet) checkHost(ctx context.Context, out io.Writer) error {
-	status := struct {
-		Passed      bool            `json:"host_checks_passed"`
-		Host        string          `json:"host"`
-		Concurrency int             `json:"concurrency"`
-		Repos       []fixerHostRepo `json:"repos"`
-	}{true, fleet.repos[0].host, fleet.concurrency, fleet.hostChecks(ctx)}
+	status := fixerHostReport{true, fleet.repos[0].host, fleet.concurrency, fleet.hostChecks(ctx)}
 	for _, repo := range status.Repos {
 		if len(repo.Problems) != 0 {
 			status.Passed = false

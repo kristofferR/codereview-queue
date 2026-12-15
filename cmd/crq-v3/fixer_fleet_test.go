@@ -384,6 +384,9 @@ func TestFixerFleetHostBeforeTransfer(t *testing.T) {
 			strings.Contains(out.String(), `"ready"`) || strings.Contains(out.String(), `"eligible"`) {
 			t.Fatalf("unexpected host-only report: %v %s", err, out.String())
 		}
+		if report, err := parseFixerReport(out.Bytes()); err != nil || report["o/r"].ValidatorSHA256 != got.Repos[0].ValidatorSHA256 {
+			t.Fatal("cutover preview could not read the host report", err)
+		}
 	}
 	check(true)
 	if err := run(t.Context(), append([]string{"--dir", writer, "fixer"}, args...), nil, io.Discard); err != nil {

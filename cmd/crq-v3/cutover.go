@@ -62,18 +62,42 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	carry := fs.Bool("carry-queue", false, "transfer unsent reviews in queue order")
 	add := fs.String("new-repos", "", "subset of --repos currently outside v2, with unattended fixes disabled")
 	var observe bool
+	var fixerReport string
 	if mode == "check" {
 		fs.BoolVar(&observe, "observe", false, "compare open PRs with the proposed transfer in memory")
+		fs.Func("fixer-report", "saved fixer --check-host report", func(value string) error {
+			if value == "" || fixerReport != "" {
+				return errors.New("supply exactly one fixer report")
+			}
+			fixerReport = value
+			return nil
+		})
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
 	var baseline v3.Policy
 	var repos []string
+	var scan *cutoverScan
 	switch mode {
 	case "check", "take":
 		if fs.NArg() != 1 || *scope == "" || *metered && *shared {
 			return errors.New("expected cutover check|take --repos owner/repo,... [--metered | --shared-primary] [--new-repos LIST] [--carry-queue] BASELINE")
+		}
+		if observe {
+			scan = &cutoverScan{}
+		}
+		if fixerReport != "" {
+			if !observe || fixerReport == "-" && fs.Arg(0) == "-" {
+				return errors.New("--fixer-report requires cutover check --observe and at most one input on stdin")
+			}
+			data, err := readInput(fixerReport, in)
+			if err != nil {
+				return err
+			}
+			if scan.host, err = parseFixerReport(data); err != nil {
+				return err
+			}
 		}
 		repos = strings.Split(strings.ToLower(*scope), ",")
 		slices.Sort(repos)
@@ -110,14 +134,13 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 			t.NewRepos = strings.Split(strings.ToLower(*add), ",")
 			slices.Sort(t.NewRepos)
 		}
-		var client cutoverObserver
-		if observe {
-			client, _, err = observationClient(false)
+		if scan != nil {
+			scan.client, _, err = observationClient(false)
 			if err != nil {
 				return err
 			}
 		}
-		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t, client)
+		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t, scan)
 		if err != nil {
 			return err
 		}
@@ -130,10 +153,10 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	return printJSON(out, result)
 }
 
-func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, t crq.V3Transfer, observer cutoverObserver) (rolloutStatus, error) {
+func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, t crq.V3Transfer, scan *cutoverScan) (rolloutStatus, error) {
 	repos := t.Repos
 	result := rolloutStatus{Mode: "check", Repos: repos, Metered: t.Metered, SharedPrimary: t.SharedPrimary, NewRepos: t.NewRepos, CarryQueue: t.CarryQueue}
-	if observer != nil && !check {
+	if scan != nil && !check {
 		return result, errors.New("observation requires cutover check")
 	}
 	for _, repo := range t.NewRepos {
@@ -211,8 +234,8 @@ func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline
 		return result, err
 	}
 	if check {
-		if observer != nil {
-			result.Observation, err = previewCutover(ctx, observer, original, seed, now, f.service.ConfigIn(before, ""))
+		if scan != nil {
+			result.Observation, err = scan.preview(ctx, original, seed, now, f.service.ConfigIn(before, ""))
 		}
 		return result, err
 	}

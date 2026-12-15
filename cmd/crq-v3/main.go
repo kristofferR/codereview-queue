@@ -83,6 +83,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
                                [--carry-queue] [--new-repos owner/repo,...] BASELINE
                                Check or transfer idle v2 repositories into a fresh journal
                                Add --observe to check to compare open PRs without taking ownership
+                               With --observe, use --fixer-report FILE to compare proposed file scopes
   cutover rollback-check|rollback  Rehearse or restore v2 with the writer stopped
   next REVIEWER                Preview the next eligible handoff
   take REVIEWER [--id ID]      Record a handoff or recover its original receipt

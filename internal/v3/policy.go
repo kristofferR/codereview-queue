@@ -54,9 +54,10 @@ type Reviewer struct {
 }
 
 type Eligibility struct {
-	Stars    int      `json:"stars,omitempty"`
-	Licenses []string `json:"licenses,omitempty"`
-	Approval bool     `json:"approval,omitempty"`
+	Stars        int      `json:"stars,omitempty"`
+	Licenses     []string `json:"licenses,omitempty"`
+	Approval     bool     `json:"approval,omitempty"`
+	PushedWithin Duration `json:"pushed_within,omitempty"`
 }
 
 type Scope struct {
@@ -182,7 +183,7 @@ func (p Policy) Validate() error {
 	checks := map[[2]string]string{}
 	for name, r := range p.Reviewers {
 		if !nameRE.MatchString(name) || r.Slots < 0 || r.Interval < 0 ||
-			r.EstimateCents != nil && *r.EstimateCents < 0 || r.OSS != nil && r.OSS.Stars < 0 {
+			r.EstimateCents != nil && *r.EstimateCents < 0 || r.OSS != nil && (r.OSS.Stars < 0 || r.OSS.PushedWithin < 0) {
 			return fmt.Errorf("invalid reviewer %q", name)
 		}
 		if r.Login == "" && r.Model == "" {
@@ -340,8 +341,30 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 	return e
 }
 
-func (r Reviewer) eligible(p Pull, name string) bool {
-	return r.OSS != nil && p.Public && p.Stars >= r.OSS.Stars &&
-		(len(r.OSS.Licenses) == 0 || slices.Contains(r.OSS.Licenses, p.License)) &&
-		(!r.OSS.Approval || slices.Contains(p.Approved, name))
+// UnconfiguredOSS excludes even scoped and explicitly disabled reviewers.
+// Discovery knows the repository, not which of its PRs a rule will match.
+func (p Policy) UnconfiguredOSS(repo string, now time.Time) map[string]*Eligibility {
+	out := make(map[string]*Eligibility)
+	for name, reviewer := range p.Reviewers {
+		if reviewer.OSS != nil {
+			out[name] = reviewer.OSS
+		}
+	}
+	for _, r := range p.Rules {
+		if r.Scope.Repo != "" && r.Scope.Repo != repo || r.Expires != nil && !now.Before(*r.Expires) {
+			continue
+		}
+		for name := range r.Reviewers {
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+// Matches is advisory only. PR snapshots have no repository activity time.
+func (e *Eligibility) Matches(p Pull, name string, pushedAt, now time.Time) bool {
+	return e != nil && p.Public && p.Stars >= e.Stars &&
+		(len(e.Licenses) == 0 || p.License != "" && slices.Contains(e.Licenses, p.License)) &&
+		(!e.Approval || slices.Contains(p.Approved, name)) &&
+		(e.PushedWithin == 0 || !pushedAt.IsZero() && !pushedAt.After(now) && now.Sub(pushedAt) <= time.Duration(e.PushedWithin))
 }

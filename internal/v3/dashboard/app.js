@@ -439,6 +439,7 @@ function intake(status) {
     r.issue ? el("span", "orange", r.issue) : r.archived ? "Archived" : r.complete_at ? `${r.open} open` : "Awaiting first scan",
     small(r.complete_at ? `Last complete scan · ${date(r.complete_at)}` : "No complete scan"),
     r.observed_at && small(`Last PR read · ${date(r.observed_at)}`),
+    r.suggestions?.length && small(`Suggested reviewers · ${r.suggestions.map(s => s.newly_eligible ? s.reviewer + " (new)" : s.reviewer).join(", ")}`),
   )]))));
   $("#intake .panel").replaceChildren(...lines);
 }

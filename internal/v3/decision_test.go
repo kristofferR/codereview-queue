@@ -12,6 +12,18 @@ import (
 
 var base = time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 
+func TestReviewerActivityWindowReplay(t *testing.T) {
+	prefix := `{"version":10,"at":"2026-12-11T00:00:00Z","policy":{"reviewers":{},"rules":[]}}` + "\n"
+	entry := `{"version":11,"at":"2026-12-11T00:00:01Z","policy":{"reviewers":{"audit":{"login":"audit[bot]","oss":{"pushed_within":"720h"}}},"rules":[]}}`
+	s, err := Replay(strings.NewReader(prefix + entry))
+	if err != nil || s.Policy.Reviewers["audit"].OSS.PushedWithin != Duration(720*time.Hour) {
+		t.Fatal("upgrade did not retain activity rule", err)
+	}
+	if _, err := Replay(strings.NewReader(strings.Replace(entry, `"version":11`, `"version":10`, 1))); err == nil {
+		t.Fatal("accepted activity rule under older journal format")
+	}
+}
+
 func apply(t *testing.T, s *State, e Event) uint64 {
 	t.Helper()
 	if e.At.IsZero() {

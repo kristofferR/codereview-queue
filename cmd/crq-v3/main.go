@@ -35,6 +35,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host[:t3|codex]]
                                Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
+  status --suggestions [REPO]  Show reviewer matches from the latest repository scans
   refresh REPO PR              Read a watched PR through the writer's intake budget
   policy [FILE]                Read policy or replace it outside an active transfer
   rule set ID REPO [flags]     Upsert a rule (active transfers require one repo)
@@ -276,6 +277,15 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "propagate" {
 		return propagateCommand(ctx, *dir, args, out)
+	}
+	if cmd == "status" && len(args) > 0 && args[0] == "--suggestions" {
+		path := "/api/suggestions"
+		if len(args) == 2 && v3.ValidRepo(strings.ToLower(args[1])) {
+			path += "?repo=" + url.QueryEscape(strings.ToLower(args[1]))
+		} else if len(args) != 1 {
+			return errors.New("usage: crq-v3 status --suggestions [REPO]")
+		}
+		return request(ctx, filepath.Join(*dir, "control.sock"), "GET", path, nil, out)
 	}
 	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
 		args = args[:len(args)-1]

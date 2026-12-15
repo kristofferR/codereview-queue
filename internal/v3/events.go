@@ -631,6 +631,17 @@ func (s *State) Check(e Event) error {
 	if e.Version > JournalVersion {
 		return fmt.Errorf("unsupported journal version %d", e.Version)
 	}
+	if e.Version < 11 && (e.Policy != nil || e.Import != nil) {
+		p := e.Policy
+		if e.Import != nil {
+			p = &e.Import.Policy
+		}
+		for _, reviewer := range p.Reviewers {
+			if reviewer.OSS != nil && reviewer.OSS.PushedWithin != 0 {
+				return fmt.Errorf("reviewer activity windows require journal version 11 or later")
+			}
+		}
+	}
 	if e.Version < 7 && (e.Report != nil || e.Reported != nil) {
 		return fmt.Errorf("report receipts require journal version 7 or later")
 	}

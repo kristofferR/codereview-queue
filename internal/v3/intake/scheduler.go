@@ -46,13 +46,16 @@ type Status struct {
 }
 
 type Coverage struct {
-	Signals    gh.RepoSignals `json:"signals,omitzero"`
-	ScannedAt  time.Time      `json:"scanned_at,omitzero"`
-	CompleteAt time.Time      `json:"complete_at,omitzero"`
-	ObservedAt time.Time      `json:"observed_at,omitzero"`
-	Open       int            `json:"open"`
-	Issue      string         `json:"issue,omitempty"`
-	Archived   bool           `json:"archived,omitempty"`
+	Signals     gh.RepoSignals `json:"signals,omitzero"`
+	Suggestions []Suggestion   `json:"suggestions,omitempty"`
+	ScannedAt   time.Time      `json:"scanned_at,omitzero"`
+	CompleteAt  time.Time      `json:"complete_at,omitzero"`
+	ObservedAt  time.Time      `json:"observed_at,omitzero"`
+	Open        int            `json:"open"`
+	Issue       string         `json:"issue,omitempty"`
+	Archived    bool           `json:"archived,omitempty"`
+	previous    gh.RepoSignals
+	previousAt  time.Time
 }
 
 // Only expose typed causes. Transport errors can contain request URLs and
@@ -87,13 +90,17 @@ func (s *Scheduler) RecordScan(repo string, listing github.Listing) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.status.Repositories[repo]
+	c.previous, c.previousAt = c.Signals, c.ScannedAt
 	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), listing.Open, listing.Archived
-	c.Signals = listing.Signals
+	c.Signals = gh.RepoSignals{}
 	c.Issue = problem(listing.Err)
 	if listing.RenamedTo != "" {
 		c.Issue = "renamed to " + listing.RenamedTo + ", check allowlist and policy"
 	} else if listing.Err == nil {
 		c.CompleteAt = c.ScannedAt
+		if !listing.Archived {
+			c.Signals = listing.Signals
+		}
 	}
 	s.status.Repositories[repo] = c
 }

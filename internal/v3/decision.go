@@ -236,7 +236,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	})
 	for name, cfg := range s.Policy.Reviewers {
 		sel, selected := e.reviewers[name]
-		if !selected && cfg.eligible(p, name) {
+		if !selected && cfg.OSS.Matches(p, name, time.Time{}, now) {
 			d.Suggestions = append(d.Suggestions, name)
 		}
 		if sel.Mode == "off" {

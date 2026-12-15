@@ -222,7 +222,7 @@ func (c *control) reads(mux *http.ServeMux) {
 				}
 			}
 			if c.intake != nil {
-				st := c.intake.Status()
+				st := c.intake.ReviewerStatus(s.Policy, now)
 				view.Intake = &st
 			}
 			return view, nil
@@ -249,6 +249,23 @@ func (c *control) local() http.Handler {
 	c.agentRoutes(mux)
 	c.reportRoutes(mux)
 	c.stackRoutes(mux)
+	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, r *http.Request) {
+		repo := strings.ToLower(r.URL.Query().Get("repo"))
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
+			if c.intake == nil {
+				return nil, errors.New("reviewer suggestions need watched repositories")
+			}
+			repos := c.intake.ReviewerStatus(s.Policy, now).Repositories
+			if repo != "" {
+				coverage, ok := repos[repo]
+				if !ok {
+					return nil, errors.New("repository is not watched")
+				}
+				repos = map[string]intake.Coverage{repo: coverage}
+			}
+			return repos, nil
+		})
+	})
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Policy, nil })
 	})

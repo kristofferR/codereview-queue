@@ -18,11 +18,45 @@ import (
 	"testing"
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
+
+func TestScanSuggestions(t *testing.T) {
+	dir := t.TempDir()
+	c, _ := startWith(t, dir, func(c *control) {
+		var err error
+		c.intake, err = intake.New(intake.Config{Repos: []string{"o/quiet", "o/other"}},
+			func(context.Context, []string, func(string, int)) error { return nil },
+			func(context.Context, string, int) error { return errors.New("unexpected read") })
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	cli(t, dir, "policy", `{"reviewers":{"audit":{"login":"audit[bot]","oss":{"stars":20}}},"rules":[]}`)
+	for _, n := range []int{19, 20} {
+		c.intake.RecordScan("o/quiet", github.Listing{Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: n}})
+	}
+	before := cli(t, dir, "status", "--suggestions", "O/Quiet")
+	var repos map[string]intake.Coverage
+	if err := json.Unmarshal([]byte(before), &repos); err != nil || len(repos) != 1 {
+		t.Fatal(err, before)
+	}
+	got := repos["o/quiet"].Suggestions
+	if len(got) == 0 || got[0].Reviewer != "audit" || !got[0].NewlyEligible {
+		t.Fatal(before)
+	}
+	var view snapshot
+	if json.Unmarshal([]byte(cli(t, dir, "status")), &view) != nil || view.Intake == nil ||
+		len(view.Intake.Repositories) != 2 || view.Sequence != 2 || len(view.Policy.Rules)+len(view.Jobs)+len(view.Commands) != 0 ||
+		len(view.Intake.Repositories["o/quiet"].Suggestions) != len(got) {
+		t.Fatalf("unexpected overview: %+v", view)
+	}
+}
 
 func TestRestartWithoutWatch(t *testing.T) {
 	dir := t.TempDir()

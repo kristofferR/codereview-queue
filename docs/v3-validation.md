@@ -245,6 +245,40 @@ directory with owner execute set in the archive. Missing files, directories,
 links and globs fail preflight. Only the listed files regain owner execute
 after the archive digest matches. The package mount stays read-only.
 
+### Branches with different project locks
+
+If several PRs need different dependencies, replace `archive` and `sha256`
+with `archives`. Pin two to four bundles. Use `sha256sum uv.lock` or
+`sha256sum bun.lock` on each reviewed input for its `lock_sha256`.
+
+```json
+{
+  "archives": [
+    {
+      "archive": "/opt/crq/app/current.tar",
+      "sha256": "sha256-of-current-tar",
+      "lock_sha256": "sha256-of-current-lock"
+    },
+    {
+      "archive": "/opt/crq/app/next.tar",
+      "sha256": "sha256-of-next-tar",
+      "lock_sha256": "sha256-of-next-lock"
+    }
+  ]
+}
+```
+
+Use this object as `dependencies`. Replace each digest with 64 lowercase
+hex digits. Host preflight checks every archive and its enclosed lock.
+Each project lock must be distinct. Operator-supplied locks use a single
+archive. Commands, allowed paths and executable helpers apply to every branch.
+
+The exact project lock selects one archive before checking all manifests.
+An unknown lock, a mismatched input or a test failure stops validation.
+The fixer never tries a different bundle after a failure. Publication
+also requires the lock to match the assigned commit, even if the proposed
+change switches to another listed lock.
+
 ### Bun workspaces with one hoisted install
 
 The root `package.json` can list literal workspace directories, for example

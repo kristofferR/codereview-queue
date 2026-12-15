@@ -79,6 +79,21 @@ func ValidateForRepoWithCoverage(path, repo string) (string, Coverage, error) {
 }
 
 func (p validationProfile) probe(ctx context.Context, candidate string) error {
+	// Host preflight must validate even an archive that no current PR uses.
+	// Extract one at a time so the temporary space bound stays per archive.
+	if pins := p.dependencies.pins; candidate == "" && len(pins) > 1 {
+		for i, pin := range pins {
+			p.dependencies.pins = []dependencyPin{pin}
+			if err := p.probeOne(ctx, ""); err != nil {
+				return fmt.Errorf("dependency archive %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
+	return p.probeOne(ctx, candidate)
+}
+
+func (p validationProfile) probeOne(ctx context.Context, candidate string) error {
 	// A host may have Bubblewrap installed while user namespaces are
 	// disabled. Check an empty sandbox before claiming billable work.
 	temp, err := os.MkdirTemp("", "crq-probe-")
@@ -264,6 +279,13 @@ func (v Validator) runIsolated(ctx context.Context, staged Checkout, temp string
 	}
 	if err := p.coverage.checkRange(ctx, staged, w); err != nil {
 		return err
+	}
+	if d := p.dependencies; len(d.pins) > 1 {
+		// An approved lock on a different PR cannot authorize a worker to
+		// switch this receipt's validation environment.
+		if _, err := staged.git(ctx, "diff-tree", "--quiet", "--no-ext-diff", w.Head, w.Commit, "--", d.lock); err != nil {
+			return fmt.Errorf("cannot verify unchanged %s for dependency selection, retain this commit for manual review: %w", d.lock, err)
+		}
 	}
 	return p.runTests(ctx, staged, temp)
 }

@@ -29,7 +29,7 @@ func (v Validator) CheckSource(ctx context.Context, root string, p v3.Pull) (Fix
 	if err != nil || id != v.ID {
 		return staged, errors.New("validator changed since startup, inspect it before launch")
 	}
-	if profile.dependencies.archive != "" {
+	if len(profile.dependencies.pins) != 0 {
 		staged.ref = remoteBranch{p.Repo, p.Branch, p.Head}
 		staged.dir, err = os.MkdirTemp(root, ".crq-inputs-")
 		if err != nil {

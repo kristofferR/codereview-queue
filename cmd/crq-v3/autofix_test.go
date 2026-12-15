@@ -64,7 +64,8 @@ esac`
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, Merge: "fix", Reason: "fixture CI failure", ManagedHead: true}
+	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, Merge: "fix", Reason: "fixture CI failure", ManagedHead: true,
+		Conflict: true, Checks: []v3.Check{{ID: "test", Name: "decoder tests", State: "fail"}}}
 	event := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{
 		Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "findings", Observed: time.Now().UTC(),
 		Body: "The empty string can reach the decoder", Findings: []v3.Finding{{ID: "one", Title: "Check this boundary", Path: "pkg/decode.go", Line: 82}},
@@ -112,6 +113,7 @@ esac`
 	base := filepath.Join(dir, "fix-"+receipt)
 	prompt, err := os.ReadFile(filepath.Join(base, "prompt"))
 	if err != nil || !strings.Contains(string(prompt), "notes for the fixer") ||
+		!strings.Contains(string(prompt), `"conflict":true`) || !strings.Contains(string(prompt), "decoder tests") ||
 		!strings.Contains(string(prompt), "empty string can reach the decoder") ||
 		!strings.Contains(string(prompt), `"path":"pkg/decode.go","line":82`) {
 		t.Fatalf("stdin prompt: %s %v", prompt, err)

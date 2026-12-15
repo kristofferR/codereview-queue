@@ -37,6 +37,7 @@ type Pull struct {
 	DefaultBranch   string   `json:"default_branch,omitempty"`
 	BaseHead        string   `json:"base_head,omitempty"`
 	Behind          bool     `json:"behind,omitempty"`
+	Conflict        bool     `json:"conflict,omitempty"`
 	Stack           string   `json:"stack,omitempty"`
 	StackBase       string   `json:"stack_base,omitempty"` // base of the entire GitHub stack
 	Labels          []string `json:"labels,omitempty"`
@@ -345,6 +346,7 @@ type Job struct {
 	open          map[findingKey]Finding
 	settled       map[findingKey]time.Time
 	threads       map[string]bool
+	reopened      map[string]uint64
 	refusals      map[string]seenRefusal
 }
 
@@ -643,7 +645,7 @@ func (s *State) Check(e Event) error {
 	case e.Delivery != nil:
 		return s.checkDelivery(*e.Delivery, e.At)
 	case e.Work != nil:
-		return s.checkWork(*e.Work, e.At)
+		return s.checkWork(*e.Work, e.At, e.Version)
 	case e.Hold != nil:
 		h := e.Hold
 		j := s.Jobs[h.Key()]
@@ -692,6 +694,9 @@ func (s *State) Check(e Event) error {
 		}
 		if p.Behind && p.Merge == "ready" {
 			return fmt.Errorf("a head behind its base cannot be ready")
+		}
+		if p.Conflict && p.Merge == "ready" {
+			return fmt.Errorf("a conflicting head cannot be ready")
 		}
 		for name, a := range p.Prior {
 			if _, known := s.Policy.Reviewers[name]; !known || !nameRE.MatchString(a.Head) || a.Head == p.Head ||
@@ -884,6 +889,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		for id, resolved := range p.Threads {
 			// Omitting a known thread never relinquishes GitHub ownership.
+			if j.threads[id] && !resolved {
+				if j.reopened == nil {
+					j.reopened = make(map[string]uint64)
+				}
+				j.reopened[id] = s.Seq
+			}
 			j.threads[id] = resolved
 			k := findingKey{id: id}
 			_, open := j.open[k]

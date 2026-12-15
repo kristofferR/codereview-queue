@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 5 verifies edited refusal evidence and conflicting run IDs.
-const JournalVersion = 5
+// Version 6 binds automated worker starts to the evidence they saw.
+const JournalVersion = 6
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

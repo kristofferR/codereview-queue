@@ -368,7 +368,7 @@ func TestVerifiedPublicationNeedsOriginalClaim(t *testing.T) {
 	id := apply(t, s, Event{Work: &who})
 	action := func(w WorkEvent) {
 		w.Target, w.Host, w.Receipt = p.Target, "host", id
-		apply(t, s, Event{Work: &w})
+		apply(t, s, Event{Version: JournalVersion, Work: &w})
 	}
 	newHead := strings.Repeat("c", 40)
 	action(WorkEvent{Action: "start", ProjectID: "project"})

@@ -173,6 +173,23 @@ func TestRestoreLegacyStackHandoff(t *testing.T) {
 	}
 }
 
+func TestUpdateReadsOnlyItsOwnDurableProjection(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "journal"))
+	var seen uint64
+	seq, err := s.UpdateAndRead(func(*v3.State, time.Time) (v3.Event, error) {
+		return v3.Event{Tick: true}, nil
+	}, func(st *v3.State) {
+		if s.mu.TryRLock() {
+			s.mu.RUnlock()
+			t.Fatal("another observation can interleave before the reply")
+		}
+		seen = st.Seq
+	})
+	if err != nil || seq != 1 || seen != seq {
+		t.Fatal(seq, seen, err)
+	}
+}
+
 func TestFailedSyncStopsHandoffs(t *testing.T) {
 	// A pipe accepts bytes but cannot sync them. The outcome of the write is
 	// uncertain, so neither a live claim nor another selection is safe.
@@ -183,7 +200,9 @@ func TestFailedSyncStopsHandoffs(t *testing.T) {
 	defer r.Close()
 	s := &Store{file: w, state: v3.New()}
 	defer s.Close()
-	failure := s.Apply(v3.Event{Tick: true})
+	_, failure := s.UpdateAndRead(func(*v3.State, time.Time) (v3.Event, error) {
+		return v3.Event{Tick: true}, nil
+	}, func(*v3.State) { t.Fatal("read an unsynced assignment") })
 	if failure == nil || s.state.Seq != 0 {
 		t.Fatal("unsynced event reached the projection")
 	}

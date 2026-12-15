@@ -28,7 +28,7 @@ func TestAgentInspectionPolicyAndPendingWork(t *testing.T) {
 	f.p.Checks = []v3.Check{{Name: "build", State: "pending", URL: "PRIVATE"}}
 	f.seed(f.snapshot(""))
 	cli(t, f.dir, "take", "greptile")
-	before, err := f.c.current("o/r", 1, false)
+	before, err := f.c.current("o/r", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestAgentInspectionPolicyAndPendingWork(t *testing.T) {
 		!strings.Contains(line, v.CheckedAt.Format(time.RFC3339Nano)) || !strings.Contains(line, v.Head) {
 		t.Fatal(line)
 	}
-	after, _ := f.c.current("o/r", 1, false)
+	after, _ := f.c.current("o/r", 1)
 	if after.Sequence != before.Sequence || f.reads.Load() != 0 {
 		t.Fatal("inspection changed the journal or triggered a refresh")
 	}
@@ -61,7 +61,7 @@ func TestAgentInspectionWithoutOwnership(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.findings("PRIVATE", "one"))
 	f.report("fix", "next")
-	before, _ := f.c.current("o/r", 1, false)
+	before, _ := f.c.current("o/r", 1)
 	reads := f.reads.Load()
 	got := cli(t, f.dir, "why", "--agent", "o/r", "1")
 	var v agentInspection
@@ -99,7 +99,7 @@ func TestAgentInspectionOmitsPrivateReasons(t *testing.T) {
 	check("on hold")
 	f.p.Stack, f.p.BaseBranch = "2", "missing"
 	f.seed(f.snapshot("clean"))
-	if current, err := f.c.current("o/r", 1, false); err != nil || !current.Unverified || !strings.Contains(current.Reason, "PRIVATE") {
+	if current, err := f.c.current("o/r", 1); err != nil || !current.Unverified || !strings.Contains(current.Reason, "PRIVATE") {
 		t.Fatalf("expected a held job with an unverified parent, got %+v %v", current, err)
 	}
 	check("on hold")

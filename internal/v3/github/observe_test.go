@@ -380,6 +380,7 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 		{"branch protection", fields{"mergeStateStatus": "BLOCKED"}, "blocked"},
 		{"approval required", fields{"reviewDecision": "REVIEW_REQUIRED"}, "blocked"},
 		{"approval recorded", fields{"reviewDecision": "APPROVED"}, "fix"},
+		{"conflict and failed build", fields{"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "fix"},
 		{"changes required", fields{"reviewDecision": "CHANGES_REQUESTED"}, "blocked"},
 		{"draft", fields{"isDraft": true}, "blocked"},
 		{"unknown review", fields{"reviewDecision": "UNKNOWN"}, "wait"},
@@ -402,6 +403,9 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 			pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
 			if err != nil || pull.Merge != tc.merge || pull.ReviewBlocked != (tc.merge != "fix") || len(pull.Checks) != 2 {
 				t.Fatalf("pull=%+v err=%v", pull, err)
+			}
+			if pull.Conflict != (p["mergeable"] == "CONFLICTING") {
+				t.Fatalf("failed build masked merge status: %+v", pull)
 			}
 		})
 	}

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// The journal records when an interactive fixer saw its assignment. Build
+// The journal records when a fixer saw its assignment. Build
 // this immutable comparison from the same evidence on live writes and replay.
 type manualAssignment struct {
 	base         string
@@ -13,6 +13,7 @@ type manualAssignment struct {
 	findings     map[Finding]manualSource
 	failures     map[Check]bool
 	mergeFix     bool
+	conflict     bool
 	reason       string
 }
 
@@ -23,13 +24,21 @@ type manualSource struct {
 	url, body string
 	// A finding reopened after a ruling needs a new assignment even
 	// when its source and wording are identical.
-	settled time.Time
+	settled  time.Time
+	reopened uint64
+}
+
+// FixEvidence uses the same current observations as publication checks.
+// A reverted edit may have an older entry in the deduplicated history.
+func (j *Job) FixEvidence() []Review {
+	_, evidence := j.manualInputs()
+	return evidence
 }
 
 func (j *Job) manualInputs() (*manualAssignment, []Review) {
 	p := j.Pull
 	current := &manualAssignment{confirmation: j.Rounds[p.Head].confirmationSeq, findings: make(map[Finding]manualSource),
-		failures: make(map[Check]bool), mergeFix: p.Merge == "fix", reason: p.Reason}
+		failures: make(map[Check]bool), mergeFix: p.Merge == "fix", reason: p.Reason, conflict: p.Conflict}
 	for _, c := range p.Checks {
 		if c.State == "fail" {
 			current.failures[c] = true
@@ -37,7 +46,7 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 	}
 	for key, f := range j.open {
 		if f.Head == "" || f.Head == p.Head {
-			current.findings[f] = manualSource{settled: j.settled[key]}
+			current.findings[f] = manualSource{settled: j.settled[key], reopened: j.reopened[f.ID]}
 		}
 	}
 	// History deduplicates redeliveries. An edit back to an earlier body
@@ -66,7 +75,8 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 }
 
 func (a *manualAssignment) covers(current *manualAssignment) bool {
-	if a == nil || a.confirmation != current.confirmation || current.mergeFix && (!a.mergeFix || a.reason != current.reason) {
+	if a == nil || a.confirmation != current.confirmation || current.conflict && !a.conflict ||
+		current.mergeFix && (!a.mergeFix || a.reason != current.reason) {
 		return false
 	}
 	for f, source := range current.findings {

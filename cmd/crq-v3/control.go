@@ -71,7 +71,11 @@ func (c *control) write(fn func(*v3.State, time.Time) (v3.Event, error)) error {
 }
 
 func (c *control) commit(fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
-	seq, err := c.store.Update(fn)
+	return c.commitAndRead(fn, nil)
+}
+
+func (c *control) commitAndRead(fn func(*v3.State, time.Time) (v3.Event, error), read func(*v3.State)) (uint64, error) {
+	seq, err := c.store.UpdateAndRead(fn, read)
 	if err == nil {
 		c.mu.Lock()
 		close(c.changed)
@@ -89,7 +93,7 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 		c.mu.Lock()
 		change := c.changed
 		c.mu.Unlock()
-		d, err := c.current(repo, pr, false)
+		d, err := c.current(repo, pr)
 		if err != nil || !wait || d.Action != "wait" {
 			return d, err
 		}
@@ -106,13 +110,10 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 	}
 }
 
-func (c *control) current(repo string, pr int, launch bool) (d v3.Decision, err error) {
+func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	c.store.Read(func(s *v3.State) {
 		d, err = s.Why(repo, pr, time.Now().UTC())
 		c.dispatchStatus(&d)
-		if launch && d.Work != nil && d.Work.MayStart {
-			d.FixEvidence = fixEvidence(s.Jobs[d.Pull.Key()].History, d.Findings)
-		}
 	})
 	return d, err
 }
@@ -328,7 +329,7 @@ func (c *control) local() http.Handler {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		d, err := c.current(repo, pr, false)
+		d, err := c.current(repo, pr)
 		respond(w, d, err)
 	})
 	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {

@@ -593,10 +593,14 @@ func TestAgentReleaseNeedsTheCheckoutAndReceipt(t *testing.T) {
 	for _, k := range []string{"CRQ_V3_AGENT_ID", "T3CODE_THREAD_ID", "CODEX_THREAD_ID"} {
 		t.Setenv(k, "")
 	}
-	f.p.Merge, f.p.Reason = "fix", "merge conflict"
+	f.p.Merge, f.p.Reason, f.p.Conflict = "fix", "CI failed: build", true
+	f.p.Checks = []v3.Check{{ID: "build", Name: "build", State: "fail"}}
 	f.seed(f.snapshot("clean"))
 	stale := agentCommit(t)
 	r := f.report("fix", "next")
+	if len(r.Findings) != 2 || r.Findings[0].Kind != "ci_check" || r.Findings[1].Kind != "merge_conflict" {
+		t.Fatalf("missing part of the manual assignment: %+v", r.Findings)
+	}
 	if r.Work == nil || r.Work.Commit != stale || r.Work.CoversFindings || r.Receipt == 0 {
 		t.Fatalf("pre-existing commit claimed to fix the new feedback: %+v", r)
 	}

@@ -327,7 +327,7 @@ test %t = false
 	if err != nil || string(actual) != actions {
 		t.Fatalf("unexpected side effects %q %v", actual, err)
 	}
-	d, err := c.current(p.Repo, 1, false)
+	d, err := c.current(p.Repo, 1)
 	confirmed := mode == "sent"
 	if err != nil || d.Work == nil || d.Work.Receipt != r.Receipt || d.Work.Attempts != 1 || d.Work.Acknowledged != confirmed || d.Work.Pushed != confirmed {
 		t.Fatal("incorrect final receipt", d.Work, err)

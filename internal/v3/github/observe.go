@@ -49,6 +49,7 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 		Title:  s.Title, Author: cmp.Or(s.Author.botLogin(), s.Author.Login), Branch: s.HeadRefName,
 		HeadRepo:   strings.ToLower(s.HeadRepository.NameWithOwner),
 		BaseBranch: s.BaseRefName, BaseHead: s.BaseRefOID, DefaultBranch: s.DefaultBranchRef.Name, Behind: s.MergeStateStatus == "BEHIND",
+		Conflict: s.Mergeable == "CONFLICTING" || s.MergeStateStatus == "DIRTY",
 		ManagedHead: s.ViewerPermission == "ADMIN" && !s.archived && !s.stackUnavailable &&
 			strings.EqualFold(s.HeadRepository.NameWithOwner, repo) && (s.StackNumber == 0 || s.DefaultBranchRef.Name != ""),
 		ObservationOnly: s.ViewerPermission != "ADMIN",

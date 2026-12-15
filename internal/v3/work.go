@@ -39,6 +39,12 @@ type WorkEvent struct {
 	Lease Duration `json:"lease,omitempty"`
 }
 
+// AutomatedRunner identifies runners that must pass the full unattended
+// eligibility and publication gates. Unknown values never grant access.
+func AutomatedRunner(name string) bool {
+	return name == "t3" || name == "codex"
+}
+
 const WorkLease = 2 * time.Minute
 
 // An interactive editor has no background heartbeat while fixing and testing.
@@ -162,6 +168,9 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			st.Next = "recheck the changed PR before continuing"
 		case w.Phase == "starting":
 			st.Next = "recover the existing T3 thread if launch acknowledgement is lost"
+			if w.Runner == "codex" {
+				st.Next = "inspect the original local worker before reconciling the receipt"
+			}
 		default:
 			st.Next = "wait for the owner to report progress"
 		}
@@ -198,7 +207,7 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 	if d.Action != "fix" || d.Pull.Behind {
 		return errors.New("fix unavailable, " + d.Reason)
 	}
-	if runner == "t3" {
+	if AutomatedRunner(runner) {
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			if slices.Contains(s.Imported.AutofixDisabled, target.Repo) || !s.Imported.Contains(target.Repo) ||
 				d.Pull.HeadRepo != target.Repo || d.Pull.Branch == "" || d.Pull.BaseBranch == "" ||
@@ -216,12 +225,21 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 				return errors.New("a disputed finding needs manual review")
 			}
 		}
+		if w := j.Work; w != nil && w.Acknowledged && w.Pushed && w.Commit == target.Head && AutomatedRunner(w.Runner) && w.assignment != nil {
+			// A push can change a thread's title and line without resolving it.
+			// A clean review elsewhere does not establish that this fix worked.
+			for old := range w.assignment.findings {
+				if resolved, present := j.threads[old.ID]; present && !resolved {
+					return errors.New("verify the published fix and resolve its outstanding thread before another automatic fix")
+				}
+			}
+		}
 		if d.roundLimit() {
 			return errors.New("reviewed-head limit reached, inspect the PR before starting another fix")
 		}
 		if j.observedHead != target.Head || d.Pull.ObservationOnly || d.Pull.ReviewBlocked || d.Pull.SkipReason != "" ||
 			!d.Pull.ManagedHead || !commitRE.MatchString(target.Head) || (d.Pull.Merge != "ready" && d.Pull.Merge != "fix") {
-			return errors.New("T3 needs an administered same-repository head with a complete merge check")
+			return errors.New("autofix needs an administered same-repository head with a complete merge check")
 		}
 		for _, check := range d.Pull.Checks {
 			if check.State == "pending" {
@@ -233,7 +251,7 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 	if err != nil {
 		return err
 	}
-	if runner == "t3" && !required {
+	if AutomatedRunner(runner) && !required {
 		return errors.New("no required reviewer selected for this head")
 	}
 	return nil
@@ -242,15 +260,20 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 // VerifyPublish is a read, never a grant stored for reuse. A post-push
 // verification can acknowledge the exact new head while its CI is pending.
 func (s *State) VerifyPublish(e WorkEvent, now time.Time) (Decision, error) {
+	return s.verifyPublish(e, now, JournalVersion)
+}
+
+func (s *State) verifyPublish(e WorkEvent, now time.Time, version uint8) (Decision, error) {
 	d, err := s.Why(e.Repo, e.PR, now)
 	if err != nil {
 		return Decision{}, err
 	}
 	j, p, w := s.Jobs[e.Key()], d.Pull, d.Work
 	if e.Action != "verify_publish" && e.Action != "begin_publish" || !commitRE.MatchString(e.Commit) || w == nil || w.Receipt != e.Receipt ||
-		w.Target != e.Target || w.Host != e.Host || w.Runner != "t3" || w.ThreadID == "" ||
+		w.Target != e.Target || w.Host != e.Host || !AutomatedRunner(w.Runner) ||
+		w.Runner == "t3" && w.ThreadID == "" || w.Runner == "codex" && w.Attempts == 0 ||
 		w.Phase != "finished" || w.Commit != e.Commit || w.Dirty || w.Acknowledged || w.CancelRequested {
-		return Decision{}, errors.New("publication needs the clean finished T3 receipt and its saved commit")
+		return Decision{}, errors.New("publication needs the clean finished worker receipt and its saved commit")
 	}
 	if j.Hold != "" || j.Unverified || p.Closed || p.Draft || p.ObservationOnly || !p.ManagedHead ||
 		p.HeadRepo != p.Repo || j.observedHead != p.Head || p.Branch == "" || p.BaseBranch == "" || p.DefaultBranch == "" ||
@@ -271,10 +294,18 @@ func (s *State) VerifyPublish(e WorkEvent, now time.Time) (Decision, error) {
 	if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner); err != nil {
 		return Decision{}, err
 	}
+	if w.assignment == nil && version >= 6 {
+		return Decision{}, errors.New("worker predates assignment tracking, inspect the saved commit before publishing manually")
+	}
+	if w.assignment != nil {
+		if current, _ := j.manualInputs(); !w.assignment.covers(current) {
+			return Decision{}, errors.New("review findings or checks changed since this worker started")
+		}
+	}
 	return d, nil
 }
 
-func (s *State) checkWork(e WorkEvent, now time.Time) error {
+func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 	j := s.Jobs[e.Key()]
 	if j == nil || !nameRE.MatchString(e.Host) {
 		return errors.New("work requires a known PR and host")
@@ -297,13 +328,16 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		return errors.New("unexpected fields for this work action")
 	}
 	if e.Action == "claim" {
-		if e.Receipt != 0 || (e.Runner != "t3" && e.Runner != "manual") {
+		if e.Runner == "codex" && version < 6 {
+			return errors.New("local worker claims require assignment tracking")
+		}
+		if e.Receipt != 0 || (!AutomatedRunner(e.Runner) && e.Runner != "manual") {
 			return errors.New("a new claim needs a runner and no receipt")
 		}
 		if owner := s.workOwner(j.Pull); owner != nil {
 			return fmt.Errorf("work already owned by %s using receipt %d", owner.Host, owner.Receipt)
 		}
-		if e.Runner == "t3" && w != nil && w.Head == e.Head && w.Attempts != 0 && !e.Retry {
+		if AutomatedRunner(e.Runner) && w != nil && w.Head == e.Head && w.Attempts != 0 && !e.Retry {
 			return errors.New("this head already had a fix attempt, use an explicit retry")
 		}
 		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, e.Runner)
@@ -318,7 +352,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		if s.Imported == nil || s.Imported.FenceID == "" || !w.PublishUntil.IsZero() || w.Pushed {
 			return errors.New("publication requires a fenced receipt with no previous push attempt")
 		}
-		_, err := s.VerifyPublish(e, now)
+		_, err := s.verifyPublish(e, now, version)
 		return err
 	}
 	if w.terminal() {
@@ -332,12 +366,13 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 	}
 	switch e.Action {
 	case "prepare":
-		if w.Runner != "t3" || w.Phase != "claimed" || w.expired(now) {
-			return errors.New("preparation heartbeat needs an active T3 claim")
+		if !AutomatedRunner(w.Runner) || w.Phase != "claimed" || w.expired(now) {
+			return errors.New("preparation heartbeat needs an active worker claim")
 		}
 	case "start":
-		if w.Runner != "t3" || w.Phase != "claimed" || w.expired(now) || !nameRE.MatchString(e.ProjectID) {
-			return errors.New("launch needs a fresh T3 claim and its detached project")
+		if !AutomatedRunner(w.Runner) || w.Phase != "claimed" || w.expired(now) ||
+			w.Runner == "t3" && !nameRE.MatchString(e.ProjectID) || w.Runner == "codex" && e.ProjectID != "" {
+			return errors.New("launch needs a fresh worker claim and matching project")
 		}
 		if w.Stack != j.Pull.Stack || w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch ||
 			w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
@@ -345,10 +380,23 @@ func (s *State) checkWork(e WorkEvent, now time.Time) error {
 		}
 		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner)
 	case "bind":
-		if w.Phase != "starting" || !nameRE.MatchString(e.ThreadID) {
-			return errors.New("only a starting worker can bind its T3 thread")
+		if w.Phase != "starting" || w.Runner == "t3" && !nameRE.MatchString(e.ThreadID) ||
+			w.Runner == "codex" && (e.ThreadID != "" || w.CancelRequested || w.expired(now)) {
+			return errors.New("only a starting worker can bind its execution")
+		}
+		if w.Runner == "codex" {
+			if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner); err != nil {
+				return err
+			}
+			if current, _ := j.manualInputs(); !w.assignment.covers(current) || w.Stack != j.Pull.Stack ||
+				w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch || w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+				return errors.New("local worker assignment changed before execution")
+			}
 		}
 	case "heartbeat", "question", "draining", "recovery", "checkpoint", "finished", "failed", "canceled":
+		if w.Runner == "codex" && (w.Phase != "running" || w.expired(now) || w.CancelRequested || e.Action == "checkpoint") && e.Action != "failed" && e.Action != "canceled" {
+			return errors.New("local worker has no active execution")
+		}
 		if w.Runner == "t3" && w.ThreadID == "" && !(w.Phase == "claimed" && (e.Action == "failed" || e.Action == "canceled")) {
 			return errors.New("reconcile the T3 launch before reporting a result")
 		}
@@ -396,6 +444,9 @@ func (s *State) acceptWork(e WorkEvent) {
 		w.PublishUntil = s.Now.Add(PublishLease)
 	case "start":
 		w.Phase, w.ProjectID = "starting", e.ProjectID
+		if s.version >= 6 {
+			w.assignment, _ = j.manualInputs()
+		}
 	case "bind":
 		w.Phase, w.ThreadID = "running", e.ThreadID
 		w.Attempts++
@@ -415,7 +466,7 @@ func (s *State) acceptWork(e WorkEvent) {
 		}
 	case "cancel":
 		w.CancelRequested = true
-		if w.Phase == "claimed" && w.Runner == "t3" {
+		if w.Phase == "claimed" && AutomatedRunner(w.Runner) {
 			w.Phase = "canceled"
 		}
 	case "abandon":

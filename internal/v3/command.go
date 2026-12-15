@@ -5,12 +5,17 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/dialect"
 )
 
 // A reservation is durable before the one possible network write. An unanswered
 // reservation is reconciled by reading the signed-in actor's comments only.
 type Command struct {
 	Receipt
+	RetryOf uint64      `json:"retry_of,omitempty"`
+	Ack     *CommandAck `json:"ack,omitempty"`
+
 	ChargedAt         time.Time  `json:"charged_at,omitzero"`
 	ReservedAt        time.Time  `json:"reserved_at"`
 	PolicyRevision    uint64     `json:"policy_revision"`
@@ -24,6 +29,13 @@ type Command struct {
 	Outcome           *Delivery  `json:"outcome,omitempty"`
 	RefusedAt         time.Time  `json:"refused_at,omitzero"`
 	budgets           []Budget
+}
+
+// CommandAck records a completed check of both commands for a reaction.
+// A zero comment ID means neither was acknowledged. Neither result is a review.
+type CommandAck struct {
+	Handoff   uint64 `json:"handoff"`
+	CommentID int64  `json:"comment_id,omitempty"`
 }
 
 type Delivery struct {
@@ -70,6 +82,96 @@ func (s *State) busyCommand(t Target) bool {
 	return false
 }
 
+// RetryForCheck selects the second comment when both still need a reaction
+// check. A later observation can supply an acknowledgement missed at expiry.
+func (s *State) RetryForCheck(req Request, at time.Time) (Command, bool) {
+	last := s.commands[s.latestCommand[req]]
+	if last.RetryOf == 0 || last.Unconfirmed() || last.Outcome.Status == "blocked" ||
+		last.Ack != nil && last.Ack.CommentID != 0 || s.pending[last.RetryOf] != req ||
+		at.Before(last.Outcome.CreatedAt.Add(dialect.V3AckWindow(last.ReviewerConfig.Login))) {
+		return Command{}, false
+	}
+	j := s.Jobs[req.Key()]
+	if j.Pull.Target != req.Target || j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" ||
+		!j.Rounds[req.Head].ConfirmationAfter.Equal(last.ConfirmationAfter) || s.commands[last.RetryOf].hasActivity(j) {
+		return Command{}, false
+	}
+	e := s.Policy.resolve(j.Pull, at)
+	window := e.windowFor(req.Reviewer).duration
+	return last, e.reviewers[req.Reviewer].Mode == "required" &&
+		(window == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, window)))
+}
+
+func (c Command) hasActivity(j *Job) bool {
+	// A dated completion without a witnessed start cannot authorize
+	// a push, but it makes an automatic repeat unsafe.
+	for _, seen := range j.History {
+		if seen.Request == c.Request && !seen.Unbound && !seen.Observed.Before(c.Outcome.CreatedAt) {
+			return true
+		}
+	}
+	return false
+}
+
+// A confirmed comment with no sign of work can earn one new reservation.
+func (s *State) checkSilence(j *Job, d *Decision, r *ReviewerStatus, e effective, now time.Time, used occupancy) {
+	c, ok := s.commands[r.Handoff]
+	if !ok || c.Unconfirmed() || s.pending[r.Handoff] != c.Request || c.Reviewer == s.Imported.Primary ||
+		d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || j.Hold != "" ||
+		c.Request != (Request{d.Pull.Target, r.Name}) || !c.ConfirmationAfter.Equal(d.ConfirmationAfter) {
+		return
+	}
+	window := dialect.V3AckWindow(c.ReviewerConfig.Login)
+	if window == 0 || c.hasActivity(j) {
+		return
+	}
+	last := s.commands[s.latestCommand[c.Request]]
+	if last.RetryOf == c.Handoff && last.Outcome != nil && last.Outcome.Status != "blocked" {
+		if last.Unconfirmed() {
+			r.Reason = "reconciling an uncertain retry"
+			return
+		}
+		at := last.Outcome.CreatedAt.Add(window)
+		r.Reason = "one retry sent, awaiting acknowledgement"
+		switch {
+		case now.Before(at):
+			d.recheck(at, now)
+		case last.Ack == nil:
+			r.Reason = "checking both requests for acknowledgement"
+		case last.Ack.CommentID != 0:
+			r.Reason = "reviewer acknowledged the request, awaiting a review"
+		default:
+			r.Status, r.Reason = "stalled", "no acknowledgement after one retry"
+		}
+		return
+	}
+	if !r.InFlight || d.Pull.Behind {
+		return
+	}
+	// The original request keeps its slot. A second send must still
+	// pass the normal budget, pacing, ownership and capacity checks.
+	at := r.RequestedAt.Add(window)
+	retry := *r
+	s.admit(d, &retry, e, now, used)
+	switch retry.Status {
+	case "ready":
+	case "cooldown":
+		if retry.RetryAfter.After(at) {
+			at = retry.RetryAfter
+		}
+	case "budget":
+		r.Reason = "insufficient budget for a retry, awaiting acknowledgement"
+		return
+	default:
+		r.Reason = "automatic retry withheld, inspect the outstanding request"
+		return
+	}
+	if end := r.Due(d.Deadline); end == nil || at.Before(*end) {
+		r.RetryAfter = at
+		d.recheck(at, now)
+	}
+}
+
 // A definite refusal costs no money. A GitHub throttle applies across
 // reviews and survives observation changes. Lost replies have no expiry.
 func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
@@ -91,7 +193,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 
 // A required stage may still need dispatch while another reviewer's
 // findings await a fix. Optional commands never start a round by themselves.
-func (s *State) nextCommand(name string, now time.Time, except uint64) *Command {
+func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetry bool) *Command {
 	m := s.Imported
 	cfg := s.Policy.Reviewers[name]
 	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 && !m.SharedPrimary || now.Before(s.availableAt(name)) {
@@ -117,11 +219,12 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 		if owner := s.workOwner(p); owner != nil && (owner.Runner != "manual" || owner.Target != p.Target) {
 			continue
 		}
-		d := s.evaluate(j, now, used)
-		if d.Unverified || d.Action != "review" && d.Action != "fix" {
+		d := s.reviewDecision(j, now, used)
+		if d.Unverified || d.Action != "review" && d.Action != "fix" && !(allowRetry && d.Action == "wait") {
 			continue
 		}
 		var need, once, eligible bool
+		var retryOf uint64
 		start, deadline := d.StartedAt, d.Deadline
 		if early := j.Rounds[p.Head].early; name == m.Primary && early != nil {
 			start = early.primary
@@ -130,7 +233,13 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			if r.Mode == "required" && r.AnsweredHead == "" {
 				need = true
 			}
-			if r.Name == name && r.Status == "ready" {
+			if r.Name != name {
+				continue
+			}
+			if allowRetry && r.Status == "requested" && !r.RetryAfter.IsZero() && !now.Before(r.RetryAfter) {
+				retryOf = r.Handoff
+			}
+			if r.Status == "ready" || retryOf != 0 {
 				eligible, once = true, r.Once
 				deadline = r.Due(d.Deadline)
 			}
@@ -151,11 +260,16 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
 			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: start, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
 			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: active, budgets: d.Budgets}
+		if retryOf != 0 {
+			first.RetryOf, first.After = retryOf, a.requested
+		}
 	}
 	return first
 }
 
-func (s *State) NextCommand(name string, now time.Time) *Command { return s.nextCommand(name, now, 0) }
+func (s *State) NextCommand(name string, now time.Time) *Command {
+	return s.nextCommand(name, now, 0, true)
+}
 
 // Check immediately before POST after refreshing GitHub and the v2 fence.
 // Only the goroutine that created the reservation is allowed to send it.
@@ -164,8 +278,8 @@ func (s *State) CanDeliver(id uint64, now time.Time) error {
 	if !ok || c.Outcome != nil || c.PolicyRevision != s.PolicyRevision || s.Jobs[c.Key()].Revision != c.JobRevision {
 		return errors.New("command reservation is no longer current")
 	}
-	next := s.nextCommand(c.Reviewer, now, id)
-	if next == nil || next.Request != c.Request || next.ConfirmationAfter != c.ConfirmationAfter || next.Once != c.Once {
+	next := s.nextCommand(c.Reviewer, now, id, true)
+	if next == nil || next.Request != c.Request || next.RetryOf != c.RetryOf || next.ConfirmationAfter != c.ConfirmationAfter || next.Once != c.Once {
 		return errors.New("review command no longer eligible")
 	}
 	return nil
@@ -209,7 +323,7 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 }
 
 func (s *State) reserveCommand(req Request) {
-	c := s.NextCommand(req.Reviewer, s.Now)
+	c := s.nextCommand(req.Reviewer, s.Now, 0, s.version >= 17)
 	if s.version >= 16 && c.Deadline == nil {
 		j := s.Jobs[req.Key()]
 		if until := s.reviewLease(j, req.Reviewer, s.Policy.resolve(j.Pull, s.Now)); !until.IsZero() {
@@ -252,6 +366,13 @@ func (s *State) acceptDelivery(r *Delivery) {
 		return
 	}
 	j := s.Jobs[req.Key()]
+	if c.RetryOf != 0 {
+		// The two comments ask for one review. Keep the original slot,
+		// answer cutoff and any evidence that raced this delivery.
+		delete(s.pending, c.Handoff)
+		j.Revision = s.Seq
+		return
+	}
 	round := j.Rounds[req.Head]
 	var deadline time.Time
 	if c.Deadline != nil {

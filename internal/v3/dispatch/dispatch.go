@@ -23,11 +23,13 @@ import (
 type Client interface {
 	github.Observer
 	CheckCommentGateway(context.Context) error
+	ListCommentReactions(context.Context, string, int64) ([]gh.Reaction, error)
 	PostIssueCommentOnce(context.Context, string, int, string) (gh.IssueComment, error)
 }
 
 type Job struct {
 	v3.Receipt
+	RetryOf               *v3.Command
 	Expected              *v3.Pull
 	BaseHead, Actor, Mode string
 	ReservedAt            time.Time
@@ -65,6 +67,24 @@ func blocked(reason string) Result { return Result{Status: Blocked, Reason: reas
 
 func receipt(status string, c gh.IssueComment) Result {
 	return Result{Status: status, CommentID: c.ID, CreatedAt: c.CreatedAt, Actor: c.User.Login}
+}
+
+// A reaction shows engagement only. Missing pages cannot prove silence.
+func Acknowledged(ctx context.Context, client Client, repo, login string, ids ...int64) (int64, error) {
+	var incomplete error
+	for _, id := range ids {
+		reactions, err := client.ListCommentReactions(ctx, repo, id)
+		if err != nil {
+			incomplete = errors.New("incomplete reaction observation")
+			continue
+		}
+		for _, reaction := range reactions {
+			if strings.EqualFold(reaction.User.Login, login) {
+				return id, nil
+			}
+		}
+	}
+	return 0, incomplete
 }
 
 var sha = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
@@ -214,6 +234,9 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	if result := j.eligible(view, now); result.Status != "" {
 		return finish(result)
 	}
+	if j.RetryOf != nil && !j.originalVerified(view, now) {
+		return finish(blocked("could not verify the original review request"))
+	}
 	if result := t.prior(j, view); result.Status != "" {
 		return finish(result)
 	}
@@ -222,6 +245,15 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	}
 	if result := j.authorize(view, defaults, now); result.Status != "" {
 		return result, nil
+	}
+	if j.RetryOf != nil {
+		id, err := Acknowledged(ctx, client, j.Repo, t.source.Login, j.RetryOf.Outcome.CommentID)
+		if err != nil {
+			return blocked("could not verify reviewer acknowledgement"), err
+		}
+		if id != 0 {
+			return blocked("reviewer acknowledged the original command"), nil
+		}
 	}
 	if err := revalidate(); err != nil {
 		return blocked("reservation no longer eligible"), err

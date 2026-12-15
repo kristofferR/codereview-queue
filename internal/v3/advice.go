@@ -66,7 +66,7 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 	}
 
 	var required bool
-	var mandatory, expired, denied []string
+	var mandatory, expired, denied, stalled []string
 	for _, r := range d.Reviewers {
 		if r.Status == "skipped" {
 			required = true
@@ -76,6 +76,8 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 		}
 		required = true
 		switch r.Status {
+		case "stalled":
+			stalled = append(stalled, r.Name)
 		case "timed_out":
 			expired = append(expired, r.Name)
 			if r.MustAnswer {
@@ -90,6 +92,10 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 	case !required:
 		return ask("review_policy", "Who should review this change?",
 			"Select a required reviewer", "Keep the change blocked")
+	case len(stalled) > 0:
+		packet = ask("review_stalled", "Why is the required review still unacknowledged after one retry?",
+			"Inspect reviewer availability and the recorded commands", "Wait for authenticated review activity")
+		packet.Reviewers = stalled
 	case len(mandatory) > 0:
 		packet = ask("mandatory_timeout", "How should the missing mandatory review be handled?",
 			"Investigate the reviewer and outstanding requests", "Keep the change blocked")

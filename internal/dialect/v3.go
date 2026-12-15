@@ -20,6 +20,23 @@ type ReviewSource struct {
 	Name, Login, Command, AppSlug, CheckName string
 }
 
+// V3AckWindow allows one reminder for a silent request. An error notice
+// alone is never evidence that the bot stopped reviewing.
+func V3AckWindow(login string) time.Duration {
+	if strings.EqualFold(login, CodexBotLogin) {
+		return 15 * time.Minute
+	}
+	return 0
+}
+
+var codexRequestRE = regexp.MustCompile(`(?im)^[ \t]*@codex[ \t]+(?:security[ \t]+)?review\b`)
+
+// V3CompetingRequest can veto a retry, never authorize or adopt a command.
+// A person may include their own focus or follow-up instructions.
+func V3CompetingRequest(login, body string) bool {
+	return strings.EqualFold(login, CodexBotLogin) && codexRequestRE.MatchString(body)
+}
+
 func V3Sources() []ReviewSource {
 	out := []ReviewSource{
 		{"coderabbit", CodeRabbitLogin, "@coderabbitai review", "", ""},

@@ -10,6 +10,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
@@ -146,13 +147,21 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	var policy v3.Policy
 	var policyRev, jobRev uint64
 	var pending []v3.Command
+	var original, retry v3.Command
 	key := v3.Key(repo, pr)
+	started := time.Now().UTC()
 	c.store.Read(func(s *v3.State) {
 		// Policies are replaced as immutable values by the journal.
 		policy, policyRev = s.Policy, s.PolicyRevision
 		if job := s.Jobs[key]; job != nil {
 			jobRev = job.Revision
 			pending = s.PendingCommands(key)
+			for _, cmd := range pending {
+				if last, ok := s.RetryForCheck(cmd.Request, started); ok && last.RetryOf == cmd.Handoff {
+					original, retry = cmd, last
+					break
+				}
+			}
 		}
 	})
 	failed := func(err error) error {
@@ -162,7 +171,6 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	if c.active != nil {
 		skip = c.active.skip
 	}
-	started := time.Now().UTC()
 	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
 		return
@@ -170,6 +178,16 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	pull, reviews, err := github.ObserveWith(ctx, client, policy, repo, pr, started, opts)
 	if err != nil {
 		return failed(err)
+	}
+	var ack *v3.CommandAck
+	if c.active != nil && retry.Handoff != 0 && retry.Target == pull.Target && !pull.Closed {
+		// Missing reaction pages leave the check pending. A late reaction
+		// can clear a stall, but never supplies the review itself.
+		id, err := dispatch.Acknowledged(ctx, c.active.client, repo, retry.ReviewerConfig.Login,
+			original.Outcome.CommentID, retry.Outcome.CommentID)
+		if err == nil && (retry.Ack == nil || id != 0) {
+			ack = &v3.CommandAck{Handoff: retry.Handoff, CommentID: id}
+		}
 	}
 	err = c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		if superseded != nil && superseded() {
@@ -183,7 +201,9 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 			return v3.Event{}, errors.New("observation overtaken by a newer policy or job")
 		}
 		event, changed := s.Observation(pull, reviews)
-		if !changed {
+		if ack != nil {
+			event = v3.Event{Pull: &pull, Snapshot: true, Reviews: reviews, Ack: ack}
+		} else if !changed {
 			return v3.Event{}, errUnchanged
 		}
 		if event.Snapshot {

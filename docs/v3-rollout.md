@@ -212,6 +212,9 @@ releases the reservation without charging it. A GitHub throttle pauses
 all new comments until the recorded retry time. Missing or edited receipts
 stay reserved. Inspect `commands` and `pending_reviews` in `status`.
 Never send the command by hand to clear a wait.
+After upgrading, an already confirmed, silent Codex request can qualify
+for [one automatic retry](v3.md#unanswered-codex-requests) on the same commit.
+Both receipts remain visible in `commands` and share one outstanding review.
 The metered slot lasts at most the v2 in-flight timeout from the original
 post. An unanswered receipt still blocks rollback and fixes for that head.
 

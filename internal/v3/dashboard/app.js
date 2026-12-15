@@ -7,7 +7,7 @@ const groups = {attention: "Needs attention", progress: "In progress", done: "Re
 const byAction = {review: "progress", wait: "progress", fix: "attention", blocked: "attention", advance: "attention", done: "done", closed: "closed"};
 const colors = {
   review: "purple", wait: "blue", fix: "orange", blocked: "red", advance: "orange", done: "green",
-  clean: "green", answered_once: "green", findings: "orange", running: "blue", requested: "blue", timed_out: "red",
+  clean: "green", answered_once: "green", findings: "orange", running: "blue", requested: "blue", stalled: "red", timed_out: "red",
   unavailable: "red", budget: "red", cooldown: "orange", capacity: "purple", ready: "purple", skipped: "orange",
   pass: "green", fail: "red", pending: "blue",
 };
@@ -191,6 +191,7 @@ function detail(job) {
     if (r.no_deadline) times.push(small("No deadline"));
     else if (due && (r.mode === "required" || r.status === "skipped")) times.push(small(`Deadline ${date(due)} · ${timeout}`));
     if (r.requested_at) times.push(small(`Receipt ${r.handoff} · ${date(r.requested_at)}`));
+    if (r.status === "requested" && r.retry_after) times.push(small(`Retry eligible after ${date(r.retry_after)}`));
     if (r.in_flight) times.push(small("Worker holds a slot"));
     if (r.observed_at) times.push(small(`Observed ${date(r.observed_at)}`));
     body.append(el("div", "reviewer",

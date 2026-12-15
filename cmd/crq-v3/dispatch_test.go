@@ -9,6 +9,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
 
@@ -18,6 +19,93 @@ func aliasPilotReviewer(p v3.Policy, from, to string) {
 	rule := p.Rules[0].Reviewers
 	rule[to] = rule[from]
 	delete(rule, from)
+}
+
+type reactionPilot struct {
+	*pilotGateway
+	login           string
+	ack, unreadable int64
+}
+
+func (g *reactionPilot) ListCommentReactions(_ context.Context, _ string, id int64) ([]gh.Reaction, error) {
+	if id == g.unreadable {
+		return nil, context.DeadlineExceeded
+	}
+	var r gh.Reaction
+	r.User.Login = "other"
+	if id == g.ack {
+		r.User.Login = g.login
+	}
+	return []gh.Reaction{r}, nil
+}
+
+func TestSilentRetryRequiresCompleteReactionCheck(t *testing.T) {
+	ctx := t.Context()
+	_, gw, policy := pilotFleet(t)
+	policy.Rules[0].Scope.Repo = "o/r"
+	window := v3.Duration(3 * time.Hour)
+	policy.Rules[0].Deadline = &window
+	delete(policy.Rules[0].Reviewers, "coderabbit")
+	m := v3.Import{SHA256: strings.Repeat("a", 64), Repos: []string{"o/r"}, Policy: policy,
+		Primary: "coderabbit", WriterHost: "host", FenceID: "pilot"}
+	client := &reactionPilot{pilotGateway: gw, login: policy.Reviewers["codex"].Login}
+	start := time.Now().UTC().Add(-31 * time.Minute)
+	p, reviews, err := github.Observe(ctx, client, policy, "o/r", 1, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := v3.Request{Target: p.Target, Reviewer: "codex"}
+	type reactionRead struct{ ack, unreadable int64 }
+	for _, final := range []reactionRead{{501, 0}, {502, 0}, {502, 501}} {
+		dir := filepath.Join(t.TempDir(), "pilot")
+		log, err := journal.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry := start.Add(15 * time.Minute)
+		for _, event := range []v3.Event{
+			{At: start, Import: &m}, {At: start, Pull: &p, Snapshot: true, Reviews: reviews},
+			{At: start, Reserve: &req},
+			{At: start, Delivery: &v3.Delivery{Handoff: 3, Status: "posted", CommentID: 501, CreatedAt: start, Actor: "operator"}},
+			{At: retry, Reserve: &req},
+			{At: retry, Delivery: &v3.Delivery{Handoff: 5, Status: "posted", CommentID: 502, CreatedAt: retry, Actor: "operator"}},
+		} {
+			if err := log.Apply(event); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := newControl(log)
+		c.active = &authority{scope: &m, client: client}
+		check := func(s *v3.State) {
+			t.Helper()
+			d, err := s.Why("o/r", 1, time.Now())
+			ack := s.Commands()[1].Ack
+			incomplete := client.unreadable != 0 && client.ack == 0
+			if err != nil || len(s.PendingReviews()) != 1 || d.Reviewers[0].AnsweredHead != "" ||
+				(d.Action == "blocked") != (client.ack == 0 && !incomplete) || (ack == nil) != incomplete ||
+				ack != nil && ack.CommentID != client.ack || s.NextCommand("codex", time.Now()) != nil {
+				t.Fatalf("reaction %d, recorded %+v, decision %+v, err %v", client.ack, ack, d, err)
+			}
+		}
+		// One missing page cannot prove silence. A positive reaction
+		// on either comment can still clear an earlier stall.
+		for _, step := range []reactionRead{{0, 501}, {0, 502}, {}, final} {
+			client.ack, client.unreadable = step.ack, step.unreadable
+			if err := c.observe(ctx, client, "o/r", 1); err != nil {
+				t.Fatal(err)
+			}
+			log.Read(check)
+		}
+		if err := log.Close(); err != nil {
+			t.Fatal(err)
+		}
+		log, err = journal.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.Read(check)
+		log.Close()
+	}
 }
 
 func TestCutoverValidatesDispatchIdentityBeforeTransfer(t *testing.T) {

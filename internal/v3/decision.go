@@ -202,6 +202,19 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 }
 
 func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decision {
+	d := s.reviewDecision(j, now, used)
+	// Ask for intervention without stopping independent reviewers that
+	// the same stage still needs. Dispatch uses reviewDecision directly.
+	for _, r := range d.Reviewers {
+		if r.Status == "stalled" {
+			d.Action, d.Reason = "blocked", r.Name+" has not acknowledged either request, inspect the outstanding review"
+			break
+		}
+	}
+	return d
+}
+
+func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy) Decision {
 	p := j.Pull
 	// The diff is private journal input. Only the selected checks leave it.
 	p.ChangedPaths = nil
@@ -340,6 +353,9 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			status.Status = "running"
 		case !status.RequestedAt.IsZero() && review.result != "retry":
 			status.Status, status.Reason = "requested", "handoff recorded, awaiting acknowledgement"
+			if needs && review.result == "" && (pendingStage < 0 || pendingStage == status.Stage) {
+				s.checkSilence(j, &d, status, e, now, used[status.Name])
+			}
 		case pendingStage >= 0 && pendingStage < status.Stage:
 			status.Status, status.Reason = "waiting", "earlier stage has not cleared"
 		default:
@@ -510,7 +526,9 @@ func (s *State) SummaryAllowed(key string, c ReviewSummary, after time.Time) boo
 	if c.Head != j.Pull.Head {
 		t := j.Pull.Target
 		t.Head = c.Head
-		if _, pending := s.pending[s.latestCommand[Request{t, c.Reviewer}]]; pending {
+		last := s.commands[s.latestCommand[Request{t, c.Reviewer}]]
+		_, original := s.pending[last.RetryOf]
+		if _, pending := s.pending[last.Handoff]; original || pending {
 			return false
 		}
 	}
@@ -636,7 +654,9 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	}
 	// A GitHub retry can outlast the account cooldown while the worker
 	// still owns this request. Spare slots are for other jobs.
-	if end, held := s.ReviewSlot(Request{d.Pull.Target, name}, now); held {
+	if end, held := s.ReviewSlot(Request{d.Pull.Target, name}, now); held && status.Status == "requested" {
+		u.count-- // one retry of this same outstanding request
+	} else if held {
 		status.Status, status.Reason = "running", "the worker still owns this handoff"
 		if status.RequestedAt.IsZero() {
 			status.Status, status.Reason = "capacity", "a previous handoff is still outstanding"

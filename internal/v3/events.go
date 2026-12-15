@@ -101,8 +101,8 @@ type Check struct {
 
 func (c Check) Outcome() string { return cmp.Or(c.PassReason, c.State) }
 
-// Request records a handoff, not an attempt to execute a command. Once a
-// worker takes it, silence or a lost response must never cause a second post.
+// Request identifies the logical review. A lost response never authorizes
+// another write, even when a confirmed delivery would qualify for a retry.
 type Request struct {
 	Target
 	Reviewer string `json:"reviewer"`
@@ -159,7 +159,8 @@ type Event struct {
 	Pull     *Pull     `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
-	Reviews []Review `json:"reviews,omitempty"`
+	Reviews []Review    `json:"reviews,omitempty"`
+	Ack     *CommandAck `json:"command_ack,omitempty"`
 	// Snapshot replaces all GitHub verdicts on this head. Omitting it
 	// appends individual results, as when a worker reports back.
 	Snapshot bool `json:"snapshot,omitempty"`
@@ -694,6 +695,14 @@ func (s *State) Check(e Event) error {
 	if !e.ReadStartedAt.IsZero() && (e.Version < 2 || !e.Snapshot || e.ReadStartedAt.After(e.At)) {
 		return fmt.Errorf("read start requires a snapshot recorded at or after that time")
 	}
+	if ack := e.Ack; ack != nil {
+		cmd := s.commands[ack.Handoff]
+		retry, due := s.RetryForCheck(cmd.Request, e.ReadStartedAt)
+		if e.Version < 17 || !e.Snapshot || !due || retry.Handoff != ack.Handoff || retry.Target != e.Pull.Target ||
+			ack.CommentID != 0 && ack.CommentID != cmd.Outcome.CommentID && ack.CommentID != s.commands[cmd.RetryOf].Outcome.CommentID {
+			return fmt.Errorf("expected a reaction check of the current outstanding retry")
+		}
+	}
 	if e.RequestID != "" {
 		if !nameRE.MatchString(e.RequestID) || e.Request == nil {
 			return fmt.Errorf("request_id needs a handoff and a valid identifier")
@@ -706,7 +715,7 @@ func (s *State) Check(e Event) error {
 	case e.Import != nil:
 		return s.checkImport(e.Import, e.At)
 	case e.Reserve != nil:
-		next := s.NextCommand(e.Reserve.Reviewer, e.At)
+		next := s.nextCommand(e.Reserve.Reviewer, e.At, 0, e.Version >= 17)
 		if next == nil || next.Request != *e.Reserve {
 			return fmt.Errorf("command is no longer eligible or another PR is ahead")
 		}
@@ -951,6 +960,11 @@ func (s *State) Accept(e Event) uint64 {
 		}
 	case e.Pull != nil:
 		p := *e.Pull
+		if e.Ack != nil {
+			c := s.commands[e.Ack.Handoff]
+			c.Ack = e.Ack
+			s.commands[c.Handoff] = c
+		}
 		j := s.Jobs[p.Key()]
 		if j == nil {
 			j = &Job{

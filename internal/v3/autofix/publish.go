@@ -161,7 +161,8 @@ func (c Checkout) VerifyResult(ctx context.Context, w v3.Work) error {
 // Inspect the entire range, including merge commits and files deleted or
 // renamed away before the final tree. Never log candidate-controlled names.
 func (c Checkout) checkPublishPaths(ctx context.Context, base, head string) error {
-	args := []string{"log", "--full-history", "--format=%H", "-1", "--no-renames", "--diff-merges=first-parent", base + ".." + head, "--"}
+	args := []string{"log", "--full-history", "--format=%H", "-1", "--no-renames", "--ignore-submodules=none",
+		"--diff-merges=first-parent", base + ".." + head, "--"}
 	for _, pattern := range []string{
 		".github/**", ".circleci/**", ".buildkite/**", ".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml",
 		".gitmodules", ".gitattributes", ".gitconfig", "CODEOWNERS", "AGENTS.md", "CLAUDE.md",
@@ -220,7 +221,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	validation, stop := context.WithTimeout(ctx, 30*time.Minute)
 	defer stop()
 	if IsValidationProfile(validator.Path) {
-		err = validator.runIsolated(validation, staged, p.Repo, temp)
+		err = validator.runIsolated(validation, staged, temp, w)
 	} else {
 		err = validator.runTrusted(validation, staged, temp, w)
 	}

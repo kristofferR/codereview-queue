@@ -121,10 +121,14 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	launch := d.Work == nil || d.Work.Acknowledged
 	var err error
 	if launch {
-		validator, err := autofix.ValidateForRepo(f.validator, f.repo)
+		validator, coverage, err := autofix.ValidateForRepoWithCoverage(f.validator, f.repo)
 		if err != nil || validator != f.validatorID {
 			return errors.New("validator changed since startup, inspect it before launch")
 		}
+		if err := checkCoverage(coverage, d); err != nil {
+			return err
+		}
+		c.coverage = coverage
 		revision := d.PolicyRevision
 		d, err = c.send(ctx, v3.WorkEvent{Action: "claim", Target: d.Pull.Target, Host: f.host, Runner: f.Runner()})
 		if err != nil {

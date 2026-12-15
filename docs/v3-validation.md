@@ -17,6 +17,7 @@ A Go repository with a dedicated SDK could use this profile.
 {
   "version": 1,
   "repo": "example/app",
+  "allowed_paths": ["internal/app/", "cmd/app/main.go"],
   "commands": [
     ["go", "test", "./..."],
     ["go", "vet", "./..."]
@@ -54,6 +55,42 @@ For Bun and Node only the selected executable is bound. Python uses the system
 installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
+
+## Limit changes to tested source
+
+Use `allowed_paths` when the checks cover only part of the repository.
+In the Go example, the fixer can publish a change to `internal/app/cache.go`
+or `cmd/app/main.go`. It must retain changes to `cmd/app/flags.go`, a nested
+app, root test tooling or fixtures outside those paths for manual review.
+
+- A trailing `/` permits the files below that directory at any depth.
+  Each other entry permits one file. Matching is literal and case-sensitive.
+- Rules, findings and changed files under a permitted directory must use
+  repository-relative paths with forward slashes. Omit `./`, `..`, empty
+  components, `.git`, `\`, `:`, control characters, the Unicode replacement
+  character and surrounding whitespace in each component. A rule for `src/`
+  therefore excludes `src/test:case.json`. Rules also reject the glob
+  characters `*?[]`. The fixer never passes a rule to Git as a pathspec.
+- Supply a nonempty list with no repeated or overlapping entries. Omit the
+  field to keep the previous unrestricted scope. Trusted executable
+  validators also keep their previous scope. The sensitive-file checks
+  always apply.
+
+The fixer sends a finding with a missing or out-of-scope location to
+manual review. The writer checks the same rules when claiming and after
+refreshing the PR before launch. Upgrade the writer before starting a
+scoped fixer. Older writers reject the extra field on the local socket.
+
+The publisher compares every worker commit since the assigned PR head,
+including merges against each parent. It checks additions, deletions, both
+ends of renames and edits reverted in a later commit. A scoped profile
+permits changes only to regular files. A change involving a symlink or
+submodule on either side requires manual review. Editing the allowlist
+changes the profile digest and cannot broaden an existing receipt.
+
+The sandbox still sees the full candidate. The list limits which changes
+may be published and does not measure test coverage. Keep the permitted
+paths narrow enough to exclude untested projects and test infrastructure.
 
 ## Supply offline test packages
 
@@ -128,7 +165,8 @@ The command exports the exact commit to a private directory and runs
 the same isolated checks used before publication. Uncommitted edits in
 the source directory are excluded. It needs no writer, model or GitHub
 login. A successful result identifies the commit and profile digest.
-It neither verifies remote ownership nor grants permission to push.
+This command has no assigned base, so it cannot check the worker's changed
+paths. It neither verifies remote ownership nor grants permission to push.
 
 ## What a check can see
 

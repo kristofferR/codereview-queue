@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
 func TestFixerFleetAllowlist(t *testing.T) {
@@ -190,6 +191,76 @@ func TestFixerReportsUnboundSources(t *testing.T) {
 	if len(b.jobs) != 0 || len(b.problems) != 1 || b.problems[0].Phase != "manual_review" ||
 		!strings.Contains(b.problems[0].Problem, "verified location") {
 		t.Fatal("expected source diagnostic before a claim", b, view.Jobs[0].Action, view.Jobs[0].AutofixBlocked)
+	}
+}
+
+func TestScopedFixerLaunch(t *testing.T) {
+	for _, runner := range []string{"t3", "codex"} {
+		t.Run(runner, func(t *testing.T) {
+			dir := t.TempDir()
+			f := fixer{dir: dir, repo: "o/r", host: "host", runner: runner}
+			if err := json.Unmarshal([]byte(`["src/","top.go"]`), &f.coverage); err != nil {
+				t.Fatal(err)
+			}
+			p := fleetJob(f.repo, f.host, 1).Pull
+			p.Threads = map[string]bool{"thread:1": false}
+			review := func(path string) v3.Event {
+				return v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{
+					Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "findings", Observed: time.Now().UTC(),
+					Findings: []v3.Finding{{ID: "thread:1", Title: "fix this", Path: path}},
+				}}}
+			}
+			c, _ := startWith(t, dir, func(c *control) {
+				c.fixHosts = map[string]string{f.repo: f.host}
+				c.fixRunners = map[string]string{f.repo: runner}
+				c.active = &authority{scope: &v3.Import{Repos: []string{f.repo}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+				var err error
+				c.intake, err = intake.New(intake.Config{Repos: []string{f.repo}, WebhookPerHour: 360000},
+					func(context.Context, []string, func(string, int)) error { return nil },
+					func(context.Context, string, int) error { return c.store.Apply(review("other/one.go")) })
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			cli(t, dir, "rule", "set", "gate", f.repo, "--require", "codex")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			co := coordinator{socket: filepath.Join(dir, "control.sock"), automatic: true, coverage: f.coverage}
+			claim := v3.WorkEvent{Action: "claim", Target: p.Target, Host: f.host, Runner: runner}
+			if err := c.store.Apply(review("other/one.go")); err != nil {
+				t.Fatal(err)
+			}
+			d, err := c.current(f.repo, p.PR)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b := f.candidates([]v3.Decision{d}, d.PolicyRevision, nil); len(b.launch) != 0 || len(b.problems) != 1 ||
+				b.problems[0].Phase != "manual_review" || !strings.Contains(b.problems[0].Problem, "allowed_paths") {
+				t.Fatal("outside profile should not spend a claim", b, d)
+			}
+			if _, err := co.send(ctx, claim); err == nil || !strings.Contains(err.Error(), "allowed_paths") {
+				t.Fatal("stale overview claimed out-of-scope evidence", err)
+			}
+			if err := c.store.Apply(review("src/one.go")); err != nil {
+				t.Fatal(err)
+			}
+			d, err = co.send(ctx, claim)
+			if err != nil {
+				t.Fatal("in-scope claim", err)
+			}
+			co.owner = d.Work.Work
+			start := v3.WorkEvent{Action: "start"}
+			if runner == "t3" {
+				start.ProjectID = "project"
+			}
+			if _, err := co.send(ctx, start); err == nil || !strings.Contains(err.Error(), "allowed_paths") {
+				t.Fatal("launched after a changed location", err)
+			}
+			d, err = c.current(f.repo, p.PR)
+			if err != nil || d.Work.Phase != "claimed" || d.Work.Attempts != 0 {
+				t.Fatal("refresh spent an attempt", d.Work, err)
+			}
+		})
 	}
 }
 

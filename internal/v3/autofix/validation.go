@@ -23,13 +23,13 @@ func IsValidationProfile(path string) bool {
 	return strings.EqualFold(filepath.Ext(path), ".json")
 }
 
-// ValidateCommit exercises the publication checks on a pinned local commit
-// without claiming work, starting a provider or contacting the writer.
+// ValidateCommit exercises the tests on one pinned local tree. Only
+// publication has the assigned base needed to check a worker's changes.
 func ValidateCommit(ctx context.Context, repo, source, head, profile string) (string, error) {
 	if !v3.ValidRepo(repo) || !fullSHA.MatchString(head) || !IsValidationProfile(profile) {
 		return "", errors.New("validation requires an exact owner/repo, full commit SHA and JSON profile")
 	}
-	id, err := ValidateForRepo(profile, repo)
+	p, id, err := readProfile(profile, repo)
 	if err != nil {
 		return "", err
 	}
@@ -45,8 +45,7 @@ func ValidateCommit(ctx context.Context, repo, source, head, profile string) (st
 	if err := staged.Prepare(ctx, source, head); err != nil {
 		return "", err
 	}
-	v := Validator{Path: profile, ID: id}
-	if err := v.runIsolated(ctx, staged, repo, temp); err != nil {
+	if err := p.runTests(ctx, staged, temp); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -55,42 +54,58 @@ func ValidateCommit(ctx context.Context, repo, source, head, profile string) (st
 // ValidateForRepo checks an operator-selected validator before spending a
 // worker attempt. Publish repeats the check on the exact bytes it will use.
 func ValidateForRepo(path, repo string) (string, error) {
+	id, _, err := ValidateForRepoWithCoverage(path, repo)
+	return id, err
+}
+
+// ValidateForRepoWithCoverage also returns the path policy from the exact
+// profile bytes approved for the receipt, without a second archive probe.
+func ValidateForRepoWithCoverage(path, repo string) (string, Coverage, error) {
 	if !IsValidationProfile(path) {
-		return ValidatorID(path)
+		id, err := ValidatorID(path)
+		return id, Coverage{}, err
 	}
 	if !v3.ValidRepo(repo) {
-		return "", errors.New("validation needs an exact owner/repo")
+		return "", Coverage{}, errors.New("validation needs an exact owner/repo")
 	}
 	p, id, err := readProfile(path, repo)
 	if err != nil {
-		return "", err
+		return "", Coverage{}, err
 	}
+	if err := p.probe(); err != nil {
+		return "", Coverage{}, err
+	}
+	return id, p.coverage, nil
+}
+
+func (p validationProfile) probe() error {
 	// A host may have Bubblewrap installed while user namespaces are
 	// disabled. Check an empty sandbox before claiming billable work.
 	temp, err := os.MkdirTemp("", "crq-probe-")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer os.RemoveAll(temp)
 	tree := filepath.Join(temp, "candidate")
 	if err := os.Mkdir(tree, 0700); err != nil {
-		return "", err
+		return err
 	}
 	if err := p.preparePackages(context.Background(), "", temp); err != nil {
-		return "", err
+		return err
 	}
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	if err := p.run(ctx, tree, []string{"true"}); err != nil {
-		return "", fmt.Errorf("isolated validation unavailable: %w", err)
+		return fmt.Errorf("isolated validation unavailable: %w", err)
 	}
-	return id, nil
+	return nil
 }
 
 type validationProfile struct {
 	repo         string
 	timeout      int
 	commands     [][]string
+	coverage     Coverage
 	tools        map[string]string
 	dependencies testDependencies
 	installed    string
@@ -116,16 +131,20 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 		return p, "", errors.New("cannot read validation profile as UTF-8 JSON")
 	}
 	var version int
+	var allowed []string
 	var tools, dependencies json.RawMessage
 	p.timeout = 300
 	if err := strictFields(data, map[string]any{
-		"version": &version, "repo": &p.repo, "commands": &p.commands,
+		"version": &version, "repo": &p.repo, "commands": &p.commands, "allowed_paths": &allowed,
 		"timeout_seconds": &p.timeout, "toolchains": &tools, "dependencies": &dependencies,
 	}); err != nil {
 		return p, "", err
 	}
 	if version != 1 || !v3.ValidRepo(p.repo) || repo != "" && p.repo != repo {
 		return p, "", errors.New("expected a version 1 profile for this exact repository")
+	}
+	if p.coverage, err = newCoverage(allowed); err != nil {
+		return p, "", err
 	}
 	if p.timeout < 1 || p.timeout > 1800 || len(p.commands) == 0 || len(p.commands) > 8 {
 		return p, "", errors.New("validation needs 1 to 8 commands and a timeout of 1 to 1800 seconds")
@@ -211,14 +230,21 @@ func testCommand(argv []string) bool {
 	}
 }
 
-func (v Validator) runIsolated(ctx context.Context, staged Checkout, repo, temp string) error {
-	p, id, err := readProfile(v.Path, repo)
+func (v Validator) runIsolated(ctx context.Context, staged Checkout, temp string, w v3.Work) error {
+	p, id, err := readProfile(v.Path, w.Repo)
 	if err != nil {
 		return err
 	}
 	if id != v.ID {
 		return errors.New("validation profile bytes do not match the receipt")
 	}
+	if err := p.coverage.checkRange(ctx, staged, w.Head, w.Commit); err != nil {
+		return err
+	}
+	return p.runTests(ctx, staged, temp)
+}
+
+func (p validationProfile) runTests(ctx context.Context, staged Checkout, temp string) error {
 	ctx, stop := context.WithTimeout(ctx, time.Duration(p.timeout)*time.Second)
 	defer stop()
 	// Export the staged index without the worktree's .git pointer. git

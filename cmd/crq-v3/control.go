@@ -353,7 +353,7 @@ func (c *control) local() http.Handler {
 		respond(w, d, err)
 	})
 	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {
-		var e v3.WorkEvent
+		var e workRequest
 		if !decodeRequest(w, r, &e) {
 			return
 		}

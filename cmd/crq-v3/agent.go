@@ -21,7 +21,7 @@ func agentInvocation(cmd string, args []string) bool {
 	switch cmd {
 	case "next":
 		return len(args) != 1 || strings.HasPrefix(args[0], "--")
-	case "wait":
+	case "wait", "why", "status":
 		return slices.Contains(args, "--agent")
 	case "feedback", "unclaim", "dismiss":
 		return true
@@ -55,6 +55,9 @@ func agentRequest[T any](ctx context.Context, tr http.RoundTripper, path string,
 }
 
 func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args []string, out io.Writer) error {
+	if cmd == "why" || cmd == "status" {
+		return inspectAgentCommand(ctx, link, cmd, args, out)
+	}
 	o, err := agent.Parse(cmd, args)
 	if err != nil {
 		return err

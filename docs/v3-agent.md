@@ -19,11 +19,14 @@ Each local route maps one repository to the private directory (mode
 {"example/app":"/absolute/path/to/private/writer"}
 ```
 
-Mapped commands return v3 JSON. The router forwards `wait` as `wait --agent`.
+Mapped commands return v3 JSON unless you request a one-line status.
+The router forwards `wait` as `wait --agent`.
 
 ```sh
 crq next example/app 12 --wait
 crq wait example/app 12
+crq why example/app 12
+crq status example/app 12 --line
 crq feedback example/app 12
 crq dismiss example/app 12 comment:123 --reason "This path is unreachable" --receipt 17
 crq unclaim example/app 12 --receipt 17
@@ -41,6 +44,39 @@ target explicitly. Other repositories keep their v2 workflow. Other
 commands, including `crq loop`, keep their v2 meaning even for mapped
 repositories. Avoid those v2 review controls during the pilot. Remove a
 route only as part of a coordinated rollback after v3 work is settled.
+
+## Inspect a decision
+
+`crq why` selects the observed open PR for the checkout's branch and
+`origin`. Outside the checkout, use `crq why REPO PR`. The equivalent
+`crq status REPO PR` always needs both arguments. Add `--line` to that
+status command for a short summary. Untargeted `crq status` and
+`crq status --line` still describe the v2 fleet. If an old checkout
+names a renamed repository, use its current name and PR number.
+
+These commands read the writer's decision without taking, resuming or
+renewing a claim, requesting a review or refreshing GitHub. They report
+the queue action even when your checkout owns the work. Use `next` in
+that checkout for instructions about fixing or pushing.
+
+- `action` and `reason` explain the current decision. `merge`,
+  `merge_reason`, check counts and `open_findings` summarize the gates.
+  Use `feedback` for the full evidence. Inspection omits private hold text
+  and thread links and requires the dedicated inspection route on both
+  the gateway and writer.
+- `reviewers[].rule` identifies the rule that selected each reviewer.
+  `once` permits an earlier answer on this PR. `answered_once` names
+  that outcome and `answered_head` identifies the reviewed commit.
+  `one_pass_rule` controls the separate same-head confirmation policy.
+- `pending` lists required reviewers still owing an answer.
+  `pending_reviews` lists outstanding handoffs and observed activity,
+  including earlier heads. `work` summarizes an unacknowledged fix.
+- `checked_at` is the timestamp of the latest PR observation recorded
+  in the journal. Identical polls leave it unchanged. An `unverified`
+  result requires fresh evidence on the PR or its stack.
+
+Inspection omits review bodies and private worker identifiers. Use
+`crq feedback REPO PR` for the actual feedback.
 
 ## Use a second machine
 
@@ -65,7 +101,9 @@ The second machine inspects its own checkout. The writer verifies the PR
 and records any claim. Both machines run the same `crq` agent commands.
 Verify the full head with `crq feedback example/app 12` on each machine.
 For direct diagnostics the remote form is
-`crq-v3 --agent-gateway feedback example/app 12`. A read-only gateway
+`crq-v3 --agent-gateway feedback example/app 12`. To inspect the same
+decision directly, use `crq-v3 --agent-gateway why --agent example/app 12`.
+A read-only gateway
 refuses writes. Worker, policy, publication and rollback operations
 remain on the private socket or writer host.
 

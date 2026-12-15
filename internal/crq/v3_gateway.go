@@ -77,7 +77,7 @@ func (g *AgentGateway) CloseIdleConnections() { g.transport.CloseIdleConnections
 
 func (g *AgentGateway) RoundTrip(req *http.Request) (*http.Response, error) {
 	switch req.Method + " " + req.URL.Path {
-	case "GET /api/agent", "GET /api/agent/wait", "POST /api/agent", "POST /api/agent/verify":
+	case "GET /api/agent", "GET /api/agent/inspect", "GET /api/agent/wait", "POST /api/agent", "POST /api/agent/verify":
 	default:
 		return nil, errors.New("agent gateway does not support this operation")
 	}

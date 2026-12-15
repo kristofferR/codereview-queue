@@ -62,6 +62,7 @@ func (a agentIntent) proof(key []byte) string {
 
 func (c *control) agentRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent", c.agentRead)
+	mux.HandleFunc("GET /api/agent/inspect", c.agentRead)
 	mux.HandleFunc("GET /api/agent/wait", c.agentRead)
 	key := []byte(rand.Text())
 	mux.HandleFunc("POST /api/agent/verify", func(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +150,9 @@ func (c *control) agentRead(w http.ResponseWriter, r *http.Request) {
 			if pr == 0 {
 				return nil, errors.New("no observed open pull request for this branch")
 			}
+		}
+		if r.URL.Path == "/api/agent/inspect" {
+			return c.inspectAgentView(s, now, repo, pr)
 		}
 		return c.agentView(s, now, repo, pr, q.Get("host"), receipt, q.Get("resume") == "true")
 	})

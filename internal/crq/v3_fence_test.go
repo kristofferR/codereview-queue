@@ -269,3 +269,46 @@ func TestV3FenceWaitsForRemoteMerge(t *testing.T) {
 		t.Fatalf("stale merge escaped the fence: %v %+v", err, result)
 	}
 }
+
+// A transferred repository decides from its v3 writer's rules. An override
+// accepted here released nothing and stopped the writer's review requests.
+func TestV3FenceRefusesReviewerEdits(t *testing.T) {
+	const repo = "o/pilot"
+	ctx := context.Background()
+	cfg := firingConfig()
+	store := NewMemoryStore(cfg)
+	svc := NewService(cfg, newFakeGitHub(), store, nil)
+	if _, err := svc.SetReviewers(ctx, repo, []string{"codex", "greptile"}, []string{"codex", "greptile"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fenced, err := store.Update(ctx, func(st *State) error {
+		st.SetEnrollment(repo, RepoEnrollment{Reason: v3FencePrefix + "pilot"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, set := svc.SetReviewers(ctx, repo, nil, []string{"codex"}, nil)
+	_, once := svc.SetReviewOnce(ctx, repo, []string{})
+	_, clear := svc.ClearReviewers(ctx, repo)
+	_, preview := svc.PreviewReviewers(ctx, repo, nil, []string{"codex"}, nil)
+	_, previewClear := svc.PreviewClearReviewers(ctx, repo)
+	for name, err := range map[string]error{"set": set, "once": once, "clear": clear, "preview": preview, "preview clear": previewClear} {
+		if err == nil || !strings.Contains(err.Error(), "crq-v3 rule set") {
+			t.Errorf("%s edited a repository v3 owns: %v", name, err)
+		}
+	}
+	view, err := svc.Reviewers(ctx, repo)
+	required := 0
+	for _, r := range view.Reviewers {
+		if r.Required {
+			required++
+		}
+	}
+	if st, _, _ := store.Load(ctx); err != nil || !view.V3Owner || required != 2 || st.Rev != fenced.Rev {
+		t.Fatalf("refused edits changed state or hid the owner: %+v, rev %d -> %d (%v)", view, fenced.Rev, st.Rev, err)
+	}
+	if other, err := svc.Reviewers(ctx, "o/other"); err != nil || other.V3Owner {
+		t.Fatalf("ownership leaked to another repository: %+v (%v)", other, err)
+	}
+}

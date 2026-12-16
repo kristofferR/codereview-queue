@@ -24,6 +24,17 @@ func requireV2Owner(st *State, repo string) error {
 	return nil
 }
 
+// A transferred repository is reviewed from its v3 writer's own rules. The
+// writer still compares them with the reviewers configured here before each
+// review request, agent verification and start, and refuses all three once
+// they differ. An edit here changes no requirement and stops the writer.
+func requireV2Reviewers(st *State, repo string) error {
+	if v3Fenced(st, repo) {
+		return fmt.Errorf("%s is reviewed by crq-v3, whose writer stops sending review requests once these reviewers differ from its baseline: change its rules with crq-v3 rule set", repo)
+	}
+	return nil
+}
+
 func v3LaggingWriters(st *State, now time.Time) []string {
 	return st.LaggingRoleWriters(crqstate.CapsV3Fence, now, "autoreview", "autofix", "serve")
 }

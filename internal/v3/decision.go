@@ -193,7 +193,7 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 		d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
 	}
 	if d.Action == "fix" {
-		if err := s.canFix(j, d, j.Pull.Target, "t3"); err != nil {
+		if err := s.canFix(j, d, j.Pull.Target, "t3", JournalVersion); err != nil {
 			d.AutofixBlocked = err.Error()
 		}
 	}
@@ -344,6 +344,9 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			continue
 		case deadline != nil && !now.Before(*deadline):
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
+			if cfg := s.Policy.Reviewers[status.Name]; a.requested.IsZero() && (cfg.Command != "" || cfg.Model != "") {
+				status.Reason = "no request recorded before the round deadline"
+			}
 			expired = expired || needs
 			hard = hard || status.MustAnswer
 		case review.result == "unavailable" || review.result == "failed" && !a.requested.IsZero():

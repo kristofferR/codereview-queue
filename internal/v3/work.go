@@ -209,7 +209,7 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 
 var commitRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
+func (s *State) canFix(j *Job, d Decision, target Target, runner string, version uint8) error {
 	if s.PendingReport(target.Key()) != nil {
 		return errors.New("reconcile the outstanding report action before fixing this PR")
 	}
@@ -228,6 +228,9 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 			}
 			for _, r := range d.Reviewers {
 				if r.Mode == "required" && r.AnsweredHead == "" {
+					if r.Status == "timed_out" {
+						return fmt.Errorf("required %s review missed its deadline", r.Name)
+					}
 					return fmt.Errorf("wait for the required %s review", r.Name)
 				}
 			}
@@ -259,7 +262,7 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string) error {
 			}
 		}
 	}
-	required, err := s.reviewActivity(j, d, target)
+	required, err := s.reviewActivity(j, d, target, runner == "manual" && version >= 18)
 	if err != nil {
 		return err
 	}
@@ -303,7 +306,7 @@ func (s *State) verifyPublish(e WorkEvent, now time.Time, version uint8) (Decisi
 		}
 		return d, nil
 	}
-	if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner); err != nil {
+	if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner, version); err != nil {
 		return Decision{}, err
 	}
 	if w.assignment == nil && version >= 6 {
@@ -355,7 +358,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 		if AutomatedRunner(e.Runner) && w != nil && w.Head == e.Head && w.Attempts != 0 && !e.Retry {
 			return errors.New("this head already had a fix attempt, use an explicit retry")
 		}
-		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, e.Runner)
+		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, e.Runner, version)
 	}
 	if w == nil || w.Receipt != e.Receipt || w.Target != e.Target || w.Host != e.Host || w.Acknowledged {
 		return errors.New("work needs the original host, head and active receipt")
@@ -393,14 +396,14 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 			w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
 			return errors.New("stack or base changed while preparing the checkout, or the branch or policy changed")
 		}
-		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner)
+		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner, version)
 	case "bind":
 		if w.Phase != "starting" || w.Runner == "t3" && !nameRE.MatchString(e.ThreadID) ||
 			w.Runner == "codex" && (e.ThreadID != "" || w.CancelRequested || w.expired(now)) {
 			return errors.New("only a starting worker can bind its execution")
 		}
 		if w.Runner == "codex" {
-			if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner); err != nil {
+			if err := s.canFix(j, s.evaluate(j, now, s.occupied(now)), w.Target, w.Runner, version); err != nil {
 				return err
 			}
 			if current, _ := j.manualInputs(); !w.assignment.covers(current) || w.Stack != j.Pull.Stack ||

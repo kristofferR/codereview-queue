@@ -295,3 +295,85 @@ func TestDeadlineTemporaryCommandSlot(t *testing.T) {
 		t.Fatal("expired exemption trapped capacity or lost the receipt", c)
 	}
 }
+
+// A reviewer outage: its command was delivered and never answered, while
+// another reviewer's findings wait on the same head.
+func TestSilentCommandPastDeadline(t *testing.T) {
+	end := base.Add(30 * time.Minute)
+	claim := func(p Pull, runner string) Event {
+		w := WorkEvent{Target: p.Target, Action: "claim", Runner: runner, Host: "host"}
+		if runner == "manual" {
+			w.FixBase, w.Lease = p.Head, Duration(ManualLease)
+		}
+		return Event{Version: JournalVersion, At: end, Work: &w}
+	}
+	for _, tc := range []struct {
+		name                    string
+		must, findings, running bool
+		delivery                string
+		before, after, why      string
+	}{
+		{"findings", true, true, false, "posted", "wait", "fix", "fix"},
+		// A check that started with the command cannot answer it.
+		{"running check", true, true, true, "posted", "wait", "wait", "fix"},
+		{"unconfirmed send", true, true, false, "uncertain", "wait", "wait", "wait"},
+		{"mandatory", true, false, false, "posted", "wait", "blocked", "blocked"},
+		{"required", false, false, false, "posted", "wait", "advance", "advance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p := dispatchFixture()
+			m.Policy.Rules[0].BudgetCents = nil
+			m.Policy.Reviewers["silent"] = Reviewer{Login: "silent[bot]", Command: "review"}
+			m.Policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: true}
+			m.Policy.Rules[0].Reviewers["silent"] = Selection{Mode: "required", MustAnswer: tc.must}
+			req := Request{p.Target, "silent"}
+			sent := Delivery{Handoff: 3, Status: tc.delivery, Reason: "reply lost"}
+			if tc.delivery == "posted" {
+				sent = Delivery{Handoff: 3, Status: tc.delivery, CommentID: 42, CreatedAt: base.Add(time.Second), Actor: "operator"}
+			}
+			answer := Review{Request: Request{p.Target, "bot"}, Observed: base.Add(time.Minute), Result: "clean"}
+			if tc.findings {
+				answer.Result, answer.Findings = "findings", []Finding{{ID: "one", Title: "needs a fix", Head: p.Head}}
+			}
+			reviews := []Review{answer}
+			if tc.running {
+				reviews = append(reviews, Review{Request: req, Observed: sent.CreatedAt, Result: "running"})
+			}
+			s := New()
+			for _, e := range []Event{
+				{At: base, Import: &m}, {At: base, Pull: &p, Snapshot: true}, {At: base, Reserve: &req},
+				{At: base.Add(time.Second), Delivery: &sent},
+				{At: base.Add(time.Minute), Pull: &p, Snapshot: true, Reviews: reviews},
+			} {
+				e.Version = 17 // the journal as it stood before this admission
+				apply(t, s, e)
+			}
+			for at, want := range map[time.Time]string{end.Add(-time.Second): tc.before, end: tc.after} {
+				if d, err := s.ManualDecision(p.Repo, p.PR, at, "host", 0); err != nil || d.Action != want {
+					t.Fatalf("agent at %v: want %s, got %s, %q (%v)", at.Sub(base), want, d.Action, d.Reason, err)
+				}
+			}
+			d := why(t, s, p.Target, end, tc.why)
+			reason := "no answer before the round deadline"
+			if tc.delivery != "posted" {
+				reason = "no request recorded before the round deadline"
+			}
+			if got := d.Reviewers[1]; got.Name != "silent" || got.Status != "timed_out" || got.Reason != reason || len(s.PendingReviews()) != 1 {
+				t.Fatal("deadline answered or retired the request", got)
+			}
+			// Only an interactive fixer may start. Unattended work still
+			// needs every required answer or an explicit skip.
+			if manual := s.Check(claim(p, "manual")); (manual == nil) != (tc.after == "fix") {
+				t.Fatal("wrong manual claim after the deadline:", manual)
+			}
+			earlier := claim(p, "manual")
+			earlier.Version = 17
+			if s.Check(earlier) == nil {
+				t.Fatal("an earlier journal admitted the claim")
+			}
+			if s.Check(claim(p, "t3")) == nil || tc.why == "fix" && !strings.Contains(d.AutofixBlocked, "silent review missed its deadline") {
+				t.Fatal("silent reviewer released unattended work", d)
+			}
+		})
+	}
+}

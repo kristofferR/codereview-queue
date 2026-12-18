@@ -334,5 +334,5 @@ func TestCutoverIndependentPilotsAndMeteredRollback(t *testing.T) {
 	}
 }
 func (f *fleet) take(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, repos []string, metered bool) (rolloutStatus, error) {
-	return f.takeScoped(ctx, dir, check, baseline, primary, crq.V3Transfer{Repos: repos, Metered: metered})
+	return f.takeScoped(ctx, dir, check, baseline, primary, crq.V3Transfer{Repos: repos, Metered: metered}, nil)
 }

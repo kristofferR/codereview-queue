@@ -45,7 +45,7 @@ func (fix stackPatch) build(ctx context.Context, bare, child string) (string, er
 		return "", err
 	}
 	defer os.RemoveAll(dir)
-	g := stackGit{dir: dir, env: []string{"GIT_OBJECT_DIRECTORY=" + filepath.Join(bare, "objects"),
+	g := objectGit{dir: dir, env: []string{"GIT_OBJECT_DIRECTORY=" + filepath.Join(bare, "objects"),
 		"GIT_ALLOW_PROTOCOL=", "GIT_NO_LAZY_FETCH=1", "GIT_ATTR_NOSYSTEM=1"}}
 	if err := g.prepare(ctx, bare); err != nil {
 		return "", err
@@ -93,25 +93,30 @@ func (fix stackPatch) build(ctx context.Context, bare, child string) (string, er
 	return g.object(ctx, "Merge reviewed parent fix into stacked branch\n", "commit-tree", tree, "-p", child, "-p", parent)
 }
 
-type stackGit struct {
+type objectGit struct {
 	dir string
 	env []string
 }
 
 // Use only the fetched objects. The scratch Git directory has no inherited
 // refs, hooks, grafts, attributes, merge drivers or repository configuration.
-func (g stackGit) prepare(ctx context.Context, bare string) error {
-	for _, dir := range []string{bare, filepath.Join(bare, "objects"), filepath.Join(bare, "objects", "info")} {
+func (g objectGit) init(ctx context.Context, common string) error {
+	for _, dir := range []string{common, filepath.Join(common, "objects"), filepath.Join(common, "objects", "info")} {
 		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
-			return errors.New("expected a private bare object store")
+			return errors.New("expected a local Git object store")
 		}
 	}
 	for _, file := range []string{"alternates", "http-alternates"} {
-		if _, err := os.Lstat(filepath.Join(bare, "objects", "info", file)); !errors.Is(err, os.ErrNotExist) {
-			return errors.New("stack merge forbids external object stores")
+		if _, err := os.Lstat(filepath.Join(common, "objects", "info", file)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("external Git object stores are not supported")
 		}
 	}
-	if _, err := run(ctx, g.dir, nil, "git", "init", "--bare", "--template=", "--quiet", "--object-format=sha1", "."); err != nil {
+	_, err := run(ctx, g.dir, nil, "git", "init", "--bare", "--template=", "--quiet", "--object-format=sha1", ".")
+	return err
+}
+
+func (g objectGit) prepare(ctx context.Context, bare string) error {
+	if err := g.init(ctx, bare); err != nil {
 		return err
 	}
 	config := filepath.Join(bare, "config")
@@ -143,7 +148,7 @@ func (g stackGit) prepare(ctx context.Context, bare string) error {
 	return os.WriteFile(filepath.Join(g.dir, "shallow"), data, 0600)
 }
 
-func (g stackGit) history(ctx context.Context, base, head string, parents ...string) (int64, error) {
+func (g objectGit) history(ctx context.Context, base, head string, parents ...string) (int64, error) {
 	const limit = 128
 	bad := errors.New("stack needs the exact parent fix and complete ancestry within 128 commits of the base")
 	out, err := g.git(ctx, "", "rev-list", "--timestamp", "--parents", "--max-count="+strconv.Itoa(limit+1), base+".."+head, "--")
@@ -173,12 +178,12 @@ func (g stackGit) history(ctx context.Context, base, head string, parents ...str
 	return stamp, nil
 }
 
-func (g stackGit) delta(ctx context.Context, from, to string) (string, error) {
+func (g objectGit) delta(ctx context.Context, from, to string) (string, error) {
 	return g.git(ctx, "", "diff-tree", "--no-commit-id", "--raw", "-r", "-z", "--no-renames",
 		"--no-abbrev", "--no-ext-diff", "--no-textconv", from, to, "--")
 }
 
-func (g stackGit) checkChanges(ctx context.Context, base string, deltas ...string) error {
+func (g objectGit) checkChanges(ctx context.Context, base string, deltas ...string) error {
 	seen := make(map[string]bool) // folded path -> still a file after the change
 	var blobs, names strings.Builder
 	for _, delta := range deltas {
@@ -231,10 +236,10 @@ func (g stackGit) checkChanges(ctx context.Context, base string, deltas ...strin
 	return nil
 }
 
-func (g stackGit) checkObjects(ctx context.Context, ids, kind string, each, combined int64) error {
+func (g objectGit) checkObjects(ctx context.Context, ids, kind string, each, combined int64) error {
 	out, err := g.git(ctx, ids, "cat-file", "--batch-check")
 	if err != nil || strings.Count(out, "\n") != strings.Count(ids, "\n") {
-		return fmt.Errorf("incomplete stack %s inventory", kind)
+		return fmt.Errorf("incomplete %s inventory", kind)
 	}
 	var total int64
 	for line := range strings.Lines(out) {
@@ -243,14 +248,14 @@ func (g stackGit) checkObjects(ctx context.Context, ids, kind string, each, comb
 		text, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), id+" "+kind+" ")
 		size, err := strconv.ParseInt(text, 10, 64)
 		if !ok || err != nil || size < 0 || size > each || total+size > combined {
-			return fmt.Errorf("invalid or oversized stack %s (limit %d MiB each, %d MiB combined)", kind, each>>20, combined>>20)
+			return fmt.Errorf("invalid or oversized %s (limit %d bytes each, %d bytes combined)", kind, each, combined)
 		}
 		total += size
 	}
 	return nil
 }
 
-func (g stackGit) object(ctx context.Context, input string, args ...string) (string, error) {
+func (g objectGit) object(ctx context.Context, input string, args ...string) (string, error) {
 	out, err := g.git(ctx, input, args...)
 	id, ok := strings.CutSuffix(out, "\n")
 	if err != nil || !ok || !fullSHA.MatchString(id) {
@@ -259,21 +264,21 @@ func (g stackGit) object(ctx context.Context, input string, args ...string) (str
 	return id, nil
 }
 
-type stackOutput struct{ buf strings.Builder }
+type objectOutput struct{ buf strings.Builder }
 
-func (b *stackOutput) Write(p []byte) (int, error) {
+func (b *objectOutput) Write(p []byte) (int, error) {
 	if b.buf.Len()+len(p) > 256<<10 {
-		return 0, errors.New("stack Git output exceeds 256 KiB")
+		return 0, errors.New("Git output exceeds 256 KiB")
 	}
 	return b.buf.Write(p)
 }
 
-func (g stackGit) git(ctx context.Context, input string, args ...string) (string, error) {
+func (g objectGit) git(ctx context.Context, input string, args ...string) (string, error) {
 	flags := []string{"--git-dir=.", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null",
 		"-c", "core.commitGraph=false", "-c", "merge.renames=false", "-c", "pack.threads=1"}
 	cmd := command(ctx, g.dir, strings.NewReader(input), "git", append(flags, args...)...)
 	cmd.Env = append(cmd.Env, g.env...)
-	var out stackOutput
+	var out objectOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {

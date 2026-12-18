@@ -56,14 +56,14 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 	if len(p.Checks) > 0 {
 		passed := 0
 		for _, c := range p.Checks {
-			if c.State == "pass" {
+			if c.Outcome() == "pass" {
 				passed++
 			}
 		}
 		fmt.Fprintf(&b, "\n\n### Checks (%d/%d passed)\n", passed, len(p.Checks))
 		for _, c := range p.Checks {
-			if c.State != "pass" {
-				fmt.Fprintf(&b, "\n- %s · %s", inline(c.Name), inline(c.State))
+			if c.Outcome() != "pass" {
+				fmt.Fprintf(&b, "\n- %s · %s", inline(c.Name), inline(c.Outcome()))
 				if b.Len() > bodyLimit {
 					break
 				}
@@ -74,6 +74,27 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 			if b.Len() > bodyLimit {
 				break
 			}
+		}
+	}
+	if len(d.SuggestedChecks) > 0 {
+		b.WriteString("\n\n### Suggested checks for this change\n")
+		if d.SuggestedChecks[0].Reason == "incomplete_diff" {
+			b.WriteString("\nFile list incomplete. Showing all checks suggested by matching rules.\n")
+		}
+		unseen := 0
+		for _, c := range d.SuggestedChecks {
+			if publish && c.State == "not_seen" {
+				// A private rule can name a check not yet visible on GitHub.
+				unseen++
+				continue
+			}
+			fmt.Fprintf(&b, "\n- %s (%s) · %s", inline(c.Name), inline(c.AppSlug), inline(strings.ReplaceAll(c.State, "_", " ")))
+			if b.Len() > bodyLimit {
+				break
+			}
+		}
+		if unseen > 0 {
+			fmt.Fprintf(&b, "\n- Suggested checks with no result yet · %d", unseen)
 		}
 	}
 	if d.Deadline != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 )
@@ -31,7 +34,8 @@ func connectionOf(nodes ...fields) fields {
 func pullPage() fields {
 	return fields{
 		"number": 7, "headRefOid": head, "headRefName": "feature/api", "baseRefOid": strings.Repeat("b", 40), "baseRefName": "feature/base",
-		"state": "OPEN", "title": "API change", "author": fields{"login": "alex", "__typename": "User"}, "stack": fields{"number": 17},
+		"baseRef": fields{"target": fields{"oid": strings.Repeat("b", 40)}},
+		"state":   "OPEN", "title": "API change", "author": fields{"login": "alex", "__typename": "User"}, "stack": fields{"number": 17},
 		"isDraft": false, "body": "", "reviewDecision": nil, "headRepository": fields{"nameWithOwner": "Org/App"},
 		"commits":   connectionOf(fields{"commit": fields{"oid": head, "committedDate": at.Add(-2 * time.Hour)}}),
 		"updatedAt": at, "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
@@ -42,12 +46,16 @@ func pullPage() fields {
 
 type fakeObserver struct {
 	pages      []fields
+	fileReads  int
 	calls      int
 	noStacks   bool
 	permission string
 }
 
 func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any, out any) error {
+	if strings.Contains(q, "files(first:100)") {
+		c.fileReads++
+	}
 	if !strings.HasPrefix(q, "query ") || c.calls >= len(c.pages) || vars["owner"] != "org" || vars["name"] != "app" || vars["number"] != 7 {
 		return fmt.Errorf("unexpected query %v", vars)
 	}
@@ -66,6 +74,109 @@ func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any,
 		return err
 	}
 	return json.Unmarshal(data, out)
+}
+
+func TestObserveFileCoverage(t *testing.T) {
+	rule := v3.Rule{ID: "ui", Scope: v3.Scope{Repo: "org/app"}, SuggestChecks: []v3.CheckSuggestion{{
+		CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "UI"}, Paths: []string{"web/"},
+	}}}
+	observe := func(p fields, rules ...v3.Rule) (v3.Pull, int) {
+		t.Helper()
+		c := &fakeObserver{pages: []fields{p}}
+		got, _, err := Observe(t.Context(), c, v3.Policy{Rules: rules}, "org/app", 7, at)
+		if err != nil || got.Merge != "ready" || c.calls != 1 {
+			t.Fatal(err, got)
+		}
+		return got, c.fileReads
+	}
+	p := pullPage()
+	first, second := fields{"changeType": "DELETED", "path": "web/old"}, fields{"changeType": "ADDED", "path": "api/new"}
+	files := connectionOf(first, second)
+	p["changedFiles"], p["files"] = 2, files
+	if got, n := observe(p); n != 0 || got.ChangedPaths != nil {
+		t.Fatal("unrequested diff", got)
+	}
+	if got, n := observe(p, rule); n != 1 || !slices.Equal(got.ChangedPaths, []string{"api/new", "web/old"}) {
+		t.Fatal(got)
+	}
+	for _, conclusion := range []string{"SKIPPED", "NEUTRAL"} {
+		p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
+			"__typename": "CheckRun", "name": "UI", "status": "COMPLETED", "conclusion": conclusion,
+			"checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}},
+		})}
+		if got, _ := observe(p, rule); len(got.Checks) != 1 || got.Checks[0].State != "pass" || got.Checks[0].Outcome() != strings.ToLower(conclusion) {
+			t.Fatal("a skipped or neutral check did not retain its outcome", got)
+		}
+	}
+	for _, edit := range []func(){
+		func() { first["changeType"] = "RENAMED" },
+		func() { first["changeType"] = "COPIED" },
+		func() { first["changeType"] = "MODIFIED"; first["path"] = second["path"] },
+		func() { first["path"] = "web/old"; p["changedFiles"] = 3 },
+		func() { p["changedFiles"] = 2; files["pageInfo"] = fields{"hasNextPage": true} },
+		func() { delete(p, "files") },
+	} {
+		edit()
+		if got, n := observe(p, rule); n != 1 || got.ChangedPaths != nil {
+			t.Fatal("incomplete diff may not select a subset", got)
+		}
+	}
+}
+
+func TestObserveOptionalFileErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fields  []string
+		missing bool
+		wantErr bool
+	}{
+		{"files", []string{"files"}, false, false},
+		{"missing PR", []string{"changedFiles"}, true, false},
+		{"required field", []string{"files", "reviews"}, false, true},
+		{"no error path", []string{""}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct{ Query string }
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+					return
+				}
+				page := pullPage()
+				var problems []fields
+				if strings.Contains(request.Query, "files(first:100)") {
+					for _, key := range tc.fields {
+						problem := fields{"message": "partial response"}
+						if key != "" {
+							problem["path"] = []string{"repository", "pullRequest", key}
+						}
+						problems = append(problems, problem)
+					}
+					page["changedFiles"] = 1
+					page["files"] = connectionOf(fields{"changeType": "ADDED", "path": "other"})
+					if tc.missing {
+						page = nil
+					}
+				}
+				data := fields{"repository": fields{"nameWithOwner": "org/app", "isArchived": false, "pullRequest": page}}
+				if err := json.NewEncoder(w).Encode(fields{"data": data, "errors": problems}); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer server.Close()
+			client, err := gh.NewGitHubViaServer(server.URL, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := v3.Policy{Rules: []v3.Rule{{ID: "ui", Scope: v3.Scope{Repo: "org/app"}, SuggestChecks: []v3.CheckSuggestion{{
+				CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "UI"}, Paths: []string{"web/"},
+			}}}}}
+			p, _, err := Observe(t.Context(), client, policy, "org/app", 7, at)
+			if (err != nil) != tc.wantErr || !tc.wantErr && (p.Head != head || p.ChangedPaths != nil || p.Merge != "ready") {
+				t.Fatal(p, err)
+			}
+		})
+	}
 }
 
 func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
@@ -345,7 +456,7 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 	}{{"Org/App", true}, {"fork/App", false}, {"", false}} {
 		p["headRepository"] = fields{"nameWithOwner": tc.repo}
 		client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
-		pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter)
+		pull, _, err := ObserveWith(t.Context(), client, v3.Policy{}, "org/app", 7, at, ObservationOptions{Skip: filter})
 		if err != nil || pull.ManagedHead != tc.managed || pull.HeadRepo != strings.ToLower(tc.repo) || pull.SkipReason != "skipped by policy" {
 			t.Fatalf("pull=%+v err=%v", pull, err)
 		}
@@ -355,7 +466,7 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 	}
 	p["author"] = nil
 	client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
-	if pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter); err != nil || pull.SkipReason == "" {
+	if pull, _, err := ObserveWith(t.Context(), client, v3.Policy{}, "org/app", 7, at, ObservationOptions{Skip: filter}); err != nil || pull.SkipReason == "" {
 		t.Fatalf("missing author escaped the filter: %+v %v", pull, err)
 	}
 }
@@ -434,7 +545,7 @@ func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 	}
 	want := []v3.Check{
 		{Name: "build", AppSlug: "ci-app", ID: "CR_a", State: "fail", URL: "https://github.com/org/app/runs/CR_a"},
-		{Name: "build", AppSlug: "ci-app", ID: "CR_b", State: "pass", URL: "https://github.com/org/app/runs/CR_b"},
+		{Name: "build", AppSlug: "ci-app", ID: "CR_b", State: "pass", PassReason: "neutral", URL: "https://github.com/org/app/runs/CR_b"},
 		{Name: "deploy", State: "pending", URL: "https://ci.example/deploy"},
 	}
 	for range 2 {
@@ -446,6 +557,39 @@ func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 			t.Fatalf("pull=%+v err=%v", pull, err)
 		}
 		slices.Reverse(nodes)
+	}
+}
+
+func TestObserveCleanStackWithMovedParent(t *testing.T) {
+	page := pullPage()
+	tip := strings.Repeat("c", 40)
+	page["baseRef"] = fields{"target": fields{"oid": tip}}
+	read := func() (v3.Pull, error) {
+		client := &fakeObserver{pages: []fields{page}, permission: "ADMIN"}
+		p, _, err := Observe(t.Context(), client, v3.Policy{}, "org/app", 7, at)
+		return p, err
+	}
+	for _, stack := range []any{nil, fields{"number": 17, "baseRefName": "feature/base"}} {
+		page["stack"] = stack
+		if p, err := read(); err != nil || p.Behind || p.Merge != "ready" || p.RecordedBase != "" || p.BaseHead != page["baseRefOid"] {
+			t.Fatalf("unrelated base movement: %+v %v", p, err)
+		}
+	}
+	page["stack"] = fields{"number": 17, "baseRefName": "release"}
+	if p, err := read(); err != nil || !p.Behind || p.Merge != "fix" || p.BaseHead != tip || p.RecordedBase != page["baseRefOid"] {
+		t.Fatalf("missed moved parent: %+v %v", p, err)
+	}
+	page["reviewDecision"] = "CHANGES_REQUESTED"
+	if p, err := read(); err != nil || !p.Behind || !p.ReviewBlocked || p.Merge != "blocked" {
+		t.Fatalf("lost review gate: %+v %v", p, err)
+	}
+	page["baseRef"] = nil
+	if _, err := read(); err == nil {
+		t.Fatal("accepted a missing stack parent tip")
+	}
+	page["state"] = "CLOSED"
+	if p, err := read(); err != nil || !p.Closed {
+		t.Fatalf("deleted branch prevented closure: %+v %v", p, err)
 	}
 }
 
@@ -473,6 +617,12 @@ func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 	if !reflect.DeepEqual(pull.Threads, map[string]bool{"thread:resolved": true, "thread:thread-id": false}) {
 		t.Fatalf("thread states=%v", pull.Threads)
 	}
+	first["stack"], second["stack"] = fields{"number": 17, "baseRefName": "release"}, fields{"number": 17, "baseRefName": "release"}
+	second["baseRef"] = fields{"target": fields{"oid": strings.Repeat("c", 40)}}
+	if _, _, err := readPages(); err == nil {
+		t.Fatal("accepted a stack parent that changed between pages")
+	}
+	second["baseRef"] = first["baseRef"]
 	second["commits"] = connectionOf()
 	if _, _, err := readPages(); err == nil {
 		t.Fatal("commit time disappeared during pagination")

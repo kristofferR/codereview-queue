@@ -36,6 +36,7 @@ type Pull struct {
 	BaseBranch      string   `json:"base_branch,omitempty"`
 	DefaultBranch   string   `json:"default_branch,omitempty"`
 	BaseHead        string   `json:"base_head,omitempty"`
+	RecordedBase    string   `json:"recorded_base,omitempty"` // previous base on a native child whose parent moved
 	Behind          bool     `json:"behind,omitempty"`
 	Conflict        bool     `json:"conflict,omitempty"`
 	Stack           string   `json:"stack,omitempty"`
@@ -52,6 +53,8 @@ type Pull struct {
 	Merge           string   `json:"merge,omitempty"` // ready, wait, fix or blocked
 	Reason          string   `json:"reason,omitempty"`
 	Checks          []Check  `json:"checks,omitempty"`
+	// Nil means unavailable. A complete, empty diff survives replay as [].
+	ChangedPaths []string `json:"changed_paths,omitzero"`
 	// Explicit thread states only. A missing thread never proves resolution.
 	Threads map[string]bool `json:"threads,omitempty"`
 	// Resolved thread ID to reviewer, only for authenticated submissions
@@ -88,12 +91,15 @@ func (r Review) Summary() ReviewSummary {
 
 // Legacy commit statuses have no app identity or check-run ID.
 type Check struct {
-	Name    string `json:"name"`
-	AppSlug string `json:"app_slug,omitempty"`
-	State   string `json:"state"`
-	URL     string `json:"url,omitempty"`
-	ID      string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	AppSlug    string `json:"app_slug,omitempty"`
+	State      string `json:"state"`
+	PassReason string `json:"pass_reason,omitempty"` // skipped or neutral clears the gate without a successful test
+	URL        string `json:"url,omitempty"`
+	ID         string `json:"id,omitempty"`
 }
+
+func (c Check) Outcome() string { return cmp.Or(c.PassReason, c.State) }
 
 // Request records a handoff, not an attempt to execute a command. Once a
 // worker takes it, silence or a lost response must never cause a second post.
@@ -123,6 +129,7 @@ type Review struct {
 	Handoff          uint64      `json:"handoff,omitempty"`
 	CommentID        int64       `json:"comment_id,omitempty"`
 	CommentCreatedAt time.Time   `json:"comment_created_at,omitzero"`
+	SummaryStartedAt time.Time   `json:"summary_started_at,omitzero"`
 	// Observed comes from an exact, commit-bound run, not an edit time.
 	DatedSummary   bool       `json:"dated_summary,omitempty"`
 	CheckID        string     `json:"check_id,omitempty"`
@@ -145,10 +152,11 @@ type Resolution struct {
 // Event is the wire format and the journal record. Exactly one operation is
 // allowed. At is assigned by the writer and explicit in offline traces.
 type Event struct {
-	At     time.Time `json:"at,omitzero"`
-	Import *Import   `json:"import,omitempty"`
-	Policy *Policy   `json:"policy,omitempty"`
-	Pull   *Pull     `json:"pull,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+	Import   *Import   `json:"import,omitempty"`
+	Policy   *Policy   `json:"policy,omitempty"`
+	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
+	Pull     *Pull     `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
 	Reviews []Review `json:"reviews,omitempty"`
@@ -167,6 +175,7 @@ type Event struct {
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
 	RequestID   string         `json:"request_id,omitempty"`
+	ReviewBase  string         `json:"review_base,omitempty"`
 	Review      *Review        `json:"review,omitempty"`
 	Resolve     *Resolution    `json:"resolve,omitempty"`
 	Hold        *Hold          `json:"hold,omitempty"`
@@ -330,6 +339,11 @@ type evidenceKey struct {
 // A missing head denotes work that carries across pushes, such as a thread.
 type findingKey struct{ head, id string }
 
+type modelComparison struct {
+	head string
+	base string // empty once this comparison is superseded
+}
+
 type Job struct {
 	Pull          Pull
 	Hold          string
@@ -356,6 +370,8 @@ type Job struct {
 	threads       map[string]bool
 	reopened      map[string]uint64
 	refusals      map[string]seenRefusal
+	comparisons   map[uint64]modelComparison
+	modelFindings map[findingKey]uint64
 }
 
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
@@ -536,6 +552,11 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
 		return fmt.Errorf("invalid dated review summary")
 	}
+	if !r.SummaryStartedAt.IsZero() && (version < 13 || !snapshot || r.Unbound || r.DatedSummary ||
+		r.Result != "clean" || r.CommentCreatedAt.IsZero() || !r.SummaryStartedAt.After(r.CommentCreatedAt) ||
+		!r.SummaryStartedAt.Before(r.Observed.Truncate(time.Second))) {
+		return fmt.Errorf("invalid review start from comment history")
+	}
 	if !r.CheckStartedAt.IsZero() && (!snapshot || r.CommentID != 0 || r.CheckStartedAt.After(r.Observed) ||
 		(r.Result != "clean" && r.Result != "unavailable" && r.Result != "failed")) {
 		return fmt.Errorf("invalid start time for completed review check")
@@ -572,7 +593,7 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 			return fmt.Errorf("submit a worker receipt as a standalone review")
 		}
 		if r.Result == "running" {
-			if _, held := s.activeSlot(r.Request, at); !held {
+			if _, held := s.ReviewSlot(r.Request, at); !held {
 				return fmt.Errorf("reviewer handoff no longer holds a slot")
 			}
 		}
@@ -629,6 +650,31 @@ func (s *State) Check(e Event) error {
 	if e.Version > JournalVersion {
 		return fmt.Errorf("unsupported journal version %d", e.Version)
 	}
+	if e.ReviewBase != "" {
+		if e.Version < 12 || e.Request == nil || e.RequestID == "" || s.Imported != nil {
+			return fmt.Errorf("a comparison base requires a standalone, identified model handoff at journal version 12 or later")
+		}
+		j, cfg := s.Jobs[e.Request.Key()], s.Policy.Reviewers[e.Request.Reviewer]
+		if j == nil || j.Pull.BaseHead != e.ReviewBase || cfg.Model == "" || cfg.Login != "" || cfg.Command != "" {
+			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
+		}
+	}
+	if e.Version < 14 && (e.Policy != nil || e.Import != nil) {
+		p := e.Policy
+		if e.Import != nil {
+			p = &e.Import.Policy
+		}
+		for _, r := range p.Rules {
+			if len(r.SuggestChecks) > 0 {
+				return fmt.Errorf("check suggestions require journal version 14 or later")
+			}
+		}
+		for _, reviewer := range p.Reviewers {
+			if e.Version < 11 && reviewer.OSS != nil && reviewer.OSS.PushedWithin != 0 {
+				return fmt.Errorf("reviewer activity windows require journal version 11 or later")
+			}
+		}
+	}
 	if e.Version < 7 && (e.Report != nil || e.Reported != nil) {
 		return fmt.Errorf("report receipts require journal version 7 or later")
 	}
@@ -636,7 +682,8 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
+	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil,
+		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
 		}
@@ -688,9 +735,17 @@ func (s *State) Check(e Event) error {
 		if h.ReconciledV2 || h.CancelPrior != "" {
 			return s.checkV2Reconciliation(j, h)
 		}
+	case e.RuleEdit != nil:
+		if e.Version < 14 && e.RuleEdit.Set != nil && len(e.RuleEdit.Set.SuggestChecks) > 0 {
+			return fmt.Errorf("check suggestions require journal version 14 or later")
+		}
+		if e.Version < 9 {
+			return fmt.Errorf("individual rule edits require journal version 9 or later")
+		}
+		return s.checkRuleEdit(*e.RuleEdit, e.At)
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
-			return fmt.Errorf("the active policy is bound to the fenced import")
+			return fmt.Errorf("the active baseline is bound to the transfer, use rule set or rule remove")
 		}
 		return s.validatePolicy(*e.Policy)
 	case e.Invalidate != nil:
@@ -711,12 +766,18 @@ func (s *State) Check(e Event) error {
 			p.BaseHead != "" && !nameRE.MatchString(p.BaseHead) {
 			return fmt.Errorf("invalid pull target or repository metadata")
 		}
+		if p.ChangedPaths != nil && (e.Version < 14 || !ValidChangedPaths(p.ChangedPaths)) {
+			return fmt.Errorf("expected a complete changed file list at journal version 14 or later")
+		}
 		switch p.Merge {
 		case "", "ready", "wait", "fix", "blocked":
 		default:
 			return fmt.Errorf("invalid merge verdict %q", p.Merge)
 		}
 		for _, check := range p.Checks {
+			if check.PassReason != "" && (e.Version < 14 || check.State != "pass" || check.PassReason != "skipped" && check.PassReason != "neutral") {
+				return fmt.Errorf("invalid passing check outcome for %q", check.Name)
+			}
 			if (check.State != "pass" && check.State != "pending" && check.State != "fail") ||
 				p.Merge == "ready" && check.State != "pass" {
 				return fmt.Errorf("invalid or contradictory check evidence for %q", check.Name)
@@ -724,6 +785,10 @@ func (s *State) Check(e Event) error {
 		}
 		if p.Behind && p.Merge == "ready" {
 			return fmt.Errorf("a head behind its base cannot be ready")
+		}
+		if p.RecordedBase != "" && (e.Version < 10 || p.Stack == "" || p.BaseBranch == "" || p.BaseBranch == cmp.Or(p.StackBase, p.DefaultBranch) ||
+			!p.Behind || p.BaseHead == "" || !nameRE.MatchString(p.RecordedBase) || p.RecordedBase == p.BaseHead) {
+			return fmt.Errorf("inconsistent stack parent evidence")
 		}
 		if p.Conflict && p.Merge == "ready" {
 			return fmt.Errorf("a conflicting head cannot be ready")
@@ -860,8 +925,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		j.Hold = strings.TrimSpace(e.Hold.Reason)
 		s.activate(j)
-	case e.Policy != nil:
-		s.Policy = *e.Policy
+	case e.Policy != nil || e.RuleEdit != nil:
+		if e.RuleEdit != nil {
+			s.Policy = s.Policy.edited(*e.RuleEdit)
+		} else {
+			s.Policy = *e.Policy
+		}
 		s.PolicyRevision = s.Seq
 		for _, j := range s.Jobs {
 			s.activate(j)
@@ -885,6 +954,9 @@ func (s *State) Accept(e Event) uint64 {
 			s.importJob(j, p)
 		}
 		sameHead := p.Head == j.Pull.Head
+		if len(j.comparisons) != 0 && (!sameHead || p.BaseHead != j.Pull.BaseHead || p.BaseBranch != j.Pull.BaseBranch) {
+			j.retarget(p)
+		}
 		var settledThread, ambiguous bool
 		if sameHead {
 			settledThread, ambiguous = j.resolvedBetweenReads(e)
@@ -1021,6 +1093,13 @@ func (s *State) Accept(e Event) uint64 {
 		j := s.Jobs[req.Key()]
 		round := j.Rounds[req.Head]
 		j.Revision = s.Seq
+		if e.ReviewBase != "" {
+			if j.comparisons == nil {
+				j.comparisons = make(map[uint64]modelComparison)
+				j.modelFindings = make(map[findingKey]uint64)
+			}
+			j.comparisons[s.Seq] = modelComparison{head: req.Head, base: e.ReviewBase}
+		}
 		round.attempts[req.Reviewer] = attempt{requested: e.At, handoff: s.Seq}
 		effective := s.Policy.resolve(j.Pull, e.At)
 		for request, end := range s.inFlight {
@@ -1111,6 +1190,37 @@ func (s *State) confirm(j *Job) {
 	s.activate(j)
 }
 
+// SummaryTiming asks for history only when a reused comment spans a
+// request or confirmation. The first snapshot can follow a v2 transfer.
+// Reuse a verified start only for the same comment revision.
+func (s *State) SummaryTiming(r Review) (cutoff, recovered time.Time) {
+	j := s.Jobs[r.Key()]
+	if j == nil {
+		j = &Job{Pull: Pull{Target: r.Target}}
+	}
+	for _, i := range j.seen[r.evidenceKey()] {
+		prev := j.History[i]
+		if !prev.SummaryStartedAt.IsZero() && prev.Observed.Equal(r.Observed) &&
+			prev.CommentCreatedAt.Equal(r.CommentCreatedAt) && prev.Body == r.Body {
+			return time.Time{}, prev.SummaryStartedAt
+		}
+	}
+	round := j.Rounds[r.Head]
+	if round == nil {
+		round = s.newRound(j, r.Head)
+	}
+	// An older command can still need settlement during a confirmation.
+	// Look for the first boundary the known run has not cleared.
+	start, _ := j.summaryTimes(r)
+	for _, at := range []time.Time{round.attempts[r.Reviewer].requested, round.ConfirmationAfter} {
+		if !at.IsZero() && !start.After(at) && r.Observed.Truncate(time.Second).After(at) &&
+			(cutoff.IsZero() || at.Before(cutoff)) {
+			cutoff = at
+		}
+	}
+	return cutoff, time.Time{}
+}
+
 // An edit is not a new answer. A bot can reuse its status comment if we
 // saw another run on that exact comment and commit.
 func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
@@ -1118,11 +1228,14 @@ func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
 	// A verified run can precede publication of the comment. Earlier
 	// writers recorded edits, so never treat those as dated starts.
 	if !r.DatedSummary {
-		since = r.CommentCreatedAt
+		since = cmp.Or(r.SummaryStartedAt, r.CommentCreatedAt)
 	}
 	seen := j.seen[r.evidenceKey()]
 	for _, i := range seen {
 		prev := j.History[i]
+		if !r.DatedSummary && prev.SummaryStartedAt.After(since) && !prev.Observed.After(observed) {
+			since = prev.SummaryStartedAt
+		}
 		if prev.Result == "running" && (!r.DatedSummary || prev.DatedSummary) && prev.Observed.After(since) && !prev.Observed.After(observed) {
 			since = prev.Observed
 		}
@@ -1142,6 +1255,36 @@ func (j *Job) datedUpdate(c ReviewSummary) reviewUpdate {
 	since, at := j.summaryTimes(Review{Request: Request{target, c.Reviewer}, Result: "clean", DatedSummary: true,
 		CommentID: c.CommentID, CommentCreatedAt: c.CreatedAt, Observed: c.Completed})
 	return reviewUpdate{at: at, since: since, datedSummary: true}
+}
+
+// Retargeting changes the files supplied to a model even on the same
+// head. Leave the cost, history and live lease with the old handoff.
+func (j *Job) retarget(p Pull) {
+	// A normal rebase onto the same branch can advance both tips.
+	// Its prior-head review still qualifies for a once-per-PR rule.
+	for handoff, previous := range j.comparisons {
+		if (previous.head == p.Head || p.BaseBranch != j.Pull.BaseBranch) && previous.base != p.BaseHead {
+			j.comparisons[handoff] = modelComparison{}
+		}
+	}
+	for _, r := range j.Rounds {
+		for name, a := range r.attempts {
+			if j.staleComparison(a.handoff) {
+				r.attempts[name] = attempt{handoff: a.handoff}
+			}
+		}
+	}
+	for key, handoff := range j.modelFindings {
+		if j.staleComparison(handoff) {
+			delete(j.open, key)
+			delete(j.modelFindings, key)
+		}
+	}
+}
+
+func (j *Job) staleComparison(handoff uint64) bool {
+	c, queued := j.comparisons[handoff]
+	return queued && c.base == ""
 }
 
 func (s *State) acceptReview(r Review, external bool) {
@@ -1164,6 +1307,15 @@ func (s *State) acceptReview(r Review, external bool) {
 		j.History = append(j.History, r)
 	}
 	round := j.Rounds[r.Head]
+	if j.staleComparison(r.Handoff) {
+		if r.Result != "running" {
+			delete(s.pending, r.Handoff)
+			if round.attempts[r.Reviewer].handoff == r.Handoff {
+				delete(s.inFlight, r.Request)
+			}
+		}
+		return
+	}
 	// A delayed delivery can carry unresolved work even when its clean
 	// verdict can no longer speak for the active head.
 	for _, f := range r.Findings {
@@ -1181,6 +1333,11 @@ func (s *State) acceptReview(r Review, external bool) {
 		}
 		if !resolved || !strings.HasPrefix(f.ID, "thread:") && r.Observed.After(last) {
 			j.open[k] = f
+			if _, queued := j.comparisons[r.Handoff]; queued {
+				j.modelFindings[k] = r.Handoff
+			} else {
+				delete(j.modelFindings, k)
+			}
 		}
 	}
 	if r.RetryAt != nil {

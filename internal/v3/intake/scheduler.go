@@ -14,6 +14,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 // Budgets count complete observations, not individual HTTP requests. A
@@ -45,17 +46,21 @@ type Status struct {
 }
 
 type Coverage struct {
-	ScannedAt  time.Time `json:"scanned_at,omitzero"`
-	CompleteAt time.Time `json:"complete_at,omitzero"`
-	ObservedAt time.Time `json:"observed_at,omitzero"`
-	Open       int       `json:"open"`
-	Issue      string    `json:"issue,omitempty"`
-	Archived   bool      `json:"archived,omitempty"`
+	Signals     gh.RepoSignals `json:"signals,omitzero"`
+	Suggestions []Suggestion   `json:"suggestions,omitempty"`
+	ScannedAt   time.Time      `json:"scanned_at,omitzero"`
+	CompleteAt  time.Time      `json:"complete_at,omitzero"`
+	ObservedAt  time.Time      `json:"observed_at,omitzero"`
+	Open        int            `json:"open"`
+	Issue       string         `json:"issue,omitempty"`
+	Archived    bool           `json:"archived,omitempty"`
+	previous    gh.RepoSignals
+	previousAt  time.Time
 }
 
-// Only expose typed causes. Transport errors can contain request URLs and
+// ReadProblem only exposes typed causes. Transport errors can contain request URLs and
 // private GitHub responses. Keep a successful scan distinct from a PR read.
-func problem(err error) string {
+func ReadProblem(err error) string {
 	var api *gh.APIError
 	var quota *gh.RateLimitError
 	switch {
@@ -81,16 +86,21 @@ func problem(err error) string {
 	}
 }
 
-func (s *Scheduler) RecordScan(repo string, open int, archived bool, renamed string, err error) {
+func (s *Scheduler) RecordScan(repo string, listing github.Listing) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := s.status.Repositories[repo]
-	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), open, archived
-	c.Issue = problem(err)
-	if renamed != "" {
-		c.Issue = "renamed to " + renamed + ", check allowlist and policy"
-	} else if err == nil {
+	c.previous, c.previousAt = c.Signals, c.ScannedAt
+	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), listing.Open, listing.Archived
+	c.Signals = gh.RepoSignals{}
+	c.Issue = ReadProblem(listing.Err)
+	if listing.RenamedTo != "" {
+		c.Issue = "renamed to " + listing.RenamedTo + ", check allowlist and policy"
+	} else if listing.Err == nil {
 		c.CompleteAt = c.ScannedAt
+		if !listing.Archived {
+			c.Signals = listing.Signals
+		}
 	}
 	s.status.Repositories[repo] = c
 }
@@ -103,7 +113,7 @@ func (s *Scheduler) recordRead(t target, err error) bool {
 	}
 	key := v3.Key(t.repo, t.pr)
 	if err != nil {
-		s.status.ReadFailures[key] = problem(err)
+		s.status.ReadFailures[key] = ReadProblem(err)
 		return true
 	}
 	delete(s.status.ReadFailures, key)
@@ -406,7 +416,7 @@ func (s *Scheduler) failed(operation string, err error) bool {
 	}
 	if until.After(s.status.BlockedUntil) {
 		s.status.BlockedUntil = until
-		s.status.BlockedBy = problem(err)
+		s.status.BlockedBy = ReadProblem(err)
 	}
 	s.status.LastFailure = operation + " throttled"
 	signal(s.wake)
@@ -548,7 +558,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 			if !current {
 				check.err = errors.New("a newer GitHub delivery superseded this verification")
 			} else if err != nil {
-				check.err = errors.New(problem(err))
+				check.err = errors.New(ReadProblem(err))
 			}
 			close(check.done)
 		}

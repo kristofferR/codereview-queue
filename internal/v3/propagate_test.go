@@ -54,6 +54,23 @@ func propagationFixture(t *testing.T) (*State, *bytes.Buffer, Pull, Pull, Propag
 	return s, buf, p, child, Propagation{StackGrant: grant}
 }
 
+func TestPropagationRequiresExactRecordedBase(t *testing.T) {
+	s, _, _, child, g := propagationFixture(t)
+	child.RecordedBase = g.Base
+	if s.Check(Event{Version: 9, At: s.Now, Pull: &child, Snapshot: true}) == nil {
+		t.Error("recorded a new stack field in an older journal version")
+	}
+	apply(t, s, Event{Version: JournalVersion, At: s.Now, Pull: &child, Snapshot: true})
+	if plan, err := s.PlanStack(child.Target, s.Now); err != nil || plan.Base != g.Base {
+		t.Fatalf("exact published parent: %+v %v", plan, err)
+	}
+	child.RecordedBase = strings.Repeat("1", 40)
+	apply(t, s, Event{Version: JournalVersion, At: s.Now, Pull: &child, Snapshot: true})
+	if _, err := s.PlanStack(child.Target, s.Now); err == nil || !strings.Contains(err.Error(), "recorded base") {
+		t.Fatalf("unrelated parent change: %v", err)
+	}
+}
+
 func TestPropagationGrant(t *testing.T) {
 	s, buf, parent, child, g := propagationFixture(t)
 	record := func(e Event) uint64 {

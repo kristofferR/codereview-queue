@@ -178,6 +178,8 @@ func (s *Service) PrepareV3(st *State, t V3Transfer, now time.Time) error {
 		eligible := view.Enabled
 		if slices.Contains(t.NewRepos, repo) {
 			eligible = !known && view.Source == "off"
+		} else if view.Source == "off" {
+			return fmt.Errorf("%s is outside this host's v2 allowlist, check crq repos list on every host", repo)
 		}
 		if !eligible || known != wasKnown || !reflect.DeepEqual(rec, old) {
 			return fmt.Errorf("%s is disabled or its saved enrollment changed", repo)

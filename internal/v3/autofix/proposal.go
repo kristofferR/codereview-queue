@@ -203,7 +203,10 @@ func (c Checkout) Propose(ctx context.Context, d v3.Decision, m Model, notes str
 	if err != nil {
 		return Proposal{}, err
 	}
-	data, err := codexResponse(ctx, m, prompt, d.Work.LeaseUntil)
+	if _, _, err := CommitAuthor(); err != nil {
+		return Proposal{}, err
+	}
+	data, err := codexResponse(ctx, m, prompt, editSchema, d.Work.LeaseUntil)
 	if err != nil {
 		return Proposal{}, err
 	}

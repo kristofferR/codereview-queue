@@ -334,6 +334,68 @@ func TestFixerFleetInterruptedReceipts(t *testing.T) {
 	}
 }
 
+func TestFixerFleetHostBeforeTransfer(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, name := range []string{"HOME", "XDG_STATE_HOME", "CRQ_V3_DIR"} {
+		t.Setenv(name, "")
+	}
+	writer := filepath.Join(dir, "missing-writer")
+	for _, name := range []string{"git", "t3", "validator"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	path := filepath.Join(dir, "fleet.json")
+	data := fmt.Sprintf(`{"repos":[{"repo":"O/R","prs":[2,1],"provider":"fake","model":"test","publish":true,"validate":%q}]}`, filepath.Join(dir, "validator"))
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--fleet", path, "--check-host"}
+	check := func(want bool) {
+		t.Helper()
+		var out bytes.Buffer
+		err := run(t.Context(), append([]string{"fixer"}, args...), nil, &out)
+		var got struct {
+			Passed bool            `json:"host_checks_passed"`
+			Repos  []fixerHostRepo `json:"repos"`
+		}
+		if (err == nil) != want || json.Unmarshal(out.Bytes(), &got) != nil || got.Passed != want ||
+			len(got.Repos) != 1 || got.Repos[0].Repo != "o/r" || !slices.Equal(got.Repos[0].PRs, []int{1, 2}) ||
+			len(got.Repos[0].ValidatorSHA256) != 64 || strings.Contains(out.String(), dir) || !got.Repos[0].Publish || (len(got.Repos[0].Problems) == 0) != want ||
+			strings.Contains(out.String(), `"ready"`) || strings.Contains(out.String(), `"eligible"`) {
+			t.Fatalf("unexpected host-only report: %v %s", err, out.String())
+		}
+	}
+	check(true)
+	if err := run(t.Context(), append([]string{"--dir", writer, "fixer"}, args...), nil, io.Discard); err != nil {
+		t.Fatal("host check used a missing writer directory", err)
+	}
+	for _, cmd := range [][]string{
+		{"fixer", "--fleet", path, "--check"},
+		{"fixer", "--fleet", path, "--once"},
+		{"fixer", "o/r", "--once", "--provider", "fake", "--model", "test"},
+		{"review", "audit", "o/r", "1", "--id", "test", "--head", "abc", "--source", ".", "--check"},
+	} {
+		if err := run(t.Context(), cmd, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "set --dir") {
+			t.Fatal("writer command lacks directory guard", cmd, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(dir, "t3")); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	for _, mode := range []string{"--check", "--once"} {
+		if err := fixerCommand(t.Context(), writer, append(args, mode), io.Discard); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Fatal("ambiguous check mode", mode, err)
+		}
+	}
+	if _, err := os.Stat(writer); !os.IsNotExist(err) {
+		t.Fatal("host check created a writer directory", err)
+	}
+}
+
 // Neither blocked claim may prevent the other repository from reaching
 // the writer. Unexpected commands fail here, before any external process.
 func TestFixerFleetCheckAndSharedLocks(t *testing.T) {

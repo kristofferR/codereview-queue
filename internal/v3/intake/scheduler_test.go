@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 func scheduler(t *testing.T) *Scheduler {
@@ -463,23 +465,91 @@ func TestFullQueueBackpressuresDiscoveryInsteadOfLosingTail(t *testing.T) {
 	})
 }
 
+func TestSuggestionsUseConsecutiveScansWithoutOpenPRs(t *testing.T) {
+	const repo = "acme/repo"
+	s := scheduler(t)
+	now := time.Now().UTC()
+	p := v3.Policy{Reviewers: map[string]v3.Reviewer{
+		"public":   {OSS: &v3.Eligibility{}},
+		"active":   {OSS: &v3.Eligibility{Stars: 10, Licenses: []string{"MIT"}, PushedWithin: v3.Duration(time.Hour)}},
+		"invite":   {OSS: &v3.Eligibility{Approval: true}},
+		"disabled": {OSS: &v3.Eligibility{}},
+		"scoped":   {OSS: &v3.Eligibility{}},
+	}, Rules: []v3.Rule{
+		{Scope: v3.Scope{Repo: repo}, Reviewers: map[string]v3.Selection{"disabled": {Mode: "off"}}},
+		{Scope: v3.Scope{Label: "docs"}, Reviewers: map[string]v3.Selection{"scoped": {Mode: "required"}}},
+		{Scope: v3.Scope{Repo: "another/repo"}, Reviewers: map[string]v3.Selection{"public": {Mode: "optional"}}},
+		{Expires: &now, Reviewers: map[string]v3.Selection{"active": {Mode: "off"}}},
+	}}
+	scan := github.Listing{Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 9, License: "MIT", PushedAt: now}}
+	read := func() []Suggestion {
+		s.RecordScan(repo, scan)
+		return s.ReviewerStatus(p, time.Now()).Repositories[repo].Suggestions
+	}
+	if got := read(); len(got) != 1 || got[0].Reviewer != "public" || got[0].NewlyEligible {
+		t.Fatalf("baseline: %+v", got)
+	}
+	scan.Signals.Stars++
+	if got := read(); len(got) != 2 || got[0].Reviewer != "active" || !got[0].NewlyEligible || got[0].Previous == nil ||
+		got[0].Previous.Stars != 9 || got[1].NewlyEligible {
+		t.Fatalf("threshold: %+v", got)
+	}
+	if got := read(); len(got) != 2 || got[0].NewlyEligible || len(s.Status().Repositories[repo].Suggestions) != 0 {
+		t.Fatalf("repeated or stored suggestion: %+v", got)
+	}
+	if got := s.ReviewerStatus(p, now.Add(2*time.Hour)).Repositories[repo].Suggestions; len(got) != 1 {
+		t.Fatalf("expired activity: %+v", got)
+	}
+	scan.Signals.License = "Apache-2.0"
+	if got := read(); len(got) != 1 {
+		t.Fatalf("wrong license: %+v", got)
+	}
+	scan.Signals.License = "MIT"
+	for _, push := range []time.Time{{}, now.Add(time.Hour), now.Add(-2 * time.Hour)} {
+		scan.Signals.PushedAt = push
+		if got := read(); len(got) != 1 {
+			t.Fatalf("activity %v: %+v", push, got)
+		}
+	}
+	scan.Signals.PushedAt = now
+	if got := read(); len(got) != 2 || !got[0].NewlyEligible {
+		t.Fatalf("reactivation: %+v", got)
+	}
+	scan.Signals.Visibility = "PRIVATE"
+	if got := read(); len(got) != 0 {
+		t.Fatalf("private project: %+v", got)
+	}
+	scan.Signals.Visibility = "PUBLIC"
+	scan.Err = gh.ErrNotFound
+	if got := read(); len(got) != 0 {
+		t.Fatalf("incomplete discovery: %+v", got)
+	}
+	scan.Err = nil
+	if got := read(); len(got) != 2 || got[0].NewlyEligible || got[1].NewlyEligible {
+		t.Fatalf("missing baseline: %+v", got)
+	}
+}
+
 func TestCoverageSeparatesListingFromIndividualReadHealth(t *testing.T) {
 	s := scheduler(t)
 	const repo = "acme/repo"
-	s.RecordScan(repo, 3, false, "", nil)
+	s.RecordScan(repo, github.Listing{Open: 3, Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 42}})
 	good := s.Status()
-	s.RecordScan(repo, 0, false, "acme/new", gh.ErrNotFound)
+	s.RecordScan(repo, github.Listing{RenamedTo: "acme/new", Err: gh.ErrNotFound})
 	s.recordRead(target{repo, 7}, &gh.APIError{Status: 401, Body: "private response"})
 	s.recordRead(target{repo, 8}, nil)
 	st := s.Status()
 	key := repo + "#7"
+	if good.Repositories[repo].Signals.Stars != 42 || st.Repositories[repo].Signals.Visibility != "" {
+		t.Fatal("repository signals should be available only on a complete current scan")
+	}
 	if !st.Repositories[repo].CompleteAt.Equal(good.Repositories[repo].CompleteAt) || good.Repositories[repo].Issue != "" ||
 		!strings.Contains(st.Repositories[repo].Issue, "acme/new") || st.Repositories[repo].ObservedAt.IsZero() ||
 		!strings.Contains(st.ReadFailures[key], "credentials") || strings.Contains(st.ReadFailures[key], "private") {
 		t.Fatalf("missing or unsafe coverage: %+v", st)
 	}
 	s.recordRead(target{repo, 7}, nil)
-	s.RecordScan(repo, 4, false, "", nil)
+	s.RecordScan(repo, github.Listing{Open: 4})
 	if len(s.Status().ReadFailures) != 0 || s.Status().Repositories[repo].Issue != "" || st.ReadFailures[key] == "" {
 		t.Fatal("recovery lost or mutated prior snapshot")
 	}

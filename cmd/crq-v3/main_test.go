@@ -157,6 +157,21 @@ func TestWorkerReattachesToJournal(t *testing.T) {
 	}
 }
 
+func TestSuggestedChecksCLI(t *testing.T) {
+	dir := t.TempDir()
+	start(t, dir)
+	cli(t, dir, "rule", "set", "web", "o/r", "--suggest-check", "github-actions:UI tests", "--paths", "web/,bun.lock")
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"a","changed_paths":["web/private.ts"]}}`)
+	got := cli(t, dir, "why", "o/r", "1")
+	if !strings.Contains(got, `"suggested_checks"`) || !strings.Contains(got, `"path_match"`) || strings.Contains(got, "private.ts") {
+		t.Fatal(got)
+	}
+	cli(t, dir, "event", `{"pull":{"repo":"o/r","pr":1,"head":"b","changed_paths":["api/server.go"]}}`)
+	if out := cli(t, dir, "replay", filepath.Join(dir, "events.jsonl")); strings.Contains(out, "suggested_checks") || !strings.Contains(out, `"head": "b"`) {
+		t.Fatal(out)
+	}
+}
+
 func TestRulePreviewBacklog(t *testing.T) {
 	dir := t.TempDir()
 	start(t, dir)
@@ -178,6 +193,56 @@ func TestRulePreviewBacklog(t *testing.T) {
 	}
 	if cli(t, dir, "status", "o/r", "3") != before {
 		t.Fatal("preview changed policy or journal")
+	}
+}
+
+func TestTransferredRuleCLI(t *testing.T) {
+	dir := t.TempDir()
+	m := v3.Import{SHA256: strings.Repeat("a", 64), Repos: []string{"o/r"}, Primary: "audit", FenceID: "pilot", WriterHost: "host",
+		Policy: v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]"}},
+			Rules: []v3.Rule{{ID: "baseline", Scope: v3.Scope{Repo: "o/r"}, Reviewers: map[string]v3.Selection{"audit": {Mode: "required", MustAnswer: true}}}}}}
+	record, err := json.Marshal(v3.Event{Version: 8, At: time.Now().UTC().Add(-time.Minute), Import: &m})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), append(record, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, stop := start(t, dir)
+	baseline := cli(t, dir, "policy")
+	var preview rulePreview
+	raw := cli(t, dir, "rule", "preview", "slower", "o/r", "--prs", "2,3", "--deadline", "1h")
+	if json.Unmarshal([]byte(raw), &preview) != nil || len(preview.Unknown) != 2 || cli(t, dir, "policy") != baseline {
+		t.Fatal(raw)
+	}
+	cli(t, dir, "rule", "set", "slower", "o/r", "--prs", "2,3", "--deadline", "1h")
+	stop()
+	start(t, dir)
+	var p v3.Policy
+	if json.Unmarshal([]byte(cli(t, dir, "policy")), &p) != nil || len(p.Rules) != 2 || p.Rules[1].ID != "slower" {
+		t.Fatal("lost scoped edit on upgrade and restart", p)
+	}
+	trace := filepath.Join(dir, "events.jsonl")
+	var simulated snapshot
+	raw = cli(t, dir, "replay", trace, "--remove", "slower")
+	if json.Unmarshal([]byte(raw), &simulated) != nil || len(simulated.Policy.Rules) != 1 || simulated.Policy.Rules[0].ID != "baseline" {
+		t.Fatal(raw)
+	}
+	for _, args := range [][]string{
+		{"replay", trace, "--remove", "baseline"},
+		{"replay", trace, "--rule", "skip", "o/r", "--skip", "audit"},
+		{"rule", "remove", "baseline"},
+		{"rule", "preview", "skip", "o/r", "--skip", "audit"},
+		{"rule", "set", "skip", "o/r", "--skip", "audit"},
+		{"event", `{"rule_edit":{"id":"slower"}}`},
+	} {
+		if run(t.Context(), append([]string{"--dir", dir}, args...), nil, io.Discard) == nil {
+			t.Fatal("accepted", args)
+		}
+	}
+	cli(t, dir, "rule", "remove", "slower")
+	if got := cli(t, dir, "policy"); got != baseline {
+		t.Fatal("changed the imported policy", got)
 	}
 }
 
@@ -283,6 +348,34 @@ func TestWaitRecoversAfterWriterRestart(t *testing.T) {
 			t.Fatalf("after restart: %q, %d calls, %v", out.String(), calls, err)
 		}
 	})
+}
+
+func TestReplayScopedDeadline(t *testing.T) {
+	const trace = `{"at":"2026-01-01T00:00:00Z","policy":{"reviewers":{"bot":{"model":"test"}},"rules":[{"id":"gate","deadline":"30m","reviewers":{"bot":{"mode":"required"}}}]}}
+{"at":"2026-01-01T00:01:00Z","pull":{"repo":"o/r","pr":1,"head":"a","merge":"ready"}}
+{"at":"2026-01-01T00:02:00Z","pull":{"repo":"o/r","pr":2,"head":"b","merge":"ready"}}
+`
+	check := func(at, want string, opts ...string) {
+		t.Helper()
+		args := append([]string{"-", "--at", at}, opts...)
+		var out bytes.Buffer
+		var got snapshot
+		if err := replay(args, strings.NewReader(trace), &out); err != nil || json.Unmarshal(out.Bytes(), &got) != nil ||
+			got.Now.Format(time.RFC3339) != at || len(got.Jobs) != 2 || got.Jobs[0].Action != want || got.Jobs[1].Action != "review" {
+			t.Fatalf("%q: %v %s", args, err, out.String())
+		}
+	}
+	edit := []string{"--rule", "quick", "o/r", "--prs", "1", "--deadline", "5m", "--expires", "2026-01-01T00:10:00Z"}
+	check("2026-01-01T00:06:00Z", "review")
+	check("2026-01-01T00:06:00Z", "advance", edit...)
+	check("2026-01-01T00:10:00Z", "review", edit...)
+	for _, opts := range [][]string{
+		{"--at", "2026-01-01T00:01:59Z"}, {"--at", "bad"}, {"--rule"}, {"--remove"}, {"--at", "2026-01-01T00:06:00Z", "--why", "o/r", "1"},
+	} {
+		if replay(append([]string{"-"}, opts...), strings.NewReader(trace), io.Discard) == nil {
+			t.Fatal("accepted", opts)
+		}
+	}
 }
 
 func TestReplayDecisionTimeline(t *testing.T) {

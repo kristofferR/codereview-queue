@@ -35,16 +35,17 @@ const handoverFile = "handover.json"
 const frozenFile = "frozen-v2.json"
 
 type rolloutStatus struct {
-	Mode          string   `json:"mode"`
-	ID            string   `json:"id,omitempty"`
-	Repos         []string `json:"repos"`
-	Metered       bool     `json:"metered"`
-	SharedPrimary bool     `json:"shared_primary,omitempty"`
-	NewRepos      []string `json:"new_repos,omitempty"`
-	CarryQueue    bool     `json:"carry_queue,omitempty"`
-	Revision      int64    `json:"revision"`
-	Historical    int      `json:"historical_jobs"`
-	Epoch         int64    `json:"primary_epoch,omitempty"`
+	Mode          string          `json:"mode"`
+	ID            string          `json:"id,omitempty"`
+	Repos         []string        `json:"repos"`
+	Metered       bool            `json:"metered"`
+	SharedPrimary bool            `json:"shared_primary,omitempty"`
+	NewRepos      []string        `json:"new_repos,omitempty"`
+	CarryQueue    bool            `json:"carry_queue,omitempty"`
+	Revision      int64           `json:"revision"`
+	Historical    int             `json:"historical_jobs"`
+	Epoch         int64           `json:"primary_epoch,omitempty"`
+	Observation   *cutoverPreview `json:"observation,omitempty"`
 }
 
 func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
@@ -60,6 +61,10 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	shared := fs.Bool("shared-primary", false, "reserve the metered reviewer with v2 for each command")
 	carry := fs.Bool("carry-queue", false, "transfer unsent reviews in queue order")
 	add := fs.String("new-repos", "", "subset of --repos currently outside v2, with unattended fixes disabled")
+	var observe bool
+	if mode == "check" {
+		fs.BoolVar(&observe, "observe", false, "compare open PRs with the proposed transfer in memory")
+	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -105,7 +110,14 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 			t.NewRepos = strings.Split(strings.ToLower(*add), ",")
 			slices.Sort(t.NewRepos)
 		}
-		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t)
+		var client cutoverObserver
+		if observe {
+			client, _, err = observationClient(false)
+			if err != nil {
+				return err
+			}
+		}
+		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t, client)
 		if err != nil {
 			return err
 		}
@@ -118,9 +130,12 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	return printJSON(out, result)
 }
 
-func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, t crq.V3Transfer) (rolloutStatus, error) {
+func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline v3.Policy, primary string, t crq.V3Transfer, observer cutoverObserver) (rolloutStatus, error) {
 	repos := t.Repos
 	result := rolloutStatus{Mode: "check", Repos: repos, Metered: t.Metered, SharedPrimary: t.SharedPrimary, NewRepos: t.NewRepos, CarryQueue: t.CarryQueue}
+	if observer != nil && !check {
+		return result, errors.New("observation requires cutover check")
+	}
 	for _, repo := range t.NewRepos {
 		owner, name, _ := strings.Cut(repo, "/")
 		if !v3.ValidRepo(repo) || !slices.Contains(repos, repo) {
@@ -177,6 +192,7 @@ func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline
 		}
 	}
 	// Exercise every gate, including the actual importer, before the CAS.
+	original := before // PrepareV3 copies the maps it changes, including the temporary queue holds.
 	now := time.Now().UTC()
 	if err := f.service.PrepareV3(&before, h.Transfer, now); err != nil {
 		return result, err
@@ -195,7 +211,10 @@ func (f *fleet) takeScoped(ctx context.Context, dir string, check bool, baseline
 		return result, err
 	}
 	if check {
-		return result, nil
+		if observer != nil {
+			result.Observation, err = previewCutover(ctx, observer, original, seed, now, f.service.ConfigIn(before, ""))
+		}
+		return result, err
 	}
 	data, err := json.Marshal(h)
 	if err != nil {
@@ -262,7 +281,7 @@ func (f *fleet) makeSeed(st crq.State, h handover, baseline v3.Policy, primary s
 	if m.WriterHost == "" {
 		m.WriterHost = "preview"
 	}
-	e := v3.Event{At: now, Import: &m}
+	e := v3.Event{At: now, Version: v3.JournalVersion, Import: &m}
 	if err := v3.New().Check(e); err != nil {
 		return nil, m, err
 	}

@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
 type Observer interface {
@@ -20,15 +22,25 @@ var objectID = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 // Most PRs need one query. Continue only connections that have more pages.
 // PullRequest.statusCheckRollup is scoped to the head and includes both check
 // runs and legacy commit statuses, including their paginated tails.
-const query = `query Observe($owner:String!, $name:String!, $number:Int!,
+const queryStart = `query Observe($owner:String!, $name:String!, $number:Int!,
   $Labels:String, $Reviews:String, $Comments:String, $Threads:String, $Checks:String,
   $skipLabels:Boolean = false, $skipReviews:Boolean = false, $skipComments:Boolean = false,
   $skipThreads:Boolean = false, $skipChecks:Boolean = false) {
   viewer { login }
   repository(owner:$owner, name:$name) {
     nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
-    pullRequest(number:$number) {
+    pullRequest(number:$number) {`
+
+const diffFields = `
+      changedFiles
+      files(first:100) {
+        totalCount pageInfo { hasNextPage }
+        nodes { path changeType }
+      }`
+
+const queryBody = `
       number headRefOid headRefName baseRefOid baseRefName state title body isDraft updatedAt
+      baseRef { target { oid } }
       headRepository { nameWithOwner }
       commits(last:1) { nodes { commit { oid committedDate } } }
       mergeable mergeStateStatus reviewDecision author { login __typename } stack { number baseRefName }
@@ -159,6 +171,7 @@ type pullInfo struct {
 	HeadRepository                                   struct{ NameWithOwner string }
 	StackNumber                                      int
 	StackBase                                        string
+	stackTip                                         string
 }
 
 type repository struct {
@@ -170,9 +183,37 @@ type repository struct {
 	LicenseInfo               struct{ SPDXID string }
 }
 
+type changedFile struct {
+	Path, ChangeType string
+}
+
+// A rename does not include its source path. Partial coverage would silently
+// drop checks, so fall back to the entire matching set without another read.
+func changedPaths(total *int, files connection[changedFile]) []string {
+	if total == nil || files.TotalCount == nil || files.PageInfo == nil || files.PageInfo.HasNextPage == nil ||
+		*files.PageInfo.HasNextPage || files.Nodes == nil || *total != len(files.Nodes) || *files.TotalCount != *total {
+		return nil
+	}
+	paths := make([]string, len(files.Nodes))
+	for i, f := range files.Nodes {
+		switch f.ChangeType {
+		case "ADDED", "CHANGED", "DELETED", "MODIFIED":
+			paths[i] = f.Path
+		default:
+			return nil
+		}
+	}
+	if !v3.ValidChangedPaths(paths) {
+		return nil
+	}
+	slices.Sort(paths)
+	return paths
+}
+
 type response struct {
-	Viewer     struct{ Login string }
-	Repository struct {
+	requestedFiles, fileError bool
+	Viewer                    struct{ Login string }
+	Repository                struct {
 		repository
 		IsArchived  *bool
 		PullRequest struct {
@@ -181,12 +222,23 @@ type response struct {
 			IsDraft              *bool
 			Commits              commits
 			Stack                *stack
+			BaseRef              struct{ Target oid }
 			Labels               connection[label]
+			ChangedFiles         *int
+			Files                connection[changedFile]
 			Reviews, Comments    connection[message]
 			ReviewThreads        connection[thread]
 			StatusCheckRollup    *rollup
 		}
 	}
+}
+
+func (r *response) AcceptGraphQLError(path []any) bool {
+	if !r.requestedFiles || len(path) < 3 || path[0] != "repository" || path[1] != "pullRequest" || path[2] != "files" && path[2] != "changedFiles" {
+		return false
+	}
+	r.fileError = true
+	return true
 }
 
 type snapshot struct {
@@ -199,6 +251,7 @@ type snapshot struct {
 	reviews, comments connection[message]
 	threads           connection[thread]
 	checks            connection[check]
+	paths             []string
 }
 
 func collect[T any](vars map[string]any, key string, dst *connection[T], page connection[T]) error {
@@ -228,25 +281,30 @@ func collect[T any](vars map[string]any, key string, dst *connection[T], page co
 	return nil
 }
 
-func read(ctx context.Context, client Observer, repo string, pr int, needsStack bool) (snapshot, error) {
+func read(ctx context.Context, client Observer, repo string, pr int, needsStack, withFiles bool) (snapshot, error) {
 	owner, name, _ := strings.Cut(repo, "/")
 	vars := map[string]any{"owner": owner, "name": name, "number": pr}
 	var s snapshot
-	q := query
 	for {
 		var result response
+		q := queryStart + queryBody
+		if withFiles && s.Number == 0 {
+			result.requestedFiles = true
+			q = queryStart + diffFields + queryBody
+		}
 		// A missing field must not pass the merge or policy gates. Explicit
 		// null is valid for no statuses, no required review and no stack.
 		result.Repository.PullRequest.StatusCheckRollup = &rollup{}
 		result.Repository.PullRequest.ReviewDecision = new(string)
-		if q == query {
+		if s.stackUnavailable {
+			q = strings.Replace(q, "stack { number baseRefName }", "", 1)
+		} else {
 			result.Repository.PullRequest.Stack = &stack{}
 		}
 		if err := client.GraphQL(ctx, q, vars, &result); err != nil {
 			// Older GitHub installations lack stacks. Never fall back when a
 			// rule might depend on this field to select the right reviewers.
-			if !needsStack && s.Number == 0 && q == query && strings.Contains(err.Error(), "Field 'stack' doesn't exist on type 'PullRequest'") {
-				q = strings.Replace(query, "stack { number baseRefName }", "", 1)
+			if !needsStack && s.Number == 0 && !s.stackUnavailable && strings.Contains(err.Error(), "Field 'stack' doesn't exist on type 'PullRequest'") {
 				s.stackUnavailable = true
 				continue
 			}
@@ -254,6 +312,12 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 		}
 		r := result.Repository
 		p := r.PullRequest
+		if result.fileError && p.Number == 0 {
+			// A failed non-null field can null the entire PR. Retry once
+			// without the advisory selection, never trusting a missing gate.
+			withFiles = false
+			continue
+		}
 		if r.IsArchived == nil || p.Body == nil || p.IsDraft == nil ||
 			!strings.EqualFold(r.NameWithOwner, repo) || p.Number != pr || !objectID.MatchString(p.HeadRefOID) ||
 			!objectID.MatchString(p.BaseRefOID) || p.HeadRefName == "" || p.BaseRefName == "" || p.UpdatedAt.IsZero() {
@@ -271,10 +335,21 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack 
 				return snapshot{}, fmt.Errorf("missing pull request stack number")
 			}
 			p.StackNumber, p.StackBase = p.Stack.Number, p.Stack.BaseRefName
+			// GitHub can report CLEAN while baseRefOid still refers to
+			// the old parent. Only native children require the live tip.
+			if p.State == "OPEN" && !r.archived && p.BaseRefName != cmp.Or(p.StackBase, r.DefaultBranchRef.Name) {
+				p.stackTip = p.BaseRef.Target.OID
+				if !objectID.MatchString(p.stackTip) {
+					return snapshot{}, fmt.Errorf("missing or invalid stack parent branch tip")
+				}
+			}
 		}
 		if s.Number != 0 && (s.pullInfo != p.pullInfo || s.repository != r.repository ||
 			s.viewer != result.Viewer.Login || !slices.Equal(s.Commits.Nodes, p.Commits.Nodes)) {
 			return snapshot{}, fmt.Errorf("pull request changed during observation")
+		}
+		if result.requestedFiles && !result.fileError {
+			s.paths = changedPaths(p.ChangedFiles, p.Files)
 		}
 		s.repository, s.pullInfo = r.repository, p.pullInfo
 		s.viewer, s.Commits = result.Viewer.Login, p.Commits

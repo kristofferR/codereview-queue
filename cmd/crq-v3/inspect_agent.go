@@ -22,6 +22,7 @@ import (
 // Keep private evidence, submission receipts and T3 identifiers out of it.
 type agentInspection struct {
 	v3.Target
+	v3.Advice
 	Branch            string              `json:"branch,omitempty"`
 	Enabled           bool                `json:"enabled"`
 	Action            string              `json:"action"`
@@ -31,6 +32,8 @@ type agentInspection struct {
 	Merge             string              `json:"merge"`
 	MergeReason       string              `json:"merge_reason,omitempty"`
 	Behind            bool                `json:"behind,omitempty"`
+	RecordedBase      string              `json:"recorded_base,omitempty"`
+	RestackOnto       *v3.Target          `json:"restack_onto,omitempty"`
 	OpenFindings      int                 `json:"open_findings"`
 	PendingChecks     int                 `json:"pending_checks"`
 	FailedChecks      int                 `json:"failed_checks"`
@@ -68,9 +71,11 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	c.dispatchStatus(&d)
 	p := d.Pull
 	v := agentInspection{
+		Advice: v3.Advice{AdvisoryLabels: d.AdvisoryLabels, DecisionPacket: d.DecisionPacket},
 		Target: p.Target, Branch: p.Branch, Enabled: c.agentEnabled(repo), Action: d.Action, Reason: d.Reason,
 		CheckedAt: d.PullUpdatedAt, Unverified: d.Unverified, Merge: p.Merge,
 		Behind: p.Behind, OpenFindings: len(d.Findings), Sequence: d.Sequence, PolicyRevision: d.PolicyRevision,
+		RecordedBase: p.RecordedBase, RestackOnto: d.RestackOnto,
 		MatchedRules: d.MatchedRules, Disabled: d.Disabled, Deadline: d.Deadline, DeadlineRule: d.DeadlineRule,
 		ConfirmationAfter: d.ConfirmationAfter, OnePass: d.OnePass, Reviewers: d.Reviewers, Pending: []string{},
 		AutofixBlocked: d.AutofixBlocked, RecheckAt: d.RecheckAt,

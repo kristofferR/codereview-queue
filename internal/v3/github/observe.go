@@ -20,25 +20,43 @@ import (
 // Observe returns a pull and its evidence together, suitable for one journal
 // record. A partial observation cannot be used to mark a job ready.
 func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time) (v3.Pull, []v3.Review, error) {
-	return ObserveWithFilter(ctx, client, policy, repo, pr, now, nil)
+	return ObserveWith(ctx, client, policy, repo, pr, now, ObservationOptions{})
 }
 
-// ObserveWithFilter evaluates fleet exclusions against the same snapshot
+type ObservationOptions struct {
+	Skip          func(author, body string, labels []string) string
+	Pending       []v3.Command
+	SummaryTiming func(v3.Review) (cutoff, recovered time.Time)
+}
+
+// ObserveWith evaluates fleet exclusions against the same snapshot
 // as the review evidence. The PR body never enters the journal.
-func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string, pending ...v3.Command) (v3.Pull, []v3.Review, error) {
+func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, opts ObservationOptions) (v3.Pull, []v3.Review, error) {
 	if !v3.ValidRepo(repo) || pr <= 0 {
 		return v3.Pull{}, nil, fmt.Errorf("invalid observation target")
 	}
 	needsStack := slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
 		return rule.Scope.Repo == repo && rule.Scope.Stack != "" && (rule.Expires == nil || now.Before(*rule.Expires))
 	})
-	s, err := read(ctx, client, repo, pr, needsStack)
+	withFiles := slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
+		return len(rule.SuggestChecks) != 0 && rule.Scope.Repo == repo &&
+			(len(rule.Scope.PRs) == 0 || slices.Contains(rule.Scope.PRs, pr)) && (rule.Expires == nil || now.Before(*rule.Expires))
+	})
+	s, err := read(ctx, client, repo, pr, needsStack, withFiles)
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
-	p, reviews, err := s.observe(repo, policy, now, skip)
-	if err == nil && len(pending) != 0 {
-		s.verifyRefusals(ctx, client, reviews, pending, now)
+	p, reviews, err := s.observe(repo, policy, now, opts.Skip)
+	if err == nil && s.paths != nil && !p.Draft && !p.Closed && p.SkipReason == "" && slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
+		return len(rule.SuggestChecks) != 0 && rule.Matches(p, now)
+	}) {
+		p.ChangedPaths = s.paths
+	}
+	if err == nil && len(opts.Pending) != 0 {
+		s.verifyRefusals(ctx, client, reviews, opts.Pending, now)
+	}
+	if err == nil && opts.SummaryTiming != nil {
+		s.verifySummaries(ctx, client, reviews, opts)
 	}
 	return p, reviews, err
 }
@@ -58,6 +76,9 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 	}
 	if s.StackNumber > 0 {
 		p.Stack, p.StackBase = strconv.Itoa(s.StackNumber), s.StackBase
+		if s.stackTip != "" && s.stackTip != p.BaseHead {
+			p.RecordedBase, p.BaseHead, p.Behind = p.BaseHead, s.stackTip, true
+		}
 	}
 	for _, l := range s.labels.Nodes {
 		if l.Name == "" {
@@ -113,6 +134,9 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 				continue
 			}
 			fact.AppSlug, fact.ID = run.App.Slug, c.ID
+			if c.Status == "COMPLETED" && (c.Conclusion == "NEUTRAL" || c.Conclusion == "SKIPPED") {
+				fact.PassReason = strings.ToLower(c.Conclusion)
+			}
 		} else if c.Type == "StatusContext" && catalog.ReviewerCheck(policy, gh.CheckRun{Name: c.Context}) {
 			continue
 		}
@@ -123,7 +147,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	}
 	slices.SortFunc(p.Checks, func(a, b v3.Check) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.AppSlug, b.AppSlug), cmp.Compare(a.ID, b.ID),
-			cmp.Compare(a.URL, b.URL), cmp.Compare(a.State, b.State))
+			cmp.Compare(a.URL, b.URL), cmp.Compare(a.Outcome(), b.Outcome()))
 	})
 	// A bot may have answered while a PR was closing. Keep authenticating
 	// those replies so a closed PR can retire its outstanding receipt.
@@ -233,6 +257,13 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			target.Head = sha
 		}
 		if result, ok := catalog.Comment(policy, target, in); ok {
+			if result.Result == "clean" && login == dialect.CodeRabbitLogin && !c.LastEditedAt.IsZero() {
+				// Reactions can update metadata after the actual completion.
+				if c.LastEditedAt.Before(c.CreatedAt) || c.LastEditedAt.After(c.UpdatedAt) {
+					return v3.Pull{}, nil, fmt.Errorf("invalid review comment edit time")
+				}
+				result.Observed = c.LastEditedAt
+			}
 			// A clean review can leave only an editable summary. Rebuild the
 			// once-per-PR witness from the still-visible full commit each time.
 			if result.Result == "clean" && target.Head != p.Head {
@@ -344,7 +375,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	slices.SortStableFunc(reviews, func(a, b v3.Review) int {
 		return cmp.Or(a.Observed.Compare(b.Observed), cmp.Compare(a.Reviewer, b.Reviewer), cmp.Compare(a.URL, b.URL))
 	})
-	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate)
+	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate, p.Behind)
 	return p, reviews, nil
 }
 
@@ -354,6 +385,9 @@ type commitsSeen map[string]bool
 // head from other commits visible in this pull request.
 func (s snapshot) knownCommits() commitsSeen {
 	known := commitsSeen{s.HeadRefOID: true, s.BaseRefOID: true}
+	if s.stackTip != "" {
+		known[s.stackTip] = true
+	}
 	for _, review := range s.reviews.Nodes {
 		if objectID.MatchString(review.Commit.OID) {
 			known[review.Commit.OID] = true
@@ -455,7 +489,7 @@ func (c check) ci() engine.CISeen {
 
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
-func (s snapshot) merge(seen engine.MergeSeen) (string, string, bool) {
+func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, bool) {
 	g := engine.MergeGate(seen)
 	// A failing check identifies work but cannot authorize automated fixes
 	// while a person or a repository rule still blocks publication.
@@ -483,7 +517,7 @@ func (s snapshot) merge(seen engine.MergeSeen) (string, string, bool) {
 		return "fix", "CI failed: " + g.Failed[0].Name, false
 	case g.Conflict || s.Mergeable == "CONFLICTING":
 		return "fix", "merge conflict", false
-	case g.Behind:
+	case g.Behind || behind:
 		return "fix", "branch is behind its base", false
 	case g.Wait != "":
 		return "wait", g.Wait, false

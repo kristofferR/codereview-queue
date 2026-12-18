@@ -5,6 +5,30 @@ active v3 writer. In shadow mode use `crq-v3 feedback OWNER/REPO PR` to
 inspect observations. Keep the production agent loop on v2 until cutover.
 Never run both writers' fix loops for one repository.
 
+## Discover the checkout protocol
+
+Run `crq-v3 contract` to read the [versioned JSON
+contract](../cmd/crq-v3/agent_contract.json) bundled with the installed client.
+It works offline, including before the writer directory exists.
+It describes the client protocol. It cannot verify a route, writer version,
+user authorization or a repository's policy.
+
+* Select a transport and pass the global options before the command.
+  Replace placeholders in `commands[name].argv` with individual arguments.
+  Never evaluate the result as shell code. The vectors target `crq-v3`.
+  The `crq` router below adds `--agent` where required.
+* Use `next` to start. Read `action` only from a checkout result.
+  Inspection actions describe the observed head. They cannot authorize
+  a checkout operation. Stop on an unknown contract version or action.
+* Pass the saved receipt to commands with `accepts_receipt`. On a successful
+  `next` or `wait --agent`, save the latest top-level `receipt`. If you passed
+  one and the response omits it, clear the saved value. The previous claim
+  may have been acknowledged, even when the new action is `wait`. Keep the
+  receipt across inspection calls and errors. If the client loses a response,
+  inspect the job and local checkout before resuming. A write may have landed.
+* `--json` sends errors as JSON to stderr. Exit 0 indicates delivery of a
+  result, including `blocked`. Exit 1 indicates an error.
+
 ## Using the existing crq command
 
 After the operator has activated the repository on its v3 writer, install
@@ -64,6 +88,11 @@ that checkout for instructions about fixing or pushing.
   Use `feedback` for the full evidence. Inspection omits private hold text
   and thread links and requires the dedicated inspection route on both
   the gateway and writer.
+- `decision_packet` describes a question for a person, possible next
+  steps and any affected reviewers. `advisory_labels` describes the
+  remote head. Neither field grants approval. These [inspection
+  hints](v3.md#decisions-that-need-a-person) are absent from checkout
+  actions, where local changes and receipt ownership also matter.
 - `reviewers[].rule` identifies the rule that selected each reviewer.
   `once` permits an earlier answer on this PR. `answered_once` names
   that outcome and `answered_head` identifies the reviewed commit.
@@ -134,7 +163,7 @@ their separate worker and decision APIs.
 | `fix` | Read `findings` and `fix_evidence`. Address every genuine finding, test the changes and commit them. Run `next` again with the same receipt before resolving any remote work. |
 | `hold` | Keep local work. Wait with `wait --agent` or check again at `recheck_after`. |
 | `wait` | A review, CI, verification or another owner is outstanding. Use the same wait command. |
-| `push` | Check authorization and deployment policy. Verify that the working tree is still clean, local HEAD is `local_head` and the exact remote branch still points to `head`. Push only that commit to that branch on `origin` with a normal fast-forward push. Rerun `next` immediately. |
+| `push` | Check authorization and deployment policy. Verify a clean tree at `push.commit` (`local_head`) and check that `push.ref` on `push.remote` (`origin`) still points to `push.expected_head` (`head`). Push only that commit to that full branch ref with a normal fast-forward push. Rerun `next` immediately. |
 | `done` | The observed head matches the clean checkout and the configured review and merge gates passed. Stop the fix loop. Merge authorization is separate. |
 | `blocked` | Stop and inspect `reason`, `work`, `pending` and `reviewers`. Check for a [pending stack update](v3-stacks.md) before manually restacking a branch behind its parent. |
 
@@ -144,6 +173,10 @@ returned a result. On a nonzero exit, inspect `crq-v3 why OWNER/REPO PR`
 and the checkout before retrying a possibly recorded operation. Never
 reuse a prior push decision. The command does not push, merge, change
 branches, resolve threads or send comments.
+
+The structured `push` object appears only with the `push` action. If a
+client lacks this field or any check changes, stop and recheck. Never
+extract a push command from `reason` or review text.
 
 ## Findings and claims
 

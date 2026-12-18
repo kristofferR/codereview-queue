@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,28 +131,9 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	return d, err
 }
 
-func ruleChange(s *v3.State, now time.Time, id string, rule *v3.Rule) (v3.Event, error) {
-	p := s.Policy
-	p.Rules = slices.Clone(p.Rules)
-	i := slices.IndexFunc(p.Rules, func(r v3.Rule) bool { return r.ID == id })
-	switch {
-	case rule == nil && i < 0:
-		return v3.Event{}, fmt.Errorf("unknown rule %q", id)
-	case rule == nil:
-		p.Rules = slices.Delete(p.Rules, i, i+1)
-	case rule.Expires != nil && !rule.Expires.After(now):
-		return v3.Event{}, errors.New("rule already expired")
-	case i < 0:
-		p.Rules = append(p.Rules, *rule)
-	default:
-		p.Rules[i] = *rule
-	}
-	return v3.Event{Policy: &p}, nil
-}
-
 func (c *control) rule(id string, rule *v3.Rule) error {
-	err := c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
-		return ruleChange(s, now, id, rule)
+	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {
+		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
 	})
 	// A PR named by an agent may have just opened. Don't wait for the
 	// next discovery sweep. The scheduler enforces its allowlist and budget.
@@ -242,7 +222,7 @@ func (c *control) reads(mux *http.ServeMux) {
 				}
 			}
 			if c.intake != nil {
-				st := c.intake.Status()
+				st := c.intake.ReviewerStatus(s.Policy, now)
 				view.Intake = &st
 			}
 			return view, nil
@@ -269,6 +249,31 @@ func (c *control) local() http.Handler {
 	c.agentRoutes(mux)
 	c.reportRoutes(mux)
 	c.stackRoutes(mux)
+	mux.HandleFunc("POST /api/reviewer", func(w http.ResponseWriter, r *http.Request) {
+		var req reviewerIntent
+		if !decodeRequest(w, r, &req) {
+			return
+		}
+		reply, err := c.reviewerGrant(r.Context(), req)
+		respond(w, reply, err)
+	})
+	mux.HandleFunc("GET /api/suggestions", func(w http.ResponseWriter, r *http.Request) {
+		repo := strings.ToLower(r.URL.Query().Get("repo"))
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
+			if c.intake == nil {
+				return nil, errors.New("reviewer suggestions need watched repositories")
+			}
+			repos := c.intake.ReviewerStatus(s.Policy, now).Repositories
+			if repo != "" {
+				coverage, ok := repos[repo]
+				if !ok {
+					return nil, errors.New("repository is not watched")
+				}
+				repos = map[string]intake.Coverage{repo: coverage}
+			}
+			return repos, nil
+		})
+	})
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Policy, nil })
 	})
@@ -326,7 +331,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
-			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil ||
+			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
@@ -369,6 +374,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		d, err := c.work(r.Context(), e)
+		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})
 	return mux

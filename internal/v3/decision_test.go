@@ -12,6 +12,18 @@ import (
 
 var base = time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 
+func TestReviewerActivityWindowReplay(t *testing.T) {
+	prefix := `{"version":10,"at":"2026-12-11T00:00:00Z","policy":{"reviewers":{},"rules":[]}}` + "\n"
+	entry := `{"version":11,"at":"2026-12-11T00:00:01Z","policy":{"reviewers":{"audit":{"login":"audit[bot]","oss":{"pushed_within":"720h"}}},"rules":[]}}`
+	s, err := Replay(strings.NewReader(prefix + entry))
+	if err != nil || s.Policy.Reviewers["audit"].OSS.PushedWithin != Duration(720*time.Hour) {
+		t.Fatal("upgrade did not retain activity rule", err)
+	}
+	if _, err := Replay(strings.NewReader(strings.Replace(entry, `"version":11`, `"version":10`, 1))); err == nil {
+		t.Fatal("accepted activity rule under older journal format")
+	}
+}
+
 func apply(t *testing.T, s *State, e Event) uint64 {
 	t.Helper()
 	if e.At.IsZero() {
@@ -106,6 +118,45 @@ func TestReplayWaiterExitAndLateFindings(t *testing.T) {
 		}
 		if n == 8 && (d.Pull.Head == p.Head || len(d.Findings) != 1 || s.Next("first", s.Now) != nil) {
 			t.Fatal("late finding did not block the new head")
+		}
+	}
+}
+
+func TestDecisionAdviceFollowsTheCurrentGate(t *testing.T) {
+	for _, mandatory := range []bool{false, true} {
+		s, p := New(), Pull{Target: Target{"example/app", 1, "abc1234"}, Merge: "ready"}
+		policy := fixPolicy()
+		policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: mandatory}
+		policy.Reviewers["extra"] = Reviewer{Model: "other"}
+		policy.Rules[0].Reviewers["extra"] = Selection{Mode: "optional"}
+		apply(t, s, Event{At: base, Policy: policy})
+		apply(t, s, Event{Pull: &p, Snapshot: true})
+		d := why(t, s, p.Target, s.Now, "review")
+		if d.DecisionPacket != nil || len(d.AdvisoryLabels) > 0 {
+			t.Fatal("routine review requested a ruling", d)
+		}
+		now := *d.Deadline
+		action, kind := "advance", "incomplete_round"
+		if mandatory {
+			action, kind = "blocked", "mandatory_timeout"
+		}
+		d = why(t, s, p.Target, now, action)
+		if q := d.DecisionPacket; q == nil || q.Kind != kind || !slices.Equal(q.Reviewers, []string{"bot"}) ||
+			len(q.Options) < 2 || !slices.Equal(d.AdvisoryLabels, []string{"crq:decision-needed"}) {
+			t.Fatal(d)
+		}
+		// A recovered answer keeps its completion time. An agent with
+		// local work must never treat a suggested label as a push grant.
+		apply(t, s, Event{At: now, Pull: &p, Snapshot: true, Reviews: []Review{{
+			Request: Request{p.Target, "bot"}, Result: "clean", Observed: now.Add(-time.Second),
+		}}})
+		d = s.Decisions(now)[0]
+		if d.Action != "done" || d.DecisionPacket != nil || !slices.Equal(d.AdvisoryLabels, []string{"crq:ready"}) {
+			t.Fatal(d)
+		}
+		local, err := s.ManualDecision(p.Repo, p.PR, now, "host", 0)
+		if err != nil || len(local.AdvisoryLabels) > 0 || local.DecisionPacket != nil {
+			t.Fatal(local, err)
 		}
 	}
 }

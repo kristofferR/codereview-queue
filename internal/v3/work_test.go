@@ -115,10 +115,12 @@ func TestFixOwnershipSurvivesLostHandoffs(t *testing.T) {
 	send(w)
 	restart()
 	d := why(t, s, p.Target, s.Now, "blocked")
-	if d.Work.ThreadID != "thread-1" || d.Work.Phase != "question" || d.Work.Attempts != 1 {
+	if d.Work.ThreadID != "thread-1" || d.Work.Phase != "question" || d.Work.Attempts != 1 ||
+		d.DecisionPacket == nil || d.DecisionPacket.Kind != "worker_question" {
 		t.Fatal(d.Work)
 	}
-	if overdue := why(t, s, p.Target, s.Now.Add(WorkLease), "blocked"); !strings.Contains(overdue.Work.Next, "recover") {
+	if overdue := why(t, s, p.Target, s.Now.Add(WorkLease), "blocked"); !strings.Contains(overdue.Work.Next, "recover") ||
+		overdue.DecisionPacket == nil || overdue.DecisionPacket.Kind != "reconcile_work" {
 		t.Fatal(overdue.Work)
 	}
 	w.Action = "heartbeat"

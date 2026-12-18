@@ -203,6 +203,67 @@ func TestImportedCutoffsApplyToFirstDatedSummary(t *testing.T) {
 	}
 }
 
+func TestRecoverCleanSummaryAcrossTransferAndRestart(t *testing.T) {
+	m, p := dispatchFixture()
+	posted, started := base.Add(-2*time.Minute), base.Add(-time.Minute)
+	m.Jobs[p.Key()] = ImportedJob{Head: p.Head[:9], Commands: []ImportedCommand{{
+		Reviewer: "bot", Head: p.Head[:9], ID: 71, At: posted,
+	}}}
+	r := Review{Request: Request{p.Target, "bot"}, CommentID: 45, CommentCreatedAt: base.Add(-time.Hour),
+		Observed: base, Result: "clean", Body: "summary"}
+	var trace bytes.Buffer
+	record := func(e Event) *State {
+		t.Helper()
+		if err := json.NewEncoder(&trace).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Replay(bytes.NewReader(trace.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := record(Event{At: base, Version: 12, Import: &m})
+	check := func(s *State, after, cached time.Time) {
+		t.Helper()
+		if a, c := s.SummaryTiming(r); !a.Equal(after) || !c.Equal(cached) {
+			t.Fatalf("lookup after %v cached %v, want %v and %v", a, c, after, cached)
+		}
+	}
+	check(s, posted, time.Time{})
+	e := Event{At: base, Version: 12, Pull: &p, Snapshot: true, Reviews: []Review{r}}
+	s = record(e)
+	if d, _ := s.Why(p.Repo, p.PR, base); d.Reviewers[0].Status != "requested" {
+		t.Fatal("legacy edit alone became an answer", d)
+	}
+	check(s, posted, time.Time{})
+	e.Reviews[0].SummaryStartedAt = started
+	if err := s.Check(e); err == nil {
+		t.Fatal("version 12 cannot record recovered starts")
+	}
+	e.Version = JournalVersion
+	s = record(e)
+	check(s, time.Time{}, started)
+	if d, _ := s.Why(p.Repo, p.PR, base); d.Action != "done" || s.NextCommand("bot", base) != nil {
+		t.Fatal("exact command still needs a review", d)
+	}
+	if _, changed := s.Observation(p, e.Reviews); changed {
+		t.Fatal("unchanged summary should not cause a write")
+	}
+	r.Body, r.Observed = "cosmetic change", base.Add(time.Minute)
+	check(s, time.Time{}, time.Time{})
+	e.At, e.Reviews[0] = r.Observed, r
+	s = record(e)
+	if d, _ := s.Why(p.Repo, p.PR, s.Now); d.Action != "done" || !d.Reviewers[0].ObservedAt.Equal(base) {
+		t.Fatal("cosmetic edit changed the original answer", d)
+	}
+	e.Reviews = nil
+	s = record(e)
+	if d, _ := s.Why(p.Repo, p.PR, s.Now); d.Action == "done" {
+		t.Fatal("withdrawn summary still counted", d)
+	}
+}
+
 func TestImportOnlyExplicitRetryCanReplaceAnOutstandingCommand(t *testing.T) {
 	m := pilotSeed()
 	at := base.Add(time.Hour)

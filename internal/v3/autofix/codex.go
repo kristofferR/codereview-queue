@@ -135,11 +135,17 @@ if /usr/bin/ip route; then exit 1; fi
 
 // CheckCodex neither starts a model nor consumes a GitHub request.
 func CheckCodex(ctx context.Context) error {
-	home, err := codexHome()
-	if err != nil {
+	if _, _, err := CommitAuthor(); err != nil {
 		return err
 	}
-	if _, _, err = CommitAuthor(); err != nil {
+	return CheckCodexReview(ctx)
+}
+
+// CheckCodexReview verifies the tool-free subscription setup without
+// requiring a commit identity or starting a model.
+func CheckCodexReview(ctx context.Context) error {
+	home, err := codexHome()
+	if err != nil {
 		return err
 	}
 	ctx, stop := context.WithTimeout(ctx, 20*time.Second)
@@ -172,8 +178,8 @@ func codexArgs(m Model) []string {
 	return append(args, "-")
 }
 
-func codexResponse(ctx context.Context, m Model, prompt []byte, leaseUntil time.Time) ([]byte, error) {
-	if err := CheckCodex(ctx); err != nil {
+func codexResponse(ctx context.Context, m Model, prompt []byte, schema string, leaseUntil time.Time) ([]byte, error) {
+	if err := CheckCodexReview(ctx); err != nil {
 		return nil, err
 	}
 	home, err := codexHome()
@@ -185,7 +191,7 @@ func codexResponse(ctx context.Context, m Model, prompt []byte, leaseUntil time.
 		return nil, err
 	}
 	defer os.Remove(file.Name())
-	_, err = io.WriteString(file, editSchema)
+	_, err = io.WriteString(file, schema)
 	if err = errors.Join(err, file.Close()); err != nil {
 		return nil, err
 	}

@@ -4,10 +4,13 @@ package autofix
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"time"
 )
@@ -35,12 +38,15 @@ func (p validationProfile) checkHost() error {
 	return nil
 }
 
-// Bind one designated executable for Node or Bun. Go also needs the
-// standard library, compiler and linker from its dedicated SDK directory.
+// Bind a single executable where possible. Go needs its SDK and the native
+// TypeScript compiler loads declarations next to the executable.
 // Pass an open descriptor to bwrap so it cannot resolve a different path.
 func (p validationProfile) tool(name string) (*os.File, string, error) {
 	root := p.tools[name]
 	if root == "" {
+		if name == "biome" || name == "tsc" || name == "qmltestrunner" {
+			return nil, "", fmt.Errorf("%s needs a dedicated toolchain", name)
+		}
 		_, err := exec.LookPath("/usr/bin/" + name)
 		if err != nil {
 			return nil, "", fmt.Errorf("missing system test tool %s", name)
@@ -66,7 +72,13 @@ func (p validationProfile) tool(name string) (*os.File, string, error) {
 		return nil, "", invalid
 	}
 	path, mount := program, "/sdk/bin/"+name
-	if name == "go" {
+	switch name {
+	case "tsc":
+		path, mount = filepath.Dir(program), "/sdk/bin"
+		if st, err := os.Lstat(filepath.Join(path, "lib.d.ts")); err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 {
+			return nil, "", fmt.Errorf("expected lib.d.ts beside the native bin/tsc")
+		}
+	case "go":
 		for _, folder := range []string{"pkg/tool", "src/runtime"} {
 			if st, err := os.Lstat(filepath.Join(root, folder)); err != nil || !st.IsDir() {
 				return nil, "", invalid
@@ -115,7 +127,7 @@ func (p validationProfile) run(ctx context.Context, tree string, argv []string) 
 		"--size", "536870912", "--tmpfs", "/tmp", "--dir", "/tmp/home",
 		"--ro-bind", tree, "/work", "--chdir", "/work",
 		"--setenv", "HOME", "/tmp/home", "--setenv", "TMPDIR", "/tmp", "--setenv", "PATH", "/sdk/bin:/usr/bin:/bin",
-		"--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "GOMAXPROCS", "2",
+		"--setenv", "PYTHONDONTWRITEBYTECODE", "1", "--setenv", "GOMAXPROCS", "2", "--setenv", "RAYON_NUM_THREADS", "2",
 		"--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOENV", "off", "--setenv", "GOPROXY", "off",
 		"--setenv", "GOSUMDB", "off", "--setenv", "GOFLAGS", "-buildvcs=false -p=2",
 	}
@@ -130,6 +142,16 @@ func (p validationProfile) run(ctx context.Context, tree string, argv []string) 
 	}
 	if p.installed != "" {
 		args = append(args, "--ro-bind", p.installed, "/"+p.dependencies.folder)
+	}
+	qt := argv[0] == "qmltestrunner"
+	if qt {
+		args = append(args, "--setenv", "QT_QPA_PLATFORM", "offscreen", "--setenv", "QT_QUICK_BACKEND", "software",
+			"--setenv", "QML_DISABLE_DISK_CACHE", "1")
+	}
+	if runsVitest(argv) {
+		// Inline Wasm bounds checks avoid a large virtual address reservation
+		// in Node and its test workers under the 4 GiB address-space limit.
+		args = append(args, "--setenv", "NODE_OPTIONS", "--disable-wasm-trap-handler")
 	}
 	args = append(args, "--remount-ro", "/", "--", prlimit,
 		"--as="+addressSpace(argv[0]), "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
@@ -173,8 +195,15 @@ runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 	} else {
 		args = append(args, argv[1:]...)
 	}
+	if qt {
+		args = append(args, "-o", "-,junitxml")
+	}
 	cmd := exec.CommandContext(ctx, bubblewrap, args...)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = "/", []string{}, 2*time.Second
+	var results qtResults
+	if qt {
+		cmd.Stdout = &results
+	}
 	if file != nil {
 		cmd.ExtraFiles = []*os.File{file}
 	}
@@ -184,6 +213,55 @@ runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 			return ctx.Err()
 		}
 		return fmt.Errorf("sandbox or test program: %w", err)
+	}
+	if qt {
+		return results.check()
+	}
+	return nil
+}
+
+// Qt can exit successfully without running tests, even for a suite
+// containing just initTestCase and cleanupTestCase.
+type qtResults []byte
+
+func (q *qtResults) Write(p []byte) (int, error) {
+	if len(*q)+len(p) > 4<<20 {
+		return 0, errors.New("Qt test report exceeds 4 MiB")
+	}
+	*q = append(*q, p...)
+	return len(p), nil
+}
+
+// The suite may contain parentheses and the data tag may contain "::".
+// Require a test or benchmark function at the end, never a lifecycle hook.
+var qtTestName = regexp.MustCompile(`(?s)(?:^|::)(?:test|benchmark)_[^:()]*(?:\(.*\))?$`)
+
+func (q qtResults) check() error {
+	var suite struct {
+		XMLName  xml.Name `xml:"testsuite"`
+		Failures int      `xml:"failures,attr"`
+		Errors   int      `xml:"errors,attr"`
+		Cases    []struct {
+			Name    string    `xml:"name,attr"`
+			Skipped *struct{} `xml:"skipped"`
+			Failure *struct{} `xml:"failure"`
+			Error   *struct{} `xml:"error"`
+		} `xml:"testcase"`
+	}
+	if xml.Unmarshal(q, &suite) != nil || suite.Failures != 0 || suite.Errors != 0 {
+		return errors.New("missing, invalid or failing Qt test report")
+	}
+	ran := false
+	for _, c := range suite.Cases {
+		if c.Failure != nil || c.Error != nil {
+			return errors.New("Qt reported a failing test")
+		}
+		if c.Skipped == nil && qtTestName.MatchString(c.Name) {
+			ran = true
+		}
+	}
+	if !ran {
+		return errors.New("Qt did not run any tests or benchmarks")
 	}
 	return nil
 }

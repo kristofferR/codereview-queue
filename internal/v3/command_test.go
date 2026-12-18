@@ -66,6 +66,53 @@ func TestThreadsResolvedBetweenObservationsNeedOneConfirmation(t *testing.T) {
 	why(t, s, p.Target, s.Now, "done")
 }
 
+func TestReusedSummaryAfterInterveningConfirmation(t *testing.T) {
+	m, p := dispatchFixture()
+	m.Policy.Reviewers["other"] = Reviewer{Login: "other[bot]"}
+	req := Request{p.Target, "bot"}
+	for _, observedStart := range []bool{false, true} {
+		s := New()
+		send := func(e Event) uint64 {
+			e.Version = JournalVersion
+			return apply(t, s, e)
+		}
+		send(Event{At: base, Import: &m})
+		send(Event{Pull: &p, Snapshot: true})
+		id := send(Event{Reserve: &req})
+		posted := s.Now.Add(time.Second)
+		send(Event{Delivery: &Delivery{Handoff: id, Status: "posted", CommentID: 17, CreatedAt: posted, Actor: "operator"}})
+		first := posted.Add(time.Second)
+		thread := Review{Request: Request{p.Target, "other"}, Result: "findings", Observed: first,
+			Findings: []Finding{{ID: "thread:1", Title: "boundary"}}}
+		closed := p
+		closed.Threads = map[string]bool{"thread:1": true}
+		snap := Event{At: first.Add(time.Second), Pull: &closed, Snapshot: true, Reviews: []Review{thread}}
+		if observedStart {
+			snap.Reviews = append(snap.Reviews, Review{Request: req, Result: "running", CommentID: 31, Observed: first})
+		}
+		send(snap)
+		cutoff := s.Now
+		answer := Review{Request: req, Result: "clean", Observed: cutoff.Add(2 * time.Second), CommentID: 31,
+			CommentCreatedAt: base.Add(-time.Hour)}
+		want, started := posted, first
+		if observedStart {
+			want, started = cutoff, cutoff.Add(time.Second)
+		}
+		if after, _ := s.SummaryTiming(answer); !after.Equal(want) {
+			t.Fatalf("wrong missing start for observed=%v: %v, want %v", observedStart, after, want)
+		}
+		answer.SummaryStartedAt = started
+		send(Event{At: answer.Observed, Pull: &closed, Snapshot: true, Reviews: []Review{thread, answer}})
+		if len(s.PendingReviews()) != 0 || (s.NextCommand("bot", s.Now) == nil) != observedStart {
+			t.Fatal("a pre-confirmation run should settle the delivery alone")
+		}
+		answer.SummaryStartedAt = time.Time{}
+		if after, cached := s.SummaryTiming(answer); !after.IsZero() || !cached.Equal(started) {
+			t.Fatalf("lost proof on refresh after settlement: %v / %v", after, cached)
+		}
+	}
+}
+
 func TestAdoptingCommandAfterThreadResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name                       string

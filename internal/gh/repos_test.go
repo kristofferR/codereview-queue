@@ -139,6 +139,90 @@ func TestLookupReposListsLabelsOnRequest(t *testing.T) {
 	}
 }
 
+func TestDiscoverReposFetchesNumbersAndOptionalSignals(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Query     string
+			Variables map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		if !strings.Contains(in.Query, "totalCount") || !strings.Contains(in.Query, "nodes{number}") || strings.Contains(in.Query, "body") || strings.Contains(in.Query, "author") {
+			t.Errorf("discovery requested extra PR fields: %s", in.Query)
+		}
+		if in.Variables["c0"] == "next" {
+			if strings.Contains(in.Query, "stargazerCount") {
+				t.Error("second page repeated the repository fields")
+			}
+			fmt.Fprint(w, `{"data":{"r0":{"nameWithOwner":"o/b","pullRequests":{"totalCount":2,"nodes":[{"number":3}],"pageInfo":{"hasNextPage":false}}}}}`)
+			return
+		}
+		if strings.Count(in.Query, "visibility stargazerCount pushedAt licenseInfo{spdxId}") != 2 {
+			t.Error("expected one set of repository fields per alias")
+		}
+		fmt.Fprint(w, `{"data":{
+			"r0":{"nameWithOwner":"o/a","visibility":"PUBLIC","stargazerCount":15,"pushedAt":"2026-10-03T15:04:05Z","licenseInfo":{"spdxId":"MIT"},
+				"pullRequests":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}},
+			"r1":{"nameWithOwner":"o/b","visibility":"PUBLIC","stargazerCount":42,"licenseInfo":null,
+				"pullRequests":{"totalCount":2,"nodes":[{"number":2}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}
+		},"errors":[{"path":["r1","licenseInfo"],"message":"unavailable"}]}`)
+	}))
+	defer srv.Close()
+	g := NewTestClient(srv.URL, srv.Client())
+	repos, err := g.DiscoverRepos(t.Context(), []string{"o/a", "o/b"})
+	a, b := repos["o/a"], repos["o/b"]
+	if err != nil || a.Err != nil || a.Signals.Visibility != "PUBLIC" || a.Signals.Stars != 15 || a.Signals.License != "MIT" || a.Signals.PushedAt.Day() != 3 || len(a.PRs) != 0 {
+		t.Fatalf("empty project signals = %+v, err %v", a, err)
+	}
+	if b.Err != nil || b.OpenCount != 2 || b.Signals.Visibility != "" || len(b.PRs) != 1 || b.PRs[0].Number != 2 || b.Next != "next" {
+		t.Fatalf("optional field failure lost the PRs or kept incomplete signals: %+v", b)
+	}
+	more := g.MoreDiscoveredPRs(t.Context(), "o/b", b.Next)
+	if more.Err != nil || more.OpenCount != 2 || len(more.PRs) != 1 || more.PRs[0].Number != 3 || more.Next != "" {
+		t.Fatalf("continuation = %+v", more)
+	}
+}
+
+func TestDiscoveryRetainsRenameOnConnectionError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"r0":{"nameWithOwner":"o/new","pullRequests":null}},"errors":[{"path":["r0","pullRequests"],"message":"unavailable"}]}`)
+	}))
+	defer srv.Close()
+	got := NewTestClient(srv.URL, srv.Client()).MoreDiscoveredPRs(t.Context(), "o/old", "next")
+	if got.Name != "o/new" || got.Err == nil || got.Err.Error() != "unavailable" {
+		t.Fatalf("continuation lost repository identity or error: %+v", got)
+	}
+}
+
+func TestDiscoveryRetriesOnlyNullRepositoriesWithoutSignals(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Query     string
+			Variables map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			t.Error(err)
+			return
+		}
+		if in.Variables["n1"] == "broken" && strings.Contains(in.Query, "stargazerCount") {
+			fmt.Fprint(w, `{"data":{"r0":{"nameWithOwner":"o/quiet","visibility":"PUBLIC","stargazerCount":10,"pullRequests":{"totalCount":0,"nodes":[],"pageInfo":{"hasNextPage":false}}},"r1":null},"errors":[{"path":["r1","stargazerCount"],"message":"unavailable"}]}`)
+			return
+		}
+		if in.Variables["n1"] != nil || in.Variables["n0"] != "broken" || strings.Contains(in.Query, "visibility") || !strings.Contains(in.Query, "nodes{number}") {
+			t.Errorf("unexpected retry: %s", in.Query)
+		}
+		fmt.Fprint(w, `{"data":{"r0":{"nameWithOwner":"o/broken","pullRequests":{"totalCount":1,"nodes":[{"number":123}],"pageInfo":{"hasNextPage":false}}}}}`)
+	}))
+	defer srv.Close()
+	repos, err := NewTestClient(srv.URL, srv.Client()).DiscoverRepos(t.Context(), []string{"o/quiet", "o/broken"})
+	got := repos["o/broken"]
+	if err != nil || got.Err != nil || got.Signals.Visibility != "" || len(got.PRs) != 1 || got.PRs[0].Number != 123 || repos["o/quiet"].Signals.Stars != 10 {
+		t.Fatalf("incomplete fallback: %+v %v", repos, err)
+	}
+}
+
 func TestOpenPullConnectionMustBeComplete(t *testing.T) {
 	for _, tc := range []struct {
 		name, connection string

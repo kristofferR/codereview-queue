@@ -502,8 +502,13 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &APIError{Method: http.MethodPost, URL: g.graphBase, Status: resp.StatusCode, Body: string(b)}
 	}
-	if len(envelope.Errors) > 0 {
-		return errors.New(envelope.Errors[0].Message)
+	// A result may explicitly opt into partial data for named optional
+	// fields. Every error must be accepted. Throttling was handled above.
+	for _, problem := range envelope.Errors {
+		partial, ok := out.(interface{ AcceptGraphQLError([]any) bool })
+		if !ok || !partial.AcceptGraphQLError(problem.Path) {
+			return errors.New(problem.Message)
+		}
 	}
 	if out == nil {
 		return nil
@@ -515,6 +520,7 @@ type graphQLEnvelope struct {
 	Data   json.RawMessage `json:"data"`
 	Errors []struct {
 		Type    string `json:"type"`
+		Path    []any  `json:"path"`
 		Message string `json:"message"`
 	} `json:"errors"`
 }
@@ -524,6 +530,7 @@ type graphQLEnvelope struct {
 // second owner of GraphQL retry or backoff.
 func (g *GitHub) graphQLResponse(ctx context.Context, body []byte) (*http.Response, graphQLEnvelope, error) {
 	var tw throttleWait
+retry:
 	for {
 		resp, err := g.sendWith(ctx, http.MethodPost, g.graphBase, body, &tw)
 		if err != nil {
@@ -544,11 +551,11 @@ func (g *GitHub) graphQLResponse(ctx context.Context, body []byte) (*http.Respon
 		if err := json.Unmarshal(payload, &envelope); err != nil {
 			return nil, graphQLEnvelope{}, err
 		}
-		if len(envelope.Errors) > 0 {
-			msg := strings.ToLower(envelope.Errors[0].Message)
+		for _, problem := range envelope.Errors {
+			msg := strings.ToLower(problem.Message)
 			// GraphQL reports rate limits as a 200 with an error rather than
 			// 403/429, so retry it with the same backoff as send.
-			if strings.EqualFold(envelope.Errors[0].Type, "RATE_LIMITED") || strings.Contains(msg, "rate limit") {
+			if strings.EqualFold(problem.Type, "RATE_LIMITED") || strings.Contains(msg, "rate limit") {
 				rl := graphQLRateLimit(resp.Header, msg)
 				rl.Method, rl.URL = http.MethodPost, g.graphBase
 				g.countRequest(ctx, http.MethodPost, g.graphBase, outcomeLimited)
@@ -561,7 +568,7 @@ func (g *GitHub) graphQLResponse(ctx context.Context, body []byte) (*http.Respon
 				if werr := g.rideOutThrottle(ctx, rl, &tw); werr != nil {
 					return nil, graphQLEnvelope{}, werr
 				}
-				continue
+				continue retry
 			}
 		}
 		// Only here is the allowance known to be back: send saw a 200 either way.

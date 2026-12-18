@@ -79,7 +79,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 	req := Request{j.Pull.Target, name}
 	c, ok := s.commands[s.latestCommand[req]]
 	if !ok || c.Outcome == nil || c.Outcome.Status != "blocked" ||
-		c.PolicyRevision != s.PolicyRevision || c.JobRevision != j.Revision ||
+		c.JobRevision != j.Revision ||
 		j.Rounds[req.Head].ConfirmationAfter.After(c.ConfirmationAfter) {
 		return nil
 	}

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -30,15 +31,21 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
 
+//go:embed agent_contract.json
+var checkoutContract []byte
+
 const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host[:t3|codex]]
                                Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
+  status --suggestions [REPO]  Show reviewer matches from the latest repository scans
+  contract                     Print the checkout agent's JSON contract offline
   refresh REPO PR              Read a watched PR through the writer's intake budget
-  policy [FILE]                Read or replace the ordered policy
-  rule set ID REPO [flags]     Upsert a rule (use * for fleet scope)
+  policy [FILE]                Read policy or replace it outside an active transfer
+  rule set ID REPO [flags]     Upsert a rule (active transfers require one repo)
   rule preview ID REPO [flags] List affected jobs without applying the rule
+    --suggest-check APP:NAME --paths file,dir/  Recommend checks by changed path
   rule remove ID               Remove one rule
   event FILE                   Submit one pull, review, resolution or priority
   hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
@@ -62,15 +69,20 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   next [REPO PR] [--wait]      Verify the current checkout and return one agent action
   wait --agent [REPO PR]       Wait for an agent action on the checked out branch
   feedback [REPO PR]           Inspect findings without claiming a job
+  review --source PATH --base SHA --head SHA [--check | --model NAME [--effort LEVEL]]
+                               Inspect a committed diff or send it to a tool-free Codex reviewer
+  review NAME REPO PR --source PATH --head SHA --id KEY [--check | --digest SHA256]
+                               Take one specific model review and record the result
   dismiss REPO PR ID... --reason TEXT   Record a ruling on assigned threadless findings
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO [--runner t3|codex] --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
                                Run the bounded fixer for an enabled repository
-  fixer --fleet ABSOLUTE_PATH [--once | --check]
+  fixer --fleet ABSOLUTE_PATH [--once | --check | --check-host]
                                Share a concurrency limit or inspect readiness without claiming
   cutover check|take --repos owner/repo,... [--metered | --shared-primary]
                                [--carry-queue] [--new-repos owner/repo,...] BASELINE
                                Check or transfer idle v2 repositories into a fresh journal
+                               Add --observe to check to compare open PRs without taking ownership
   cutover rollback-check|rollback  Rehearse or restore v2 with the writer stopped
   next REVIEWER                Preview the next eligible handoff
   take REVIEWER [--id ID]      Record a handoff or recover its original receipt
@@ -82,7 +94,8 @@ Offline commands need no server or GitHub credentials.
   validate REPO SOURCE SHA PROFILE  Run isolated checks on a local commit
   shadow SNAPSHOT STATUS [--repo REPO]   Compare v2 and v3 observations
   shadow --summary REPORTS     Aggregate a JSONL comparison log
-  replay TRACE [POLICY]        Replay JSONL, optionally preview a policy at the end
+  replay TRACE [--at TIME] [POLICY | --rule ID REPO ... | --remove ID]
+                               Preview policy at the end and inspect at TIME (RFC3339)
   replay TRACE --why REPO PR   Stream that PR's decisions at each journal record
   migrate SNAPSHOT BASELINE [--primary LOGIN] Preview a v2 export using an explicit host baseline
   rehearse SNAPSHOT BASELINE TRACE [--primary LOGIN] Check rollback against a v3 journal
@@ -137,6 +150,8 @@ func interruptibleInput(ctx context.Context, source io.Reader) (io.Reader, func(
 	}
 }
 
+var errWriterDir = errors.New("set --dir or CRQ_V3_DIR")
+
 func defaultDir() string {
 	if dir := os.Getenv("CRQ_V3_DIR"); dir != "" {
 		return dir
@@ -187,6 +202,19 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "contract":
+		if len(args) != 0 {
+			return errors.New("usage: crq-v3 contract")
+		}
+		_, err := out.Write(checkoutContract)
+		return err
+	case "fixer":
+		// Fleet host checks can run before there is a writer or state directory.
+		return fixerCommand(ctx, *dir, args, out)
+	case "review":
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			return localReview(ctx, args, out)
+		}
 	case "validate":
 		if len(args) != 4 {
 			return errors.New("usage: crq-v3 validate OWNER/REPO LOCAL_SOURCE COMMIT ABSOLUTE_PROFILE.json")
@@ -251,7 +279,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return printJSON(out, report)
 	}
 	if *dir == "" {
-		return errors.New("set --dir or CRQ_V3_DIR")
+		return errWriterDir
 	}
 	if cmd == "serve" {
 		return serve(ctx, *dir, args)
@@ -259,8 +287,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if cmd == "cutover" {
 		return cutoverCommand(ctx, *dir, args, in, out)
 	}
-	if cmd == "fixer" {
-		return fixerCommand(ctx, *dir, args, out)
+	if cmd == "review" {
+		return queuedReview(ctx, *dir, args, out, subscriptionReview{autofix.CheckCodexReview, autofix.ReviewInput.Review})
 	}
 	if agentInvocation(cmd, args) {
 		local := socketTransport(filepath.Join(*dir, "control.sock"))
@@ -275,6 +303,15 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "propagate" {
 		return propagateCommand(ctx, *dir, args, out)
+	}
+	if cmd == "status" && len(args) > 0 && args[0] == "--suggestions" {
+		path := "/api/suggestions"
+		if len(args) == 2 && v3.ValidRepo(strings.ToLower(args[1])) {
+			path += "?repo=" + url.QueryEscape(strings.ToLower(args[1]))
+		} else if len(args) != 1 {
+			return errors.New("usage: crq-v3 status --suggestions [REPO]")
+		}
+		return request(ctx, filepath.Join(*dir, "control.sock"), "GET", path, nil, out)
 	}
 	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
 		args = args[:len(args)-1]
@@ -337,9 +374,33 @@ func readPolicy(arg string, in io.Reader) (v3.Policy, error) {
 }
 
 func replay(args []string, in io.Reader, out io.Writer) error {
-	timeline := len(args) == 4 && args[1] == "--why"
-	if !timeline && (len(args) < 1 || len(args) > 2 || len(args) == 2 && args[0] == "-" && args[1] == "-") {
-		return errors.New("usage: crq-v3 replay TRACE [POLICY | --why REPO PR]")
+	const usage = "usage: crq-v3 replay TRACE [--at TIME] [POLICY | --rule ID REPO ... | --remove ID] or replay TRACE --why REPO PR"
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	opts := args[1:]
+	var at time.Time
+	if len(opts) >= 2 && opts[0] == "--at" {
+		t, err := time.Parse(time.RFC3339, opts[1])
+		if err != nil || t.IsZero() {
+			return errors.New("expected --at with an RFC3339 timestamp")
+		}
+		at, opts = t.UTC(), opts[2:]
+	}
+	var edit *v3.RuleEdit
+	timeline := len(opts) == 3 && opts[0] == "--why" && at.IsZero()
+	switch {
+	case timeline, len(opts) == 0:
+	case opts[0] == "--rule":
+		r, err := parseRule(opts[1:])
+		if err != nil {
+			return err
+		}
+		edit = &v3.RuleEdit{ID: r.ID, Set: &r}
+	case opts[0] == "--remove" && len(opts) == 2:
+		edit = &v3.RuleEdit{ID: opts[1]}
+	case len(opts) != 1 || strings.HasPrefix(opts[0], "--") || args[0] == "-" && opts[0] == "-":
+		return errors.New(usage)
 	}
 	trace := in
 	if args[0] != "-" {
@@ -351,7 +412,7 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 		trace = f
 	}
 	if timeline {
-		repo, pr, err := parseTarget(args[2], args[3])
+		repo, pr, err := parseTarget(opts[1], opts[2])
 		if err != nil {
 			return err
 		}
@@ -380,17 +441,28 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if len(args) == 2 {
-		p, err := readPolicy(args[1], in)
-		if err != nil {
-			return err
+	if at.IsZero() {
+		at = s.Now
+	} else if at.Before(s.Now) {
+		return errors.New("--at precedes the last journal record")
+	}
+	// Apply one hypothetical edit at the last recorded instant. A later
+	// evaluation can then show a deadline or expiry without inventing work.
+	if len(opts) > 0 {
+		e := v3.Event{At: s.Now, Version: v3.JournalVersion, RuleEdit: edit}
+		if edit == nil {
+			p, err := readPolicy(opts[0], in)
+			if err != nil {
+				return err
+			}
+			p = p.WithCatalog(s.Policy.Reviewers)
+			e.Policy = &p
 		}
-		p = p.WithCatalog(s.Policy.Reviewers)
-		if _, err := s.Apply(v3.Event{At: s.Now, Policy: &p}); err != nil {
+		if _, err := s.Apply(e); err != nil {
 			return err
 		}
 	}
-	return printJSON(out, overview(s, s.Now))
+	return printJSON(out, overview(s, at))
 }
 
 func parseTarget(repo, number string) (string, int, error) {

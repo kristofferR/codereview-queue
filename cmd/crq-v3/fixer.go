@@ -66,8 +66,11 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 	if len(args) > 0 && (args[0] == "--fleet" || strings.HasPrefix(args[0], "--fleet=")) {
 		return fixerFleetCommand(ctx, dir, host, args, out)
 	}
+	if dir == "" {
+		return errWriterDir
+	}
 	if len(args) == 0 || !v3.ValidRepo(strings.ToLower(args[0])) {
-		return errors.New("usage: crq-v3 fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check] | --fleet /absolute/file.json [--once] [--check]")
+		return errors.New("usage: crq-v3 fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check] | --fleet /absolute/file.json [--once | --check | --check-host]")
 	}
 	f := fixer{dir: dir, repo: strings.ToLower(args[0]), host: host}
 	fleet := fixerFleet{single: true}

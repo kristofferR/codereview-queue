@@ -170,6 +170,22 @@ func TestGraphQLExhaustionIsRememberedToo(t *testing.T) {
 	}
 }
 
+func TestDiscoveryThrottleTakesPrecedenceOverOptionalFieldRetry(t *testing.T) {
+	var calls atomic.Int32
+	g := gatewayClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10))
+		_, _ = w.Write([]byte(`{"data":{"r0":null},"errors":[
+			{"path":["r0","stargazerCount"],"message":"unavailable"},
+			{"path":["r0","pushedAt"],"type":"RATE_LIMITED","message":"allowance spent"}]}`))
+	}))
+	_, err := g.DiscoverRepos(t.Context(), []string{"o/quiet"})
+	if !IsThrottled(err) || calls.Load() != 1 {
+		t.Fatalf("expected throttle with no fallback, got %v after %d calls", err, calls.Load())
+	}
+}
+
 // The gateway hands a wait it will not sit through to its client, so the client
 // has to learn how long that wait is — for every kind of limit.
 func TestGatewayClientLearnsTheResetOfAForwardedThrottle(t *testing.T) {

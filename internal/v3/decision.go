@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const defaultReviewRounds = 10
+
 type ReviewerStatus struct {
 	Name string `json:"name"`
 	Selection
@@ -32,6 +34,7 @@ type Notice struct {
 }
 
 type Decision struct {
+	Advice
 	Sequence          uint64            `json:"sequence"`
 	PolicyRevision    uint64            `json:"policy_revision"`
 	Pull              Pull              `json:"pull"`
@@ -89,7 +92,9 @@ type occupancy struct {
 	until time.Time
 }
 
-func (s *State) activeSlot(req Request, now time.Time) (time.Time, bool) {
+// ReviewSlot reports the original capacity lease. An open-ended lease
+// has a zero end. A released slot does not imply that the worker stopped.
+func (s *State) ReviewSlot(req Request, now time.Time) (time.Time, bool) {
 	end, held := s.inFlight[req]
 	return end, held && (end.IsZero() || now.Before(end))
 }
@@ -118,14 +123,14 @@ func (s *State) Why(repo string, pr int, now time.Time) (Decision, error) {
 	if j == nil {
 		return Decision{}, fmt.Errorf("unknown job %s", Key(repo, pr))
 	}
-	return s.decide(j, now, s.occupied(now)), nil
+	return s.describe(j, now, s.occupied(now)), nil
 }
 
 func (s *State) Decisions(now time.Time) []Decision {
 	used := s.occupied(now)
 	out := make([]Decision, 0, len(s.Jobs))
 	for _, key := range s.Keys() {
-		out = append(out, s.decide(s.Jobs[key], now, used))
+		out = append(out, s.describe(s.Jobs[key], now, used))
 	}
 	return out
 }
@@ -186,6 +191,8 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 
 func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decision {
 	p := j.Pull
+	// The diff is private journal input. Only the selected checks leave it.
+	p.ChangedPaths = nil
 	r := j.Rounds[p.Head]
 	e := s.Policy.resolve(p, now)
 	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
@@ -196,11 +203,11 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	for _, rule := range e.budgets {
 		d.Budgets = append(d.Budgets, Budget{Rule: rule.ID, LimitCents: *rule.BudgetCents, SpentCents: s.Usage[rule.ID]})
 	}
-	parents, stale := s.StackParents(p)
+	parents, stale, heldParent := s.stackParents(p)
 	if e.maxReviewRounds != nil {
 		d.MaxReviewRounds = *e.maxReviewRounds
 	} else if !s.legacy {
-		d.MaxReviewRounds = 10
+		d.MaxReviewRounds = defaultReviewRounds
 	}
 	d.Unverified = d.Unverified || stale
 	if !p.Closed && !p.Draft && p.SkipReason == "" && !d.Unverified && j.Hold == "" && !p.ObservationOnly {
@@ -234,7 +241,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	})
 	for name, cfg := range s.Policy.Reviewers {
 		sel, selected := e.reviewers[name]
-		if !selected && cfg.eligible(p, name) {
+		if !selected && cfg.OSS.Matches(p, name, time.Time{}, now) {
 			d.Suggestions = append(d.Suggestions, name)
 		}
 		if sel.Mode == "off" {
@@ -250,7 +257,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		if a.requested.IsZero() {
 			a.handoff = 0
 		}
-		_, live := s.activeSlot(Request{p.Target, name}, now)
+		_, live := s.ReviewSlot(Request{p.Target, name}, now)
 		d.Reviewers = append(d.Reviewers, ReviewerStatus{
 			Name: name, Selection: sel, Rule: e.source[name], EstimateCents: cfg.EstimateCents,
 			RequestedAt: a.requested, ObservedAt: a.current.observed, Handoff: a.handoff, InFlight: live,
@@ -344,13 +351,19 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	case p.SkipReason != "":
 		d.Action, d.Reason = "blocked", p.SkipReason
 	case stale:
-		d.Action, d.Reason = "wait", "stack base changed or is unverified, refresh the dependent PR"
+		d.Action, d.Reason = "wait", s.stackWaitReason(p, parents)
+		if heldParent != "" {
+			d.Reason = "stack parent " + heldParent + " is on hold"
+		}
 	case len(d.Findings) > 0:
 		d.Action, d.Reason = "fix", "unresolved reviewer findings"
 	case r.repeatedDismissal:
 		d.Action, d.Reason = "blocked", "confirmation findings were dismissed again, push a new head or request a ruling"
 	case p.Behind:
 		d.Action, d.Reason = "fix", "branch is behind its base"
+		if onto := d.RestackOnto; onto != nil {
+			d.Reason = "restack onto " + onto.Key() + "@" + onto.Head
+		}
 	case !required:
 		d.Action, d.Reason = "blocked", "no required reviewer selected"
 	case hard:
@@ -386,7 +399,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		return "", false
 	}
 	a := j.Rounds[j.Pull.Head].attempts[name]
-	if _, live := s.activeSlot(Request{j.Pull.Target, name}, now); live || !a.requested.IsZero() || a.current.result != "" {
+	if _, live := s.ReviewSlot(Request{j.Pull.Target, name}, now); live || !a.requested.IsZero() || a.current.result != "" {
 		return "", false
 	}
 	for _, req := range s.pending {
@@ -394,12 +407,31 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 			return "", false
 		}
 	}
-	for other, sel := range e.reviewers {
-		if other != name && sel.Mode == "required" && sel.MustAnswer && !sel.Once {
+	// A later rule can require an extra answer, but cannot turn it into
+	// permission to waive the original review.
+	for other, sel := range m.Policy.resolve(j.Pull, now).reviewers {
+		if other != name && sel.requiresCurrentAnswer() {
 			return name, mode == "required"
 		}
 	}
 	return "", false
+}
+
+func (s Selection) requiresCurrentAnswer() bool {
+	return s.Mode == "required" && s.MustAnswer && !s.Once
+}
+
+// SummaryWaiver distinguishes a runtime exception from a policy edit in
+// saved decisions. Only the live projection can grant the exception.
+func (p Policy) SummaryWaiver(d Decision, primary ReviewerStatus, at time.Time) bool {
+	if d.Pull.Public || primary.Mode != "optional" || primary.Status != "summary_only" {
+		return false
+	}
+	e := p.resolve(d.Pull, at)
+	return e.reviewers[primary.Name].Mode == "required" && e.source[primary.Name] == primary.Rule &&
+		slices.ContainsFunc(d.Reviewers, func(other ReviewerStatus) bool {
+			return other.Name != primary.Name && other.requiresCurrentAnswer() && e.reviewers[other.Name] == other.Selection
+		})
 }
 
 // SummaryAllowed applies the original round's evidence requirements even
@@ -461,18 +493,42 @@ type RetryCheck struct {
 	Rule string `json:"rule"`
 }
 
+func (s *State) stackWaitReason(p Pull, parents []Target) string {
+	reason := "stack base changed or is unverified, refresh the dependent PR"
+	// Name the outdated layer closest to the root only if every
+	// observed base still agrees with the corresponding parent.
+	for _, parent := range parents {
+		j := s.Jobs[parent.Key()]
+		if j.Unverified || parent.Head != p.BaseHead {
+			return "refresh stack parent " + parent.Key() + " and its dependent PR"
+		}
+		if j.Pull.Behind {
+			reason = "waiting for " + parent.Key() + " to be restacked first"
+		}
+		p = j.Pull
+	}
+	return reason
+}
+
 // StackParents returns direct parent first and whether the chain is stale.
-// An unverified or mismatched head invalidates descendants. Keep the chain in
-// that case so a verifier can refresh the known PRs before checking again.
+// Keep the chain on unverified, mismatched or behind heads so a verifier
+// can refresh the known PRs before checking again.
 func (s *State) StackParents(p Pull) ([]Target, bool) {
+	parents, stale, _ := s.stackParents(p)
+	return parents, stale
+}
+
+// A known hold explains why refreshing the child cannot clear the gate.
+// Do not expose an unverified ancestor or pass a held chain to a verifier.
+func (s *State) stackParents(p Pull) ([]Target, bool, string) {
 	var parents []Target
-	var stale bool
+	var moved, behind bool
 	for p.Stack != "" {
 		if s.legacy && p.DefaultBranch == "" {
 			break
 		}
 		if p.BaseBranch == "" || p.BaseHead == "" {
-			return nil, true
+			return nil, true, ""
 		}
 		var parent *Job
 		for _, j := range s.Jobs {
@@ -480,26 +536,33 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
 				continue
 			}
-			if parent != nil || j.Hold != "" || q.Closed || q.Draft || q.Behind ||
+			if parent != nil || q.Closed || q.Draft ||
 				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
-				return nil, true
+				return nil, true, ""
 			}
-			stale = stale || j.Unverified || q.Head != p.BaseHead
+			moved = moved || j.Unverified || q.Head != p.BaseHead
+			behind = behind || q.Behind
 			parent = j
 		}
 		if parent == nil {
 			// A native stack may target a release or integration branch.
 			// Older snapshots only know the repository's default branch.
 			if p.BaseBranch != cmp.Or(p.StackBase, p.DefaultBranch) {
-				return nil, true
+				return nil, true, ""
 			}
 			break
+		}
+		if parent.Hold != "" {
+			if moved {
+				return nil, true, ""
+			}
+			return nil, true, parent.Pull.Key()
 		}
 		p = parent.Pull
 		parents = append(parents, p.Target)
 	}
-	return parents, stale
+	return parents, moved || behind, ""
 }
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {
@@ -517,7 +580,7 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	}
 	// A GitHub retry can outlast the account cooldown while the worker
 	// still owns this request. Spare slots are for other jobs.
-	if end, held := s.activeSlot(Request{d.Pull.Target, name}, now); held {
+	if end, held := s.ReviewSlot(Request{d.Pull.Target, name}, now); held {
 		status.Status, status.Reason = "running", "the worker still owns this handoff"
 		if status.RequestedAt.IsZero() {
 			status.Status, status.Reason = "capacity", "a previous handoff is still outstanding"

@@ -101,6 +101,9 @@ esac`
 		if err := json.Unmarshal([]byte(cli(t, dir, args...)), &d); err != nil || d.Work == nil {
 			t.Fatal(err)
 		}
+		if args[0] == "autofix" && (d.DecisionPacket != nil || len(d.AdvisoryLabels) != 0) {
+			t.Fatalf("checkout command %v returned inspection advice: %+v", args, d.Advice)
+		}
 	}
 	decision("status", "o/r", "1")
 	if d.Work.Phase != "starting" {
@@ -121,6 +124,10 @@ esac`
 	decision("autofix", "o/r", "1", "--resume", receipt)
 	if d.Work.Phase != "question" || d.Work.ThreadID != "existing" || d.Work.Attempts != 1 {
 		t.Fatal(d.Work)
+	}
+	decision("status", "o/r", "1")
+	if d.DecisionPacket == nil || d.DecisionPacket.Kind != "worker_question" {
+		t.Fatalf("missing inspection advice: %+v", d.Advice)
 	}
 	decision("autofix", "o/r", "1", "--cancel", receipt)
 	if d.Work.Phase != "question" || !d.Work.CancelRequested {

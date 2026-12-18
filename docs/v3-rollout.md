@@ -64,8 +64,12 @@ coverage and capture gaps before interpreting agreement. Check different
 heads, lost holds, possible duplicate requests, withdrawn evidence and
 unverified stacks individually. A complete discovery scan can still have
 unverified PRs. A historical completion may prevent another post without
-proving the current head is clean. The shadow cannot spend a review on
-its own. Keep all agent routes on v2 during this observation.
+proving the current head is clean. On a transferred private repository,
+`summary_only` can leave the primary optional for this decision while its
+rule still requires it. Comparison checks the underlying rule and the
+mandatory current-head stand-in. Only the stand-in supplies an answer.
+The shadow cannot spend a review on its own. Keep all agent routes on v2
+during this observation.
 
 Use `crq requests --window 1h` on the shared gateway to measure traffic.
 Shadow reads appear under `crq-v3-shadow@host`. Active writer and
@@ -85,6 +89,36 @@ Other v2 metered commands will stop while this grant exists. Keep separate
 non-metered pilots out of that list. See [account handover](v3-account.md)
 for independent grants, recovery of ambiguous v2 commands and rollback.
 
+For a final comparison under the exact proposed policy, add `--observe`
+to `check`. Use the same scope, baseline and transfer flags you intend to
+use later. Check `crq repos list` on each host first. An enrollment from
+`CRQ_REPOS` can exist on only one host. Run the check there and include
+that host in the handover plan. Reserve `--new-repos` for repositories
+outside v2 on **every** host. Keep the output private.
+
+```sh
+repos=example/app
+crq-v3 --dir "$pilot" cutover check --observe --repos "$repos" "$baseline" > "$private/preview.json"
+jq '.observation | {command_offers, reports: [.reports[] | {repo, coverage, counts, alerts}]}' "$private/preview.json"
+```
+
+The command reads the current v2 revision, simulates the transfer in
+memory, then checks the open PRs through the shadow gateway caller.
+Each repository gets its own [shadow comparison](#compare-in-shadow-mode).
+Temporary queue barriers stay out of the comparison. Operator holds
+remain in force. An empty listing gives no evidence of a passing review.
+Investigate alerts, different heads and unverified jobs before transfer.
+Use repeated shadow samples for changes over time.
+
+`command_offers` shows at most one candidate per reviewer across the
+scope. A live send still requires the normal account reservation and
+final GitHub checks. The preview never claims a slot, posts a comment,
+writes a journal or changes v2. It requires the same open PR count on
+every page and that many distinct PRs. It stops on an incomplete read,
+a PR closing during observation, more than 120 open PRs or a two-minute
+observation timeout. Retry the check or use a smaller scope.
+`take` rejects `--observe` and repeats the ownership checks independently.
+
 ```sh
 repos=example/app
 crq-v3 --dir "$pilot" cutover check --repos "$repos" "$baseline"
@@ -102,7 +136,9 @@ The active writer verifies the original directory, host, export, repository
 list and current ownership. Its ID incorporates a salted digest of the local
 OS machine ID. A backup on another machine cannot activate the grant even
 if that machine has the same hostname. Keep the original host available for
-rollback. The imported policy stays fixed for this transfer. When fleet
+rollback. The imported policy stays fixed for this transfer. Operators can
+[add scoped rules](v3.md#rules-on-a-transferred-writer) within those
+permissions on the private writer socket. When fleet
 exclusions change, restart the v3 writer to refresh the affected observations.
 A failed or interrupted takeover may have fenced the repositories. Inspect
 the saved handover and current enrollment before proceeding. Keep the
@@ -133,6 +169,10 @@ before expanding the rollout. Check that other repositories still use v2.
 A PR with no findings tests the review path alone.
 
 ## Unattended fixes
+
+Before fencing the repository, [check the proposed host](v3-fixer-fleet.md#before-transferring-a-repository)
+with `crq-v3 fixer --fleet "$config" --check-host`. Leave v2 in place
+while addressing local setup failures. Run the full `--check` after transfer.
 
 For a transferred repository, `crq autofix list` shows `v3_owner: true`
 and `enabled: false` because v2 cannot launch a fix. Check

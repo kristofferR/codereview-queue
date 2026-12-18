@@ -16,15 +16,14 @@ import (
 
 // All modes observe through the existing gateway. Ordinary shadow observation
 // needs no access to the v2 state repository.
-func (c *control) startIntake(opts intake.Config, active bool) error {
+func observationClient(active bool) (*gh.GitHub, crq.Config, error) {
 	cfg, err := crq.LoadGatewayConfig()
 	if err != nil {
-		return err
+		return nil, cfg, err
 	}
-	c.shadowSkip = cfg.ReviewExclusion
 	client, err := crq.NewGatewayClient()
 	if err != nil {
-		return err
+		return nil, cfg, err
 	}
 	caller := "crq-v3-shadow"
 	if active {
@@ -32,6 +31,15 @@ func (c *control) startIntake(opts intake.Config, active bool) error {
 	}
 	client.EnableRequestLog(caller + "@" + cfg.Host)
 	client.LimitThrottleWait(5 * time.Second)
+	return client, cfg, nil
+}
+
+func (c *control) startIntake(opts intake.Config, active bool) error {
+	client, cfg, err := observationClient(active)
+	if err != nil {
+		return err
+	}
+	c.shadowSkip = cfg.ReviewExclusion
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
 		defer quota()
@@ -60,7 +68,7 @@ func (c *control) startIntake(opts intake.Config, active bool) error {
 			if !ok {
 				scan.Err = err
 			}
-			c.intake.RecordScan(repo, scan.Open, scan.Archived, scan.RenamedTo, scan.Err)
+			c.intake.RecordScan(repo, scan)
 		}
 		// A PR missing from the open list may have closed. Do not keep
 		// handing out the previous head while its final read is queued.
@@ -155,7 +163,11 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		skip = c.active.skip
 	}
 	started := time.Now().UTC()
-	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip, pending...)
+	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
+		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
+		return
+	}}
+	pull, reviews, err := github.ObserveWith(ctx, client, policy, repo, pr, started, opts)
 	if err != nil {
 		return failed(err)
 	}

@@ -13,17 +13,20 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // The profile pins one operator-built archive. Bind only its packages,
 // never a developer's home directory, package cache or virtual environment.
 type testDependencies struct {
-	archive  string
-	digest   string
-	manifest string
-	lock     string
-	folder   string
+	archive     string
+	digest      string
+	manifest    string
+	lock        string
+	lockSource  string
+	folder      string
+	executables map[string]bool
 }
 
 func parseDependencies(raw json.RawMessage, commands [][]string) (testDependencies, error) {
@@ -31,8 +34,15 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 	if raw == nil {
 		return d, nil
 	}
-	if err := strictFields(raw, map[string]any{"archive": &d.archive, "sha256": &d.digest}); err != nil {
+	d.lockSource = "project"
+	var helpers []string
+	if err := strictFields(raw, map[string]any{
+		"archive": &d.archive, "sha256": &d.digest, "lock_source": &d.lockSource, "executables": &helpers,
+	}); err != nil {
 		return d, err
+	}
+	if d.lockSource != "project" && d.lockSource != "operator" {
+		return d, errors.New("dependency lock_source must be project or operator")
 	}
 	if hash, err := hex.DecodeString(d.digest); !filepath.IsAbs(d.archive) || err != nil || len(hash) != sha256.Size || d.digest != strings.ToLower(d.digest) {
 		return d, errors.New("dependencies require an absolute archive path and lowercase SHA-256")
@@ -41,11 +51,18 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 		switch {
 		case cmd[0] == "python3" && d.folder != "node_modules":
 			d.manifest, d.lock, d.folder = "pyproject.toml", "uv.lock", "site-packages"
-		case (cmd[0] == "bun" || cmd[0] == "node") && d.folder != "site-packages":
+		case (cmd[0] == "bun" || cmd[0] == "node" || cmd[0] == "tsc" || cmd[0] == "biome") && d.folder != "site-packages":
 			d.manifest, d.lock, d.folder = "package.json", "bun.lock", "node_modules"
 		default:
 			return d, errors.New("one dependency archive supports Python or JavaScript tests only")
 		}
+	}
+	d.executables = make(map[string]bool, len(helpers))
+	for _, name := range helpers {
+		if !strings.HasPrefix(name, d.folder+"/") || !validCoveragePath(name) || strings.ContainsAny(name, "*?[]") || d.executables[name] {
+			return d, fmt.Errorf("executables must name distinct literal files under %s", d.folder)
+		}
+		d.executables[name] = true
 	}
 	return d, nil
 }
@@ -88,7 +105,8 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 	h := sha256.New()
 	source := &io.LimitedReader{R: f, N: maxDependencyBytes + 1}
 	reader := io.TeeReader(source, h)
-	if err := d.unpack(ctx, tar.NewReader(reader), output); err != nil {
+	members := make(map[string]bool)
+	if err := d.unpack(ctx, tar.NewReader(reader), output, members); err != nil {
 		return err
 	}
 	if _, err := io.Copy(io.Discard, reader); err != nil {
@@ -97,18 +115,156 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 	if source.N == 0 || hex.EncodeToString(h.Sum(nil)) != d.digest {
 		return errors.New("dependency archive SHA-256 does not match the profile")
 	}
-	if candidate != "" {
-		for _, name := range []string{d.manifest, d.lock} {
-			if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
-				return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
+	if d.folder == "node_modules" {
+		if err := d.checkWorkspaces(output, members, candidate); err != nil {
+			return err
+		}
+	}
+	// Strip the archive's permissions at extraction. Only the verified
+	// helpers selected in the operator's profile regain owner execute.
+	for name := range d.executables {
+		if err := output.Chmod(name, 0700); err != nil {
+			return fmt.Errorf("prepare dependency executable: %w", err)
+		}
+	}
+	for _, cmd := range p.commands {
+		if runsVitest(cmd) {
+			if st, err := os.Stat(filepath.Join(dest, vitestRunner)); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+				return errors.New("dependency archive is missing the Vitest runner")
 			}
+		}
+	}
+	if candidate != "" {
+		if err := d.checkInputs(candidate, dest); err != nil {
+			return err
 		}
 	}
 	p.installed = filepath.Join(dest, d.folder)
 	return nil
 }
 
-func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os.Root) error {
+func (d testDependencies) checkInputs(candidate, dest string) error {
+	match := func(name string) error {
+		if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
+			return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
+		}
+		return nil
+	}
+	if err := match(d.manifest); err != nil {
+		return err
+	}
+	if d.lockSource != "operator" {
+		return match(d.lock)
+	}
+	return checkNoLock(candidate, d.folder)
+}
+
+// Stop even on a dangling symlink or a switch to another package manager.
+func checkNoLock(candidate, folder string) error {
+	names := []string{"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock", "pylock.toml", "requirements.lock"}
+	if folder == "node_modules" {
+		names = []string{"bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "deno.lock"}
+	}
+	entries, err := os.ReadDir(candidate)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		namedLock := folder == "site-packages" && strings.HasPrefix(name, "pylock.") && strings.HasSuffix(name, ".toml")
+		if namedLock || slices.Contains(names, name) {
+			return fmt.Errorf("unexpected candidate lockfile %s", name)
+		}
+	}
+	return nil
+}
+
+func packageWorkspaces(bundle *os.Root, path string) ([]string, error) {
+	data, err := bundle.ReadFile(path)
+	invalid := fmt.Errorf("expected a JSON object in %s with optional literal workspace directories", path)
+	if err != nil || !json.Valid(data) {
+		return nil, invalid
+	}
+	// Struct decoding folds case and the last duplicate key wins. The
+	// package manager reads the literal "workspaces" field.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if open, _ := dec.Token(); open != json.Delim('{') {
+		return nil, invalid
+	}
+	var dirs []string
+	for dec.More() {
+		key, _ := dec.Token()
+		var raw json.RawMessage
+		if dec.Decode(&raw) != nil {
+			return nil, invalid
+		}
+		if key != "workspaces" {
+			continue
+		}
+		if dirs != nil || json.Unmarshal(raw, &dirs) != nil {
+			return nil, invalid
+		}
+		// Bun treats null as an empty list. Reserve nil for an absent
+		// field so a member declaration or repeated key is still visible.
+		if dirs == nil {
+			dirs = []string{}
+		}
+	}
+	return dirs, nil
+}
+
+// A hoisted Bun install has one project lock, but each member manifest
+// is also an input. Only literal paths let us prove the full set offline.
+func (d testDependencies) checkWorkspaces(bundle *os.Root, members map[string]bool, candidate string) error {
+	dirs, err := packageWorkspaces(bundle, d.manifest)
+	if err != nil {
+		return err
+	}
+	if len(dirs) > 0 && d.lockSource != "project" {
+		return errors.New("workspaces require a committed bun.lock")
+	}
+	for _, dir := range dirs {
+		manifest := dir + "/package.json"
+		if !validCoveragePath(dir) || strings.ContainsAny(dir, "*?[]{}!()") || !members[manifest] {
+			return fmt.Errorf("expected one bundled manifest for each distinct literal workspace, check %q", dir)
+		}
+		delete(members, manifest)
+		if nested, err := packageWorkspaces(bundle, manifest); err != nil {
+			return err
+		} else if nested != nil {
+			return fmt.Errorf("nested workspace declarations in %s are unsupported", manifest)
+		}
+		parent := candidate
+		for part := range strings.SplitSeq(dir, "/") {
+			if part == d.folder {
+				return errors.New("workspace cannot be under node_modules")
+			}
+			if candidate == "" {
+				continue
+			}
+			// Never follow candidate directory links during host-side checks.
+			parent = filepath.Join(parent, part)
+			if info, err := os.Lstat(parent); err != nil || !info.IsDir() {
+				return fmt.Errorf("missing or linked workspace directory in %s", dir)
+			}
+			if _, err := os.Lstat(filepath.Join(parent, d.folder)); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("candidate must not supply local node_modules for workspace %s", dir)
+			}
+			if err := checkNoLock(parent, d.folder); err != nil {
+				return fmt.Errorf("workspace %s: %w", dir, err)
+			}
+		}
+		if candidate != "" && !sameInput(filepath.Join(candidate, manifest), filepath.Join(bundle.Name(), manifest)) {
+			return fmt.Errorf("candidate %s does not match the validated dependency archive", manifest)
+		}
+	}
+	if len(members) != 0 {
+		return errors.New("dependency archive contains an undeclared workspace manifest")
+	}
+	return nil
+}
+
+func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os.Root, members map[string]bool) error {
 	var total int64
 	seen := make(map[string]bool)
 	installed := false
@@ -130,10 +286,17 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 		}
 		inPackages := strings.HasPrefix(name, d.folder+"/")
 		allowed := inPackages || name == d.folder && isDir || !isDir && (name == d.lock || name == d.manifest)
+		if !inPackages && !isDir && d.folder == "node_modules" && strings.HasSuffix(name, "/package.json") {
+			members[name] = true
+			allowed = true
+		}
 		if !allowed || !fs.ValidPath(name) || strings.Contains(name, `\`) || seen[name] || len(seen) >= 65536 || (!isDir && entry.Typeflag != tar.TypeReg) {
 			return errors.New("unexpected or repeated dependency archive member")
 		}
 		seen[name] = true
+		if d.executables[name] && (isDir || entry.Size == 0 || entry.Mode&0100 == 0) {
+			return fmt.Errorf("expected a nonempty executable file at %q in dependency archive", name)
+		}
 		if isDir {
 			if err := output.MkdirAll(name, 0700); err != nil {
 				return err
@@ -142,6 +305,9 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 		}
 		if !inPackages && entry.Size > 8<<20 {
 			return errors.New("dependency manifest or lock exceeds 8 MiB")
+		}
+		if name == d.lock && d.lockSource == "operator" && entry.Size == 0 {
+			return errors.New("operator lockfile is empty")
 		}
 		if entry.Size > maxDependencyBytes-total {
 			return errors.New("dependency contents exceed 512 MiB")
@@ -162,8 +328,16 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 			return err
 		}
 	}
-	if !seen[d.manifest] || !seen[d.lock] || !installed {
+	// A workspace-only install may leave just the root directory
+	// after removing Bun's links. checkWorkspaces verifies every member.
+	linksOnly := len(members) > 0 && seen[d.folder]
+	if !seen[d.manifest] || !seen[d.lock] || !installed && !linksOnly {
 		return fmt.Errorf("archive needs %s, %s and %s", d.manifest, d.lock, d.folder)
+	}
+	for name := range d.executables {
+		if !seen[name] {
+			return fmt.Errorf("dependency archive is missing executable %q", name)
+		}
 	}
 	return nil
 }

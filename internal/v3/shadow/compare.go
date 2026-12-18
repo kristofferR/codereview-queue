@@ -294,7 +294,7 @@ func (r *Report) compareJob(row *Row, old *state.State, round state.Round, d v3.
 		alert("overlapping_fixes", "")
 	}
 	primary := login(cmp.Or(strings.TrimSpace(old.Fleet.Env["CRQ_BOT"]), dialect.CodeRabbitLogin))
-	policyChanged := !d.Pull.Closed && changedRequirements(old, d, policy, primary, alert)
+	policyChanged := !d.Pull.Closed && changedRequirements(old, d, policy, primary, r.At, alert)
 	required, answers, matched := 0, 0, 0
 	confirmationMissing := false
 	for _, status := range d.Reviewers {
@@ -404,7 +404,7 @@ func login(raw string) string {
 
 // Compare explicit v2 gates only. Host-local defaults are absent from the
 // export and cannot safely be reconstructed from a completed round.
-func changedRequirements(old *state.State, d v3.Decision, policy v3.Policy, primary string, alert func(string, string)) bool {
+func changedRequirements(old *state.State, d v3.Decision, policy v3.Policy, primary string, at time.Time, alert func(string, string)) bool {
 	ov, _ := old.RepoOverride(d.Pull.Repo)
 	required, known := old.Fleet.Required, old.Fleet.SetRequired
 	if ov.SetRequired {
@@ -426,7 +426,7 @@ func changedRequirements(old *state.State, d v3.Decision, policy v3.Policy, prim
 			alert("v2_primary_disabled", s.Name)
 			changed = true
 		}
-		if s.Mode == "required" {
+		if s.Mode == "required" || policy.SummaryWaiver(d, s, at) {
 			if known && !gates[name] {
 				alert("additional_v3_requirement", s.Name)
 				changed = true

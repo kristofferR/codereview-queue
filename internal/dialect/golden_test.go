@@ -194,8 +194,8 @@ func TestGoldenClassification(t *testing.T) {
 				}
 			}
 			if tc.file == "coderabbit/refused-review-run.json" {
-				// Verbatim sections on each side of the account dashboard URL.
-				var captured struct{ Start, Details string }
+				// Verbatim sections without account-specific links.
+				var captured struct{ Start, Details, BannerStart, BannerEnd string }
 				if err := json.Unmarshal([]byte(body), &captured); err != nil {
 					t.Fatal(err)
 				}
@@ -204,7 +204,14 @@ func TestGoldenClassification(t *testing.T) {
 				if run != "9989d924-9904-4ef7-a4d2-7c835f39af62" || head != "f605fda0021909cc6de227411c5dd03b38eaab75" {
 					t.Fatalf("missing refusal identity %q %q", run, head)
 				}
+				banner := captured.BannerStart + `<a href="https://example.org/stack">Stack</a>` + captured.BannerEnd
+				stacked := strings.Replace(body, generatedSummary, generatedSummary+banner, 1)
+				if id, tip := V3RefusedRun(CodeRabbitLogin, stacked); id != run || tip != head {
+					t.Fatal("a stack banner hid the refusal's run or commit")
+				}
 				for _, other := range []string{captured.Start, captured.Details, body + body, "> " + body,
+					strings.Replace(stacked, banner, banner+banner, 1), strings.Replace(stacked, captured.BannerEnd, "", 1),
+					strings.Replace(stacked, banner, banner+"quoted status\n", 1),
 					strings.Replace(body, head, head+"a", 1), strings.Replace(body, " Commits<", " Example<", 1),
 					strings.Replace(body, "> **Review configuration:**", "> ```", 1)} {
 					if id, _ := V3RefusedRun(CodeRabbitLogin, other); id != "" {

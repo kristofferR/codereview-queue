@@ -48,11 +48,15 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 	})
 	once := fs.Bool("once", false, "run one bounded batch")
 	check := fs.Bool("check", false, "inspect readiness without starting workers")
+	hostOnly := fs.Bool("check-host", false, "inspect local prerequisites before transfer without a writer")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || path == "" {
-		return errors.New("usage: crq-v3 fixer --fleet /absolute/file.json [--once] [--check]")
+	if fs.NArg() != 0 || path == "" || *hostOnly && (*check || *once) {
+		return errors.New("usage: crq-v3 fixer --fleet /absolute/file.json [--once | --check | --check-host]")
+	}
+	if !*hostOnly && dir == "" {
+		return errWriterDir
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -70,6 +74,9 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 		return fmt.Errorf("fixer fleet %s: %w", path, err)
 	}
 	fleet.once = *once
+	if *hostOnly {
+		return fleet.checkHost(ctx, out)
+	}
 	if *check {
 		return fleet.check(ctx, out)
 	}

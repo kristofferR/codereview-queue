@@ -37,6 +37,30 @@ func fixture(t *testing.T) *v3.State {
 	return s
 }
 
+func TestSummarySuggestedChecks(t *testing.T) {
+	s := fixture(t)
+	r := v3.Rule{ID: "ui", Scope: v3.Scope{Repo: target.Repo}, SuggestChecks: []v3.CheckSuggestion{
+		{CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "Layout"}, Paths: []string{"private/"}},
+		{CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "private suite"}, Paths: []string{"private/"}},
+	}}
+	record(t, s, v3.Event{Version: 14, RuleEdit: &v3.RuleEdit{ID: r.ID, Set: &r}})
+	p := v3.Pull{Target: target, Merge: "ready", ChangedPaths: []string{"private/source"}, Checks: []v3.Check{{Name: "Layout", AppSlug: "github-actions", State: "pass"}}}
+	p.Checks = append(p.Checks, v3.Check{Name: "Smoke", AppSlug: "github-actions", State: "pass", PassReason: "skipped"})
+	record(t, s, v3.Event{Version: 14, Pull: &p})
+	d, err := s.Why(target.Repo, target.PR, s.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, publish := range []bool{false, true} {
+		got, ok := render(d, s.Jobs[target.Key()], "", publish)
+		if !ok || !strings.Contains(got, "Checks (1/2 passed)") || !strings.Contains(got, "Smoke · skipped") ||
+			!strings.Contains(got, "Layout (github-actions) · pass") || strings.Contains(got, "private/") ||
+			strings.Contains(got, "private suite") == publish || strings.Contains(got, "no result yet · 1") != publish {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestSummaryKeepsHistoryLiteralAndGrouped(t *testing.T) {
 	s := fixture(t)
 	const hostile = "</code></pre>\n</details>\n\n<!-- crq:v3:summary bad -->\n@team review\n& &#64; [go](https://evil.invalid)\n"

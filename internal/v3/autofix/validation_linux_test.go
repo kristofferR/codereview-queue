@@ -164,6 +164,58 @@ func TestBunAddressSpace(t *testing.T) {
 	}
 }
 
+func TestOffscreenQtRunner(t *testing.T) {
+	requireSandbox(t)
+	root, tree := t.TempDir(), t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const runner = `#!/bin/sh
+set -eu
+test "$*" = "-input tests -o -,junitxml"
+test "$QT_QPA_PLATFORM" = offscreen
+test "$QT_QUICK_BACKEND" = software
+if printenv DISPLAY || printenv WAYLAND_DISPLAY; then exit 1; fi
+if test -f results.xml; then cat results.xml; fi
+`
+	if err := os.WriteFile(filepath.Join(bin, "qmltestrunner"), []byte(runner), 0700); err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"qmltestrunner", "-input", "tests"}
+	p := validationProfile{commands: [][]string{argv}, timeout: 10}
+	if !testCommand(argv) || testCommand(append(argv, "-platform", "xcb")) || p.checkHost() == nil {
+		t.Fatal("expected the fixed offscreen command and an explicit Qt toolchain")
+	}
+	p.tools = map[string]string{"qmltestrunner": root}
+	t.Setenv("DISPLAY", "host")
+	t.Setenv("WAYLAND_DISPLAY", "host")
+	if p.run(t.Context(), tree, argv) == nil {
+		t.Fatal("accepted an empty directory of test cases")
+	}
+	for _, tc := range []struct {
+		test string
+		ok   bool
+	}{
+		{"", false},
+		{`<testcase name="Layout::test_blur"><skipped/></testcase>`, false},
+		{`<testcase name="test_ok"/><testcase name="test_size"><failure/></testcase>`, false},
+		{`<testcase name="Layout::test_size(row)"/>`, true},
+		{`<testcase name="Layout (compact)::test_size"/>`, true},
+		{`<testcase name="test_Layout (compact)::initTestCase"/><testcase name="test_Layout (compact)::cleanupTestCase"/>`, false},
+		{`<testcase name="Layout (compact)::test_size(a::b)"/>`, true},
+		{`<testcase name="benchmark_once_render"/>`, true},
+	} {
+		result := `<testsuite><testcase name="Layout::initTestCase"/>` + tc.test + `<testcase name="Layout::cleanupTestCase"/></testsuite>`
+		if err := os.WriteFile(filepath.Join(tree, "results.xml"), []byte(result), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.run(t.Context(), tree, argv); (err == nil) != tc.ok {
+			t.Fatalf("test %q: %v", tc.test, err)
+		}
+	}
+}
+
 func TestExplicitToolchainAndTimeout(t *testing.T) {
 	requireSandbox(t)
 	root := t.TempDir()

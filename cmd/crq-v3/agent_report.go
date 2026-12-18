@@ -19,12 +19,22 @@ type agentFinding struct {
 	CheckID  string `json:"check_id,omitempty"`
 }
 
+// A client can compare exact refs without parsing the human-readable reason.
+// The target is valid only while the checkout and remote still match.
+type agentPush struct {
+	Remote       string `json:"remote"`
+	Ref          string `json:"ref"`
+	ExpectedHead string `json:"expected_head"`
+	Commit       string `json:"commit"`
+}
+
 // Expose the v2 agent fields alongside the v3 decision. Include shared
 // review bodies only once in fix_evidence, even for many findings.
 type agentReport struct {
 	agentView
 	v3.Target
 	Action          string          `json:"action,omitempty"`
+	Push            *agentPush      `json:"push,omitempty"`
 	Status          string          `json:"status"`
 	Reason          string          `json:"reason"`
 	Converged       bool            `json:"converged"`
@@ -102,8 +112,12 @@ func (v agentView) feedback() agentReport {
 			gate("ci_check", "CI check failed: "+check.Name, check.URL, check.ID)
 		}
 	}
-	if v.Pull.Behind {
-		gate("branch_behind", "Branch is behind its base", "", "")
+	if v.Pull.Behind && !v.Unverified {
+		title := "Branch is behind its base"
+		if onto := v.RestackOnto; onto != nil {
+			title += ", restack onto " + onto.Key() + "@" + onto.Head
+		}
+		gate("branch_behind", title, "", "")
 	}
 	if v.Pull.Conflict || v.Pull.Merge == "fix" && v.Pull.Reason == "merge conflict" {
 		gate("merge_conflict", "Merge conflict", "", "")
@@ -111,6 +125,8 @@ func (v agentView) feedback() agentReport {
 	switch {
 	case r.Converged:
 		r.Status = "converged"
+	case v.Unverified && v.Pull.Stack != "" && v.Action == "wait":
+		r.Status = "waiting"
 	case len(r.Findings) > 0:
 		r.Status = "feedback"
 	case v.Action == "wait" || v.Action == "review":
@@ -169,6 +185,9 @@ func (v agentView) plan(local agentCheckout) agentReport {
 	}
 	if r.Action == "wait" && r.LocalWork {
 		r.Action = "hold"
+	}
+	if r.Action == "push" {
+		r.Push = &agentPush{Remote: "origin", Ref: "refs/heads/" + v.Pull.Branch, ExpectedHead: v.Pull.Head, Commit: local.head}
 	}
 	if r.Action == "hold" || r.Action == "wait" {
 		wake := v.Now.Add(v3.WorkLease / 2)

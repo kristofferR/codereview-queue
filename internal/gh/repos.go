@@ -8,7 +8,17 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
+
+// RepoSignals are optional public-project facts from the discovery query.
+// An empty visibility means the query could not establish the facts.
+type RepoSignals struct {
+	Visibility string    `json:"visibility"`
+	Stars      int       `json:"stars"`
+	License    string    `json:"license,omitempty"`
+	PushedAt   time.Time `json:"pushed_at,omitzero"`
+}
 
 // RepoState is what a batched lookup learned about one repository.
 type RepoState struct {
@@ -19,9 +29,12 @@ type RepoState struct {
 	// repository was deleted, or it is no longer visible. The two look the same.
 	Missing  bool
 	Archived bool
+	Signals  RepoSignals
 	// PRs are the open pull requests, most recently updated first, for a
 	// repository that was listed with them.
 	PRs []SearchPR
+	// OpenCount is the total across all pages, requested only by discovery.
+	OpenCount int
 	// Next continues PRs past the first page through MoreOpenPRs; "" when the
 	// list is complete.
 	Next string
@@ -40,7 +53,7 @@ const (
 	repoNameChunk = 50
 )
 
-const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){pageInfo{hasNextPage endCursor} nodes{number title body isDraft author{login}%s}}`
+const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{field:UPDATED_AT,direction:DESC}){%spageInfo{hasNextPage endCursor} nodes{number%s}}`
 
 // prLabelFields lists each pull request's labels. Asked for only on request:
 // a connection under every listed pull request multiplies the query's GraphQL
@@ -48,17 +61,24 @@ const repoPRFields = ` pullRequests(states:OPEN,first:100,after:$c%d,orderBy:{fi
 const prLabelFields = ` labels(first:100){nodes{name}}`
 
 type repoLookup struct {
-	repo   string
-	prs    bool
-	labels bool
-	cursor string
+	repo      string
+	prs       bool
+	labels    bool
+	cursor    string
+	discovery bool
+	signals   bool
 }
 
 type repoNode struct {
-	NameWithOwner string `json:"nameWithOwner"`
-	IsArchived    bool   `json:"isArchived"`
-	PullRequests  *struct {
-		PageInfo *struct {
+	NameWithOwner  string `json:"nameWithOwner"`
+	IsArchived     bool   `json:"isArchived"`
+	Visibility     string
+	StargazerCount *int
+	PushedAt       time.Time
+	LicenseInfo    struct{ SPDXID string }
+	PullRequests   *struct {
+		TotalCount *int `json:"totalCount"`
+		PageInfo   *struct {
 			HasNextPage *bool  `json:"hasNextPage"`
 			EndCursor   string `json:"endCursor"`
 		} `json:"pageInfo"`
@@ -97,6 +117,21 @@ func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string, w
 	for _, repo := range namesOnly {
 		lookups = append(lookups, repoLookup{repo: repo})
 	}
+	return g.lookupRepos(ctx, lookups)
+}
+
+// DiscoverRepos collects repository signals and open PR numbers together.
+// Each selected PR gets its own authoritative read, so listing bodies here
+// would transfer them twice.
+func (g *GitHub) DiscoverRepos(ctx context.Context, repos []string) (map[string]RepoState, error) {
+	lookups := make([]repoLookup, 0, len(repos))
+	for _, repo := range repos {
+		lookups = append(lookups, repoLookup{repo: repo, prs: true, discovery: true, signals: true})
+	}
+	return g.lookupRepos(ctx, lookups)
+}
+
+func (g *GitHub) lookupRepos(ctx context.Context, lookups []repoLookup) (map[string]RepoState, error) {
 	out := make(map[string]RepoState, len(lookups))
 	for len(lookups) > 0 {
 		n, listed := 0, 0
@@ -122,6 +157,16 @@ func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string, w
 		lookups = lookups[n:]
 	}
 	return out, nil
+}
+
+// MoreDiscoveredPRs preserves a rename or archival between pages, even
+// when the final page has no PRs that would reveal the change.
+func (g *GitHub) MoreDiscoveredPRs(ctx context.Context, repo, cursor string) RepoState {
+	out := map[string]RepoState{}
+	if err := g.lookupRepoChunk(ctx, []repoLookup{{repo: repo, prs: true, discovery: true, cursor: cursor}}, out); err != nil {
+		return RepoState{Err: err}
+	}
+	return out[repo]
 }
 
 // MoreOpenPRs returns the next page of a repository's open pull requests, and
@@ -169,11 +214,16 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 		fields := ""
 		if lookup.prs {
 			fmt.Fprintf(&declared, "$c%d:String,", i)
-			labels := ""
-			if lookup.labels {
-				labels = prLabelFields
+			count, details := "", " title body isDraft author{login}"
+			if lookup.discovery {
+				count, details = "totalCount ", ""
+				if lookup.signals {
+					fields = " visibility stargazerCount pushedAt licenseInfo{spdxId}"
+				}
+			} else if lookup.labels {
+				details += prLabelFields
 			}
-			fields = fmt.Sprintf(repoPRFields, i, labels)
+			fields += fmt.Sprintf(repoPRFields, i, count, details)
 			if lookup.cursor != "" {
 				variables[fmt.Sprintf("c%d", i)] = lookup.cursor
 			}
@@ -209,6 +259,7 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 		return err
 	}
 	failed := map[string]RepoState{}
+	missingSignals := map[string]bool{}
 	for _, problem := range envelope.Errors {
 		alias := ""
 		if len(problem.Path) > 0 {
@@ -219,30 +270,61 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			// Not about one repository: the query itself failed.
 			return errors.New(problem.Message)
 		}
+		// An optional field must never prevent the queue from discovering
+		// PRs. Suppress suggestions for this repository until a clean read.
+		if lookups[index].signals && len(problem.Path) > 1 {
+			switch problem.Path[1] {
+			case "visibility", "stargazerCount", "licenseInfo", "pushedAt":
+				missingSignals[alias] = true
+				continue
+			}
+		}
 		if problem.Type == "NOT_FOUND" && len(problem.Path) == 1 {
 			failed[alias] = RepoState{Missing: true}
 		} else if _, seen := failed[alias]; !seen {
 			failed[alias] = RepoState{Err: errors.New(problem.Message)}
 		}
 	}
+	var retry []repoLookup
 	for i, lookup := range lookups {
 		alias := fmt.Sprintf("r%d", i)
+		node := envelope.Data[alias]
 		if state, bad := failed[alias]; bad {
+			if lookup.discovery && node != nil && !state.Missing {
+				state.Name = node.NameWithOwner
+			}
 			out[lookup.repo] = state
 			continue
 		}
-		node := envelope.Data[alias]
 		if node == nil {
+			// A failed non-null field can null the entire repository. Ask
+			// for just its PR numbers once, without repeating healthy aliases.
+			if missingSignals[alias] {
+				lookup.signals = false
+				retry = append(retry, lookup)
+				continue
+			}
 			out[lookup.repo] = RepoState{Err: fmt.Errorf("github returned nothing for %s", lookup.repo)}
 			continue
 		}
 		state := RepoState{Name: node.NameWithOwner, Archived: node.IsArchived}
+		if lookup.discovery && state.Archived {
+			out[lookup.repo] = state
+			continue
+		}
+		if lookup.signals && !missingSignals[alias] && node.Visibility != "" && node.StargazerCount != nil && *node.StargazerCount >= 0 {
+			state.Signals = RepoSignals{Visibility: node.Visibility, Stars: *node.StargazerCount, License: node.LicenseInfo.SPDXID, PushedAt: node.PushedAt}
+		}
 		if lookup.prs && (node.PullRequests == nil || node.PullRequests.PageInfo == nil ||
+			lookup.discovery && (node.PullRequests.TotalCount == nil || *node.PullRequests.TotalCount < 0) ||
 			node.PullRequests.PageInfo.HasNextPage == nil || node.PullRequests.Nodes == nil ||
 			*node.PullRequests.PageInfo.HasNextPage && node.PullRequests.PageInfo.EndCursor == "") {
 			state.Err = fmt.Errorf("github returned an incomplete pull connection for %s", lookup.repo)
 			out[lookup.repo] = state
 			continue
+		}
+		if lookup.discovery {
+			state.OpenCount = *node.PullRequests.TotalCount
 		}
 		if lookup.prs {
 			for _, pr := range node.PullRequests.Nodes {
@@ -264,6 +346,9 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			}
 		}
 		out[lookup.repo] = state
+	}
+	if len(retry) != 0 {
+		return g.lookupRepoChunk(ctx, retry, out)
 	}
 	return nil
 }

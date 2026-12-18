@@ -11,14 +11,13 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
-// Read history only for a comment that could settle a live receipt. An
-// edit timestamp alone says nothing about when the review ran.
-const refusalEdits = `query RefusalEdits($id: ID!) {
+// A comment's edit timestamp alone says nothing about when a review ran.
+const reviewEdits = `query ReviewEdits($id: ID!, $Edits: String) {
   node(id: $id) {
     ... on IssueComment {
       fullDatabaseId
-      userContentEdits(first: 25) {
-        totalCount
+      userContentEdits(first: 25, after: $Edits) {
+        totalCount pageInfo { hasNextPage endCursor }
         nodes { editedAt deletedAt editor { login __typename } diff }
       }
     }
@@ -35,6 +34,51 @@ type editHistory struct {
 	Node struct {
 		FullDatabaseID   json.Number
 		UserContentEdits connection[commentEdit]
+	}
+}
+
+func readSummaryEdits(ctx context.Context, client Observer, m message) editHistory {
+	var data editHistory
+	data.Node.FullDatabaseID = m.FullDatabaseID
+	vars := map[string]any{"id": m.ID}
+	// Bound this optional proof to ten pages. A partial history can
+	// never establish the first appearance of a run.
+	for range 10 {
+		var page editHistory
+		if err := client.GraphQL(ctx, reviewEdits, vars, &page); err != nil ||
+			page.Node.FullDatabaseID != m.FullDatabaseID ||
+			collect(vars, "Edits", &data.Node.UserContentEdits, page.Node.UserContentEdits) != nil {
+			break
+		}
+		if vars["skipEdits"] == true {
+			return data
+		}
+	}
+	return editHistory{}
+}
+
+// A fast review may start and finish between polls. Consult history only
+// when the clean comment predates a request that it might answer.
+func (s snapshot) verifySummaries(ctx context.Context, client Observer, reviews []v3.Review, opts ObservationOptions) {
+	for i := range reviews {
+		r := &reviews[i]
+		if r.Result != "clean" || r.CommentID == 0 || r.Unbound || r.DatedSummary || !r.Observed.After(r.CommentCreatedAt) {
+			continue
+		}
+		for _, m := range s.comments.Nodes {
+			id, err := m.FullDatabaseID.Int64()
+			if err != nil || id != r.CommentID || m.Author.botLogin() != dialect.CodeRabbitLogin || m.ID == "" {
+				continue
+			}
+			cutoff, cached := opts.SummaryTiming(*r)
+			r.SummaryStartedAt = cached
+			if cutoff.IsZero() {
+				break
+			}
+			data := readSummaryEdits(ctx, client, m)
+			_, r.SummaryStartedAt = data.precedingRun(m, r.Head, cutoff, false)
+			break
+		}
 	}
 }
 
@@ -81,14 +125,15 @@ func (s snapshot) verifyRefusals(ctx context.Context, client Observer, reviews [
 					}
 				}
 				var data editHistory
-				if err := client.GraphQL(ctx, refusalEdits, map[string]any{"id": m.ID}, &data); err != nil {
+				if err := client.GraphQL(ctx, reviewEdits, map[string]any{"id": m.ID}, &data); err != nil {
 					// History is optional. Keep the authenticated cooldown and
 					// leave the receipt pending until a later read can prove it.
 					break
 				}
 				if closed {
-					if run := data.canceledRun(m, head, cutoff); run != nil {
-						r.RefusedRun, r.CommentCreatedAt = run, m.CreatedAt
+					if id, start := data.precedingRun(m, head, cutoff, true); id != "" {
+						r.RefusedRun = &v3.RefusedRun{ID: id, Head: head, IntroducedAt: start}
+						r.CommentCreatedAt = m.CreatedAt
 						r.Notice = "Review canceled after the pull request closed."
 					}
 				} else {
@@ -125,23 +170,25 @@ func (h editHistory) authenticated(m message) []commentEdit {
 	return edits.Nodes
 }
 
-// A cancellation omits the run ID. Require the immediately preceding
+// A terminal comment can omit the run ID. Require the immediately preceding
 // revision to introduce exactly one new run after delivery on this head.
-func (h editHistory) canceledRun(m message, head string, cutoff time.Time) *v3.RefusedRun {
+func (h editHistory) precedingRun(m message, head string, cutoff time.Time, canceled bool) (string, time.Time) {
 	edits := h.authenticated(m)
 	if len(edits) < 2 || !edits[1].EditedAt.Truncate(time.Second).After(cutoff) {
-		return nil
+		return "", time.Time{}
 	}
 	id := dialect.V3ProcessingRun(m.Author.botLogin(), edits[1].Diff, head)
 	if id == "" {
-		return nil
+		return "", time.Time{}
 	}
 	for _, earlier := range edits[2:] {
-		if !earlier.EditedAt.Before(cutoff.Truncate(time.Second)) || strings.Contains(earlier.Diff, id) {
-			return nil
+		// Unlike clean coverage, a cancellation may lack its own head
+		// marker. Require a single intervening revision for that case.
+		if canceled && !earlier.EditedAt.Before(cutoff.Truncate(time.Second)) || strings.Contains(earlier.Diff, id) {
+			return "", time.Time{}
 		}
 	}
-	return &v3.RefusedRun{ID: id, Head: head, IntroducedAt: edits[1].EditedAt}
+	return id, edits[1].EditedAt
 }
 
 func (h editHistory) introduction(m message, f v3.RefusedRun) time.Time {

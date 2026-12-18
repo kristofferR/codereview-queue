@@ -197,6 +197,37 @@ func TestCompareExplicitRequirements(t *testing.T) {
 	compare(t, old, snap, "reviews_agree")
 }
 
+func TestCompareSummaryOnlyPrimary(t *testing.T) {
+	old, snap := pair(t)
+	old.Fleet.SetRequired = true
+	old.Fleet.Required = []string{"checker", "coderabbitai[bot]"}
+	snap.Policy.Reviewers["primary"] = v3.Reviewer{Login: "coderabbitai[bot]"}
+	selectors := snap.Policy.Rules[0].Reviewers
+	selectors["primary"] = v3.Selection{Mode: "required", MustAnswer: true}
+	selectors["checker"] = v3.Selection{Mode: "required", MustAnswer: true}
+	d := &snap.Jobs[0]
+	d.Reviewers[0].Selection = selectors["checker"]
+	d.Reviewers = append(d.Reviewers, v3.ReviewerStatus{Name: "primary", Rule: "all", Selection: v3.Selection{Mode: "optional"}, Status: "summary_only"})
+	row := compare(t, old, snap, "reviews_agree").Rows[0]
+	if row.Reviewers[1].Required || row.Reviewers[1].V3 != "summary_only" {
+		t.Fatal("summary should remain visible without counting as a review", row)
+	}
+
+	// The frozen transfer's primary can differ from today's fleet default.
+	old.Fleet.Env = map[string]string{"CRQ_BOT": "checker[bot]"}
+	compare(t, old, snap, "reviews_agree")
+	old.Fleet.Env = nil
+
+	d.Pull.Public = true
+	compare(t, old, snap, "policy_difference", "missing_v3_requirement")
+	d.Pull.Public = false
+	d.Reviewers[0].Once = true
+	compare(t, old, snap, "policy_difference", "missing_v3_requirement")
+	d.Reviewers[0].Once = false
+	snap.Policy.Rules = append(snap.Policy.Rules, v3.Rule{ID: "optional", Reviewers: map[string]v3.Selection{"primary": {Mode: "optional"}}})
+	compare(t, old, snap, "policy_difference", "missing_v3_requirement")
+}
+
 func TestSummaryTracksSameHeadReversalsAndGaps(t *testing.T) {
 	old, snap := pair(t)
 	r := compare(t, old, snap, "reviews_agree")

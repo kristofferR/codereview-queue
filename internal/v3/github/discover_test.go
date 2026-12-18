@@ -15,39 +15,43 @@ import (
 )
 
 type fakeDiscovery struct {
-	lookups int
-	cycle   bool
-	pages   int
-	pageErr error
+	lookups  int
+	cycle    bool
+	pages    int
+	pageErr  error
+	lastPage *gh.RepoState
 }
 
-func (c *fakeDiscovery) LookupRepos(_ context.Context, repos, names []string, labels bool) (map[string]gh.RepoState, error) {
+func (c *fakeDiscovery) DiscoverRepos(_ context.Context, repos []string) (map[string]gh.RepoState, error) {
 	c.lookups++
-	if len(repos) != 3 || len(names) != 0 || labels {
-		return nil, fmt.Errorf("unexpected lookup %v %v %t", repos, names, labels)
+	if len(repos) != 3 {
+		return nil, fmt.Errorf("unexpected lookup %v", repos)
 	}
 	return map[string]gh.RepoState{
-		"org/current": {Name: "Org/Current", PRs: []gh.SearchPR{{Number: 1}}, Next: "2"},
+		"org/current": {Name: "Org/Current", OpenCount: 1090, PRs: []gh.SearchPR{{Number: 1}}, Next: "2", Signals: gh.RepoSignals{Visibility: "PUBLIC", Stars: 42}},
 		"org/old":     {Name: "Org/Renamed"},
 		"org/missing": {Missing: true},
-		"org/other":   {Name: "Org/Other", PRs: []gh.SearchPR{{Number: 2}}},
+		"org/other":   {Name: "Org/Other", OpenCount: 1, PRs: []gh.SearchPR{{Number: 2}}},
 	}, nil
 }
 
-func (c *fakeDiscovery) MoreOpenPRs(_ context.Context, repo, cursor string, labels bool) ([]gh.SearchPR, string, error) {
+func (c *fakeDiscovery) MoreDiscoveredPRs(_ context.Context, repo, cursor string) gh.RepoState {
 	c.pages++
+	if c.lastPage != nil {
+		return *c.lastPage
+	}
 	if c.pageErr != nil {
-		return nil, "", c.pageErr
+		return gh.RepoState{Err: c.pageErr}
 	}
 	if c.pages > 12 {
-		return nil, "", errors.New("runaway pagination")
+		return gh.RepoState{Err: errors.New("runaway pagination")}
 	}
-	if repo != "org/current" || labels {
-		return nil, "", fmt.Errorf("unexpected continuation %q %t", repo, labels)
+	if repo != "org/current" {
+		return gh.RepoState{Err: fmt.Errorf("unexpected continuation %q", repo)}
 	}
 	n, err := strconv.Atoi(cursor)
 	if err != nil {
-		return nil, "", err
+		return gh.RepoState{Err: err}
 	}
 	out := []gh.SearchPR{{Number: n - 1}}
 	for i := n; i < n+99; i++ {
@@ -59,7 +63,19 @@ func (c *fakeDiscovery) MoreOpenPRs(_ context.Context, repo, cursor string, labe
 			cursor = strconv.Itoa(n + 99)
 		}
 	}
-	return out, cursor, nil
+	return gh.RepoState{Name: repo, OpenCount: 1090, PRs: out, Next: cursor}
+}
+
+func TestDiscoverChangedRepositoryOnEmptyLastPage(t *testing.T) {
+	for _, page := range []gh.RepoState{{Name: "org/current", Archived: true}, {Name: "Org/New"}, {Name: "Org/New", Err: errors.New("incomplete pull connection")}} {
+		c := &fakeDiscovery{lastPage: &page}
+		coverage, _ := Discover(t.Context(), c, []string{"org/current", "org/other", "org/old"}, func(string, int) {})
+		got := coverage["org/current"]
+		if got.Signals.Visibility != "" || got.Archived != page.Archived || page.Err != nil && !errors.Is(got.Err, page.Err) ||
+			!page.Archived && (got.RenamedTo != "org/new" || got.Err == nil) {
+			t.Fatalf("unexpected final page status: %+v", got)
+		}
+	}
 }
 
 func TestDiscoverBeyondSearchCap(t *testing.T) {
@@ -72,7 +88,7 @@ func TestDiscoverBeyondSearchCap(t *testing.T) {
 	for i := range want {
 		want[i] = i + 1
 	}
-	if coverage["org/current"].Open != 1090 || coverage["org/other"].Open != 1 || !errors.Is(coverage["org/missing"].Err, gh.ErrNotFound) {
+	if coverage["org/current"].Open != 1090 || coverage["org/current"].Signals.Stars != 42 || coverage["org/other"].Open != 1 || !errors.Is(coverage["org/missing"].Err, gh.ErrNotFound) {
 		t.Fatalf("mixed coverage: %+v", coverage)
 	}
 	if !errors.Is(err, gh.ErrNotFound) || !slices.Equal(got["org/current"], want) || !slices.Equal(got["org/other"], []int{2}) || len(got) != 2 || client.lookups != 1 {
@@ -83,10 +99,13 @@ func TestDiscoverBeyondSearchCap(t *testing.T) {
 func TestDiscoverRejectsRenameAndRepeatedCursor(t *testing.T) {
 	client := &fakeDiscovery{cycle: true}
 	got := map[string][]int{}
-	_, err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(repo string, pr int) {
+	coverage, err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(repo string, pr int) {
 		got[repo] = append(got[repo], pr)
 	})
 	want := make([]int, 100)
+	if coverage["org/current"].Signals.Visibility != "" {
+		t.Fatal("retained signals from an incomplete listing")
+	}
 	for i := range want {
 		want[i] = i + 1
 	}
@@ -111,7 +130,7 @@ func TestDiscoverStopsOnSharedThrottle(t *testing.T) {
 
 type stalledDiscovery struct{ page bool }
 
-func (c stalledDiscovery) LookupRepos(ctx context.Context, _ []string, _ []string, _ bool) (map[string]gh.RepoState, error) {
+func (c stalledDiscovery) DiscoverRepos(ctx context.Context, _ []string) (map[string]gh.RepoState, error) {
 	if c.page {
 		return map[string]gh.RepoState{"org/repo": {Name: "org/repo", PRs: []gh.SearchPR{{Number: 1}}, Next: "next"}}, nil
 	}
@@ -119,9 +138,9 @@ func (c stalledDiscovery) LookupRepos(ctx context.Context, _ []string, _ []strin
 	return nil, ctx.Err()
 }
 
-func (c stalledDiscovery) MoreOpenPRs(ctx context.Context, _, _ string, _ bool) ([]gh.SearchPR, string, error) {
+func (c stalledDiscovery) MoreDiscoveredPRs(ctx context.Context, _, _ string) gh.RepoState {
 	<-ctx.Done()
-	return nil, "", ctx.Err()
+	return gh.RepoState{Err: ctx.Err()}
 }
 
 func TestDiscoveryBoundsEachExchange(t *testing.T) {

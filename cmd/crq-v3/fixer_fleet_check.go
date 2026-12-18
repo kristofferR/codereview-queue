@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
@@ -21,15 +22,70 @@ type fixerReadiness struct {
 }
 
 type fixerRepoReadiness struct {
-	Repo      string   `json:"repo"`
-	PRs       []int    `json:"prs,omitempty"`
-	Runner    string   `json:"runner"`
-	Publish   bool     `json:"publish"`
-	Propagate bool     `json:"propagate,omitempty"`
-	Eligible  int      `json:"eligible"`
-	Resumable int      `json:"resumable"`
-	Occupied  int      `json:"occupied"`
-	Problems  []string `json:"problems,omitempty"`
+	fixerHostRepo
+	Eligible  int `json:"eligible"`
+	Resumable int `json:"resumable"`
+	Occupied  int `json:"occupied"`
+}
+
+type fixerHostRepo struct {
+	Repo            string            `json:"repo"`
+	PRs             []int             `json:"prs,omitempty"`
+	Runner          string            `json:"runner"`
+	Publish         bool              `json:"publish"`
+	Propagate       bool              `json:"propagate,omitempty"`
+	ValidatorSHA256 string            `json:"validator_sha256,omitempty"`
+	Coverage        *autofix.Coverage `json:"allowed_paths,omitempty"`
+	Problems        []string          `json:"problems,omitempty"`
+}
+
+// Host checks deliberately have no ready flag or queue counts. There may
+// be no writer, journal or transfer yet.
+func (fleet *fixerFleet) checkHost(ctx context.Context, out io.Writer) error {
+	status := struct {
+		Passed      bool            `json:"host_checks_passed"`
+		Host        string          `json:"host"`
+		Concurrency int             `json:"concurrency"`
+		Repos       []fixerHostRepo `json:"repos"`
+	}{true, fleet.repos[0].host, fleet.concurrency, fleet.hostChecks(ctx)}
+	for _, repo := range status.Repos {
+		if len(repo.Problems) != 0 {
+			status.Passed = false
+		}
+	}
+	if err := printJSON(out, status); err != nil {
+		return err
+	}
+	if !status.Passed {
+		return errors.New("fixer host checks failed, see problems in the report")
+	}
+	return nil
+}
+
+func (fleet *fixerFleet) hostChecks(ctx context.Context) []fixerHostRepo {
+	probe := sync.OnceValue(func() error { return autofix.CheckCodex(ctx) })
+	entries := make([]fixerHostRepo, len(fleet.repos))
+	for i, f := range fleet.repos {
+		entry := fixerHostRepo{
+			Repo: f.repo, PRs: slices.Sorted(maps.Keys(f.prs)), Runner: f.Runner(), Publish: f.validator != "",
+			Propagate: f.propagate,
+		}
+		entry.ValidatorSHA256, _ = strings.CutPrefix(f.validatorID, f.validator+":")
+		if f.coverage.Scoped() {
+			entry.Coverage = &f.coverage
+		}
+		for _, name := range []string{"git", f.Runner()} {
+			if name == "codex" {
+				if err := probe(); err != nil {
+					entry.Problems = append(entry.Problems, err.Error())
+				}
+			} else if _, err := exec.LookPath(name); err != nil {
+				entry.Problems = append(entry.Problems, fmt.Sprintf("%s unavailable on PATH: %v", name, err))
+			}
+		}
+		entries[i] = entry
+	}
+	return entries
 }
 
 func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
@@ -42,26 +98,14 @@ func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
 		return fmt.Errorf("read fixer overview: %w", err)
 	}
 	status := fixerReadiness{Ready: true, Host: first.host, Concurrency: fleet.concurrency}
-	probe := sync.OnceValue(func() error { return autofix.CheckCodex(ctx) })
+	host := fleet.hostChecks(ctx)
 	for i, q := range fleet.candidates(view, nil) {
 		f := fleet.repos[i]
 		entry := fixerRepoReadiness{
-			Repo: f.repo, PRs: slices.Sorted(maps.Keys(f.prs)), Runner: f.Runner(), Publish: f.validator != "",
-			Propagate: f.propagate, Eligible: len(q.launch), Resumable: len(q.resume), Occupied: q.occupied,
+			fixerHostRepo: host[i], Eligible: len(q.launch), Resumable: len(q.resume), Occupied: q.occupied,
 		}
 		if f.propagate && !view.Propagation[f.repo] {
 			entry.Problems = append(entry.Problems, "new stack updates require the writer's --allow-propagation permission for this repository")
-		}
-		for _, name := range []string{"git", f.Runner()} {
-			if name == "codex" {
-				if err := probe(); err != nil {
-					entry.Problems = append(entry.Problems, err.Error())
-				}
-				continue
-			}
-			if _, err := exec.LookPath(name); err != nil {
-				entry.Problems = append(entry.Problems, fmt.Sprintf("%s unavailable on PATH: %v", name, err))
-			}
 		}
 		if err := checkFixerLock(f.lockPath()); err != nil {
 			entry.Problems = append(entry.Problems, err.Error())

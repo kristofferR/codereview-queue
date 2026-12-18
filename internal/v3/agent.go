@@ -56,6 +56,9 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 	for _, rows := range [][]Review{j.observed, j.History} {
 		for i := len(rows) - 1; i >= 0 && remaining > 0; i-- {
 			r := rows[i]
+			if j.staleComparison(r.Handoff) {
+				continue
+			}
 			r.Findings = nil
 			for _, f := range rows[i].Findings {
 				if seen, ok := current.findings[f]; ok && seen.Reviewer == "" {
@@ -136,12 +139,14 @@ func (s *State) ManualDecision(repo string, pr int, now time.Time, host string, 
 }
 
 func (s *State) manualDecision(repo string, pr int, now time.Time, host string, receipt uint64) (Decision, error) {
-	d, err := s.Why(repo, pr, now)
-	if err != nil {
-		return d, err
+	j := s.Jobs[Key(repo, pr)]
+	if j == nil {
+		return Decision{}, fmt.Errorf("unknown job %s", Key(repo, pr))
 	}
+	// Checkout-specific checks can replace the queue action. Keep advisory
+	// labels and human questions on the read-only inspection path.
+	d := s.decide(j, now, s.occupied(now))
 	p := d.Pull
-	j := s.Jobs[p.Key()]
 	if w := d.Work; w != nil && !w.Acknowledged {
 		if w.Runner != "manual" || w.Host != host || w.Receipt != receipt ||
 			w.needsAttention(now) || w.Target != p.Target || w.Pushed {

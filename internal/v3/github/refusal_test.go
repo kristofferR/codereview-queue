@@ -17,22 +17,103 @@ import (
 type editObserver struct {
 	fakeObserver
 	history fields
+	next    fields
 	reads   int
 }
 
 func (f *editObserver) GraphQL(ctx context.Context, query string, vars map[string]any, out any) error {
-	if query != refusalEdits {
+	if query != reviewEdits {
 		return f.fakeObserver.GraphQL(ctx, query, vars, out)
 	}
 	f.reads++
 	if vars["id"] != "node" || f.history == nil {
 		return errors.New("missing comment history")
 	}
-	b, err := json.Marshal(fields{"node": f.history})
+	page := f.history
+	if vars["Edits"] == "page2" {
+		page = f.next
+	}
+	b, err := json.Marshal(fields{"node": page})
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(b, out)
+}
+
+func TestReusedCleanSummaryNeedsTheExactPrecedingRun(t *testing.T) {
+	data, err := os.ReadFile("../../dialect/testdata/coderabbit/review-closed.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct{ Prefix, Progress string }
+	if err := json.Unmarshal(data, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile("../../dialect/testdata/v3/coderabbit-coverage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.ReplaceAll(string(raw), "59292d929593d82fb9fd6507b33ced826c5e10ba", head)
+	progress := fixture.Prefix + strings.ReplaceAll(fixture.Progress, "HEAD", head)
+	policy := v3.Policy{Reviewers: catalog.Reviewers()}
+	bot := fields{"__typename": "Bot", "login": policy.Reviewers["coderabbit"].Login}
+	created, started := at.Add(-time.Hour), at.Add(-time.Minute)
+	cutoff := started.Add(-time.Minute)
+	for _, test := range []string{"verified", "cached", "no request", "cosmetic", "other edit", "second page", "different node", "wrong commit", "same second", "history gap", "changed on server"} {
+		t.Run(test, func(t *testing.T) {
+			page := pullPage()
+			page["comments"] = connectionOf(fields{"id": "node", "fullDatabaseId": "47", "author": bot, "createdAt": created,
+				"updatedAt": at, "lastEditedAt": at.Add(-time.Second), "body": body})
+			latest := fields{"editor": bot, "editedAt": at.Add(-time.Second), "diff": body}
+			run := fields{"editor": bot, "editedAt": started, "diff": progress}
+			original := fields{"editor": bot, "editedAt": created, "diff": "older summary"}
+			history := connectionOf(latest, run, original)
+			var next fields
+			opts := ObservationOptions{SummaryTiming: func(v3.Review) (time.Time, time.Time) { return cutoff, time.Time{} }}
+			want, reads := time.Time{}, 1
+			switch test {
+			case "verified":
+				want = started
+			case "cached":
+				want, reads = started, 0
+				opts.SummaryTiming = func(v3.Review) (time.Time, time.Time) { return time.Time{}, started }
+			case "no request":
+				reads = 0
+				opts.SummaryTiming = v3.New().SummaryTiming
+			case "cosmetic":
+				run["diff"] = body + "\n"
+			case "other edit":
+				history = connectionOf(latest, run, fields{"editor": bot, "editedAt": cutoff.Add(time.Second), "diff": "older summary "}, original)
+				want = started
+			case "second page", "different node":
+				history = connectionOf(latest, run)
+				history["totalCount"], history["pageInfo"] = 3, fields{"hasNextPage": true, "endCursor": "page2"}
+				more := connectionOf(original)
+				more["totalCount"] = 3
+				next = fields{"fullDatabaseId": "47", "userContentEdits": more}
+				reads = 2
+				if test == "second page" {
+					want = started
+				} else {
+					next["fullDatabaseId"] = "48"
+				}
+			case "wrong commit":
+				run["diff"] = strings.ReplaceAll(progress, head, strings.Repeat("c", 40))
+			case "same second":
+				run["editedAt"] = cutoff.Add(500 * time.Millisecond)
+			case "history gap":
+				history["totalCount"] = 4
+			case "changed on server":
+				latest["diff"] = body + " "
+			}
+			f := &editObserver{fakeObserver: fakeObserver{pages: []fields{page}}, history: fields{"fullDatabaseId": "47", "userContentEdits": history}, next: next}
+			_, rs, err := ObserveWith(t.Context(), f, policy, "org/app", 7, at, opts)
+			if err != nil || f.reads != reads || len(rs) != 1 || rs[0].Result != "clean" ||
+				!rs[0].Observed.Equal(at.Add(-time.Second)) || !rs[0].SummaryStartedAt.Equal(want) {
+				t.Fatalf("got %v, reads %d, err %v", rs, f.reads, err)
+			}
+		})
+	}
 }
 
 func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
@@ -102,7 +183,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 			}
 			page["comments"] = connectionOf(fields{"id": "node", "fullDatabaseId": "47", "author": bot, "createdAt": created, "updatedAt": at, "body": latest["diff"]})
 			f := &editObserver{fakeObserver: fakeObserver{pages: []fields{page}}, history: fields{"fullDatabaseId": "47", "userContentEdits": history}}
-			_, rs, err := ObserveWithFilter(t.Context(), f, policy, "org/app", 7, at, nil, c)
+			_, rs, err := ObserveWith(t.Context(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{c}})
 			if err != nil || len(rs) != 1 || rs[0].Result != "notice" || !rs[0].Unbound || rs[0].RetryAt != nil {
 				t.Fatal("cancellation became a review or a cooldown", err, rs)
 			}
@@ -187,7 +268,7 @@ func TestRefusalUsesFirstAuthenticatedRevisionOfRun(t *testing.T) {
 			case "unordered":
 				intro["editedAt"] = at
 			}
-			_, rs, err := ObserveWithFilter(context.Background(), f, policy, "org/app", 7, at, nil, candidate)
+			_, rs, err := ObserveWith(context.Background(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{candidate}})
 			if err != nil || len(rs) != max(wantReads, 1) || rs[len(rs)-1].RefusedRun == nil || rs[len(rs)-1].RetryAt == nil || f.reads != wantReads {
 				t.Fatalf("missing notice or wrong read count: reviews=%d reads=%d err=%v", len(rs), f.reads, err)
 			}

@@ -37,7 +37,7 @@ unknown keys and changed profiles stop the operation.
 
 Each command is an argument vector. There is no shell interpolation. Choose
 one to eight commands using these prefixes and append runner-specific
-arguments as separate strings.
+arguments as separate strings where the runner permits them.
 
 | Prefix | Example |
 | --- | --- |
@@ -45,8 +45,12 @@ arguments as separate strings.
 | `bun test` | `["bun", "test", "tests"]` |
 | `node --test` | `["node", "--test", "test/app.test.js"]` |
 | `python3 -m unittest` or `python3 -m pytest` | `["python3", "-m", "unittest", "discover"]` |
+| `vitest run` | `["vitest", "run"]` |
+| Native TypeScript | `["tsc", "--noEmit", "-p", "tsconfig.app.json"]` |
+| Biome | `["biome", "check", "."]` |
+| Qt Quick Test | `["qmltestrunner", "-input", "tests"]` |
 
-By default each tool comes from `/usr/bin`. The optional `toolchains` object
+Go, Bun, Node and Python default to `/usr/bin`. The `toolchains` object
 maps a tool in use to an absolute, canonical installation root containing
 `bin/<tool>`. Use dedicated installations with no credentials or project data.
 The root, `bin` directory and executable must be free of symlinks and group or
@@ -55,6 +59,73 @@ For Bun and Node only the selected executable is bound. Python uses the system
 installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
+
+On Linux, `crq-v3 fixer --fleet "$config" --check-host` verifies the
+profile and probes an empty sandbox before a repository has a writer.
+Compare the reported `validator_sha256` with `sha256sum "$profile"`.
+Then exercise the [actual checks](#try-the-profile-offline) against the
+intended commit. Node 22's built-in TypeScript loader can exhaust the
+sandbox's virtual address space before it collects any tests. This
+invocation worked with Node 22.23.5 on tests that need only type stripping.
+
+```json
+["node", "--test", "--disable-wasm-trap-handler", "--test-concurrency=1",
+ "--v8-pool-size=2", "--max-old-space-size=512", "tests/inbox.test.ts"]
+```
+
+### Check Qt Quick logic without a desktop
+
+Use `"toolchains":{"qmltestrunner":"/usr/lib/qt6"}` on a host with Qt 6
+and its QML test modules installed there. The fixed command runs the
+`tests` directory with the offscreen platform and software renderer.
+The runner must exit successfully and report at least one non-skipped
+test or benchmark in its JUnit XML output (up to 4 MiB). Setup and cleanup
+methods do not count. The sandbox has no display socket, desktop session
+or graphics device.
+Limit the profile's paths to components these tests exercise. Effects
+that require a GPU, desktop integration and skipped cases still need
+separate verification.
+
+### Check a frontend
+
+Use a pinned [JavaScript package archive](#supply-offline-test-packages)
+for Vitest and for projects whose types come from dependencies. A profile
+can run tests, type checking and lint on the same read-only source.
+
+```json
+{
+  "version": 1,
+  "repo": "example/web",
+  "allowed_paths": ["src/"],
+  "commands": [
+    ["vitest", "run"],
+    ["tsc", "--noEmit"],
+    ["biome", "check", "."]
+  ],
+  "toolchains": {"tsc": "/opt/ts7", "biome": "/opt/biome"},
+  "dependencies": {
+    "archive": "/opt/checks/web.tar",
+    "sha256": "replace with the archive's lowercase SHA-256"
+  }
+}
+```
+
+- `vitest run` takes no extra flags. Node launches the pinned
+  `node_modules/vitest/vitest.mjs` directly with the runner config loader,
+  two workers, a temporary module cache and `passWithNoTests=false`.
+  The archive must contain that file before the fixer claims work.
+  Inline WebAssembly bounds checks keep the process within the address
+  space limit. The tested combination is Vitest 5.0.5 and Node 22.23.5.
+  A local Node 26.13.1 build aborted under the same limits. Test the
+  selected Node build with `validate` before enabling a fixer.
+- `tsc --noEmit` accepts an optional `-p` or `--project` and one relative
+  config path. Use a dedicated native TypeScript 7 installation. Copy the
+  compiler and its adjacent declaration files from the reviewed native
+  package's `lib/` to `/opt/ts7/bin/`. The sandbox mounts this whole
+  directory read-only. Keep all unrelated files out of it.
+- `biome check` and `biome check .` run the native `bin/biome` from a
+  dedicated installation. Only that executable is mounted. Use lint as a
+  supplement to behavioral tests. Neither tool accepts write flags.
 
 ## Limit changes to tested source
 
@@ -98,7 +169,7 @@ paths narrow enough to exclude untested projects and test infrastructure.
 
 ## Supply offline test packages
 
-For a single-package JavaScript or Python project, prepare an uncompressed
+For a JavaScript project or a single-package Python project, prepare an uncompressed
 tar file from a **trusted, reviewed lockfile** on the validation host.
 Start with a clean staging directory, separate from PRs and developer
 checkouts. Check the download sources and package integrity. Disable install
@@ -107,7 +178,7 @@ the archive. The test sandbox can read all packaged files.
 
 | Commands | Required files at the archive root | Read-only package path |
 | --- | --- | --- |
-| Bun or Node | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
+| Bun, Node, Vitest, TypeScript or Biome | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
 | Python | `pyproject.toml`, `uv.lock`, `site-packages/` | `/site-packages` |
 
 For JavaScript, run these commands from a staging directory containing just
@@ -147,13 +218,70 @@ the complete lowercase SHA-256 from the previous step.
 ```
 
 The fixer checks the archive before claiming work and verifies the bytes it
-extracts again before running checks. Both project files must match the
-candidate byte for byte. A change needs a new reviewed bundle and profile.
+extracts again before running checks. By default (`"lock_source":"project"`)
+both project files must match the candidate byte for byte. A change needs
+a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
-only, with no links, duplicate paths or extra top-level entries. Files are
-mounted without executable bits. Checks that need a workspace install,
-package executables or a different package manager need a separate plan.
+only, with no links, duplicate paths or extra top-level entries. See below
+for the additional inputs required for Bun workspaces.
+
+Package files lose all executable bits by default. If a test needs a
+packaged helper, verify the exact binary and its provenance when building
+the bundle. List its literal archive path under `dependencies`. For esbuild
+on Linux x86-64, add `"executables": ["node_modules/@esbuild/linux-x64/bin/esbuild"]`
+alongside the archive path and digest.
+
+Each entry must be a distinct, nonempty regular file below the package
+directory with owner execute set in the archive. Missing files, directories,
+links and globs fail preflight. Only the listed files regain owner execute
+after the archive digest matches. The package mount stays read-only.
+
+### Bun workspaces with one hoisted install
+
+The root `package.json` can list literal workspace directories, for example
+`"workspaces": ["api", "tools/cli"]`. Start with the root manifest, the
+committed `bun.lock` and every listed `package.json` in its original directory.
+Use a hoisted install only if the checks work with one shared `node_modules`.
+
+```sh
+umask 077
+bun install --frozen-lockfile --ignore-scripts --backend=copyfile --linker=hoisted
+tar --exclude=.bin --exclude=node_modules/@example/api --exclude=node_modules/@example/cli \
+  -cf "$OUT/tests.tar" package.json bun.lock api/package.json tools/cli/package.json node_modules
+sha256sum "$OUT/tests.tar"
+```
+
+Replace the exclusions with the workspace links created by Bun. Never follow
+them into project source. Include `node_modules/` even if removing the links
+leaves it empty. Run `validate` on a known-good commit to confirm
+the tests work without those links. Preflight requires a JSON root manifest
+and exactly one packaged manifest per workspace. Candidate manifests must
+match byte for byte, including for members outside `allowed_paths`. A linked
+directory, local package install or separate lock on a workspace path stops
+validation. Declare `workspaces` only at the root, exactly once. Globs,
+workspace objects, operator locks for workspaces and
+projects that need linked packages require a separate plan.
+
+### Single-package projects without a committed lockfile
+
+If the root manifest describes all dependencies for the checks, you can
+pin a test environment separately. Copy the trusted `package.json` or
+`pyproject.toml` into an empty staging directory. Resolve once with
+`bun install --ignore-scripts --backend=copyfile` or `uv lock --no-build`.
+Review the package sources, versions and hashes. Use the resulting lock
+in the same frozen installation and archive steps above. Keep it alongside
+the unchanged manifest **inside the archive**.
+
+Set `"lock_source":"operator"` inside `dependencies`. The archive hash
+pins the test environment. Every candidate must still match its packaged
+manifest exactly. The check stops when the project supplies its own root
+lock, including a switch to a recognized alternative such as `yarn.lock`,
+`poetry.lock` or `pylock.test.toml`. For `bun.lock` or `uv.lock`, switch
+back to project mode and prepare a new archive. Other package managers
+need a separate validation plan.
+The worker never resolves or downloads packages. Use this option only
+for root packages without extra dependency inputs or workspace members.
 
 ## Try the profile offline
 

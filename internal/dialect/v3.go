@@ -179,14 +179,13 @@ var refusedRunRE = regexp.MustCompile("(?m)^> - \\*\\*Run ID\\*\\*: `([0-9a-f]{8
 func V3RefusedRun(login, body string) (id, head string) {
 	const start = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
 	const end = "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->"
-	if login != CodeRabbitLogin || strings.Count(body, start) != 1 || strings.Count(body, end) != 1 {
+	if strings.Count(body, start) != 1 || strings.Count(body, end) != 1 {
 		return "", ""
 	}
-	body = strings.ReplaceAll(body, "\r\n", "\n")
-	notice, _, _ := strings.Cut(body, end)
-	if !strings.HasPrefix(notice, generatedSummary+start+"\n\n> [!WARNING]\n> ## Review limit reached\n") ||
+	notice, _, _ := strings.Cut(summaryStatus(login, body), end)
+	if !strings.HasPrefix(notice, start+"\n\n> [!WARNING]\n> ## Review limit reached\n") ||
 		strings.Count(notice, "**Run ID**") != 1 || strings.Count(notice, "Reviewing files that changed ") != 1 ||
-		strings.Contains(notice[len(generatedSummary)+len(start):], "<!--") || strings.Contains(notice, "```") || strings.Contains(notice, "~~~") {
+		strings.Contains(notice[len(start):], "<!--") || strings.Contains(notice, "```") || strings.Contains(notice, "~~~") {
 		return "", ""
 	}
 	if m := refusedRunRE.FindStringSubmatch(notice); m != nil {

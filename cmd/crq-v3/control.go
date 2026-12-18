@@ -71,7 +71,11 @@ func (c *control) write(fn func(*v3.State, time.Time) (v3.Event, error)) error {
 }
 
 func (c *control) commit(fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
-	seq, err := c.store.Update(fn)
+	return c.commitAndRead(fn, nil)
+}
+
+func (c *control) commitAndRead(fn func(*v3.State, time.Time) (v3.Event, error), read func(*v3.State)) (uint64, error) {
+	seq, err := c.store.UpdateAndRead(fn, read)
 	if err == nil {
 		c.mu.Lock()
 		close(c.changed)
@@ -89,7 +93,7 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 		c.mu.Lock()
 		change := c.changed
 		c.mu.Unlock()
-		d, err := c.current(repo, pr, false)
+		d, err := c.current(repo, pr)
 		if err != nil || !wait || d.Action != "wait" {
 			return d, err
 		}
@@ -106,13 +110,10 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 	}
 }
 
-func (c *control) current(repo string, pr int, launch bool) (d v3.Decision, err error) {
+func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	c.store.Read(func(s *v3.State) {
 		d, err = s.Why(repo, pr, time.Now().UTC())
 		c.dispatchStatus(&d)
-		if launch && d.Work != nil && d.Work.MayStart {
-			d.FixEvidence = fixEvidence(s.Jobs[d.Pull.Key()].History, d.Findings)
-		}
 	})
 	return d, err
 }
@@ -236,6 +237,7 @@ func (c *control) reads(mux *http.ServeMux) {
 
 func (c *control) local() http.Handler {
 	mux := http.NewServeMux()
+	c.registerV2Reconciliation(mux)
 	c.reads(mux)
 	c.agentRoutes(mux)
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
@@ -311,8 +313,24 @@ func (c *control) local() http.Handler {
 			if event.Review != nil && event.Review.Handoff == 0 && watched(event.Review.Target) {
 				return v3.Event{}, errors.New("a watched job requires a worker receipt or an authenticated observation")
 			}
+			if err := checkV2Hold(s, event.Hold); err != nil {
+				return v3.Event{}, err
+			}
 			return event, nil
 		}))
+	})
+	mux.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
+		repo, pr := target(r)
+		if c.intake == nil || !c.intake.Watches(repo) || pr <= 0 {
+			http.Error(w, "refresh requires a watched repository and a positive PR number", http.StatusBadRequest)
+			return
+		}
+		if err := c.intake.RefreshOnce(r.Context(), repo, pr); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		d, err := c.current(repo, pr)
+		respond(w, d, err)
 	})
 	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {
 		var e v3.WorkEvent

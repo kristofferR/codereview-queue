@@ -84,6 +84,7 @@ func TestV3AgentDenials(t *testing.T) {
 		reject(opts, relayRequest("POST", path, relayBody))
 	}
 	for _, qs := range []string{"/verify", "/%77ait" + get, "?repo=O/R&pr=7", "?repo=o/..&pr=7", "?pr=7",
+		"/inspect" + get + "&resume=true", "/inspect" + get + "&receipt=1", get + "&inspect=0", "/wait" + get + "&inspect=1",
 		get + "&pr=8", get + "&branch=main", get + "&repo=o/r", get + "&Repo=other/repo", get + "&url=http://elsewhere"} {
 		reject(opts, relayRequest("GET", qs, ""))
 	}
@@ -133,7 +134,7 @@ func TestV3AgentRelay(t *testing.T) {
 		w.Header().Set("Set-Cookie", "private")
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method + " " + r.URL.RequestURI() {
-		case "GET /api/agent?repo=o/r&branch=main", "GET /api/agent/wait?repo=o/r&pr=7&after=1":
+		case "GET /api/agent?repo=o/r&branch=main", "GET /api/agent/wait?repo=o/r&pr=7&after=1", "GET /api/agent/inspect?pr=7&repo=o%2Fr":
 		case "POST /api/agent/verify":
 			w.WriteHeader(http.StatusBadRequest)
 		case "POST /api/agent":
@@ -149,6 +150,7 @@ func TestV3AgentRelay(t *testing.T) {
 		status  int
 	}{
 		{relayRequest("GET", "?repo=o/r&branch=main", ""), 200},
+		{relayRequest("GET", "/inspect?pr=7&repo=o%2Fr", ""), 200},
 		{relayRequest("GET", "/wait?repo=o/r&pr=7&after=1", ""), 200},
 		{relayRequest("POST", "/verify", relayBody), 400},
 		{relayRequest("POST", "", relayBody), 307},
@@ -162,13 +164,27 @@ func TestV3AgentRelay(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, relayRequest("GET", "%2fwait?repo=o/r&pr=7", ""))
-	if w.Header().Get("X-CRQ-Agent") != "" || calls.Load() != 4 {
+	if w.Header().Get("X-CRQ-Agent") != "" || calls.Load() != 5 {
 		t.Fatal("encoded path reached the writer")
 	}
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, relayRequest("GET", "?repo=o/private&pr=1", ""))
 	if w.Code != 403 || w.Header().Get("X-CRQ-Agent") != "" || strings.Contains(w.Body.String(), "private route details") {
 		t.Errorf("unmapped repo: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestV3InspectionLegacyWriter(t *testing.T) {
+	legacy := http.NewServeMux()
+	legacy.HandleFunc("GET /api/agent", func(w http.ResponseWriter, r *http.Request) {
+		t.Error("inspection requested the full agent response")
+		io.WriteString(w, "PRIVATE")
+	})
+	h := relayWithWriter(t, legacy.ServeHTTP)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, relayRequest("GET", "/inspect?repo=o/r&pr=7", ""))
+	if w.Code != 404 || strings.Contains(w.Body.String(), "PRIVATE") {
+		t.Fatalf("unexpected legacy response %d %s", w.Code, w.Body)
 	}
 }
 

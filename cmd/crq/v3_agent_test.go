@@ -33,6 +33,17 @@ func TestV3AgentRouteSelection(t *testing.T) {
 	if _, routed := routeV3Agent(t.Context(), []string{"wait", "o/other", "5"}, false); routed {
 		t.Fatal("unmapped repo should remain on v2")
 	}
+	if _, routed := routeV3Agent(t.Context(), []string{"status", "o/other", "5", "--line"}, false); routed {
+		t.Fatal("unmapped status should keep v2's argument handling")
+	}
+	for _, args := range [][]string{{"why", "O/R", "7"}, {"status", "o/r", "7", "--line"}} {
+		if code, routed := routeV3Agent(t.Context(), args, true); !routed || code == 0 {
+			t.Fatalf("ignored direct mode for inspection: %v", args)
+		}
+		if code, routed := routeResolvedV3Inspection(t.Context(), args, true); !routed || code == 0 {
+			t.Fatalf("resolved alias escaped inspection route: %v", args)
+		}
+	}
 	if _, routed := routeV3Agent(t.Context(), []string{"dismiss", "o/other", "5", "one", "two", "--reason=expected"}, false); routed {
 		t.Fatal("unmapped dismissals should remain on v2")
 	}
@@ -57,6 +68,9 @@ func TestV3AgentRouteSelection(t *testing.T) {
 	}
 	if _, routed := routeV3Agent(t.Context(), []string{"status"}, false); routed {
 		t.Fatal("unrelated command inspected route file")
+	}
+	if _, routed := routeV3Agent(t.Context(), []string{"status", "--line"}, false); routed {
+		t.Fatal("fleet status read an unrelated route file")
 	}
 }
 
@@ -84,7 +98,7 @@ func TestV3AgentRouteOriginAndFork(t *testing.T) {
 	}
 	git("remote", "rename", "upstream", "origin")
 	git("remote", "set-url", "origin", "git@github.com:O/R.git")
-	for _, args := range [][]string{{"next", "--wait"}, {"wait"}, {"feedback", "o/R", "10"}, {"unclaim", "--receipt", "7", "--reason", "work saved"},
+	for _, args := range [][]string{{"why"}, {"status", "O/R", "10", "--line"}, {"next", "--wait"}, {"wait"}, {"feedback", "o/R", "10"}, {"unclaim", "--receipt", "7", "--reason", "work saved"},
 		{"dismiss", "O/R.git", "10", "comment:1", "--receipt", "7", "--reason", "intended"}} {
 		if got, err := v3AgentTarget(t.Context(), routes, args); err != nil || got != "o/r" {
 			t.Errorf("%q: %q (%v)", args, got, err)
@@ -119,6 +133,16 @@ func TestV3AgentUsesSiblingAndPreservesArguments(t *testing.T) {
 		t.Fatal("fell back to PATH")
 	}
 	write(sibling, `printf '%s\n' "$CRQ_V3_ROUTE_REPO" "$@"`)
+	for _, inspection := range [][]string{{"why"}, {"status", "O/R", "10", "--line"}} {
+		cmd, err := v3AgentCommand(t.Context(), self, "o/r", "gateway", inspection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := append([]string{"--agent-gateway", inspection[0], "--agent"}, inspection[1:]...)
+		if strings.Join(cmd.Args[1:], " ") != strings.Join(want, " ") {
+			t.Fatalf("inspection route = %q, want %q", cmd.Args, want)
+		}
+	}
 	cmd, err := v3AgentCommand(t.Context(), self, "o/r", "/a writer", args)
 	if err != nil {
 		t.Fatal(err)

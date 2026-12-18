@@ -20,7 +20,7 @@ func TestAgentGatewayIsScopedAndFailsClosed(t *testing.T) {
 		}
 		switch calls.Add(1) {
 		case 1:
-			if r.URL.Path != "/api/gateway/agent" || r.URL.Query().Get("repo") != "o/r" {
+			if r.URL.Path != "/api/gateway/agent/inspect" || r.URL.RawQuery != "pr=7&repo=o%2Fr" {
 				t.Error("incorrect agent read")
 			}
 			w.Header().Set("X-CRQ-Agent", "1")
@@ -63,7 +63,7 @@ func TestAgentGatewayIsScopedAndFailsClosed(t *testing.T) {
 		method, path string
 		status       int // zero requires a transport error
 	}{
-		{"GET", "/api/agent?repo=o%2Fr", http.StatusOK},
+		{"GET", "/api/agent/inspect?pr=7&repo=o%2Fr", http.StatusOK},
 		{"POST", "/api/agent/verify", 0},
 		{"GET", "/api/agent/wait", 0},
 		{"GET", "/api/agent/wait", http.StatusServiceUnavailable},

@@ -104,7 +104,8 @@ func (v agentView) feedback() agentReport {
 	}
 	if v.Pull.Behind {
 		gate("branch_behind", "Branch is behind its base", "", "")
-	} else if v.Pull.Merge == "fix" && v.Pull.Reason == "merge conflict" {
+	}
+	if v.Pull.Conflict || v.Pull.Merge == "fix" && v.Pull.Reason == "merge conflict" {
 		gate("merge_conflict", "Merge conflict", "", "")
 	}
 	switch {

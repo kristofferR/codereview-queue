@@ -85,6 +85,60 @@ func TestHintDuringLaunchCheckCannotConfirmFreshness(t *testing.T) {
 	})
 }
 
+func TestFailedRefreshRetainsIndependentReads(t *testing.T) {
+	for _, test := range []struct {
+		order        string
+		throttle     bool
+		hooks, polls int
+	}{
+		{"refresh", false, 0, 0},
+		{"hint first", false, 1, 0},
+		{"hint last", false, 1, 0},
+		{"poll first", false, 0, 0},
+		{"poll last", true, 0, 1},
+		{"poll first", true, 0, 1},
+		{"refresh", true, 0, 0},
+	} {
+		t.Run(fmt.Sprintf("%s/throttle=%t", test.order, test.throttle), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				s := scheduler(t)
+				s.observe = func(context.Context, string, int) error {
+					if test.throttle {
+						return &gh.RateLimitError{Until: time.Now().Add(time.Hour)}
+					}
+					return gh.ErrNotFound
+				}
+				switch test.order {
+				case "hint first":
+					s.Hint("acme/repo", 9)
+				case "poll first":
+					s.discovered(ctx, "acme/repo", 9)
+				}
+				result := make(chan error, 1)
+				go func() { result <- s.RefreshOnce(ctx, "acme/repo", 9) }()
+				synctest.Wait()
+				switch test.order {
+				case "hint last":
+					s.delivery("edit", "acme/repo", []pullRef{{Number: 9}})
+				case "poll last":
+					s.discovered(ctx, "acme/repo", 9)
+				}
+				go s.Run(ctx)
+				if err := <-result; err == nil || !test.throttle && !strings.Contains(err.Error(), "missing") {
+					t.Fatalf("missing failure: %v", err)
+				}
+				synctest.Wait()
+				status := s.Status()
+				if status.WebhookReads != 1 || status.WebhookPending != test.hooks || status.PollPending != test.polls {
+					t.Fatalf("unexpected read cost or dropped retry: %+v", status)
+				}
+			})
+		})
+	}
+}
+
 func TestSignedIntakeRequiresInvalidator(t *testing.T) {
 	for _, secret := range []string{"", "test"} {
 		_, err := New(Config{Repos: []string{"acme/repo"}, Secret: []byte(secret)},
@@ -131,7 +185,7 @@ func TestSignedHintsAreScopedAndCoalesced(t *testing.T) {
 	}
 	now := time.Now()
 	for i := 0; i < 3; i++ {
-		next, hook, _ := s.next(now.Add(time.Duration(i) * time.Minute))
+		next, hook, _, _ := s.next(now.Add(time.Duration(i) * time.Minute))
 		if !hook || next != (target{"acme/repo", 7 + i}) {
 			t.Fatalf("unexpected hint %+v", next)
 		}
@@ -187,7 +241,7 @@ func TestPendingPollPromotedWithoutSpendingPollBudget(t *testing.T) {
 	}{
 		{0, 2, true}, {0, 1, false}, {14 * time.Second, 0, false}, {15 * time.Second, 4, true}, {30 * time.Second, 3, false},
 	} {
-		next, hook, _ := s.next(now.Add(tc.elapsed))
+		next, hook, _, _ := s.next(now.Add(tc.elapsed))
 		if next.pr != tc.pr || hook != tc.hook {
 			t.Fatalf("at %s got %+v hook %t", tc.elapsed, next, hook)
 		}
@@ -200,7 +254,7 @@ func TestThrottledHintKeepsItsPlaceWhenQueueFills(t *testing.T) {
 		t.Fatal("unexpected allowlist decision")
 	}
 	now := time.Now()
-	first, hook, _ := s.next(now)
+	first, hook, _, _ := s.next(now)
 	for i := 0; i < maxPending; i++ {
 		s.Hint("acme/repo", i+2)
 	}
@@ -221,7 +275,7 @@ func TestThrottledHintKeepsItsPlaceWhenQueueFills(t *testing.T) {
 		t.Fatal("a full queue kept a stale observation live")
 	}
 	s.retry(first, hook, true)
-	if next, _, _ := s.next(now.Add(time.Minute)); next != first {
+	if next, _, _, _ := s.next(now.Add(time.Minute)); next != first {
 		t.Fatalf("lost throttled read %v, got %v", first, next)
 	}
 }
@@ -287,7 +341,7 @@ func TestRetryPreservesWebhookPriorityOverConcurrentPoll(t *testing.T) {
 		s := scheduler(t)
 		s.Hint("acme/repo", 7)
 		now := time.Now()
-		first, hook, _ := s.next(now)
+		first, hook, _, _ := s.next(now)
 		s.discovered(t.Context(), "acme/repo", 8)
 		s.discovered(t.Context(), "acme/repo", 7)
 		if newerHint {
@@ -297,7 +351,7 @@ func TestRetryPreservesWebhookPriorityOverConcurrentPoll(t *testing.T) {
 		if st := s.Status(); st.WebhookPending != 1 || st.PollPending != 1 {
 			t.Fatalf("newer hint %t: queues %+v", newerHint, st)
 		}
-		if next, hook, _ := s.next(now.Add(time.Minute)); next != first || !hook {
+		if next, hook, _, _ := s.next(now.Add(time.Minute)); next != first || !hook {
 			t.Fatalf("newer hint %t: got %+v, hook %t", newerHint, next, hook)
 		}
 	}
@@ -375,10 +429,10 @@ func TestLowAllowanceReservesProgressForPolls(t *testing.T) {
 	s.discovered(t.Context(), "acme/repo", 9)
 	for i, want := range []int{1, 2, 3, 9, 4} {
 		at := now.Add(time.Duration(i) * time.Minute)
-		if next, _, _ := s.next(at); next.pr != want {
+		if next, _, _, _ := s.next(at); next.pr != want {
 			t.Fatalf("minute %d: got %v, want %d", i, next, want)
 		}
-		if next, _, delay := s.next(at); next.pr != 0 || delay != time.Minute {
+		if next, _, _, delay := s.next(at); next.pr != 0 || delay != time.Minute {
 			t.Fatalf("extra read %v or wrong wait %v", next, delay)
 		}
 	}

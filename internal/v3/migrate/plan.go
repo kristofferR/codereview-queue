@@ -19,6 +19,16 @@ import (
 // neither ownership nor freshness. The installer must fence the v2 writers
 // separately and bind their fence ID to the seed.
 func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string) (v3.Import, error) {
+	return plan(data, baseline, primary, now, repos, false)
+}
+
+// PlanShared does not transfer the account. Unrelated live v2 posts
+// prevent taking the next slot but need not prevent enrolling a repository.
+func PlanShared(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string) (v3.Import, error) {
+	return plan(data, baseline, primary, now, repos, true)
+}
+
+func plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos []string, shared bool) (v3.Import, error) {
 	old, err := decodeExport(data)
 	if err != nil {
 		return v3.Import{}, err
@@ -26,16 +36,23 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 	repos = slices.Clone(repos)
 	slices.Sort(repos)
 	var epoch int64
-	// The v2 account grant parks a compatibility hold indefinitely. Ignore
-	// only that exact hold on this private copy, never a real slot or quota.
+	// Only the account owner's exact scope may import its grant. A separate
+	// primary-off writer may coexist, even after the owner's setup window.
+	otherOwner := false
 	if old.V3PrimaryOwner != "" || old.V3PrimarySince != nil || len(old.V3PrimaryRepos) != 0 ||
 		stamp(old.FireSlotHoldUntil).Equal(state.V3PrimaryHoldUntil()) {
-		if !old.HasV3PrimaryGrant(old.V3PrimaryOwner, old.V3PrimaryEpoch, repos, now) ||
-			now.Sub(*old.V3PrimarySince) > 15*time.Minute {
-			return v3.Import{}, errors.New("expected a fresh v3 primary reservation for the exact imported scope")
+		if !old.HasV3PrimaryGrant(old.V3PrimaryOwner, old.V3PrimaryEpoch, old.V3PrimaryRepos, now) ||
+			shared || old.V3PrimaryHandoff != 0 && slices.Equal(repos, old.V3PrimaryRepos) {
+			return v3.Import{}, errors.New("invalid v3 primary reservation")
 		}
-		epoch = old.V3PrimaryEpoch
-		old.V3PrimaryOwner, old.FireSlotHoldUntil = "", nil
+		otherOwner = !slices.Equal(repos, old.V3PrimaryRepos)
+		if !otherOwner {
+			if now.Sub(*old.V3PrimarySince) > 15*time.Minute {
+				return v3.Import{}, errors.New("expected a fresh v3 primary reservation")
+			}
+			epoch = old.V3PrimaryEpoch
+			old.V3PrimaryOwner, old.FireSlotHoldUntil = "", nil
+		}
 	}
 	report, err := preview(old, baseline, primary, now)
 	if err != nil {
@@ -55,6 +72,9 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 		}
 		if err := checkRepo(&old, repo); err != nil {
 			return v3.Import{}, fmt.Errorf("%s: %w", repo, err)
+		}
+		if otherOwner && slices.Contains(old.V3PrimaryRepos, repo) {
+			return v3.Import{}, fmt.Errorf("%s is part of a different v3 primary reservation", repo)
 		}
 		if !old.AutofixEnabled(repo) {
 			seed.AutofixDisabled = append(seed.AutofixDisabled, repo)
@@ -77,13 +97,25 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 		}
 		metered = metered || mode != "off"
 	}
-	if metered && old.ActivePrimary() != "" {
+	if metered && !shared && old.ActivePrimary() != "" {
 		return v3.Import{}, errors.New("v2 still has a live metered review")
 	}
-	for _, until := range []*time.Time{report.BlockedUntil, report.SlotUntil} {
-		if until != nil && until.After(now) && until.After(seed.Until) {
-			seed.Until = *until
+	if metered && otherOwner {
+		return v3.Import{}, errors.New("the primary reservation belongs to a different scope")
+	}
+	for _, id := range slices.Sorted(maps.Keys(old.V2PendingWrites)) {
+		w := old.V2PendingWrites[id]
+		if seed.Contains(w.Repo) || metered && !shared && w.Metered() {
+			return v3.Import{}, fmt.Errorf("%s has a pending v2 write, inspect with crq debug recover-v2-write %s", state.Key(w.Repo, w.PR), id)
 		}
+	}
+	if until := report.BlockedUntil; until != nil && until.After(now) {
+		seed.Until = *until
+	}
+	// In shared mode v2 enforces the live slot. Acknowledgement can
+	// shorten its lifetime without changing the account cooldown.
+	if until := report.SlotUntil; !shared && until != nil && until.After(now) && until.After(seed.Until) {
+		seed.Until = *until
 	}
 	old.ClearSlotHold()
 	seed.Last = stamp(old.LastFired)
@@ -270,12 +302,17 @@ func jobs(m *v3.Import, s *state.State, claims []string, now time.Time) error {
 	for _, id := range slices.Sorted(maps.Keys(index.byID)) {
 		c := index.byID[id]
 		j := m.Jobs[c.key]
-		j.Commands = append(j.Commands, c.ImportedCommand)
 		// An evicted receipt before this round is history. A newer one
 		// could be a post whose acknowledgement never made it into v2.
 		if r, ok := s.Rounds[c.key]; c.At.IsZero() || c.Head == "" && (!ok || !c.At.Before(r.EnqueuedAt)) {
 			j.Uncertain = true
 		}
+		// Keep undated IDs as tombstones. An invented request time at
+		// import would erase earlier, still-running checks from the snapshot.
+		if c.At.IsZero() {
+			c.Head = ""
+		}
+		j.Commands = append(j.Commands, c.ImportedCommand)
 		m.Jobs[c.key] = j
 	}
 	return nil

@@ -25,7 +25,7 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 
 // ObserveWithFilter evaluates fleet exclusions against the same snapshot
 // as the review evidence. The PR body never enters the journal.
-func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string) (v3.Pull, []v3.Review, error) {
+func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string, pending ...v3.Command) (v3.Pull, []v3.Review, error) {
 	if !v3.ValidRepo(repo) || pr <= 0 {
 		return v3.Pull{}, nil, fmt.Errorf("invalid observation target")
 	}
@@ -36,7 +36,11 @@ func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, r
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
-	return s.observe(repo, policy, now, skip)
+	p, reviews, err := s.observe(repo, policy, now, skip)
+	if err == nil && len(pending) != 0 {
+		s.verifyRefusals(ctx, client, reviews, pending, now)
+	}
+	return p, reviews, err
 }
 
 func (s snapshot) pull(repo string, skip func(author, body string, labels []string) string) (v3.Pull, error) {
@@ -45,6 +49,7 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 		Title:  s.Title, Author: cmp.Or(s.Author.botLogin(), s.Author.Login), Branch: s.HeadRefName,
 		HeadRepo:   strings.ToLower(s.HeadRepository.NameWithOwner),
 		BaseBranch: s.BaseRefName, BaseHead: s.BaseRefOID, DefaultBranch: s.DefaultBranchRef.Name, Behind: s.MergeStateStatus == "BEHIND",
+		Conflict: s.Mergeable == "CONFLICTING" || s.MergeStateStatus == "DIRTY",
 		ManagedHead: s.ViewerPermission == "ADMIN" && !s.archived && !s.stackUnavailable &&
 			strings.EqualFold(s.HeadRepository.NameWithOwner, repo) && (s.StackNumber == 0 || s.DefaultBranchRef.Name != ""),
 		ObservationOnly: s.ViewerPermission != "ADMIN",
@@ -102,6 +107,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 					return v3.Pull{}, nil, fmt.Errorf("unverifiable reviewer check time")
 				}
 				if r, ok := catalog.Check(policy, p.Target, run); ok {
+					r.CheckID = c.ID
 					reviews = append(reviews, r)
 				}
 				continue

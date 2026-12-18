@@ -557,6 +557,16 @@ type State struct {
 	V3PrimaryOwner string     `json:"v3_primary_owner,omitempty"`
 	V3PrimaryRepos []string   `json:"v3_primary_repos,omitempty"`
 	V3PrimarySince *time.Time `json:"v3_primary_since,omitempty"`
+	// A temporary grant covers one writer receipt at one exact PR head.
+	// A full account transfer leaves these fields empty.
+	V3PrimaryHandoff uint64     `json:"v3_primary_handoff,omitempty"`
+	V3PrimaryTarget  string     `json:"v3_primary_target,omitempty"`
+	V3PrimaryPacing  *time.Time `json:"v3_primary_pacing,omitempty"`
+	// Identifies the hold left after returning a temporary grant to v2.
+	V3PrimaryHold string `json:"v3_primary_hold,omitempty"`
+	// Each shared writer can have one charged request still missing a
+	// GitHub comment ID. Zero means the writer has no such request.
+	V3PrimaryShares map[string]uint64 `json:"v3_primary_shares,omitempty"`
 	// Requests whose outcome the sender has not yet confirmed. Unlike a
 	// lease, an unanswered remote write cannot expire into a safe transfer.
 	V2PendingWrites map[string]V2PendingWrite `json:"v2_pending_writes,omitempty"`
@@ -1740,6 +1750,7 @@ func (s *State) HoldSlotUntil(until time.Time) {
 	if s.FireSlot == nil {
 		return
 	}
+	s.V3PrimaryHold = ""
 	u := until.UTC()
 	before := s.LastFired
 	if s.FireSlotHoldUntil != nil && s.LastFired != nil &&
@@ -1768,6 +1779,7 @@ func (s *State) ClearSlotHold() {
 	}
 	s.FireSlotHoldUntil = nil
 	s.FireSlotHoldLastFired = nil
+	s.V3PrimaryHold = ""
 }
 
 // NextEligible returns the fire-eligible round with the lowest Seq, or nil.

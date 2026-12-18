@@ -10,18 +10,19 @@ import (
 type ReviewerStatus struct {
 	Name string `json:"name"`
 	Selection
-	Rule          string    `json:"rule"`
-	Status        string    `json:"status"`
-	Reason        string    `json:"reason,omitempty"`
-	EstimateCents *int64    `json:"estimate_cents,omitempty"`
-	RequestedAt   time.Time `json:"requested_at,omitzero"`
-	ObservedAt    time.Time `json:"observed_at,omitzero"`
-	Notice        *Notice   `json:"notice,omitempty"`
-	RetryAfter    time.Time `json:"retry_after,omitzero"`
-	Window        string    `json:"window,omitempty"`
-	AnsweredHead  string    `json:"answered_head,omitempty"`
-	Handoff       uint64    `json:"handoff,omitempty"`
-	InFlight      bool      `json:"in_flight,omitempty"`
+	Rule          string     `json:"rule"`
+	Status        string     `json:"status"`
+	Reason        string     `json:"reason,omitempty"`
+	EstimateCents *int64     `json:"estimate_cents,omitempty"`
+	RequestedAt   time.Time  `json:"requested_at,omitzero"`
+	ObservedAt    time.Time  `json:"observed_at,omitzero"`
+	Notice        *Notice    `json:"notice,omitempty"`
+	RetryAfter    time.Time  `json:"retry_after,omitzero"`
+	Deadline      *time.Time `json:"deadline,omitempty"` // overrides the round deadline after a deferred primary becomes required again
+	Window        string     `json:"window,omitempty"`
+	AnsweredHead  string     `json:"answered_head,omitempty"`
+	Handoff       uint64     `json:"handoff,omitempty"`
+	InFlight      bool       `json:"in_flight,omitempty"`
 }
 
 type Notice struct {
@@ -39,6 +40,7 @@ type Decision struct {
 	Work              *WorkStatus       `json:"work,omitempty"`
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
+	AutofixRunner     string            `json:"autofix_runner,omitempty"`
 	Reason            string            `json:"reason"`
 	StartedAt         time.Time         `json:"started_at,omitzero"`
 	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`
@@ -258,6 +260,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	})
 
 	var required, pending, ready, expired, hard, denied bool
+	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
 	pendingStage := -1
 	for i := range d.Reviewers {
 		status := &d.Reviewers[i]
@@ -266,8 +269,19 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		if s.legacy && review.result == "running" && !review.observed.After(r.ConfirmationAfter) {
 			review = verdict{} // the previous writer dropped activity at confirmation
 		}
+		if status.Name == summaryOnly {
+			status.Mode, status.MustAnswer = "optional", false
+			status.Status, status.Reason = "summary_only", "plan provides summaries only, a required co-reviewer must review this commit"
+			continue
+		}
 		needs := status.Mode == "required"
 		required = required || needs
+		deadline := d.Deadline
+		if r.early != nil && deadline != nil {
+			if end := s.reviewDeadline(r, status.Name, e); end.After(*deadline) {
+				deadline, status.Deadline = &end, &end
+			}
+		}
 		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
 			if prior := s.priorAnswer(j, status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
@@ -276,11 +290,11 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			}
 		}
 		switch {
-		case !review.answered.IsZero() && (d.Deadline == nil || review.answered.Before(*d.Deadline)):
+		case !review.answered.IsZero() && (deadline == nil || review.answered.Before(*deadline)):
 			status.Status = review.result
 			status.AnsweredHead = p.Head
 			continue
-		case d.Deadline != nil && !now.Before(*d.Deadline):
+		case deadline != nil && !now.Before(*deadline):
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
 			expired = expired || needs
 			hard = hard || status.MustAnswer
@@ -300,6 +314,9 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		}
 		if needs {
 			pending = true
+			if deadline != nil {
+				d.recheck(*deadline, now)
+			}
 			if pendingStage < 0 {
 				pendingStage = status.Stage
 			}
@@ -312,9 +329,6 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 				status.Notice = &Notice{obs.Observed, obs.Notice, obs.URL}
 			}
 		}
-	}
-	if pending && d.Deadline != nil {
-		d.recheck(*d.Deadline, now)
 	}
 	switch {
 	case j.Unverified:
@@ -355,6 +369,35 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		d.Action, d.Reason = "wait", cmp.Or(p.Reason, "waiting for merge readiness")
 	}
 	return d
+}
+
+// Preserve v2's plan exception only when a mandatory current-head review
+// still gates this private PR. The policy and the primary's answer stay intact.
+func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name string, waived bool) {
+	m := s.Imported
+	if m == nil || m.FenceID == "" || j.Pull.Public || !m.Contains(j.Pull.Repo) {
+		return "", false
+	}
+	name = m.Primary
+	mode := e.reviewers[name].Mode
+	if mode != "required" && mode != "optional" || !slices.ContainsFunc(j.observed, func(r Review) bool { return r.Reviewer == name && r.SummaryOnly }) {
+		return "", false
+	}
+	a := j.Rounds[j.Pull.Head].attempts[name]
+	if _, live := s.activeSlot(Request{j.Pull.Target, name}, now); live || !a.requested.IsZero() || a.current.result != "" {
+		return "", false
+	}
+	for _, req := range s.pending {
+		if req.Target == j.Pull.Target && req.Reviewer == name {
+			return "", false
+		}
+	}
+	for other, sel := range e.reviewers {
+		if other != name && sel.Mode == "required" && sel.MustAnswer && !sel.Once {
+			return name, mode == "required"
+		}
+	}
+	return "", false
 }
 
 // SummaryAllowed applies the original round's evidence requirements even
@@ -467,7 +510,7 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 		}
 		return
 	}
-	if s.importDenied(d, status, now) {
+	if s.importDenied(d, status, e, now) {
 		return
 	}
 	// A GitHub retry can outlast the account cooldown while the worker

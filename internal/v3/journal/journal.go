@@ -92,7 +92,7 @@ func (s *Store) Read(fn func(*v3.State)) {
 
 // Apply records an event, using the writer clock when At is absent.
 func (s *Store) Apply(e v3.Event) error {
-	_, err := s.update(e, nil)
+	_, err := s.update(e, nil, nil)
 	return err
 }
 
@@ -100,10 +100,16 @@ func (s *Store) Apply(e v3.Event) error {
 // sequence number, or zero on failure. fn borrows the state on
 // the same terms as Read. Returning an error aborts without writing.
 func (s *Store) Update(fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
-	return s.update(v3.Event{}, fn)
+	return s.update(v3.Event{}, fn, nil)
 }
 
-func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, error)) (uint64, error) {
+// UpdateAndRead is Update with a read of the committed state before any
+// subsequent event can change it. The callback borrows state as in Read.
+func (s *Store) UpdateAndRead(fn func(*v3.State, time.Time) (v3.Event, error), read func(*v3.State)) (uint64, error) {
+	return s.update(v3.Event{}, fn, read)
+}
+
+func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, error), read func(*v3.State)) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.err != nil {
@@ -153,7 +159,11 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 		s.err = fmt.Errorf("journal write failed, reopen before continuing: %w", err)
 		return 0, s.err
 	}
-	return s.state.Accept(record), nil
+	seq := s.state.Accept(record)
+	if read != nil {
+		read(s.state)
+	}
+	return seq, nil
 }
 
 func (s *Store) Close() error {

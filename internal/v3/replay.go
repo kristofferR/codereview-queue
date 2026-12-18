@@ -8,9 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 4 can repair a pre-v3 confirmation on a fresh observation.
-// Keep the original admission decisions when replaying the older prefix.
-const JournalVersion = 4
+// Version 6 binds automated worker starts to the evidence they saw.
+const JournalVersion = 6
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

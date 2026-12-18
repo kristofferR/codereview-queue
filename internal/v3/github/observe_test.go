@@ -92,7 +92,7 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 		"createdAt": at.Add(-time.Hour), "updatedAt": at, "body": string(body), "url": reportURL,
 	})
 	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
-		"__typename": "CheckRun", "name": "Audit", "checkSuite": fields{"app": fields{"slug": "audit-ci"}, "commit": fields{"oid": head}},
+		"__typename": "CheckRun", "id": "audit-run", "name": "Audit", "checkSuite": fields{"app": fields{"slug": "audit-ci"}, "commit": fields{"oid": head}},
 		"status": "COMPLETED", "conclusion": "SUCCESS", "completedAt": at.Add(-30 * time.Second),
 	})}
 	cfg := v3.Policy{Reviewers: catalog.Reviewers()}
@@ -108,7 +108,7 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 		pull.License != "MIT" || !pull.Public || pull.Stars != 121 || !reflect.DeepEqual(pull.Labels, []string{"release"}) {
 		t.Fatalf("calls=%d pull=%+v", client.calls, pull)
 	}
-	if len(reviews) != 3 || reviews[0].Reviewer != "reviewer" || reviews[1].Reviewer != "audit" ||
+	if len(reviews) != 3 || reviews[0].Reviewer != "reviewer" || reviews[1].Reviewer != "audit" || reviews[1].CheckID != "audit-run" ||
 		reviews[2].Reviewer != "codex" || reviews[2].CommentID != 4567891234 || reviews[2].Body != string(body) ||
 		reviews[2].URL != reportURL || !reviews[2].Observed.Equal(at) {
 		t.Fatalf("evidence=%+v", reviews)
@@ -380,6 +380,7 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 		{"branch protection", fields{"mergeStateStatus": "BLOCKED"}, "blocked"},
 		{"approval required", fields{"reviewDecision": "REVIEW_REQUIRED"}, "blocked"},
 		{"approval recorded", fields{"reviewDecision": "APPROVED"}, "fix"},
+		{"conflict and failed build", fields{"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "fix"},
 		{"changes required", fields{"reviewDecision": "CHANGES_REQUESTED"}, "blocked"},
 		{"draft", fields{"isDraft": true}, "blocked"},
 		{"unknown review", fields{"reviewDecision": "UNKNOWN"}, "wait"},
@@ -402,6 +403,9 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 			pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
 			if err != nil || pull.Merge != tc.merge || pull.ReviewBlocked != (tc.merge != "fix") || len(pull.Checks) != 2 {
 				t.Fatalf("pull=%+v err=%v", pull, err)
+			}
+			if pull.Conflict != (p["mergeable"] == "CONFLICTING") {
+				t.Fatalf("failed build masked merge status: %+v", pull)
 			}
 		})
 	}

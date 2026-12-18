@@ -2,9 +2,12 @@ package v3
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +21,9 @@ type Import struct {
 	FenceID         string                 `json:"fence_id,omitempty"`
 	WriterHost      string                 `json:"writer_host,omitempty"`
 	PrimaryEpoch    int64                  `json:"primary_epoch,omitempty"`
+	SharedPrimary   bool                   `json:"shared_primary,omitempty"`
+	CarryQueue      bool                   `json:"carry_queue,omitempty"`
+	NewRepos        []string               `json:"new_repos,omitempty"`
 	InflightTimeout Duration               `json:"inflight_timeout,omitempty"`
 	Revision        int64                  `json:"revision"`
 	Repos           []string               `json:"repos"`
@@ -109,6 +115,15 @@ func (s *State) checkImport(m *Import, at time.Time) error {
 	if (m.FenceID != "" || m.WriterHost != "") && (!nameRE.MatchString(m.FenceID) || !nameRE.MatchString(m.WriterHost)) {
 		return errors.New("expected both a valid v2 fence ID and writer host")
 	}
+	if (m.CarryQueue || m.SharedPrimary || len(m.NewRepos) != 0) && m.FenceID == "" ||
+		m.SharedPrimary && (m.PrimaryEpoch != 0 || m.InflightTimeout <= 0) {
+		return errors.New("inconsistent scoped transfer or account reservation")
+	}
+	for i, repo := range m.NewRepos {
+		if !slices.Contains(m.AutofixDisabled, repo) || i > 0 && repo <= m.NewRepos[i-1] {
+			return errors.New("new repositories require explicit autofix exclusions")
+		}
+	}
 	if len(m.Repos) == 0 || !slices.IsSorted(m.Repos) {
 		return errors.New("v2 import needs a sorted explicit repository list")
 	}
@@ -194,6 +209,10 @@ func (s *State) acceptImport(m *Import) {
 	s.weeklyFires = slices.Clone(m.Fires)
 }
 
+// ImportedCommandHold identifies the initial hold paired with an uncertain
+// import. It is not an administrative hold or a reviewer verdict.
+const ImportedCommandHold = "verify outstanding v2 commands before releasing"
+
 func (s *State) importJob(j *Job, p Pull) {
 	if s.Imported == nil {
 		return
@@ -205,7 +224,7 @@ func (s *State) importJob(j *Job, p Pull) {
 		j.Hold = "preserved v2 hold, inspect the frozen export before releasing"
 	}
 	if old.Uncertain {
-		j.Hold = "verify outstanding v2 commands before releasing"
+		j.Hold = ImportedCommandHold
 	}
 }
 
@@ -247,19 +266,167 @@ func (s *State) newRound(j *Job, head string) *Round {
 	if current && !old.ConfirmationAfter.IsZero() {
 		r.ConfirmationAfter, r.confirmationSeq = old.ConfirmationAfter, s.Seq
 	}
+	var fallback time.Time
+	if !j.v2Repaired {
+		fallback = s.Now
+	}
+	r.importRequests(old, head, s.Imported.Primary, fallback)
+	return r
+}
+
+func (r *Round) importRequests(old ImportedJob, head, primary string, fallback time.Time) {
+	current := sameImportedHead(old.Head, head)
 	for _, c := range old.Commands {
-		if !sameImportedHead(c.Head, head) || current && c.Reviewer == s.Imported.Primary && !old.RetryAt.IsZero() {
+		if !sameImportedHead(c.Head, head) || current && c.Reviewer == primary && !old.RetryAt.IsZero() {
 			continue
 		}
 		at := c.At
 		if at.IsZero() {
-			at = s.Now
+			at = fallback
 		}
 		if !at.Before(r.ConfirmationAfter) && at.After(r.attempts[c.Reviewer].requested) {
 			r.attempts[c.Reviewer] = attempt{requested: at}
 		}
 	}
-	return r
+}
+
+// Older imports used discovery time for an undated, head-bound comment.
+// Only an explicit reconciliation may replace that cutoff, and only with
+// the latest dated v2 request. A v3 handoff always owns its own clock.
+func (s *State) v2RequestRepair(j *Job, head string) map[string]time.Time {
+	old := s.Imported.Jobs[j.Pull.Key()]
+	r := j.Rounds[head]
+	dated := Round{ConfirmationAfter: r.ConfirmationAfter, attempts: map[string]attempt{}}
+	dated.importRequests(old, head, s.Imported.Primary, time.Time{})
+	repair := map[string]time.Time{}
+	for _, c := range old.Commands {
+		if !c.At.IsZero() || !sameImportedHead(c.Head, head) {
+			continue
+		}
+		a, prior := r.attempts[c.Reviewer], dated.attempts[c.Reviewer].requested
+		if a.handoff == 0 && a.requested.After(prior) {
+			repair[c.Reviewer] = prior
+		}
+	}
+	return repair
+}
+
+func (s *State) NeedsV2Refresh(key string) bool {
+	j := s.Jobs[key]
+	return j != nil && s.Imported != nil && s.Imported.Jobs[key].Uncertain && len(s.v2RequestRepair(j, j.Pull.Head)) > 0
+}
+
+// ImportedRun identifies an observed GitHub run without retaining the body.
+// The fingerprint also distinguishes old records without an external ID.
+type ImportedRun struct {
+	Request
+	Observed    time.Time `json:"observed"`
+	CommentID   int64     `json:"comment_id,omitempty"`
+	CheckID     string    `json:"check_id,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	Fingerprint string    `json:"fingerprint"`
+}
+
+func importedRun(r Review) ImportedRun {
+	data, _ := json.Marshal(r)
+	return ImportedRun{r.Request, r.Observed, r.CommentID, r.CheckID, r.URL, fmt.Sprintf("%x", sha256.Sum256(data))}
+}
+
+// Unfiltered activity is still a handback obligation even if a legacy
+// synthetic cutoff kept it out of the normal pending review projection.
+func (j *Job) HasImportedRuns() bool {
+	for _, r := range j.Rounds {
+		if len(r.importRuns) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// V2Cancellation covers every run in each prior head's last complete read.
+// A fresh scan of the current head cannot see their cancellations.
+func (s *State) V2Cancellation(key string) ([]ImportedRun, string, error) {
+	j := s.Jobs[key]
+	if j == nil {
+		return nil, "", errors.New("unknown pull request")
+	}
+	blocked := errors.New("a review is still outstanding on this PR")
+	var runs []ImportedRun
+	for _, head := range slices.Sorted(maps.Keys(j.Rounds)) {
+		for _, run := range j.Rounds[head].importRuns {
+			if run.Head == j.Pull.Head {
+				return nil, "", blocked
+			}
+			runs = append(runs, run)
+		}
+	}
+	for _, p := range s.PendingReviews() {
+		if p.Key() != key {
+			continue
+		}
+		a := j.Rounds[p.Head].attempts[p.Reviewer]
+		if p.Handoff != 0 || a.handoff != 0 || p.Head == j.Pull.Head ||
+			!slices.ContainsFunc(runs, func(r ImportedRun) bool { return r.Request == p.Request }) ||
+			slices.ContainsFunc(a.updates, func(u reviewUpdate) bool { return !u.github }) {
+			return nil, "", blocked
+		}
+	}
+	if len(runs) == 0 {
+		return nil, "", nil
+	}
+	slices.SortFunc(runs, func(a, b ImportedRun) int { return strings.Compare(a.Fingerprint, b.Fingerprint) })
+	data, _ := json.Marshal(runs)
+	return runs, fmt.Sprintf("%x", sha256.Sum256(append([]byte(j.Pull.Head+"\x00"), data...))), nil
+}
+
+func (s *State) checkV2Reconciliation(j *Job, h *Hold) error {
+	if !h.ReconciledV2 || h.Release || !j.VerifiedHead() || j.Hold != ImportedCommandHold || s.Imported == nil ||
+		s.Imported.FenceID == "" || !s.Imported.Jobs[h.Key()].Uncertain {
+		return errors.New("reconciliation needs a verified import with an outstanding command hold")
+	}
+	if s.NeedsV2Refresh(h.Key()) != (strings.TrimSpace(h.Reason) == ImportedCommandHold) {
+		return errors.New("refresh the imported command history before reconciling")
+	}
+	if s.NeedsV2Refresh(h.Key()) && h.CancelPrior == "" {
+		// The hold remains in force and the next read verifies activity.
+		return nil
+	}
+	_, cancel, err := s.V2Cancellation(h.Key())
+	if err != nil {
+		return err
+	}
+	if cancel != h.CancelPrior {
+		return errors.New("inspect the outstanding reviews and confirm their exact cancellation digest")
+	}
+	return nil
+}
+
+func (s *State) restoreV2Requests(j *Job, cancel bool) {
+	j.v2Repaired = true
+	if cancel {
+		for _, p := range s.PendingReviews() {
+			if p.Key() == j.Pull.Key() {
+				r := j.Rounds[p.Head]
+				a := r.attempts[p.Reviewer]
+				a.current, a.updates = verdict{result: "unavailable"}, nil
+				r.attempts[p.Reviewer] = a
+			}
+		}
+	}
+	for head, r := range j.Rounds {
+		if cancel {
+			r.importRuns = nil
+		}
+		for name, at := range s.v2RequestRepair(j, head) {
+			a := r.attempts[name]
+			a.requested = at
+			r.attempts[name] = a
+			if head == j.Pull.Head {
+				// A previously masked running review must block acknowledgement.
+				j.Revision, j.Unverified = s.Seq, true
+			}
+		}
+	}
 }
 
 // A new explicit priority overrides old queue order. Otherwise the old
@@ -288,22 +455,25 @@ const fireWindow = 7 * 24 * time.Hour
 
 // A v2 retry can be farther away than the v3 response deadline. Start
 // the clock when the first required reviewer actually becomes eligible.
-func (s *State) importStart(j *Job, at time.Time, e effective) time.Time {
+func (s *State) importStart(j *Job, at time.Time, e effective) (time.Time, *earlyReview) {
 	m := s.Imported
 	if m == nil || !m.Contains(j.Pull.Repo) {
-		return at
+		return at, nil
 	}
+	first := at
+	_, waived := s.summaryOnlyPrimary(j, e, at)
 	old := m.Jobs[j.Pull.Key()]
 	if sameImportedHead(old.Head, j.Pull.Head) && old.RetryAt.After(at) {
 		at = old.RetryAt
 	}
+	retry := at
 	metered := e.reviewers[m.Primary]
 	if metered.Mode != "required" {
-		return at
+		return at, nil
 	}
 	for name, sel := range e.reviewers {
-		if name != m.Primary && sel.Mode == "required" && sel.Stage <= metered.Stage {
-			return at
+		if !waived && name != m.Primary && sel.Mode == "required" && sel.Stage <= metered.Stage {
+			return at, nil
 		}
 	}
 	for _, until := range []time.Time{s.availableAt(m.Primary), m.weeklyReset(s.weeklyFires)} {
@@ -311,7 +481,111 @@ func (s *State) importStart(j *Job, at time.Time, e effective) time.Time {
 			at = until
 		}
 	}
-	return at
+	if waived && at.After(first) {
+		// Start the co-review now. A later withdrawal of the footer must
+		// not spend the primary's response window during its cooldown.
+		return first, &earlyReview{primary: at, retry: retry, pauses: make(map[string][]reviewPause)}
+	}
+	return at, nil
+}
+
+// A plan exception can open a stage before the primary's scheduled start.
+// Count only the portion of a withdrawn exception that actually prevented
+// co-review. The first eligible time still anchors self-healing.
+type earlyReview struct {
+	primary, retry time.Time
+	pauses         map[string][]reviewPause
+}
+
+type reviewPause struct {
+	from, to time.Time
+	staged   bool
+}
+
+func (s *State) extendCooldown(name string, until time.Time) {
+	if !until.After(s.Until[name]) {
+		return
+	}
+	s.Until[name] = until
+	if s.Imported == nil || name != s.Imported.Primary {
+		return
+	}
+	for _, j := range s.Jobs {
+		for _, r := range j.Rounds {
+			if w := r.early; w != nil && w.primary.After(s.Now) && until.After(w.primary) {
+				for _, pauses := range w.pauses {
+					if last := &pauses[len(pauses)-1]; last.staged && last.to.Equal(w.primary) {
+						last.to = until
+					}
+				}
+				w.primary = until
+			}
+		}
+	}
+}
+
+func (s *State) updateEarlyReview(j *Job, r *Round) {
+	w := r.early
+	e := s.Policy.resolve(j.Pull, s.Now)
+	if !w.primary.After(s.Now) || e.deadline <= 0 {
+		return
+	}
+	_, waived := s.summaryOnlyPrimary(j, e, s.Now)
+	primary := s.Imported.Primary
+	gate := e.reviewers[primary]
+	for name, sel := range e.reviewers {
+		if name == primary || sel.Mode == "off" {
+			continue
+		}
+		a := r.attempts[name]
+		staged := gate.Mode == "required" && sel.Stage > gate.Stage && r.attempts[primary].current.answered.IsZero()
+		until := w.retry
+		if staged {
+			until = w.primary
+		}
+		blocked := !waived && a.requested.IsZero() && a.current.result == "" && s.Now.Before(until)
+		pauses := w.pauses[name]
+		if n := len(pauses); n > 0 && pauses[n-1].to.After(s.Now) {
+			if blocked && pauses[n-1].staged == staged {
+				continue
+			}
+			pauses[n-1].to = s.Now
+		}
+		if blocked {
+			w.pauses[name] = append(pauses, reviewPause{from: s.Now, to: until, staged: staged})
+		}
+	}
+}
+
+func (s *State) reviewDeadline(r *Round, name string, e effective) time.Time {
+	end := r.Started.Add(time.Duration(e.deadline))
+	w := r.early
+	if w == nil {
+		return end
+	}
+	if name == s.Imported.Primary {
+		return w.primary.Add(time.Duration(e.deadline))
+	}
+	// A lost POST can be adopted after a pause ended. A completed check
+	// may also be the first observation of its start. In both cases only
+	// the time before that work began was actually blocked.
+	a := r.attempts[name]
+	start := a.requested
+	for _, u := range a.updates {
+		if at := cmp.Or(u.since, u.at); u.after(r.ConfirmationAfter) && (start.IsZero() || at.Before(start)) {
+			start = at
+		}
+	}
+	for _, p := range w.pauses[name] {
+		if !p.from.Before(end) || !start.IsZero() && !p.from.Before(start) {
+			break
+		}
+		if !start.IsZero() && start.Before(p.to) {
+			p.to = start
+		}
+		end = end.Add(p.to.Sub(p.from))
+	}
+	return end
 }
 
 func (m *Import) weeklyReset(fires []time.Time) time.Time {
@@ -332,7 +606,7 @@ func (s *State) noteImportedFire(req Request) {
 	s.weeklyFires = append(s.weeklyFires, s.Now)
 }
 
-func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool {
+func (s *State) importDenied(d *Decision, r *ReviewerStatus, e effective, now time.Time) bool {
 	m := s.Imported
 	if m == nil {
 		return false
@@ -341,7 +615,7 @@ func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 		r.Status, r.Reason = "observing", "outside the imported repository scope"
 		return true
 	}
-	if m.FenceID != "" && m.PrimaryEpoch == 0 && r.Name == m.Primary {
+	if m.FenceID != "" && m.PrimaryEpoch == 0 && !m.SharedPrimary && r.Name == m.Primary {
 		r.Status, r.Reason = "observing", "v2 still owns the metered reviewer"
 		return true
 	}
@@ -356,7 +630,9 @@ func (s *State) importDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 			}
 		}
 		if j.RetryAt.After(now) {
-			until, r.Window = j.RetryAt, "v2 retry"
+			if _, waived := s.summaryOnlyPrimary(s.Jobs[d.Pull.Key()], e, now); r.Name == m.Primary || !waived {
+				until, r.Window = j.RetryAt, "v2 retry"
+			}
 		}
 	}
 	if end := m.weeklyReset(s.weeklyFires); r.Name == m.Primary && end.After(now) && end.After(until) {

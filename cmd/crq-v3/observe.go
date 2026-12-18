@@ -137,12 +137,14 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	}
 	var policy v3.Policy
 	var policyRev, jobRev uint64
+	var pending []v3.Command
 	key := v3.Key(repo, pr)
 	c.store.Read(func(s *v3.State) {
 		// Policies are replaced as immutable values by the journal.
 		policy, policyRev = s.Policy, s.PolicyRevision
 		if job := s.Jobs[key]; job != nil {
 			jobRev = job.Revision
+			pending = s.PendingCommands(key)
 		}
 	})
 	failed := func(err error) error {
@@ -153,7 +155,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		skip = c.active.skip
 	}
 	started := time.Now().UTC()
-	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip)
+	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip, pending...)
 	if err != nil {
 		return failed(err)
 	}

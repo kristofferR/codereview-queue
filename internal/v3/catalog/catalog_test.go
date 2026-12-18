@@ -12,6 +12,43 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
+func TestPlanRestrictionNeedsTheConfiguredBotAndACommentID(t *testing.T) {
+	c := gh.IssueComment{ID: 1, CreatedAt: time.Unix(5000, 0).UTC(), Body: string(corpus(t, "coderabbit/review-skipped-auto-reviews-disabled.md"))}
+	p := v3.Policy{Reviewers: Reviewers()}
+	c.User.Login = p.Reviewers["coderabbit"].Login
+	for _, id := range []int64{1, 0} {
+		c.ID = id
+		r, ok := Comment(p, v3.Target{}, c)
+		if !ok || r.Result != "notice" || !r.Unbound || r.SummaryOnly != (id > 0) {
+			t.Fatal("plan restriction requires an authenticated summary notice")
+		}
+	}
+}
+
+func TestRefusalIdentifiesRunAndCommitSeparatelyFromAccount(t *testing.T) {
+	var captured struct{ Start, Details string }
+	if err := json.Unmarshal(corpus(t, "coderabbit/refused-review-run.json"), &captured); err != nil {
+		t.Fatal(err)
+	}
+	p := v3.Policy{Reviewers: Reviewers()}
+	c := gh.IssueComment{ID: 12, CreatedAt: time.Unix(5000, 0).UTC(), Body: captured.Start + "\n" + captured.Details}
+	c.User.Login = p.Reviewers["coderabbit"].Login
+	target := v3.Target{Repo: "o/r", PR: 1, Head: strings.Repeat("a", 40)}
+	r, ok := Comment(p, target, c)
+	if !ok || !r.Unbound || r.RefusedRun == nil || r.RefusedRun.Head != "f605fda0021909cc6de227411c5dd03b38eaab75" || r.RetryAt == nil || !r.RetryAt.Equal(c.CreatedAt.Add(57*time.Minute)) {
+		t.Fatal("missing run or used the current PR head for an old refusal")
+	}
+	c.UpdatedAt = c.CreatedAt.Add(2 * time.Hour)
+	if r, ok := Comment(p, target, c); !ok || r.RefusedRun == nil || !r.CommentCreatedAt.Equal(c.CreatedAt) ||
+		!r.Observed.Equal(c.UpdatedAt) || r.RetryAt == nil || !r.RetryAt.Equal(c.UpdatedAt.Add(57*time.Minute)) {
+		t.Fatal("a later edit must only move the account cooldown")
+	}
+	c.User.Login = "person"
+	if _, ok := Comment(p, target, c); ok {
+		t.Fatal("trusted a quoted refusal")
+	}
+}
+
 func corpus(t *testing.T, file string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("..", "..", "dialect", "testdata", file))

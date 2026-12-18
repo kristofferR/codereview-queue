@@ -22,6 +22,7 @@ type Command struct {
 	Once              bool       `json:"once,omitempty"`
 	SeenActive        bool       `json:"seen_active,omitempty"`
 	Outcome           *Delivery  `json:"outcome,omitempty"`
+	RefusedAt         time.Time  `json:"refused_at,omitzero"`
 	budgets           []Budget
 }
 
@@ -34,6 +35,7 @@ type Delivery struct {
 	CreatedAt       time.Time  `json:"created_at,omitzero"`
 	RetryAt         *time.Time `json:"retry_at,omitempty"`
 	GatewayThrottle bool       `json:"gateway_throttle,omitempty"`
+	ReviewerUntil   time.Time  `json:"reviewer_until,omitzero"`
 }
 
 func (c Command) Unconfirmed() bool {
@@ -92,7 +94,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 func (s *State) nextCommand(name string, now time.Time, except uint64) *Command {
 	m := s.Imported
 	cfg := s.Policy.Reviewers[name]
-	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 || now.Before(s.availableAt(name)) {
+	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 && !m.SharedPrimary || now.Before(s.availableAt(name)) {
 		return nil
 	}
 	// Policy keys are local aliases. Keep the receipt's GitHub login in
@@ -120,12 +122,19 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			continue
 		}
 		var need, once, eligible bool
+		start, deadline := d.StartedAt, d.Deadline
+		if early := j.Rounds[p.Head].early; name == m.Primary && early != nil {
+			start = early.primary
+		}
 		for _, r := range d.Reviewers {
 			if r.Mode == "required" && r.AnsweredHead == "" {
 				need = true
 			}
 			if r.Name == name && r.Status == "ready" {
 				eligible, once = true, r.Once
+				if r.Deadline != nil {
+					deadline = r.Deadline
+				}
 			}
 		}
 		if !eligible || !need {
@@ -142,8 +151,8 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 			}
 		}
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
-			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: d.StartedAt, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
-			ConfirmationAfter: d.ConfirmationAfter, Deadline: d.Deadline, Once: once, SeenActive: active, budgets: d.Budgets}
+			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: start, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
+			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: active, budgets: d.Budgets}
 	}
 	return first
 }
@@ -171,6 +180,9 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 	}
 	if r.GatewayThrottle && (r.Status != "blocked" || r.RetryAt == nil) {
 		return errors.New("a gateway throttle needs a refused command and a retry time")
+	}
+	if !r.ReviewerUntil.IsZero() && (r.Status == "posted" || r.GatewayThrottle || !r.ReviewerUntil.After(now)) {
+		return errors.New("invalid reviewer cooldown on delivery")
 	}
 	switch r.Status {
 	case "posted", "adopted":
@@ -215,6 +227,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	c.Outcome = r
 	s.commands[c.Handoff] = c
 	req := c.Request
+	s.extendCooldown(c.Reviewer, r.ReviewerUntil)
 	if r.Status == "blocked" {
 		if r.GatewayThrottle && r.RetryAt.After(s.commentRetryAt) {
 			s.commentRetryAt = *r.RetryAt
@@ -260,6 +273,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	s.reduce(req, &a)
 	round.attempts[req.Reviewer] = a
 	s.settlePrior(j)
+	s.settleDeliveredRefusal(j, c)
 	j.Revision = s.Seq
 }
 

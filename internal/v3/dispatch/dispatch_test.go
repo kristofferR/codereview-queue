@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 type data = map[string]any
@@ -341,6 +343,21 @@ func TestConfirmationPreservesOnlyLiveReviewerActivity(t *testing.T) {
 	f.pull["reviews"] = page(data{"fullDatabaseId": "17", "author": actor, "state": "APPROVED", "submittedAt": at.Add(time.Minute), "commit": data{"oid": j.Head}})
 	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Posted || f.sends != 1 {
 		t.Fatalf("completed before confirmation = %+v, %v", r, err)
+	}
+}
+
+func TestPriorRefusalCannotEndAnActiveReview(t *testing.T) {
+	j, _ := fixture("coderabbit")
+	now := time.Now().UTC()
+	j.ConfirmationAfter = now.Add(-time.Minute)
+	reset := now.Add(-time.Hour)
+	v := github.DispatchView{Reviews: []v3.Review{
+		{Result: "running", Observed: reset.Add(-3 * time.Minute)},
+		{Result: "retry", Unbound: true, CommentID: 1, RefusedRun: &v3.RefusedRun{Head: strings.Repeat("e", 40), ID: "other"},
+			CommentCreatedAt: reset.Add(-2 * time.Minute), Observed: reset.Add(-time.Minute), RetryAt: &reset},
+	}}
+	if got := j.authorize(v, crq.Config{}, now); got.Status != Blocked {
+		t.Fatalf("the earlier head's refusal allowed a duplicate command: %+v", got)
 	}
 }
 

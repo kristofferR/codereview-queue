@@ -27,7 +27,7 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/gateway")
 	switch r.Method + " " + path {
-	case "GET /agent", "GET /agent/wait", "POST /agent", "POST /agent/verify":
+	case "GET /agent", "GET /agent/inspect", "GET /agent/wait", "POST /agent", "POST /agent/verify":
 	default:
 		http.NotFound(w, r)
 		return
@@ -61,7 +61,7 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 		}
 		repo = agentIntentRepo(body)
 	} else if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
-		repo = agentQueryRepo(r.URL.RawQuery)
+		repo = agentQueryRepo(path, r.URL.RawQuery)
 	}
 	if !v3.ValidRepo(repo) {
 		http.Error(w, "invalid agent target", http.StatusBadRequest)
@@ -131,10 +131,13 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func agentQueryRepo(raw string) string {
+func agentQueryRepo(path, raw string) string {
 	q, err := url.ParseQuery(raw)
 	if err != nil || q.Has("pr") == q.Has("branch") {
 		return ""
+	}
+	if path == "/agent/inspect" && len(q) != 2 {
+		return "" // Inspection cannot also identify or resume an owner.
 	}
 	for key, values := range q {
 		if len(values) != 1 {

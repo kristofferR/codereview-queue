@@ -34,6 +34,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host]
                                Own the journal, optionally permit local T3 fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
+  refresh REPO PR              Read a watched PR through the writer's intake budget
   policy [FILE]                Read or replace the ordered policy
   rule set ID REPO [flags]     Upsert a rule (use * for fleet scope)
   rule preview ID REPO [flags] List affected jobs without applying the rule
@@ -41,6 +42,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   event FILE                   Submit one pull, review, resolution or priority
   hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
   unhold REPO PR HEAD          Lift a PR hold at its current head
+  reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
+                               Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
   autofix REPO PR --head SHA --source PATH --provider NAME --model NAME
                                Start a local T3 fix with an optional --effort or --prompt FILE
@@ -58,7 +61,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   unclaim [REPO PR]            Release the current checkout's manual claim
   fixer REPO --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
                                Run the bounded T3 fixer for an enabled repository
-  cutover check|take --repos owner/repo,... [--metered] BASELINE
+  cutover check|take --repos owner/repo,... [--metered | --shared-primary]
+                               [--carry-queue] [--new-repos owner/repo,...] BASELINE
                                Check or transfer idle v2 repositories into a fresh journal
   cutover rollback-check|rollback  Rehearse or restore v2 with the writer stopped
   next REVIEWER                Preview the next eligible handoff
@@ -380,6 +384,8 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 		cmd = "why"
 	}
 	switch cmd {
+	case "reconcile-v2":
+		return reconcileV2Command(args)
 	case "status", "policy":
 		if len(args) == 0 {
 			if cmd == "status" {
@@ -428,13 +434,17 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			}
 			return "PUT", "/api/rule", data, err
 		}
-	case "why", "wait", "summary":
+	case "why", "wait", "summary", "refresh":
 		if len(args) == 2 {
 			repo, pr, err := parseTarget(args[0], args[1])
 			if err != nil {
 				return "", "", nil, err
 			}
-			return "GET", fmt.Sprintf("/api/%s?repo=%s&pr=%d", cmd, url.QueryEscape(repo), pr), nil, nil
+			method := "GET"
+			if cmd == "refresh" {
+				method = "POST"
+			}
+			return method, fmt.Sprintf("/api/%s?repo=%s&pr=%d", cmd, url.QueryEscape(repo), pr), nil, nil
 		}
 	case "next", "take":
 		if cmd == "take" && len(args) == 3 && args[0] != "" && args[1] == "--id" && args[2] != "" {
@@ -518,7 +528,8 @@ func exchange(ctx context.Context, tr http.RoundTripper, method, path string, bo
 		return fmt.Errorf("contact v3 writer: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable {
+	if resp.StatusCode == http.StatusServiceUnavailable && method == http.MethodGet &&
+		(req.URL.Path == "/api/wait" || req.URL.Path == "/api/agent/wait") {
 		return errRestart
 	}
 	if resp.StatusCode != http.StatusOK {

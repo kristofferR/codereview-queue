@@ -19,6 +19,9 @@ comments. A missing comment or expired lease cannot prove that a request
 failed. Only after confirming that the sender has stopped and reconciling
 its result, run `crq debug recover-v2-write ID --confirm-stopped-and-reconciled
 --reason "how the outcome was verified"`. Then run the takeover check again.
+For an ID starting with `claim-`, follow the
+[expired co-review claim procedure](v3-claim-recovery.md). It also covers
+a completed or archived round that retained an old trigger lease.
 
 Build `./cmd/crq` and `./cmd/crq-v3` as separate executables. The v2
 binary remains the gateway and the agent entry point. Keep the v3 journal
@@ -72,10 +75,15 @@ ownership requests appear under `crq-v3@host`.
 
 Use the exact lowercase repository list for this writer. Start with a
 repository whose primary is disabled. Leave `--metered` off for that pilot.
-When transferring the metered fleet, give the entire account to a single
+For a gradual migration with metered reviews on both versions, use
+`--shared-primary` on both `check` and `take`. See the
+[account handover guide](v3-account.md) for the optional queue transfer
+and new repository flags. To transfer the entire metered fleet, first
+return any shared grants. Then give the entire account to a single
 writer in one transaction using `--metered` on both `check` and `take`.
 Other v2 metered commands will stop while this grant exists. Keep separate
-non-metered pilots out of that list.
+non-metered pilots out of that list. See [account handover](v3-account.md)
+for independent grants, recovery of ambiguous v2 commands and rollback.
 
 ```sh
 repos=example/app
@@ -126,8 +134,12 @@ A PR with no findings tests the review path alone.
 
 ## Unattended fixes
 
+For a transferred repository, `crq autofix list` shows `v3_owner: true`
+and `enabled: false` because v2 cannot launch a fix. Check
+`configured_enabled` for the shared switch. V3 also requires permission
+in the import and a host on the active writer's allowlist.
 Add `--allow-autofix "example/app@buildhost"` to the active writer after
-checking the v2 autofix setting. Run the fixer on the same host, with an
+checking those settings. Run the fixer on the same host, with an
 explicit provider instance, model and PR scope. Start with one worker.
 
 ```sh
@@ -184,6 +196,11 @@ tries the PR and receipt transfer on a private copy of the export. When
 would be parked on return. If the transfer fails, the list includes only
 holds recorded in the export and journal. Inspect `rollback.blockers` for
 the reason.
+
+For a shared account transfer, `rollback.shared_primary` verifies the
+initial registration in the frozen export. The rehearsal reports account
+cooldowns and pacing separately from the ordinary v2 slot hold. Use the
+live check to verify that the writer returned its last borrowed slot.
 
 Rehearsal always uses the last journal timestamp. For a cooldown, wait
 until the relevant time in `rollback.recheck_after`, then run the live

@@ -37,6 +37,7 @@ type Pull struct {
 	DefaultBranch   string   `json:"default_branch,omitempty"`
 	BaseHead        string   `json:"base_head,omitempty"`
 	Behind          bool     `json:"behind,omitempty"`
+	Conflict        bool     `json:"conflict,omitempty"`
 	Stack           string   `json:"stack,omitempty"`
 	StackBase       string   `json:"stack_base,omitempty"` // base of the entire GitHub stack
 	Labels          []string `json:"labels,omitempty"`
@@ -116,12 +117,15 @@ type Review struct {
 	Request
 	// Unbound signals can surface work, diagnostics or a shared cooldown.
 	// They never answer a request or release its slot.
-	Unbound          bool      `json:"unbound,omitempty"`
-	Handoff          uint64    `json:"handoff,omitempty"`
-	CommentID        int64     `json:"comment_id,omitempty"`
-	CommentCreatedAt time.Time `json:"comment_created_at,omitzero"`
+	Unbound          bool        `json:"unbound,omitempty"`
+	SummaryOnly      bool        `json:"summary_only,omitempty"`
+	RefusedRun       *RefusedRun `json:"refused_run,omitempty"`
+	Handoff          uint64      `json:"handoff,omitempty"`
+	CommentID        int64       `json:"comment_id,omitempty"`
+	CommentCreatedAt time.Time   `json:"comment_created_at,omitzero"`
 	// Observed comes from an exact, commit-bound run, not an edit time.
 	DatedSummary   bool       `json:"dated_summary,omitempty"`
+	CheckID        string     `json:"check_id,omitempty"`
 	CheckStartedAt time.Time  `json:"check_started_at,omitzero"`
 	Result         string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
 	Notice         string     `json:"notice,omitempty"`
@@ -184,6 +188,7 @@ func Decode(data []byte, out any) error {
 
 type Round struct {
 	Started           time.Time // first eligibility, possibly at a future rule expiry
+	early             *earlyReview
 	Sequence          uint64
 	Priority          uint64
 	ConfirmationAfter time.Time
@@ -193,6 +198,7 @@ type Round struct {
 	repeatedDismissal bool
 	reviewed          bool
 	attempts          map[string]attempt
+	importRuns        []ImportedRun
 }
 
 type attempt struct {
@@ -323,6 +329,7 @@ type findingKey struct{ head, id string }
 type Job struct {
 	Pull          Pull
 	Hold          string
+	v2Repaired    bool
 	Work          *Work
 	observedHead  string
 	readStartedAt time.Time
@@ -339,6 +346,8 @@ type Job struct {
 	open          map[findingKey]Finding
 	settled       map[findingKey]time.Time
 	threads       map[string]bool
+	reopened      map[string]uint64
+	refusals      map[string]seenRefusal
 }
 
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
@@ -497,6 +506,23 @@ func (s *State) validatePolicy(p Policy) error {
 }
 
 func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if r.SummaryOnly && (!snapshot || r.Result != "notice" || r.CommentID <= 0) {
+		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
+	}
+	if f := r.RefusedRun; f != nil {
+		if !snapshot || !r.Unbound || r.CommentID <= 0 || r.CommentCreatedAt.IsZero() || !commitRE.MatchString(f.Head) || !nameRE.MatchString(f.ID) {
+			return fmt.Errorf("a refused run needs an authenticated comment, run identity and exact commit")
+		}
+		if r.Result == "notice" {
+			if version < 6 || pull == nil || !pull.Closed || f.Head != pull.Head || r.SummaryOnly ||
+				f.IntroducedAt.Before(r.CommentCreatedAt) || !f.IntroducedAt.Before(r.Observed.Truncate(time.Second)) {
+				return fmt.Errorf("a canceled run needs the verified start and closure on the same commit")
+			}
+		} else if r.Result != "retry" || !f.IntroducedAt.IsZero() &&
+			(version < 5 || !f.IntroducedAt.After(r.CommentCreatedAt) || f.IntroducedAt.After(r.Observed)) {
+			return fmt.Errorf("a refused run needs an authenticated cooldown")
+		}
+	}
 	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
 		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
 		return fmt.Errorf("invalid dated review summary")
@@ -506,8 +532,8 @@ func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool
 		return fmt.Errorf("invalid start time for completed review check")
 	}
 	if !r.CommentCreatedAt.IsZero() && (!snapshot || r.CommentID <= 0 ||
-		(r.Result != "clean" && r.Result != "unavailable") || r.CommentCreatedAt.After(r.Observed)) {
-		return fmt.Errorf("invalid creation time for review summary")
+		(r.Result != "clean" && r.Result != "unavailable" && r.RefusedRun == nil) || r.CommentCreatedAt.After(r.Observed)) {
+		return fmt.Errorf("invalid creation time for review comment")
 	}
 	if _, ok := s.Policy.Reviewers[r.Reviewer]; !ok {
 		return fmt.Errorf("unknown reviewer %q", r.Reviewer)
@@ -628,7 +654,7 @@ func (s *State) Check(e Event) error {
 	case e.Delivery != nil:
 		return s.checkDelivery(*e.Delivery, e.At)
 	case e.Work != nil:
-		return s.checkWork(*e.Work, e.At)
+		return s.checkWork(*e.Work, e.At, e.Version)
 	case e.Hold != nil:
 		h := e.Hold
 		j := s.Jobs[h.Key()]
@@ -637,6 +663,9 @@ func (s *State) Check(e Event) error {
 		}
 		if owner := s.workOwner(j.Pull); owner != nil && owner.publishing(e.At) {
 			return fmt.Errorf("publication already in progress on %s, recheck after the push", owner.Key())
+		}
+		if h.ReconciledV2 || h.CancelPrior != "" {
+			return s.checkV2Reconciliation(j, h)
 		}
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
@@ -674,6 +703,9 @@ func (s *State) Check(e Event) error {
 		}
 		if p.Behind && p.Merge == "ready" {
 			return fmt.Errorf("a head behind its base cannot be ready")
+		}
+		if p.Conflict && p.Merge == "ready" {
+			return fmt.Errorf("a conflicting head cannot be ready")
 		}
 		for name, a := range p.Prior {
 			if _, known := s.Policy.Reviewers[name]; !known || !nameRE.MatchString(a.Head) || a.Head == p.Head ||
@@ -755,9 +787,12 @@ func (s *State) Apply(e Event) (uint64, error) {
 func (s *State) activate(j *Job) {
 	r := j.Rounds[j.Pull.Head]
 	if !r.Started.IsZero() && !r.Started.After(s.Now) {
+		if r.early != nil && !j.Unverified {
+			s.updateEarlyReview(j, r)
+		}
 		return
 	}
-	r.Started = time.Time{}
+	r.Started, r.early = time.Time{}, nil
 	if j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Unverified || j.Hold != "" {
 		return
 	}
@@ -765,7 +800,7 @@ func (s *State) activate(j *Job) {
 		e := s.Policy.resolve(j.Pull, at)
 		for _, sel := range e.reviewers {
 			if sel.Mode == "required" {
-				r.Started = s.importStart(j, at, e)
+				r.Started, r.early = s.importStart(j, at, e)
 				return
 			}
 		}
@@ -793,6 +828,9 @@ func (s *State) Accept(e Event) uint64 {
 		s.acceptWork(*e.Work)
 	case e.Hold != nil:
 		j := s.Jobs[e.Hold.Key()]
+		if e.Hold.ReconciledV2 {
+			s.restoreV2Requests(j, e.Hold.CancelPrior != "")
+		}
 		j.Hold = strings.TrimSpace(e.Hold.Reason)
 		s.activate(j)
 	case e.Policy != nil:
@@ -860,6 +898,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		for id, resolved := range p.Threads {
 			// Omitting a known thread never relinquishes GitHub ownership.
+			if j.threads[id] && !resolved {
+				if j.reopened == nil {
+					j.reopened = make(map[string]uint64)
+				}
+				j.reopened[id] = s.Seq
+			}
 			j.threads[id] = resolved
 			k := findingKey{id: id}
 			_, open := j.open[k]
@@ -889,9 +933,26 @@ func (s *State) Accept(e Event) uint64 {
 			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
 		round := j.Rounds[p.Head]
-		s.activate(j)
+		// For plan notices, evaluate the primary exception after replacing
+		// all current activity. Earlier journals started before reduction.
+		checkPlan := e.Snapshot && (round.early != nil || slices.ContainsFunc(e.Reviews, func(r Review) bool { return r.SummaryOnly }))
 		if e.Snapshot {
 			j.observed = e.Reviews
+		}
+		if !checkPlan {
+			s.activate(j)
+		}
+		if e.Snapshot {
+			// A legacy undated request can mask a running check. Keep
+			// each head's last authenticated set until reconciliation.
+			round.importRuns = nil
+			if s.Imported != nil && s.Imported.Jobs[p.Key()].Uncertain && j.Hold == ImportedCommandHold {
+				for _, review := range e.Reviews {
+					if review.Result == "running" && !review.Unbound {
+						round.importRuns = append(round.importRuns, importedRun(review))
+					}
+				}
+			}
 			s.settlePrior(j)
 			// A dismissed approval or edited check must not keep a PR
 			// green. Keep its receipt and history to prevent another fire.
@@ -907,6 +968,14 @@ func (s *State) Accept(e Event) uint64 {
 			for name, a := range round.attempts {
 				s.reduce(Request{p.Target, name}, &a)
 				round.attempts[name] = a
+			}
+			for _, r := range e.Reviews {
+				if r.RefusedRun != nil {
+					s.observeRefusal(j, r)
+				}
+			}
+			if checkPlan {
+				s.activate(j)
 			}
 		}
 		if sameHead && (settledThread || settledPrior && round.confirmPending) {
@@ -937,7 +1006,7 @@ func (s *State) Accept(e Event) uint64 {
 		for at, future := e.At, effective; ; {
 			until = time.Time{}
 			if future.deadline > 0 {
-				until = round.Started.Add(time.Duration(future.deadline))
+				until = s.reviewDeadline(round, req.Reviewer, future)
 				if until.Before(at) {
 					until = at
 				}
@@ -1000,7 +1069,6 @@ func (s *State) confirm(j *Job) {
 	}
 	r.ConfirmationAfter, r.confirmationSeq = s.Now, s.Seq
 	r.Started = time.Time{}
-	s.activate(j)
 	for name, a := range r.attempts {
 		next := attempt{handoff: a.handoff, updates: slices.DeleteFunc(a.updates, func(u reviewUpdate) bool { return !u.github })}
 		// A different reviewer's dismissal cannot retire a pending comment.
@@ -1013,6 +1081,7 @@ func (s *State) confirm(j *Job) {
 		s.reduce(Request{j.Pull.Target, name}, &next)
 		r.attempts[name] = next
 	}
+	s.activate(j)
 }
 
 // An edit is not a new answer. A bot can reuse its status comment if we
@@ -1087,8 +1156,8 @@ func (s *State) acceptReview(r Review, external bool) {
 			j.open[k] = f
 		}
 	}
-	if r.RetryAt != nil && r.RetryAt.After(s.Until[r.Reviewer]) {
-		s.Until[r.Reviewer] = *r.RetryAt
+	if r.RetryAt != nil {
+		s.extendCooldown(r.Reviewer, *r.RetryAt)
 	}
 	if r.Unbound {
 		return

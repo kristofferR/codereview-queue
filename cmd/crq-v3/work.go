@@ -87,7 +87,7 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 	if launch {
 		var err error
 		c.store.Read(func(s *v3.State) {
-			err = s.Check(v3.Event{At: time.Now().UTC(), Work: &e})
+			err = s.Check(v3.Event{At: time.Now().UTC(), Version: v3.JournalVersion, Work: &e})
 		})
 		if err != nil {
 			return v3.Decision{}, err
@@ -101,7 +101,9 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 			return v3.Decision{}, fmt.Errorf("check writer ownership: %w", err)
 		}
 	}
-	seq, err := c.commit(func(s *v3.State, _ time.Time) (v3.Event, error) {
+	var d v3.Decision
+	var readErr error
+	seq, err := c.commitAndRead(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		if err := ctx.Err(); err != nil {
 			return v3.Event{}, err
 		}
@@ -109,13 +111,20 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 			return v3.Event{}, errors.New("stack or policy changed during verification")
 		}
 		return v3.Event{Work: &e}, nil
+	}, func(s *v3.State) {
+		// The prompt and the publication assignment must describe the
+		// same observation, even if another refresh is already waiting.
+		d, readErr = s.Why(e.Repo, e.PR, s.Now)
+		c.dispatchStatus(&d)
+		if launch && d.Work != nil && d.Work.MayStart {
+			d.FixEvidence = s.Jobs[d.Pull.Key()].FixEvidence()
+		}
 	})
 	if err != nil {
 		return v3.Decision{}, err
 	}
-	d, err := c.current(e.Repo, e.PR, launch)
-	if err != nil {
-		return v3.Decision{}, err
+	if readErr != nil {
+		return v3.Decision{}, readErr
 	}
 	want := e.Receipt
 	if e.Action == "claim" {
@@ -125,31 +134,4 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		return v3.Decision{}, errors.New("owner changed after the event was recorded, check status")
 	}
 	return d, nil
-}
-
-// Send each source body once, only for open findings. The worker should
-// not need a GitHub token to understand an inline or outside-diff review.
-func fixEvidence(history []v3.Review, open []v3.Finding) []v3.Review {
-	need := make(map[v3.Finding]bool, len(open))
-	for _, f := range open {
-		need[f] = true
-	}
-	var sources []v3.Review
-	for i := len(history) - 1; i >= 0 && len(need) != 0; i-- {
-		r := history[i]
-		if r.Body == "" {
-			continue
-		}
-		r.Findings = nil
-		for _, f := range history[i].Findings {
-			if need[f] {
-				r.Findings = append(r.Findings, f)
-				delete(need, f)
-			}
-		}
-		if len(r.Findings) > 0 {
-			sources = append(sources, r)
-		}
-	}
-	return sources
 }

@@ -20,7 +20,11 @@ import (
 // broken cutover must never send a second writer to the same repository.
 func routeV3Agent(ctx context.Context, args []string, direct bool) (int, bool) {
 	switch args[0] {
-	case "next", "wait", "feedback", "unclaim", "dismiss":
+	case "next", "wait", "feedback", "unclaim", "dismiss", "why":
+	case "status":
+		if len(positional(args[1:])) != 2 {
+			return 0, false // Untargeted status always describes the v2 fleet.
+		}
 	default:
 		return 0, false
 	}
@@ -30,6 +34,10 @@ func routeV3Agent(ctx context.Context, args []string, direct bool) (int, bool) {
 		return 1, true
 	}
 	if len(routes) == 0 {
+		if args[0] == "why" {
+			fatal(errors.New("crq why requires a configured v3 repository route"))
+			return 1, true
+		}
 		return 0, false
 	}
 	repo, err := v3AgentTarget(ctx, routes, args)
@@ -39,6 +47,10 @@ func routeV3Agent(ctx context.Context, args []string, direct bool) (int, bool) {
 	}
 	route := routes[repo]
 	if route == "" {
+		if args[0] == "why" && (len(positional(args[1:])) == 0 || direct) {
+			fatal(errors.New("no matching v3 route, specify the current REPO PR without --direct"))
+			return 1, true
+		}
 		return 0, false
 	}
 	if direct {
@@ -69,6 +81,22 @@ func routeV3Agent(ctx context.Context, args []string, direct bool) (int, bool) {
 	}
 	fatal(fmt.Errorf("%s requires the sibling crq-v3 executable: %w", repo, err))
 	return 1, true
+}
+
+// An explicit old name may resolve to a routed repo. Only do this second
+// check after the existing v2 alias lookup, never after a v3 request.
+func routeResolvedV3Inspection(ctx context.Context, args []string, direct bool) (int, bool) {
+	if args[0] != "why" && args[0] != "status" {
+		return 0, false
+	}
+	if code, routed := routeV3Agent(ctx, args, direct); routed {
+		return code, true
+	}
+	if args[0] == "why" {
+		fatal(errors.New("no matching v3 route, specify the current REPO PR"))
+		return 1, true
+	}
+	return 0, false
 }
 
 func privateAgentDir(dir string) error {
@@ -137,7 +165,7 @@ func v3AgentCommand(ctx context.Context, exe, repo, route string, args []string)
 	if route == "gateway" {
 		forward = []string{"--agent-gateway", args[0]}
 	}
-	if args[0] == "wait" {
+	if args[0] == "wait" || args[0] == "why" || args[0] == "status" {
 		forward = append(forward, "--agent")
 	}
 	cmd := exec.CommandContext(ctx, sibling, append(forward, args[1:]...)...)
@@ -150,7 +178,14 @@ func v3AgentTarget(ctx context.Context, routes map[string]string, args []string)
 	if args[len(args)-1] == "--json" {
 		args = args[:len(args)-1]
 	}
-	opts, err := agent.Parse(args[0], args[1:])
+	cmd := args[0]
+	if cmd == "status" && args[len(args)-1] == "--line" {
+		args = args[:len(args)-1]
+	}
+	if cmd == "why" || cmd == "status" {
+		cmd = "feedback" // Same read-only target grammar, no receipt or write flags.
+	}
+	opts, err := agent.Parse(cmd, args[1:])
 	if err != nil || opts.Repo != "" {
 		return opts.Repo, err
 	}

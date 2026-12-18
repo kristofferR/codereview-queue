@@ -16,6 +16,7 @@ import (
 type authority struct {
 	client   dispatch.Client
 	scope    *v3.Import
+	shared   *sharedAccount
 	check    func(context.Context, v3.Target, bool) error
 	reviewer func(context.Context, v3.Command) (crq.Reviewer, error)
 	skip     func(string, string, []string) string

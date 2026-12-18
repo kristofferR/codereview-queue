@@ -157,6 +157,9 @@ func run(ctx context.Context, args []string) int {
 	defer store.Close()
 	service := crq.NewService(cfg, gh, store, stderrLogger{})
 	args = resolveRenamedRepos(ctx, service, args)
+	if code, routed := routeResolvedV3Inspection(ctx, args, direct); routed {
+		return code
+	}
 
 	switch args[0] {
 	case "init":
@@ -1121,6 +1124,8 @@ QUEUE WORKFLOWS
   crq autoreview                   keep open PRs reviewed through the same queue
   crq serve                        GitHub control plane + live dashboard
   crq status [--line]              show the queue, in-flight review, and quota state
+  crq why [<repo> <pr>]            explain the current decision on a v3 route
+  crq status <repo> <pr> [--line]  inspect a routed PR without taking its claim
 
 DRIVING A PR REVIEW
   Call crq next, do exactly what .action says, call it again. That is the whole loop.
@@ -1181,6 +1186,7 @@ USAGE
                                    local CodeRabbit CLI pre-push review as JSON
   crq doctor                       emit JSON readiness report for agents and humans
   crq status [--line]              print the dashboard, or one line for a status bar
+  crq why [<repo> <pr>]            inspect a v3 job, including policy and waits
   crq requests [--window 15m]      what crq serve asked of GitHub, by caller and endpoint
   crq cancel [<repo> <pr>]         remove queued/in-flight state for a PR
   crq prioritize [<repo> <pr>]     move a tracked PR to the top of review and autofix
@@ -1857,10 +1863,22 @@ Checks include:
 
 Use this before a human-run loop, background watcher, or autonomous agent.
 `)
+	case "why":
+		fmt.Print(`crq why [<repo> <pr>]
+
+Read the current v3 decision, review requirements, checks, outstanding work
+and matched rules. Omit both arguments in the routed branch checkout. This
+does not refresh GitHub or claim work. Use the canonical repo and PR number
+when the local checkout uses an old name.
+`)
 	case "status":
 		fmt.Print(`crq status [--line]
+crq status <repo> <pr> [--line]
 
-Print the dashboard rendered from the CAS state ref.
+With a repository and PR, read a routed v3 job without changing ownership.
+Use --line for a compact summary. See crq help why.
+
+Without a target, print the dashboard rendered from the v2 CAS state ref.
 
 --line prints ONE line instead, for a harness status bar:
 

@@ -14,7 +14,7 @@ func reservePrimary(st *State, id string, scope []string, now time.Time) error {
 	if err := pendingWriteBlock(st, ""); err != nil {
 		return err
 	}
-	if st.V3PrimaryOwner != "" || st.V3PrimarySince != nil || len(st.V3PrimaryRepos) != 0 ||
+	if st.V3PrimaryOwner != "" || st.V3PrimarySince != nil || len(st.V3PrimaryRepos) != 0 || borrowedPrimary(st) ||
 		st.V3PrimaryEpoch < 0 || st.V3PrimaryEpoch == math.MaxInt64 {
 		return errors.New("the metered account already has a v3 owner or an invalid grant")
 	}
@@ -52,6 +52,13 @@ func primaryBusy(key string) error {
 // CheckV3Primary verifies a fresh snapshot against the writer's original
 // grant. A missing compatibility hold or a changed repository stops new work.
 func CheckV3Primary(st State, repo, id string, epoch int64, now time.Time) error {
+	if borrowedPrimary(&st) {
+		return errors.New("the account is reserved for a single review command")
+	}
+	return checkV3Grant(st, repo, id, epoch, now)
+}
+
+func checkV3Grant(st State, repo, id string, epoch int64, now time.Time) error {
 	if !st.HasV3PrimaryGrant(id, epoch, st.V3PrimaryRepos, now) || !slices.Contains(st.V3PrimaryRepos, NormalizeRepo(repo)) {
 		return fmt.Errorf("%s lacks the matching v3 metered account grant", repo)
 	}
@@ -72,7 +79,7 @@ type V3PrimaryUsage struct {
 }
 
 func releasePrimary(st *State, id string, epoch int64, usage V3PrimaryUsage, now time.Time) error {
-	if !st.HasV3PrimaryGrant(id, epoch, st.V3PrimaryRepos, now) {
+	if borrowedPrimary(st) || !st.HasV3PrimaryGrant(id, epoch, st.V3PrimaryRepos, now) {
 		return errors.New("cannot release a different or damaged v3 primary grant")
 	}
 	var last time.Time
@@ -93,15 +100,21 @@ func releasePrimary(st *State, id string, epoch int64, usage V3PrimaryUsage, now
 	if !last.IsZero() && (st.LastFired == nil || last.After(*st.LastFired)) {
 		st.LastFired = &last
 	}
-	until := usage.BlockedUntil.UTC()
-	if until.After(now) && (st.Account.BlockedUntil == nil || until.After(*st.Account.BlockedUntil)) {
-		st.Account.BlockedUntil, st.Account.Source = &until, "crq-v3"
-		st.Account.RLCommentID, st.Account.RLCommentUpdated = 0, nil
-	}
-	if !last.IsZero() || until.After(now) {
+	extendV3Cooldown(st, usage.BlockedUntil, now)
+	if !last.IsZero() || usage.BlockedUntil.After(now) {
 		st.Account.Remaining, st.Account.CalibAskedAt, st.Account.CheckedAt = nil, nil, &now
 	}
 	st.FireSlotHoldUntil = nil
 	st.V3PrimaryOwner, st.V3PrimaryRepos, st.V3PrimarySince = "", nil, nil
 	return nil
+}
+
+func extendV3Cooldown(st *State, until, now time.Time) bool {
+	if !until.After(now) || st.Account.BlockedUntil != nil && !until.After(*st.Account.BlockedUntil) {
+		return false
+	}
+	until = until.UTC()
+	st.Account.BlockedUntil, st.Account.Source = &until, "crq-v3"
+	st.Account.RLCommentID, st.Account.RLCommentUpdated = 0, nil
+	return true
 }

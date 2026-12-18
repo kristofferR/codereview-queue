@@ -142,6 +142,11 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	answered := v.AnsweredAt
 	var running, previous time.Time
 	for _, r := range v.Reviews {
+		// An account cooldown can belong to another head. Its window
+		// is checked separately and cannot retire activity on this one.
+		if r.Unbound && r.Result == "retry" {
+			continue
+		}
 		// A late check or summary may end activity in its original
 		// pass, but cannot cancel a newer run or answer confirmation.
 		if r.Result == "running" {
@@ -165,8 +170,6 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 			continue
 		}
 		switch {
-		case r.Result == "retry" && r.RetryAt != nil && now.Before(*r.RetryAt):
-			return Result{Status: Blocked, RetryAt: r.RetryAt, Reason: "reviewer cooldown"}
 		case !r.Unbound && r.Observed.After(answered):
 			answered = r.Observed
 		case r.Result == "notice" && j.fresh(r.Observed) && !r.Observed.Before(v.CommittedAt):

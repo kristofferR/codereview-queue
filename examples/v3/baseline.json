@@ -1,0 +1,16 @@
+{
+  "reviewers": {
+    "coderabbit": {"login": "coderabbitai[bot]"},
+    "codex": {"login": "chatgpt-codex-connector[bot]"}
+  },
+  "rules": [
+    {
+      "id": "host",
+      "scope": {},
+      "reviewers": {
+        "coderabbit": {"mode": "required", "must_answer": true},
+        "codex": {"mode": "optional"}
+      }
+    }
+  ]
+}

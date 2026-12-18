@@ -41,6 +41,7 @@ type Decision struct {
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
 	AutofixRunner     string            `json:"autofix_runner,omitempty"`
+	ProposalBlocked   string            `json:"proposal_blocked,omitempty"`
 	Reason            string            `json:"reason"`
 	StartedAt         time.Time         `json:"started_at,omitzero"`
 	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`

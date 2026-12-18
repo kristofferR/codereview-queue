@@ -1,0 +1,356 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+func TestFixerFleetAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	const entry = `{"repo":"O/r","provider":"fixture","model":"test","effort":"high","prs":[1,3]}`
+	const good = `{"interval":"10s","concurrency":4,"repos":[` + entry + `]}`
+	fleet, err := parseFixerFleet([]byte(good), dir, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := fleet.repos[0]
+	if f.repo != "o/r" || !f.prs[3] || f.prs[2] || f.Runner() != "t3" || f.model.Effort != "high" || f.validator != "" || fleet.concurrency != 4 || fleet.interval != 10*time.Second {
+		t.Fatal("scope, model or publication default changed", fleet)
+	}
+	for _, change := range [][2]string{
+		{entry, ""}, {entry, entry + "," + strings.ToLower(entry)},
+		{"10s", "500ms"}, {"4", "5"}, {"4", "0"},
+		{`"prs"`, `"pr"`}, {`"prs"`, `"prs":[1],"prs"`}, {`"prs"`, `"PRs"`}, {`"prs"`, `"prs":[1],"pr\u017f"`},
+		{"[1,3]", "[]"}, {"[1,3]", "null"}, {"[1,3]", "[1,1]"}, {"[1,3]", "[0]"},
+		{`"model"`, `"publish":true,"model"`}, {`"model"`, `"runner":"unknown","model"`},
+		{`"model"`, `"validate":"/check","model"`}, {`"model":"test"`, `"model":""`},
+	} {
+		data := strings.Replace(good, change[0], change[1], 1)
+		if _, err := parseFixerFleet([]byte(data), dir, "host"); err == nil {
+			t.Errorf("accepted %s", data)
+		}
+	}
+	if err := fixerCommand(t.Context(), dir, []string{"--fleet", "fleet.json", "--check"}, io.Discard); err == nil {
+		t.Fatal("relative file accepted")
+	}
+}
+
+func fleetJob(repo, host string, pr int) v3.Decision {
+	p := v3.Pull{Target: v3.Target{Repo: repo, PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: repo, ManagedHead: true,
+		BaseHead: strings.Repeat("b", 40), BaseBranch: "main", DefaultBranch: "main", Branch: "patch", Merge: "fix"}
+	return v3.Decision{Action: "fix", Pull: p, PolicyRevision: 1, AutofixHost: host}
+}
+
+func serveFixerFixture(t *testing.T, dir string, handler http.HandlerFunc) {
+	t.Helper()
+	listener, err := listenLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := http.Server{Handler: handler}
+	go srv.Serve(listener)
+	t.Cleanup(func() { srv.Close() })
+}
+
+func TestFixerFleetRunnerFence(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the codex runner requires Linux")
+	}
+	dir := t.TempDir()
+	data, err := os.ReadFile("../../examples/v3/fixer-fleet.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := parseFixerFleet(data, dir, "host")
+	if err != nil || len(fleet.repos) != 2 || fleet.repos[0].Runner() != "t3" || fleet.repos[1].Runner() != "codex" {
+		t.Fatal("invalid mixed runner example", err)
+	}
+	first, second := fleet.repos[0], fleet.repos[1]
+	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{first.repo: "host", second.repo: "host"}, Active: []string{first.repo, second.repo},
+		Jobs: []v3.Decision{fleetJob(first.repo, "host", 12), fleetJob(second.repo, "host", 7)}}
+	view.Jobs[1].AutofixRunner = "codex"
+	view.Jobs[1].Findings = []v3.Finding{{ID: "thread:1", Path: "main.go", Title: "fix"}}
+	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo || len(b.problems) != 1 || !strings.Contains(b.problems[0].Problem, "@host:codex") {
+		t.Fatal("an old writer must authorize T3 only", b)
+	}
+	view.FixRunners = map[string]string{second.repo: "codex"}
+	view.Jobs[1].AutofixRunner = ""
+	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo {
+		t.Fatal("runner disagreement did not suppress the claim", b)
+	}
+	view.Jobs[1].AutofixRunner = "codex"
+	second.prs[6] = true
+	unlocated := fleetJob(second.repo, "host", 6)
+	unlocated.AutofixRunner = "codex"
+	view.Jobs = append([]v3.Decision{unlocated}, view.Jobs...)
+	b := fleet.selectJobs(view, nil)
+	if len(b.jobs) != 2 || len(b.problems) != 1 || b.problems[0].PR != 6 {
+		t.Fatal(b)
+	}
+	serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		var e v3.WorkEvent
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil || e.Action != "auto_claim" || e.Repo != second.repo || e.Runner != "codex" {
+			t.Errorf("incorrect claim: %v %+v", err, e)
+		}
+		http.Error(w, "stop before launch", http.StatusConflict)
+	})
+	for _, d := range b.jobs {
+		if d.Pull.Repo == second.repo {
+			if err := second.process(t.Context(), d, &fixResult{}); err == nil || !strings.Contains(err.Error(), "stop before launch") {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+	t.Fatal("missing codex job")
+}
+
+func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	fleet := fixerFleet{concurrency: 2}
+	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{}, Active: []string{"o/a", "o/b", "o/c"}}
+	for _, repo := range view.Active {
+		fleet.repos = append(fleet.repos, fixer{repo: repo, dir: dir, host: "host"})
+		view.FixHosts[repo] = "host"
+		view.Jobs = append(view.Jobs, fleetJob(repo, "host", 1), fleetJob(repo, "host", 2))
+	}
+	check := func(active map[string]bool, want ...string) {
+		t.Helper()
+		b := fleet.selectJobs(view, active)
+		var got []string
+		for _, d := range b.jobs {
+			got = append(got, d.Pull.Key())
+		}
+		if len(b.problems) > 0 || !slices.Equal(got, want) {
+			t.Fatalf("got %v, want %v, problems %v", got, want, b.problems)
+		}
+	}
+	check(nil, "o/a#1", "o/b#1")
+	check(map[string]bool{"o/a#1": true}, "o/c#1")
+	d := &view.Jobs[0]
+	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: "host", Runner: "t3", Phase: "question"}}
+	if err := reserveFix(fleet.repos[0].markerPath(d.Pull.Target), fixerReceipt{Target: d.Pull.Target, Host: "host", Receipt: 5}); err != nil {
+		t.Fatal(err)
+	}
+	check(nil, "o/a#1", "o/b#1")
+	d.Work.Phase = "recovery"
+	check(nil, "o/c#1", "o/a#1")
+	// A different runner still owns one slot. Do not adopt that receipt.
+	d.Work.Runner = "codex"
+	check(nil, "o/b#1")
+	check(nil, "o/c#1")
+	fleet.concurrency = 1
+	check(nil)
+	d.Work.Phase = "claimed"
+	d.Work.Expired = true
+	check(nil, "o/a#2")
+}
+
+func TestFixerReportsUnboundSources(t *testing.T) {
+	dir := t.TempDir()
+	f := fixer{dir: dir, repo: "o/r", host: "host", runner: "codex"}
+	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1, single: true}
+	c, _ := startWith(t, dir, func(c *control) {
+		c.fixHosts = map[string]string{f.repo: f.host}
+		c.fixRunners = map[string]string{f.repo: f.runner}
+	})
+	cli(t, dir, "rule", "set", "gate", f.repo, "--require", "codex")
+	p := fleetJob(f.repo, f.host, 1).Pull
+	p.Threads = map[string]bool{"thread:1": false}
+	req := v3.Request{Target: p.Target, Reviewer: "codex"}
+	seen := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{
+		{Request: req, Result: "clean", Observed: time.Now().UTC()},
+		{Request: req, Result: "findings", Unbound: true, Body: "private evidence", Observed: time.Now().UTC(),
+			Findings: []v3.Finding{{ID: "thread:1", Path: "main.go", Title: "stale"}}},
+	}}
+	if err := c.store.Apply(seen); err != nil {
+		t.Fatal(err)
+	}
+	view, err := fleet.overview(t.Context())
+	if err != nil || len(view.Jobs) != 1 || len(view.Jobs[0].FixEvidence) != 0 {
+		t.Fatal("unexpected overview", view, err)
+	}
+	b := fleet.selectJobs(view, nil)
+	if len(b.jobs) != 0 || len(b.problems) != 1 || b.problems[0].Phase != "manual_review" ||
+		!strings.Contains(b.problems[0].Problem, "verified location") {
+		t.Fatal("expected source diagnostic before a claim", b, view.Jobs[0].Action, view.Jobs[0].AutofixBlocked)
+	}
+}
+
+func TestFixerFleetInterruptedReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		runner, phase string
+		expired       bool
+		occupied      int
+	}{
+		{"codex", "running", false, 1},
+		{"codex", "starting", true, 1},
+		{"t3", "claimed", false, 1},
+		{"t3", "claimed", true, 0},
+		{"t3", "finished", false, 0},
+	} {
+		t.Run(tc.runner+"-"+tc.phase, func(t *testing.T) {
+			f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", runner: tc.runner, validatorID: "checks"}
+			d := fleetJob(f.repo, f.host, 1)
+			d.AutofixRunner = tc.runner
+			w := v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: tc.runner, Phase: tc.phase, PolicyRevision: d.PolicyRevision}
+			path := f.markerPath(w.Target)
+			// A coordinator may exit after the claim but before its local write.
+			if tc.phase != "claimed" || tc.expired {
+				if err := reserveFix(path, fixerReceipt{w.Target, w.Host, w.Receipt, f.validatorID, tc.runner}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.phase == "finished" {
+				w.Commit, w.Pushed, w.PublishUntil = strings.Repeat("c", 40), true, time.Now()
+				d.Pull.Head = w.Commit
+				d.PolicyRevision++
+				if err := reserveFix(path+".validated", w.Commit); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.Work = &v3.WorkStatus{Work: w, Expired: tc.expired}
+			next := fleetJob(f.repo, f.host, 2)
+			next.PolicyRevision, next.AutofixRunner = d.PolicyRevision, tc.runner
+			next.Findings = []v3.Finding{{ID: "one", Head: next.Pull.Head, Path: "src.go"}}
+			view := snapshot{Jobs: []v3.Decision{d, next}, PolicyRevision: d.PolicyRevision, Active: []string{f.repo},
+				FixHosts: map[string]string{f.repo: f.host}, FixRunners: map[string]string{f.repo: tc.runner}}
+			fleet := fixerFleet{repos: []fixer{f}, concurrency: 1}
+			q := fleet.candidates(view, nil)[0]
+			if q.occupied != tc.occupied || len(q.resume) != 0 || len(q.problems) != 1 || q.problems[0].Receipt != w.Receipt ||
+				q.problems[0].Phase != "needs_recovery" {
+				t.Fatalf("unrecoverable receipt in queue: %+v", q)
+			}
+			b := fleet.selectJobs(view, nil)
+			if len(b.jobs) != 1-tc.occupied || len(b.jobs) > 0 && b.jobs[0].Pull.PR != 2 {
+				t.Fatal("incorrect remaining capacity", b)
+			}
+		})
+	}
+}
+
+// Neither blocked claim may prevent the other repository from reaching
+// the writer. Unexpected commands fail here, before any external process.
+func TestFixerFleetCheckAndSharedLocks(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rawHost, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := strings.ToLower(rawHost)
+	for _, name := range []string{"git", "t3", "validate"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(fmt.Sprintf("#!/bin/sh\ntouch %q\nexit 1\n", filepath.Join(dir, "ran"))), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg := fmt.Sprintf(`{"concurrency":2,"repos":[
+        {"repo":"o/a","prs":[2],"provider":"fake","model":"test","publish":true,"validate":%q},
+        {"repo":"o/b","provider":"fake","model":"test"}]}`, filepath.Join(dir, "validate"))
+	path := filepath.Join(dir, "fleet.json")
+	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{"o/a": host, "o/b": host, "o/c": host}, Active: []string{"o/a", "o/b", "o/c"},
+		Jobs: []v3.Decision{fleetJob("o/c", host, 1), fleetJob("o/a", host, 1), fleetJob("o/a", host, 2), fleetJob("o/b", host, 2), fleetJob("o/b", host, 3)}}
+	var reads atomic.Int32
+	claims := make(chan v3.WorkEvent, 8)
+	release := make(chan struct{})
+	serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/overview":
+			reads.Add(1)
+			json.NewEncoder(w).Encode(view)
+		case "POST /api/work":
+			var e v3.WorkEvent
+			if err := json.NewDecoder(r.Body).Decode(&e); err != nil {
+				t.Error(err)
+			}
+			claims <- e
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			http.Error(w, "simulated interrupted claim", http.StatusConflict)
+		default:
+			t.Errorf("unexpected request %v", r.URL)
+			http.NotFound(w, r)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	args := []string{"--fleet", path, "--once"}
+	check := func(ready bool) {
+		t.Helper()
+		var b bytes.Buffer
+		err := fixerCommand(ctx, dir, append(args, "--check"), &b)
+		var got fixerReadiness
+		if (err == nil) != ready || json.Unmarshal(b.Bytes(), &got) != nil || got.Ready != ready || len(got.Repos) != 2 ||
+			!got.Repos[0].Publish || got.Repos[1].Publish || got.Repos[0].Eligible != 1 || got.Repos[1].Eligible != 2 {
+			t.Fatalf("invalid read-only report: %v %s", err, b.String())
+		}
+		if !ready && !strings.Contains(b.String(), "already has a fixer") {
+			t.Fatal("undetected lock", got)
+		}
+	}
+	check(true)
+	locks, _ := filepath.Glob(filepath.Join(dir, "fixer-*"))
+	if len(locks) != 0 || len(claims) != 0 || reads.Load() != 1 {
+		t.Fatal("check created files, requested work or fetched more than once", locks)
+	}
+	done := make(chan error, 1)
+	go func() { done <- fixerCommand(ctx, dir, args, io.Discard) }()
+	var got []string
+	for range 2 {
+		select {
+		case e := <-claims:
+			if e.Action != "auto_claim" || e.Runner != "t3" || e.Host != host {
+				t.Fatal(e)
+			}
+			got = append(got, e.Key())
+		case err := <-done:
+			t.Fatal("stopped before claims", err)
+		case <-ctx.Done():
+			t.Fatal("one repository stalled the other")
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"o/a#2", "o/b#2"}) || reads.Load() != 2 {
+		t.Fatalf("crossed allowlist or read each repo separately: %v (%d views)", got, reads.Load())
+	}
+	if err := fixerCommand(ctx, dir, []string{"o/b", "--once", "--provider", "fake", "--model", "test"}, io.Discard); err == nil || !strings.Contains(err.Error(), "already has a fixer") {
+		t.Fatal(err)
+	}
+	explicit := []string{"O/B", "3", "--head", view.Jobs[4].Pull.Head, "--source", dir, "--provider", "fake", "--model", "test"}
+	if err := fixCommand(ctx, dir, explicit, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "already has a fixer") {
+		t.Fatal("explicit launch bypassed fleet limit", err)
+	}
+	check(false)
+	close(release)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "o/a#2") || !strings.Contains(err.Error(), "o/b#2") {
+		t.Fatal(err)
+	}
+	check(true)
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !os.IsNotExist(err) || len(claims) > 0 || reads.Load() != 4 {
+		t.Fatal("unexpected execution, extra reads or extra claims", err, reads.Load())
+	}
+}

@@ -92,6 +92,17 @@ func (a *manualAssignment) covers(current *manualAssignment) bool {
 	return true
 }
 
+// ProposalCurrent checks the private start snapshot before launching a
+// local worker. Unlike publication, launch cannot drop a resolved finding
+// because the coordinator is about to send its original source excerpts.
+func (j *Job) ProposalCurrent() bool {
+	if j == nil || j.Work == nil || j.Work.assignment == nil || j.Pull.Target != j.Work.Target {
+		return false
+	}
+	current, _ := j.manualInputs()
+	return j.Work.assignment.covers(current) && current.covers(j.Work.assignment)
+}
+
 func (j *Job) recordAssignment(e WorkEvent) {
 	w := j.Work
 	if e.FixBase != "" {

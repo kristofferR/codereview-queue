@@ -154,7 +154,7 @@ func TestGoldenClassification(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			body := readGolden(t, tc.file)
 			if tc.file == "coderabbit/review-closed.json" {
-				var captured struct{ Prefix, Failure, Commit string }
+				var captured struct{ Prefix, Failure, Commit, Footer string }
 				if err := json.Unmarshal([]byte(body), &captured); err != nil {
 					t.Fatal(err)
 				}
@@ -170,6 +170,18 @@ func TestGoldenClassification(t *testing.T) {
 					}
 				}
 				conflict := strings.Replace(line, head, strings.Repeat("d", 40), 1)
+				short := captured.Prefix + captured.Failure + captured.Footer
+				if !V3ClosedFailure(CodeRabbitLogin, short, head) {
+					t.Error("missed the cancellation before a walkthrough was created")
+				}
+				for _, invalid := range []string{short + "\n" + conflict, strings.Replace(short, "<!-- tips_start -->", conflict+"\n<!-- tips_start -->", 1),
+					strings.Replace(short, "00000000-", "malformed-", 1), strings.Replace(short, "Thanks for using", "other content\nThanks for using", 1),
+					strings.Replace(short, "<!-- tips_end -->", "inline <!-- tips_end -->", 1),
+					strings.Replace(short, "<!-- tips_end -->", conflict+"\n<!-- tips_end -->", 1), captured.Prefix + captured.Failure} {
+					if V3ClosedFailure(CodeRabbitLogin, invalid, head) {
+						t.Error("accepted conflicting or incomplete cancellation footer")
+					}
+				}
 				if V3ClosedFailure(CodeRabbitLogin, body+"\n"+conflict+" ", head) {
 					t.Error("accepted a conflicting commit after the walkthrough")
 				}

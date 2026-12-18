@@ -1,0 +1,22 @@
+{
+  "concurrency": 2,
+  "interval": "1m",
+  "repos": [
+    {
+      "repo": "example/app",
+      "prs": [12, 18],
+      "runner": "t3",
+      "provider": "example-instance",
+      "model": "example-model",
+      "effort": "high"
+    },
+    {
+      "repo": "example/tools",
+      "prs": [7],
+      "runner": "codex",
+      "provider": "codex",
+      "model": "example-model",
+      "effort": "medium"
+    }
+  ]
+}

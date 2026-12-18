@@ -96,8 +96,11 @@ Closing a PR alone never retires a posted command. If the bot replaces an
 active review with a cancellation because the PR closed, the writer checks
 the complete edit history of that comment. The immediately preceding
 revision must introduce a new run on the same full commit after delivery.
-The cancellation must name the closed head. This retires the attempt and
-preserves its charge without creating an answer or an account cooldown.
+If a walkthrough exists, its assessment must also name the closed head.
+When cancellation precedes the first walkthrough, the generated footer
+follows the failure directly and the preceding revision supplies the commit.
+This retires the attempt and preserves its charge without creating an answer
+or an account cooldown.
 
 ## Before takeover
 

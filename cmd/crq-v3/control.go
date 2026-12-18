@@ -24,6 +24,7 @@ type control struct {
 	intake     *intake.Scheduler
 	shadowSkip func(string, string, []string) string
 	fixHosts   map[string]string
+	fixRunners map[string]string
 	active     *authority
 	mu         sync.Mutex
 	changed    chan struct{}
@@ -38,6 +39,7 @@ type snapshot struct {
 	Sequence       uint64               `json:"sequence"`
 	PolicyRevision uint64               `json:"policy_revision"`
 	FixHosts       map[string]string    `json:"autofix_hosts,omitempty"`
+	FixRunners     map[string]string    `json:"autofix_runners,omitempty"`
 	Jobs           []v3.Decision        `json:"jobs"`
 	Pending        []v3.PendingReview   `json:"pending_reviews,omitempty"`
 	Commands       []v3.Command         `json:"commands,omitempty"`
@@ -52,13 +54,21 @@ func overview(s *v3.State, now time.Time) snapshot {
 	return snapshot{Now: now, Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Jobs: s.Decisions(now), Pending: s.PendingReviews(), Commands: s.Commands(), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
 }
 
+func (c *control) runner(repo string) string {
+	if c.fixHosts[repo] != "" && c.fixRunners[repo] == "" {
+		return "t3"
+	}
+	return c.fixRunners[repo]
+}
+
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
+	d.AutofixRunner = c.runner(d.Pull.Repo)
 	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
 		d.AutofixBlocked = "no host enabled by the writer's --allow-autofix"
 	}
-	if w := d.Work; w != nil && w.Host != d.AutofixHost {
+	if w := d.Work; w != nil && (w.Host != d.AutofixHost || w.Runner != d.AutofixRunner) {
 		w.MayStart = false
 	}
 }
@@ -208,11 +218,18 @@ func (c *control) reads(mux *http.ServeMux) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)
 			view.FixHosts = c.fixHosts
+			view.FixRunners = c.fixRunners
 			if c.active != nil {
 				view.Active = c.active.scope.Repos
 			}
 			for i := range view.Jobs {
-				c.dispatchStatus(&view.Jobs[i])
+				d := &view.Jobs[i]
+				c.dispatchStatus(d)
+				if d.AutofixRunner == "codex" && d.Action == "fix" && d.AutofixBlocked == "" {
+					if err := proposalSources(s, *d); err != nil {
+						d.ProposalBlocked = err.Error()
+					}
+				}
 			}
 			if c.intake != nil {
 				st := c.intake.Status()

@@ -57,6 +57,36 @@ func TestAgentInspectionPolicyAndPendingWork(t *testing.T) {
 	}
 }
 
+func TestAgentInspectionClosedPR(t *testing.T) {
+	f := newAgentFixture(t, true)
+	cli(t, f.dir, "rule", "set", "later", "o/r", "--require", "greptile", "--stage", "1")
+	f.seed(f.snapshot(""))
+	cli(t, f.dir, "take", "codex")
+	f.p.Closed, f.p.Merge = true, "wait"
+	f.seed(f.snapshot(""))
+	for _, outstanding := range []int{1, 0} {
+		raw := cli(t, f.dir, "why", "--agent", "o/r", "1")
+		var got agentInspection
+		if err := json.Unmarshal([]byte(raw), &got); err != nil || got.Action != "closed" || len(got.Pending) != 0 ||
+			len(got.PendingReviews) != outstanding || got.MergeReason != "" {
+			t.Fatalf("closed PR should only report actual reviews in progress: %s (%v)", raw, err)
+		}
+		if len(got.Reviewers) != 2 || got.Reviewers[1].Status != "closed" || got.Reviewers[1].Reason != "" ||
+			outstanding == 1 && got.Reviewers[0].Status != "requested" ||
+			outstanding == 0 && got.Reviewers[0].Status != "clean" {
+			t.Fatalf("misleading closed-PR scheduling state: %+v", got.Reviewers)
+		}
+		line := cli(t, f.dir, "status", "--agent", "o/r", "1", "--line")
+		if strings.Contains(line, "pending codex") || strings.Contains(line, "merge wait") ||
+			strings.Contains(line, "outstanding reviews 1") != (outstanding == 1) {
+			t.Fatal(line)
+		}
+		if outstanding == 1 {
+			f.seed(f.snapshot("clean"))
+		}
+	}
+}
+
 func TestAgentInspectionWithoutOwnership(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.findings("PRIVATE", "one"))

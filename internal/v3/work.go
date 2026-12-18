@@ -137,7 +137,8 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 		st := &WorkStatus{Work: *w, Expired: w.expired(now)}
 		d.Work = st
 		st.MayStart = w.Phase == "starting" && !st.Expired && !w.CancelRequested && w.Target == j.Pull.Target &&
-			w.BaseHead == j.Pull.BaseHead && w.Stack == j.Pull.Stack && d.Action == "fix" && d.AutofixBlocked == ""
+			w.BaseHead == j.Pull.BaseHead && w.Stack == j.Pull.Stack && d.Action == "fix" && d.AutofixBlocked == "" &&
+			(w.Runner != "codex" || j.ProposalCurrent())
 		if !w.terminal() {
 			st.LeaseUntil = w.leaseUntil()
 			d.recheck(st.LeaseUntil, now)

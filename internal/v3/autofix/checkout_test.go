@@ -138,6 +138,11 @@ esac`
 		t.Fatal(err)
 	}
 	var err error
+	other := w
+	other.Runner = "codex"
+	if _, err := c.Project(ctx, other); err == nil {
+		t.Fatal("registered a project for a different runner")
+	}
 	if w.ProjectID, err = c.Project(ctx, w); err != nil || w.ProjectID != "project-a" {
 		t.Fatalf("project: %q %v", w.ProjectID, err)
 	}

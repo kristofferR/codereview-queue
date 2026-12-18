@@ -1,0 +1,178 @@
+# Isolated validation for automatic fixes
+
+Use a Linux validation profile when a [v3 fixer](v3-rollout.md#unattended-fixes)
+runs repository tests before pushing a commit. Codex publication requires this
+profile. T3 also accepts a trusted operator executable for compatibility.
+An executable runs with the operator's filesystem access and must provide its
+own isolation for repository code.
+
+## Configure one repository
+
+Keep the profile **outside the checkout**, in an operator-controlled directory.
+Use an absolute path ending in `.json`. Each profile names one exact lowercase
+`owner/repo`. The [example](../examples/v3/validation.json) uses Python.
+A Go repository with a dedicated SDK could use this profile.
+
+```json
+{
+  "version": 1,
+  "repo": "example/app",
+  "commands": [
+    ["go", "test", "./..."],
+    ["go", "vet", "./..."]
+  ],
+  "toolchains": {"go": "/opt/go"},
+  "timeout_seconds": 300
+}
+```
+
+Supply the file as `--publish --validate /absolute/path/example-app.json` on
+the enabled fixer host. Omit both flags to keep results local. A profile must
+be a regular file up to 64 KiB with no group or other write permission.
+The receipt records the path and SHA-256 digest of the profile bytes. Even a
+formatting edit changes that identity. The fixer checks the repository again
+when reading the approved bytes for publication. Invalid JSON, duplicate or
+unknown keys and changed profiles stop the operation.
+
+Each command is an argument vector. There is no shell interpolation. Choose
+one to eight commands using these prefixes and append runner-specific
+arguments as separate strings.
+
+| Prefix | Example |
+| --- | --- |
+| `go test` or `go vet` | `["go", "test", "./..."]` |
+| `bun test` | `["bun", "test", "tests"]` |
+| `node --test` | `["node", "--test", "test/app.test.js"]` |
+| `python3 -m unittest` or `python3 -m pytest` | `["python3", "-m", "unittest", "discover"]` |
+
+By default each tool comes from `/usr/bin`. The optional `toolchains` object
+maps a tool in use to an absolute, canonical installation root containing
+`bin/<tool>`. Use dedicated installations with no credentials or project data.
+The root, `bin` directory and executable must be free of symlinks and group or
+other write permissions. For Go, the whole SDK is visible read-only at `/sdk`.
+For Bun and Node only the selected executable is bound. Python uses the system
+installation. The operator controls the host tools and their updates. The
+profile digest pins the JSON, leaving the installed tools under that trust
+boundary.
+
+## Supply offline test packages
+
+For a single-package JavaScript or Python project, prepare an uncompressed
+tar file from a **trusted, reviewed lockfile** on the validation host.
+Start with a clean staging directory, separate from PRs and developer
+checkouts. Check the download sources and package integrity. Disable install
+scripts and source builds. Keep secrets, configuration and caches out of
+the archive. The test sandbox can read all packaged files.
+
+| Commands | Required files at the archive root | Read-only package path |
+| --- | --- | --- |
+| Bun or Node | `package.json`, `bun.lock`, `node_modules/` | `/node_modules` |
+| Python | `pyproject.toml`, `uv.lock`, `site-packages/` | `/site-packages` |
+
+For JavaScript, run these commands from a staging directory containing just
+the two reviewed input files. Set `OUT` to an operator-controlled output
+directory outside it.
+
+```sh
+umask 077
+bun install --frozen-lockfile --ignore-scripts --backend=copyfile
+tar --exclude=.bin -cf "$OUT/tests.tar" package.json bun.lock node_modules
+sha256sum "$OUT/tests.tar"
+```
+
+For Python, prepare the matching system Python version's packages with
+`uv sync --locked --no-install-project --no-build --link-mode copy`
+and the project's test extra. Include only the `site-packages` directory
+from the environment alongside the two input files. Review any `.pth` files
+as code. Use UTF-8 and keep path entries inside `site-packages`. Python
+processes the files in order inside the sandbox before importing the runner.
+Each bundled path takes precedence over system packages as soon as it is added.
+Application imports then search `/work` and `/work/src`. Without a bundle,
+the runner uses the system packages and adds just `/work`.
+
+Add `dependencies` to the JSON profile using the absolute path and
+the complete lowercase SHA-256 from the previous step.
+
+```json
+{
+  "version": 1,
+  "repo": "example/app",
+  "commands": [["bun", "test"]],
+  "dependencies": {
+    "archive": "/opt/crq/app/tests.tar",
+    "sha256": "replace-with-the-64-hex-digit-archive-digest"
+  }
+}
+```
+
+The fixer checks the archive before claiming work and verifies the bytes it
+extracts again before running checks. Both project files must match the
+candidate byte for byte. A change needs a new reviewed bundle and profile.
+Keep each input file under 8 MiB. The archive and its contents must each
+fit within 512 MiB and 65,536 entries. Use regular files and directories
+only, with no links, duplicate paths or extra top-level entries. Files are
+mounted without executable bits. Checks that need a workspace install,
+package executables or a different package manager need a separate plan.
+
+## Try the profile offline
+
+Before spending a worker attempt, exercise the checks against a pinned
+commit in a trusted local clone or mirror. Repeat this with a known
+failing commit to make sure the checks catch the relevant regression.
+
+```sh
+crq-v3 validate example/app "$LOCAL_REPO" "$FULL_COMMIT_SHA" /absolute/path/example-app.json
+```
+
+The command exports the exact commit to a private directory and runs
+the same isolated checks used before publication. Uncommitted edits in
+the source directory are excluded. It needs no writer, model or GitHub
+login. A successful result identifies the commit and profile digest.
+It neither verifies remote ownership nor grants permission to push.
+
+## What a check can see
+
+Linux needs `/usr/bin/bwrap`, `/usr/bin/prlimit` and permission to create
+unprivileged namespaces. The fixer probes an empty sandbox before claiming
+work. An unsupported host fails closed. A `.json` file is never executed as a
+host program.
+
+Each command gets a separate sandbox containing the proposed files read-only
+at `/work` without Git metadata, system binaries and libraries, a private
+`/proc` and `/dev`, and any designated toolchain. It starts in `/work` with a
+clean environment and fresh `HOME=/tmp/home`. Host home directories, credentials,
+the control socket and network interfaces outside the namespace are absent.
+The process has no effective capabilities and cannot create another user
+namespace. This boundary covers the validator. Worker access is a separate
+[deployment decision](v3-rollout.md#unattended-fixes).
+
+Use offline tests. Include required dependencies in the candidate, trusted
+toolchain or pinned archive. A test that needs downloads, a host cache, the Git history or
+writes to the source tree will fail. Commands cannot share generated files.
+The operator is responsible for selecting checks that actually exercise the
+change.
+
+- The combined wall-time budget defaults to 300 seconds and accepts 1–1800.
+- Each command gets 512 MiB of temporary space and 64 MiB of shared memory.
+- Linux process limits cap CPU time at the configured number of seconds,
+  address space at 4 GiB (16 GiB for Bun, whose engine reserves address space
+  it never touches), an individual file at 128 MiB, open descriptors at
+  256 and user processes at 128. Core dumps are disabled. Address space and
+  CPU limits apply per process. Use host resource controls for an aggregate
+  job budget.
+
+## Publication and recovery
+
+Every command must exit successfully. The fixer reports which step failed
+and keeps repository-controlled output out of its log. Before either kind of
+validator runs, the publisher checks the full commit range for sensitive
+paths. Changes to CI workflows, access and agent configuration, Git control
+files, environment files or common key and credential files require manual
+review, even when a later commit renamed or removed the file. This path
+check cannot detect secrets embedded in ordinary source files.
+
+The writer independently checks the PR, policy and ownership before issuing
+a single-use push grant. A failed, expired or ambiguous attempt retains
+the local work. Inspect `crq-v3 status OWNER/REPO PR` and follow the
+[receipt recovery instructions](v3.md#opt-in-t3-fixes) before any manual
+retry. Changing the profile never authorizes a second push.

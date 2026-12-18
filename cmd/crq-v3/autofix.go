@@ -17,8 +17,8 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 )
 
-// The coordinator owns the socket and the receipt. The model only gets a
-// local checkout and the prompt. Restarting the coordinator never runs start.
+// The coordinator owns the socket and the receipt. Restarting it never
+// launches a second worker. A proposal worker gets no checkout access.
 type coordinator struct {
 	socket    string
 	checkout  autofix.Checkout
@@ -37,6 +37,7 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 	fs := flag.NewFlagSet("autofix", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	head := fs.String("head", "", "expected full pull request head")
+	runner := fs.String("runner", "", "t3 (default) or codex")
 	source := fs.String("source", "", "local repository with the target object")
 	prompt := fs.String("prompt", "", "extra instructions from a file or stdin")
 	retry := fs.Bool("retry", false, "allow a new attempt on an already reconciled head")
@@ -65,7 +66,7 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		return err
 	}
 	if fs.NArg() != 0 || *reason != "" && action != "ack" && action != "abandon" ||
-		action != "" && (*head != "" || *source != "" || *retry || *prompt != "" || m != (autofix.Model{})) {
+		action != "" && (*head != "" || *source != "" || *retry || *prompt != "" || *runner != "" || m != (autofix.Model{})) {
 		return errors.New("do not combine launch arguments and receipt commands")
 	}
 	host, err := os.Hostname()
@@ -76,11 +77,17 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 	c := coordinator{socket: filepath.Join(dir, "control.sock")}
 	var d v3.Decision
 	if action == "" {
-		if err := m.Validate(); err != nil {
+		f := fixer{dir: dir, repo: repo, model: m, runner: *runner}
+		if err := f.validateRunner(); err != nil {
 			return err
 		}
 		if *head == "" || *source == "" {
 			return errors.New("launch needs --head and --source")
+		}
+		if f.Runner() == "codex" {
+			if err := autofix.CheckCodex(ctx); err != nil {
+				return err
+			}
 		}
 		var instructions []byte
 		if *prompt != "" {
@@ -89,8 +96,15 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 				return err
 			}
 		}
+		// The fleet takes its occupancy snapshot under this same lock.
+		// Existing receipt operations remain available for recovery.
+		lock, lockErr := lockFixer(f.lockPath())
+		if lockErr != nil {
+			return lockErr
+		}
+		defer lock.Close()
 		target := v3.Target{Repo: repo, PR: pr, Head: *head}
-		d, err = c.send(ctx, v3.WorkEvent{Target: target, Host: host, Action: "claim", Runner: "t3", Retry: *retry})
+		d, err = c.send(ctx, v3.WorkEvent{Target: target, Host: host, Action: "claim", Runner: f.Runner(), Retry: *retry})
 		if err != nil {
 			return err
 		}
@@ -108,8 +122,8 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		if err := request(ctx, c.socket, "GET", path, nil, &b); err != nil {
 			return err
 		}
-		if json.Unmarshal(b.Bytes(), &d) != nil || d.Work == nil || d.Work.Runner != "t3" || d.Work.Receipt != receipt || d.Work.Host != host {
-			return errors.New("use the recorded T3 receipt on the owning host")
+		if json.Unmarshal(b.Bytes(), &d) != nil || d.Work == nil || !v3.AutomatedRunner(d.Work.Runner) || d.Work.Receipt != receipt || d.Work.Host != host {
+			return errors.New("use the recorded worker receipt on the owning host")
 		}
 		c.owner = d.Work.Work
 		c.checkout, err = autofix.Local(dir, receipt)
@@ -127,6 +141,9 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		case "cleanup":
 			err = c.cleanup(ctx)
 		case "resume":
+			if c.owner.Runner == "codex" {
+				return c.inspectLocal(ctx, d, out)
+			}
 			if c.owner.Phase == "starting" {
 				id, findErr := c.checkout.Recover(ctx, c.owner)
 				if findErr != nil {
@@ -170,6 +187,7 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 	}
 	var d v3.Decision
 	if err := json.Unmarshal(buf.Bytes(), &d); err != nil || d.Work == nil || d.Work.Host != e.Host || d.Work.Target != e.Target ||
+		e.Runner != "" && e.Runner != d.Work.Runner || e.Receipt != 0 && c.owner.Runner != d.Work.Runner ||
 		e.Receipt != 0 && d.Work.Receipt != e.Receipt {
 		return v3.Decision{}, errors.New("writer did not confirm this work receipt")
 	}
@@ -177,6 +195,13 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 }
 
 func (c coordinator) launch(ctx context.Context, prepare func(context.Context) error, m autofix.Model, prompt string) (v3.Decision, error) {
+	if c.owner.Runner == "codex" {
+		lock, err := lockFixer(c.localLock())
+		if err != nil {
+			return v3.Decision{}, err
+		}
+		defer lock.Close()
+	}
 	preparing, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
@@ -198,7 +223,7 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	}()
 	err := prepare(preparing)
 	var project string
-	if err == nil {
+	if err == nil && c.owner.Runner == "t3" {
 		project, err = c.checkout.Project(preparing, c.owner)
 	}
 	if err == nil {
@@ -220,6 +245,9 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	// starting record so resume can find a thread, never issue a second start.
 	if c.automatic && !sameFix(d, c.owner) {
 		return v3.Decision{}, errors.New("automatic launch no longer authorized")
+	}
+	if c.owner.Runner == "codex" {
+		return c.runCodex(ctx, d, m, prompt)
 	}
 	id, err := c.checkout.Start(ctx, d, m, prompt)
 	if err != nil {
@@ -274,6 +302,15 @@ func (c coordinator) follow(ctx context.Context, d v3.Decision) (v3.Decision, er
 }
 
 func (c coordinator) requireStopped(ctx context.Context) error {
+	if c.owner.Runner == "codex" {
+		if err := checkFixerLock(c.localLock()); err != nil {
+			return errors.Join(errors.New("the local worker may still be running"), err)
+		}
+		if busy, err := c.checkout.Busy(ctx); err != nil || busy {
+			return errors.Join(errors.New("cannot verify the checkout is idle"), err)
+		}
+		return nil
+	}
 	if c.owner.ProjectID == "" {
 		return nil // preparation ended before launch
 	}

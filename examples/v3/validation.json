@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "repo": "example/app",
+  "commands": [
+    ["python3", "-m", "unittest", "discover"]
+  ],
+  "timeout_seconds": 300
+}

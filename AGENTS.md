@@ -1,5 +1,21 @@
 # crq architecture
 
+## Separate v3 path
+
+The production architecture below describes v2. The experimental
+[`crq-v3` command](docs/v3.md) has its own journal and Unix control socket.
+`internal/v3` owns the deterministic projection, policy and decisions.
+Only `journal` writes state. Live commands and replay share validation.
+Only replay can recover an old handoff under unversioned admission rules.
+`github` and `intake` observe through the configured gateway,
+`catalog` maps authenticated evidence through `internal/dialect`, and
+`report` only proposes changes. The [replay fixtures](examples/v3) cover
+quota retry, job recovery and stale evidence without sharing fleet data.
+Explicit T3 fixes use `internal/v3/autofix` and a private detached checkout.
+The writer records ownership before launch. A lost heartbeat requires recovery,
+and an unacknowledged result keeps the stack reserved. Never use a live
+provider or production checkout in integration tests.
+
 ## Contributor pull requests
 
 - PRs from contributors other than `kristofferR` must include `AI models used: None`

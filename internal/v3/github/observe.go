@@ -3,6 +3,7 @@ package github
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -19,6 +20,12 @@ import (
 // Observe returns a pull and its evidence together, suitable for one journal
 // record. A partial observation cannot be used to mark a job ready.
 func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time) (v3.Pull, []v3.Review, error) {
+	return ObserveWithFilter(ctx, client, policy, repo, pr, now, nil)
+}
+
+// ObserveWithFilter evaluates fleet exclusions against the same snapshot
+// as the review evidence. The PR body never enters the journal.
+func ObserveWithFilter(ctx context.Context, client Observer, policy v3.Policy, repo string, pr int, now time.Time, skip func(author, body string, labels []string) string) (v3.Pull, []v3.Review, error) {
 	if !v3.ValidRepo(repo) || pr <= 0 {
 		return v3.Pull{}, nil, fmt.Errorf("invalid observation target")
 	}
@@ -29,26 +36,44 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
+	return s.observe(repo, policy, now, skip)
+}
+
+func (s snapshot) pull(repo string, skip func(author, body string, labels []string) string) (v3.Pull, error) {
 	p := v3.Pull{
-		Target: v3.Target{Repo: repo, PR: pr, Head: s.HeadRefOID},
-		Title:  s.Title, Author: s.Author.Login, Branch: s.HeadRefName,
+		Target: v3.Target{Repo: repo, PR: s.Number, Head: s.HeadRefOID},
+		Title:  s.Title, Author: cmp.Or(s.Author.botLogin(), s.Author.Login), Branch: s.HeadRefName,
+		HeadRepo:   strings.ToLower(s.HeadRepository.NameWithOwner),
 		BaseBranch: s.BaseRefName, BaseHead: s.BaseRefOID, DefaultBranch: s.DefaultBranchRef.Name, Behind: s.MergeStateStatus == "BEHIND",
-		ManagedHead: s.ViewerPermission == "ADMIN" && !s.IsArchived && !s.stackUnavailable &&
+		ManagedHead: s.ViewerPermission == "ADMIN" && !s.archived && !s.stackUnavailable &&
 			strings.EqualFold(s.HeadRepository.NameWithOwner, repo) && (s.StackNumber == 0 || s.DefaultBranchRef.Name != ""),
 		ObservationOnly: s.ViewerPermission != "ADMIN",
 		Public:          s.Visibility == "PUBLIC", Stars: s.StargazerCount, License: s.LicenseInfo.SPDXID,
-		Closed: s.IsArchived || s.State != "OPEN", Draft: s.IsDraft,
+		Closed: s.archived || s.State != "OPEN", Draft: s.draft || s.MergeStateStatus == "DRAFT",
 	}
 	if s.StackNumber > 0 {
-		p.Stack = strconv.Itoa(s.StackNumber)
+		p.Stack, p.StackBase = strconv.Itoa(s.StackNumber), s.StackBase
 	}
 	for _, l := range s.labels.Nodes {
 		if l.Name == "" {
-			return v3.Pull{}, nil, fmt.Errorf("missing label name")
+			return v3.Pull{}, fmt.Errorf("missing label name")
 		}
 		p.Labels = append(p.Labels, l.Name)
 	}
 	slices.Sort(p.Labels)
+	if p.Author == "" || s.Author.Type == "" {
+		p.SkipReason = "GitHub could not identify the pull request author"
+	} else if skip != nil {
+		p.SkipReason = skip(p.Author, s.body, p.Labels)
+	}
+	return p, nil
+}
+
+func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip func(author, body string, labels []string) string) (v3.Pull, []v3.Review, error) {
+	p, err := s.pull(repo, skip)
+	if err != nil {
+		return v3.Pull{}, nil, err
+	}
 	if len(s.threads.Nodes) > 0 {
 		p.Threads = make(map[string]bool, len(s.threads.Nodes))
 		for _, t := range s.threads.Nodes {
@@ -68,10 +93,17 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 			if run.HeadSHA != p.Head {
 				return v3.Pull{}, nil, fmt.Errorf("check run does not match the observed head")
 			}
-			if r, ok := catalog.Check(policy, p.Target, run); ok {
-				reviews = append(reviews, r)
-			}
 			if run.App.Slug != "" && catalog.ReviewerCheck(policy, run) {
+				if catalog.CheckOwner(policy, run) == "" {
+					continue // app-only statuses have no review or CI verdict
+				}
+				if run.Status == "completed" && (run.CompletedAt.IsZero() || run.CompletedAt.Before(run.StartedAt) || run.CompletedAt.After(now)) ||
+					run.Status != "completed" && (run.StartedAt.IsZero() || run.StartedAt.After(now)) {
+					return v3.Pull{}, nil, fmt.Errorf("unverifiable reviewer check time")
+				}
+				if r, ok := catalog.Check(policy, p.Target, run); ok {
+					reviews = append(reviews, r)
+				}
 				continue
 			}
 			fact.AppSlug, fact.ID = run.App.Slug, c.ID
@@ -87,26 +119,38 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.AppSlug, b.AppSlug), cmp.Compare(a.ID, b.ID),
 			cmp.Compare(a.URL, b.URL), cmp.Compare(a.State, b.State))
 	})
-	if p.Closed {
-		return p, nil, nil
+	// A bot may have answered while a PR was closing. Keep authenticating
+	// those replies so a closed PR can retire its outstanding receipt.
+	// A repeated row can hide a different row while totalCount still agrees.
+	for _, msgs := range [][]message{s.reviews.Nodes, s.comments.Nodes} {
+		ids := make(map[json.Number]bool)
+		for _, m := range msgs {
+			if m.FullDatabaseID != "" {
+				if ids[m.FullDatabaseID] {
+					return v3.Pull{}, nil, fmt.Errorf("repeated review or comment ID")
+				}
+				ids[m.FullDatabaseID] = true
+			}
+		}
 	}
 
-	decisions := map[string]string{}
+	changeRequests := map[string]time.Time{}
 	type submission struct {
 		login string
 		head  string
 		at    time.Time
 	}
 	submitted := map[int64]submission{}
+	priorHeads := make(map[string]map[string]time.Time)
 	prior := func(name, head string, observed time.Time) {
 		if !objectID.MatchString(head) || head == p.Head || observed.IsZero() || observed.After(now) {
 			return
 		}
-		if p.Prior == nil {
-			p.Prior = map[string]v3.Witness{}
+		if priorHeads[name] == nil {
+			priorHeads[name] = make(map[string]time.Time)
 		}
-		if previous := p.Prior[name]; observed.After(previous.Observed) || observed.Equal(previous.Observed) && head < previous.Head {
-			p.Prior[name] = v3.Witness{Head: head, Observed: observed}
+		if observed.After(priorHeads[name][head]) {
+			priorHeads[name][head] = observed
 		}
 	}
 	slices.SortStableFunc(s.reviews.Nodes, func(a, b message) int { return a.SubmittedAt.Compare(b.SubmittedAt) })
@@ -119,7 +163,8 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 			if err != nil || id < 1 {
 				return v3.Pull{}, nil, fmt.Errorf("missing bot review ID")
 			}
-			if objectID.MatchString(r.Commit.OID) && !r.SubmittedAt.IsZero() && !r.SubmittedAt.After(now) {
+			if objectID.MatchString(r.Commit.OID) && !r.SubmittedAt.IsZero() && !r.SubmittedAt.After(now) &&
+				dialect.V3ReviewMatches(login, r.Body, r.Commit.OID) {
 				switch r.State {
 				case "APPROVED", "COMMENTED", "CHANGES_REQUESTED":
 					submitted[id] = submission{login, r.Commit.OID, r.SubmittedAt}
@@ -132,26 +177,41 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 			if result, ok := catalog.Submitted(policy, target, in); ok {
 				if target.Head == p.Head {
 					reviews = append(reviews, result)
-				} else {
+				} else if !result.Unbound {
 					prior(result.Reviewer, target.Head, r.SubmittedAt)
 				}
 			}
-		} else if r.Author.Login != "" || r.State == "CHANGES_REQUESTED" {
-			// Neither a comment nor an approval by an unidentified author
-			// cancels a prior request for changes.
+		} else {
+			// Dismissal changes the affected review in place. Dismissing a
+			// different review cannot withdraw an outstanding objection.
+			login := strings.ToLower(r.Author.Login)
 			switch r.State {
-			case "APPROVED", "CHANGES_REQUESTED", "DISMISSED":
-				decisions[r.Author.Login] = r.State
+			case "CHANGES_REQUESTED":
+				changeRequests[login] = r.SubmittedAt
+			case "APPROVED":
+				if request := changeRequests[login]; login != "" && r.Author.Type == "User" &&
+					!request.IsZero() && r.SubmittedAt.After(request) && !r.SubmittedAt.After(now) {
+					delete(changeRequests, login)
+				}
+			case "PENDING", "DISMISSED", "COMMENTED":
+			default:
+				return v3.Pull{}, nil, fmt.Errorf("unknown review state %q", r.State)
 			}
 		}
 	}
-	for login, state := range decisions {
-		if state == "CHANGES_REQUESTED" {
-			gate.ChangesRequested = append(gate.ChangesRequested, cmp.Or(login, "an unknown reviewer"))
-		}
+	for login := range changeRequests {
+		gate.ChangesRequested = append(gate.ChangesRequested, cmp.Or(login, "an unknown reviewer"))
 	}
 	slices.Sort(gate.ChangesRequested)
-	for _, c := range s.comments.Nodes {
+	known := s.knownCommits()
+	summaries := make([]string, len(s.comments.Nodes))
+	for i, c := range s.comments.Nodes {
+		summaries[i] = dialect.V3ReviewedCommit(c.Author.botLogin(), c.Body)
+		if objectID.MatchString(summaries[i]) {
+			known[summaries[i]] = true
+		}
+	}
+	for i, c := range s.comments.Nodes {
 		login := c.Author.botLogin()
 		if login == "" {
 			continue
@@ -162,7 +222,26 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 		}
 		in := gh.IssueComment{ID: id, Body: c.Body, URL: c.URL, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 		in.User.Login = login
-		if result, ok := catalog.Comment(policy, p.Target, in); ok {
+		sha, target := summaries[i], p.Target
+		if objectID.MatchString(sha) {
+			target.Head = sha
+		}
+		if result, ok := catalog.Comment(policy, target, in); ok {
+			// A clean review can leave only an editable summary. Rebuild the
+			// once-per-PR witness from the still-visible full commit each time.
+			if result.Result == "clean" && target.Head != p.Head {
+				// A later edit of a superseded summary cannot prove that the
+				// bot ran again. Only its creation is independently dated.
+				prior(result.Reviewer, target.Head, c.CreatedAt)
+				continue
+			}
+			if result.Result == "clean" && sha != "" && sha != p.Head {
+				if !known.unique(sha) || len(s.Commits.Nodes) != 1 || s.Commits.Nodes[0].Commit.CommittedDate.IsZero() ||
+					result.Observed.Before(s.Commits.Nodes[0].Commit.CommittedDate) {
+					continue
+				}
+			}
+			result.Target = p.Target
 			reviews = append(reviews, result)
 		}
 	}
@@ -186,7 +265,8 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 		// older thread blocks readiness but cannot answer the new review.
 		id, err := root.PullRequestReview.FullDatabaseID.Int64()
 		parent := submitted[id]
-		bound := err == nil && parent.login == login && strings.TrimSpace(root.Body) != ""
+		bound := err == nil && parent.login == login && strings.TrimSpace(root.Body) != "" &&
+			(root.PullRequestReview.Commit.OID == "" || root.PullRequestReview.Commit.OID == parent.head)
 		finding := v3.Finding{
 			ID: "thread:" + t.ID, Title: cmp.Or(dialect.ReviewTitleFor(login, root.Body), "Unresolved review thread"),
 			URL: root.URL, Path: root.Path, Line: cmp.Or(root.Line, root.OriginalLine),
@@ -230,11 +310,63 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 			return v3.Pull{}, nil, fmt.Errorf("invalid observation time for %s", r.Reviewer)
 		}
 	}
+	for name, heads := range priorHeads {
+		if p.Prior == nil {
+			p.Prior = make(map[string]v3.Witness)
+		}
+		var latest v3.Witness
+		for head, observed := range heads {
+			if observed.After(latest.Observed) || observed.Equal(latest.Observed) && head < latest.Head {
+				latest.Head, latest.Observed = head, observed
+			}
+		}
+		delete(heads, latest.Head)
+		if len(heads) > 0 {
+			latest.OtherHeads = heads
+		}
+		p.Prior[name] = latest
+	}
 	slices.SortStableFunc(reviews, func(a, b v3.Review) int {
 		return cmp.Or(a.Observed.Compare(b.Observed), cmp.Compare(a.Reviewer, b.Reviewer), cmp.Compare(a.URL, b.URL))
 	})
-	p.Merge, p.Reason = s.merge(gate)
+	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate)
 	return p, reviews, nil
+}
+
+type commitsSeen map[string]bool
+
+// Short summary hashes are useful only when they distinguish the current
+// head from other commits visible in this pull request.
+func (s snapshot) knownCommits() commitsSeen {
+	known := commitsSeen{s.HeadRefOID: true, s.BaseRefOID: true}
+	for _, review := range s.reviews.Nodes {
+		if objectID.MatchString(review.Commit.OID) {
+			known[review.Commit.OID] = true
+		}
+	}
+	for _, t := range s.threads.Nodes {
+		for _, root := range t.Comments.Nodes {
+			for _, sha := range []string{root.OriginalCommit.OID, root.PullRequestReview.Commit.OID} {
+				if objectID.MatchString(sha) {
+					known[sha] = true
+				}
+			}
+		}
+	}
+	return known
+}
+
+func (known commitsSeen) unique(prefix string) bool {
+	found := false
+	for sha := range known {
+		if strings.HasPrefix(sha, prefix) {
+			if found {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
 }
 
 // Keep a rebuttal separate from GitHub's actual thread state. Observing
@@ -285,7 +417,7 @@ func (c check) ci() engine.CISeen {
 			switch c.Conclusion {
 			case "SUCCESS", "NEUTRAL", "SKIPPED":
 				ci.State = engine.CIPass
-			default:
+			case "FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED", "STALE":
 				ci.State = engine.CIFail
 			}
 		}
@@ -306,26 +438,41 @@ func (c check) ci() engine.CISeen {
 
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
-func (s snapshot) merge(seen engine.MergeSeen) (string, string) {
+func (s snapshot) merge(seen engine.MergeSeen) (string, string, bool) {
 	g := engine.MergeGate(seen)
+	// A failing check identifies work but cannot authorize automated fixes
+	// while a person or a repository rule still blocks publication.
 	switch {
-	case s.Mergeable == "" || s.Mergeable == "UNKNOWN" || s.MergeStateStatus == "" || s.MergeStateStatus == "UNKNOWN":
-		return "wait", "GitHub has not confirmed merge readiness"
-	case len(g.Failed) > 0:
-		return "fix", "CI failed: " + g.Failed[0].Name
-	case g.Conflict || s.Mergeable == "CONFLICTING":
-		return "fix", "merge conflict"
-	case g.Behind:
-		return "fix", "branch is behind its base"
 	case g.Blocked != "":
-		return "blocked", g.Blocked
-	case s.ReviewDecision == "CHANGES_REQUESTED" || s.ReviewDecision == "REVIEW_REQUIRED":
-		return "blocked", "GitHub requires reviewer approval"
-	case g.Wait != "":
-		return "wait", g.Wait
-	case s.Mergeable == "MERGEABLE" && (s.MergeStateStatus == "CLEAN" || s.MergeStateStatus == "HAS_HOOKS"):
-		return "ready", ""
+		return "blocked", g.Blocked, true
+	case s.draft:
+		return "blocked", "the pull request is a draft", true
+	case s.reviewDecision == "CHANGES_REQUESTED" || s.reviewDecision == "REVIEW_REQUIRED":
+		return "blocked", "GitHub requires reviewer approval", true
+	case s.MergeStateStatus == "BLOCKED":
+		return "blocked", "branch protection still blocks merging", true
+	case s.reviewDecision != "" && s.reviewDecision != "APPROVED":
+		return "wait", "GitHub has not confirmed the review decision", true
+	case s.Mergeable != "MERGEABLE" && s.Mergeable != "CONFLICTING":
+		return "wait", "GitHub has not confirmed merge readiness", true
+	}
+	switch s.MergeStateStatus {
+	case "CLEAN", "HAS_HOOKS", "UNSTABLE", "DIRTY", "BEHIND":
 	default:
-		return "wait", "GitHub has not confirmed merge readiness"
+		return "wait", "GitHub has not confirmed merge readiness", true
+	}
+	switch {
+	case len(g.Failed) > 0:
+		return "fix", "CI failed: " + g.Failed[0].Name, false
+	case g.Conflict || s.Mergeable == "CONFLICTING":
+		return "fix", "merge conflict", false
+	case g.Behind:
+		return "fix", "branch is behind its base", false
+	case g.Wait != "":
+		return "wait", g.Wait, false
+	case s.Mergeable == "MERGEABLE" && (s.MergeStateStatus == "CLEAN" || s.MergeStateStatus == "HAS_HOOKS"):
+		return "ready", "", false
+	default:
+		return "wait", "GitHub has not confirmed merge readiness", true
 	}
 }

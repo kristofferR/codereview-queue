@@ -5,6 +5,12 @@ crq is the repo's CLI for autonomous CodeRabbit/Codex pull-request review loops.
 Core rule: never post `@coderabbitai review` directly. To drive a PR, call `crq next` and do exactly
 what its `.action` says (see Agent Loop below); everything else is reference material.
 
+For a repository routed to v3, run `crq next` from the checked-out PR branch.
+A v3 response includes `policy_revision`, `pull` and `enabled`. Use
+`crq next --wait` for a wait or hold and preserve any work receipt.
+Do not fall back to a v2 loop if the writer is unavailable. See
+[interactive agents](docs/v3-agent.md) and [rollout](docs/v3-rollout.md).
+
 Every GitHub API operation from an ordinary crq command goes through the persistent `crq serve`
 control plane. It owns the shared ETag cache, retries, and rate-limit backoff. GitHub-backed commands
 fail closed if it is down. `crq --direct` is an operator recovery tool; agents and daemons must never

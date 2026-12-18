@@ -1,0 +1,200 @@
+package autofix
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+)
+
+func TestValidatorExecutesOnlyPinnedBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "check")
+	write := func(result string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho "+result+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("approved")
+	id, err := ValidatorID(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := Validator{Path: path, ID: id}
+	private, err := v.prepare(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("changed")
+	if _, err := v.prepare(t.TempDir()); err == nil {
+		t.Fatal("copied changed validator for execution")
+	}
+	cmd := exec.CommandContext(t.Context(), private)
+	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	b, err := cmd.Output()
+	if err != nil || string(b) != "approved\n" {
+		t.Fatal("executed a swapped program", string(b), err)
+	}
+}
+
+// The wrapper permits only the file protocol, even on test failure. Exercise
+// the actual Git upload and receive packs and their advertised remote tips.
+func TestPublishAgainstLocalRemote(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("GH_CONFIG_DIR", dir)
+	t.Setenv("GH_TOKEN", "fixture-token")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("CRQ_V3_WEBHOOK_SECRET", "fixture-secret")
+	remote, src := filepath.Join(dir, "remote.git"), filepath.Join(dir, "source")
+	const ref = "refs/heads/fix/example"
+	wrapper := fmt.Sprintf(`#!/bin/sh
+set -e
+real=%q
+protocol="$GIT_ALLOW_PROTOCOL"
+export GIT_ALLOW_PROTOCOL=file
+if test "$protocol" = https; then
+    test "$GH_TOKEN" = fixture-token
+    test -z "$CRQ_V3_WEBHOOK_SECRET"
+    test "$CRQ_EXPECT_REF" = %q
+    case " $* " in *" --force"*|*" -f "*|*" +"*) exit 31 ;; esac
+    exec "$real" -c %q "$@"
+fi
+test -z "$GH_TOKEN$GITHUB_TOKEN$CRQ_V3_WEBHOOK_SECRET"
+exec "$real" "$@"
+`, realGit, ref, "url.file://"+remote+".insteadOf=https://github.com/o/r.git")
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	git(t, dir, "init", "-q", "--bare", remote)
+	git(t, dir, "init", "-q", src)
+	commit(t, src)
+	base := git(t, src, "rev-parse", "HEAD")
+	commit(t, src)
+	head := git(t, src, "rev-parse", "HEAD")
+	git(t, remote, "fetch", "-q", src, "HEAD:"+ref)
+	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, ManagedHead: true, HeadRepo: "o/r", Branch: "fix/example", BaseBranch: "main", DefaultBranch: "main", BaseHead: base, Merge: "fix"}
+	w := v3.Work{Target: p.Target, Host: "test", Receipt: 42, Runner: "t3", Phase: "finished", Branch: p.Branch, BaseHead: p.BaseHead, BaseBranch: p.BaseBranch}
+	ctx := t.Context()
+	c, err := Local(dir, w.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareRemote(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Path, "change"), []byte("tested"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, c.Path, "add", "change")
+	commit(t, c.Path)
+	w.Commit = git(t, c.Path, "rev-parse", "HEAD")
+	// Neither the validator nor credentialed push can inherit this config.
+	git(t, c.Path, "config", "url.file:///forbidden.insteadOf", "https://github.com/")
+	git(t, c.Path, "config", "test.worker", "private")
+	validate := Validator{Path: filepath.Join(dir, "check candidate")}
+	check := fmt.Sprintf(`#!/bin/sh
+set -e
+test -z "$GH_TOKEN$GITHUB_TOKEN$CRQ_V3_WEBHOOK_SECRET"
+test "$PWD" != %q
+test "$HOME" != %q
+test -z "$XDG_CONFIG_HOME$GH_CONFIG_DIR$T3CODE_HOME"
+test "$CRQ_BASE $CRQ_COMMIT $CRQ_REPO $CRQ_PR" = %q
+test "$(git rev-parse HEAD)" = "$CRQ_COMMIT"
+test "$(cat change)" = tested
+test -z "$(git config test.worker)"
+`, c.Path, dir, head+" "+w.Commit+" o/r 1")
+	writeCheck := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(validate.Path, []byte(text), 0700); err != nil {
+			t.Fatal(err)
+		}
+		validate.ID, err = ValidatorID(validate.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCheck(check + "exit 7\n")
+	authorize := func(context.Context) (time.Time, error) {
+		t.Fatal("authorized an unvalidated commit")
+		return time.Time{}, nil
+	}
+	if err := c.Publish(ctx, p, w, validate, authorize); err == nil || !strings.Contains(err.Error(), "validation failed") {
+		t.Fatal("failed validation did not retain the checkout", err)
+	}
+	writeCheck(check + "echo touched >>change\n")
+	if err := c.Publish(ctx, p, w, validate, authorize); err == nil || !strings.Contains(err.Error(), "modified") {
+		t.Fatal("validator changed the candidate", err)
+	}
+	writeCheck(check)
+	allow := func(context.Context) (time.Time, error) { return time.Now().Add(time.Minute), nil }
+	blocked := errors.New("policy changed")
+	if err := c.Publish(ctx, p, w, validate, func(context.Context) (time.Time, error) { return time.Time{}, blocked }); !errors.Is(err, blocked) {
+		t.Fatal("missed final writer check", err)
+	}
+	if got := git(t, remote, "rev-parse", ref); got != head {
+		t.Fatal("unexpected write", got)
+	}
+	if err := c.Publish(ctx, p, w, validate, func(context.Context) (time.Time, error) { return time.Now().Add(-time.Second), nil }); err == nil || !strings.Contains(err.Error(), "grant missing or expired") {
+		t.Fatal("expired grant reached Git", err)
+	}
+	// Deepen the actual send history. Prove a regular push can update the
+	// rewound tip before checking our stricter expected-tip hook.
+	git(t, c.Path, "fetch", "-q", "--unshallow", "file://"+remote, ref)
+	git(t, remote, "update-ref", "refs/heads/probe", base)
+	git(t, c.Path, "push", "-q", remote, w.Commit+":refs/heads/probe")
+	if got := git(t, remote, "rev-parse", "refs/heads/probe"); got != w.Commit {
+		t.Fatal("rewind probe did not fast-forward", got)
+	}
+	for _, mode := range []string{"rewind", "delete"} {
+		err := c.Publish(ctx, p, w, validate, func(context.Context) (time.Time, error) {
+			switch mode {
+			case "rewind":
+				git(t, remote, "update-ref", ref, base, head)
+			case "delete":
+				git(t, remote, "update-ref", "-d", ref, head)
+			}
+			return allow(ctx)
+		})
+		if err == nil || !strings.Contains(err.Error(), "push was not confirmed") {
+			t.Fatalf("accepted %s race: %v", mode, err)
+		}
+		want := base
+		if mode == "delete" {
+			want = ""
+		}
+		if got := git(t, remote, "for-each-ref", "--format=%(objectname)", ref); got != want {
+			t.Fatal("overwrote a changed remote ref", got)
+		}
+		git(t, remote, "update-ref", ref, head)
+	}
+	if err := c.Publish(ctx, p, w, validate, allow); err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, remote, "rev-parse", ref); got != w.Commit {
+		t.Fatal("remote did not receive the validated commit", got)
+	}
+	stale, err := Local(dir, w.Receipt+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stale.PrepareRemote(ctx, p); err == nil || !strings.Contains(err.Error(), "no longer matches") {
+		t.Fatal("prepared a stale branch", err)
+	}
+}

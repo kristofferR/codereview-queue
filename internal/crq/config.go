@@ -255,6 +255,10 @@ func ConfigPath() string {
 }
 
 func LoadConfig() (Config, error) {
+	return loadConfig(true)
+}
+
+func loadConfig(exportCredential bool) (Config, error) {
 	env := map[string]string{}
 	configPath := ConfigPath()
 	if configPath != "" {
@@ -273,7 +277,7 @@ func LoadConfig() (Config, error) {
 		// them as one setting here too: exporting a file GITHUB_TOKEN when the
 		// process supplied GH_TOKEN would silently replace the caller's explicit
 		// credential with the file's account.
-		if os.Getenv("GITHUB_TOKEN") == "" && os.Getenv("GH_TOKEN") == "" {
+		if exportCredential && os.Getenv("GITHUB_TOKEN") == "" && os.Getenv("GH_TOKEN") == "" {
 			for _, key := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 				if v := strings.TrimSpace(values[key]); v != "" {
 					os.Setenv(key, v)

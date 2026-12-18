@@ -134,7 +134,6 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		return nil
 	}
 	var first *Offer
-	var selected *Round
 	used := s.occupied(now)
 	if cfg.Slots > 0 && used[name].count >= cfg.Slots {
 		return nil
@@ -147,11 +146,10 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		// Only an explicit retry makes a known attempt eligible again.
 		// Avoid resolving a whole policy for every already reviewed head.
 		a := round.attempts[name]
-		if (!s.legacy || round.confirmationSeq == 0) && a.current.result != "retry" && (a.current.result != "" || !a.requested.IsZero()) {
+		if (!s.legacy || round.confirmationSeq == 0) && a.current.result != "retry" && (a.current.result != "" && a.current.result != "failed" || !a.requested.IsZero()) {
 			continue
 		}
-		if selected != nil && (round.Priority < selected.Priority ||
-			round.Priority == selected.Priority && round.Sequence >= selected.Sequence) {
+		if first != nil && !s.ahead(j, first.Target) {
 			continue
 		}
 		d := s.decide(j, now, used)
@@ -161,7 +159,6 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		for _, r := range d.Reviewers {
 			if r.Name == name && r.Status == "ready" {
 				first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}
-				selected = round
 				break
 			}
 		}
@@ -171,6 +168,9 @@ func (s *State) Next(name string, now time.Time) *Offer {
 
 func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decision {
 	d := s.evaluate(j, now, used)
+	if s.busyCommand(j.Pull.Target) && !j.Pull.Closed && j.Hold == "" {
+		d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
+	}
 	if d.Action == "fix" {
 		if err := s.canFix(j, d, j.Pull.Target, "t3"); err != nil {
 			d.AutofixBlocked = err.Error()
@@ -199,7 +199,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		d.MaxReviewRounds = 10
 	}
 	d.Unverified = d.Unverified || stale
-	if !p.Closed && !p.Draft && !d.Unverified && j.Hold == "" && !p.ObservationOnly {
+	if !p.Closed && !p.Draft && p.SkipReason == "" && !d.Unverified && j.Hold == "" && !p.ObservationOnly {
 		if p.Behind {
 			if len(parents) > 0 {
 				d.RestackOnto = &parents[0]
@@ -268,7 +268,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		}
 		needs := status.Mode == "required"
 		required = required || needs
-		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && review.result == "" {
+		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
 			if prior := j.priorAnswer(status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
 				status.AnsweredHead, status.ObservedAt = prior.Head, prior.Observed
@@ -284,7 +284,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
 			expired = expired || needs
 			hard = hard || status.MustAnswer
-		case review.result == "unavailable":
+		case review.result == "unavailable" || review.result == "failed" && !a.requested.IsZero():
 			status.Status, status.Reason = "unavailable", "reviewer cannot review this head"
 			denied = denied || needs
 		case review.result == "running":
@@ -325,6 +325,8 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		d.Action, d.Reason = "blocked", "on hold: "+j.Hold
 	case p.Draft:
 		d.Action, d.Reason = "blocked", "pull request is a draft"
+	case p.SkipReason != "":
+		d.Action, d.Reason = "blocked", p.SkipReason
 	case stale:
 		d.Action, d.Reason = "wait", "stack base changed or is unverified, refresh the dependent PR"
 	case len(d.Findings) > 0:
@@ -399,13 +401,16 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 				continue
 			}
 			if parent != nil || j.Unverified || j.Hold != "" || q.Closed || q.Draft || q.Behind || q.Head != p.BaseHead ||
+				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
 				return nil, true
 			}
 			parent = j
 		}
 		if parent == nil {
-			if p.BaseBranch != p.DefaultBranch {
+			// A native stack may target a release or integration branch.
+			// Older snapshots only know the repository's default branch.
+			if p.BaseBranch != cmp.Or(p.StackBase, p.DefaultBranch) {
 				return nil, true
 			}
 			break
@@ -418,6 +423,17 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {
 	name := status.Name
+	if stop := s.commandBlocked(s.Jobs[d.Pull.Key()], name, now); stop != nil {
+		status.Status, status.Reason = "observing", stop.Reason
+		if stop.RetryAt != nil {
+			status.Status, status.RetryAfter = "cooldown", *stop.RetryAt
+			d.recheck(*stop.RetryAt, now)
+		}
+		return
+	}
+	if s.importDenied(d, status, now) {
+		return
+	}
 	// A GitHub retry can outlast the account cooldown while the worker
 	// still owns this request. Spare slots are for other jobs.
 	if end, held := s.activeSlot(Request{d.Pull.Target, name}, now); held {

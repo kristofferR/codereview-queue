@@ -67,7 +67,7 @@ func V3UnboundFinding(login, body string) string {
 // It is safe to explain the recovery, never to infer a new review from it.
 func V3Notice(login, body string) string {
 	if login == CodeRabbitLogin {
-		cr := CodeRabbit{RateLimitMarker: DefaultRateLimitMarker}
+		cr := CodeRabbit{RateLimitMarker: DefaultRateLimitMarker, CompletionMarker: "Review finished", CalibrationMarker: "auto-generated reply by CodeRabbit"}
 		switch {
 		case cr.IsSummaryOnlyPlan(body):
 			return "Summary-only plan. Select a reviewer that can review this repository."
@@ -75,6 +75,10 @@ func V3Notice(login, body string) string {
 			return "Reviews paused. Resume reviews or change the policy."
 		case cr.IsReviewFailure(body):
 			return "Review failed. Verify the request before reporting a retry."
+		case cr.IsReviewInProgress(body), cr.IsReviewSkipped(body), strings.Contains(body, "final_review_risk_coverage:"):
+			return ""
+		case cr.IsAutoReply(body) && (cr.IsCompletionReply(body) || cr.IsReviewAlreadyDone(body)), V3CleanReview(login, body):
+			return "Review completion has no commit witness. Verify the head before requesting another review."
 		}
 	}
 	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyComment != nil {
@@ -86,6 +90,51 @@ func V3Notice(login, body string) string {
 		}
 	}
 	return ""
+}
+
+// V3ReviewedCommit returns the single commit named in a clean summary.
+// A copied footer, a mixed activity log or a failure is not an answer.
+func V3ReviewedCommit(login, body string) string {
+	var matches [][]string
+	switch login {
+	case CodexBotLogin:
+		if IsCodexReviewSummary(body) || !IsCodexNoActionReviewCompletion(body) ||
+			IsCodexUsageLimit(body) || IsCodexReviewError(body) || codexBlobLinkRE.MatchString(body) {
+			return ""
+		}
+		matches = codexReviewedCommitRE.FindAllStringSubmatch(body, 2)
+	case GreptileLogin:
+		if ClassifyGreptileComment(body).Kind != EvCoClean || greptileCreditPauseRE.MatchString(body) ||
+			len(greptileSummaryRE.FindAllStringIndex(body, 2)) != 1 {
+			return ""
+		}
+		matches = greptileReviewedRE.FindAllStringSubmatch(body, 2)
+	}
+	if len(matches) != 1 {
+		return ""
+	}
+	return strings.ToLower(matches[0][1])
+}
+
+// V3ReviewMatches checks for contradictions in an already commit-bound
+// GitHub submission. Older submissions need not repeat the commit in text.
+func V3ReviewMatches(login, body, head string) bool {
+	if login == CodeRabbitLogin && strings.Contains(body, "final_review_risk_coverage:") {
+		return head != "" && coverageCommit(body) == head
+	}
+	if login != CodexBotLogin {
+		return true
+	}
+	if matches := codexReviewedCommitRE.FindAllStringSubmatch(body, 2); len(matches) > 1 ||
+		len(matches) == 1 && !strings.HasPrefix(head, strings.ToLower(matches[0][1])) {
+		return false
+	}
+	for _, link := range codexBlobLinkRE.FindAllStringSubmatch(body, -1) {
+		if !strings.HasPrefix(head, strings.ToLower(link[1])) {
+			return false
+		}
+	}
+	return !IsCodexReviewSummary(body) && !IsCodexReviewError(body) && !IsCodexUsageLimit(body)
 }
 
 // V3Comment requires a commit witness for PR-local verdicts. Account
@@ -120,33 +169,34 @@ func V3Comment(login, body, head string, at time.Time) (string, *time.Time) {
 		if cr.IsReviewFailure(body) || cr.IsSummaryOnlyPlan(body) || cr.IsReviewsPaused(body) {
 			return "", nil
 		}
-		if coveredClean(body, head) {
+		if head != "" && coverageCommit(body) == head && strings.Contains(body, "No actionable comments were generated in the recent review.") {
 			return "clean", nil
 		}
 		return "", nil
 	}
-	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyComment != nil {
-		ev := co.ClassifyComment(body)
-		if matches(ev.SHA) {
-			switch ev.Kind {
-			case EvCoClean:
-				return "clean", nil
-			case EvCoInProgress:
+	if login == CodexBotLogin && IsCodexReviewSummary(body) {
+		for _, run := range codexRunningRowRE.FindAllStringSubmatch(body, -1) {
+			if matches(strings.ToLower(run[1])) {
 				return "running", nil
 			}
 		}
+	} else if matches(V3ReviewedCommit(login, body)) {
+		return "clean", nil
 	}
 	return "", nil
 }
 
-func coveredClean(body, head string) bool {
-	if !strings.Contains(body, "No actionable comments were generated in the recent review.") {
-		return false
+func coverageCommit(body string) string {
+	if strings.Count(body, "final_review_risk_coverage:") != 1 {
+		return ""
 	}
-	matches := coverageRE.FindAllStringSubmatch(body, 2)
+	match := coverageRE.FindStringSubmatch(body)
 	var marker struct{ SourceCommitID, CoveredCommitID, Kind string }
-	return head != "" && len(matches) == 1 && json.Unmarshal([]byte(matches[0][1]), &marker) == nil &&
-		marker.Kind == "reviewed" && marker.SourceCommitID == head && marker.CoveredCommitID == head
+	if match == nil || json.Unmarshal([]byte(match[1]), &marker) != nil ||
+		marker.Kind != "reviewed" || marker.SourceCommitID != marker.CoveredCommitID {
+		return ""
+	}
+	return marker.CoveredCommitID
 }
 
 // V3CleanReview interprets a COMMENTED review already bound to the exact
@@ -191,7 +241,12 @@ func V3CustomCleanReview(login, body string, corpus []string) bool {
 // reviewer opts into the ordinary success contract by setting both fields.
 func V3Check(login, name, title, summary, status, conclusion string) CheckVerdict {
 	if co, ok := CoReviewerByName(login); ok && login == co.Login && co.ClassifyCheck != nil {
-		return co.ClassifyCheck(name, title, summary, status, conclusion)
+		verdict := co.ClassifyCheck(name, title, summary, status, conclusion)
+		if (verdict == CheckDoneClean || verdict == CheckDone) && !strings.EqualFold(conclusion, "success") &&
+			!(login == MacroscopeLogin && strings.EqualFold(conclusion, "skipped")) {
+			return CheckFailed
+		}
+		return verdict
 	}
 	if !strings.EqualFold(status, "completed") {
 		return CheckInProgress

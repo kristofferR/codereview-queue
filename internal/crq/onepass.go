@@ -65,7 +65,7 @@ func (s *Service) markOnePassReviewed(
 		current = false
 		changed = false
 		solver := w.EffectiveSolver(repo)
-		if !s.cfgFor(*w, repo).OnePass || solver.OnePassCampaign != campaign ||
+		if v3Fenced(w, repo) || !s.cfgFor(*w, repo).OnePass || solver.OnePassCampaign != campaign ||
 			reviewersChanged(w, repo, cfg) {
 			return ErrNoChange
 		}
@@ -413,7 +413,7 @@ func (s *Service) mergeOnePassReady(ctx context.Context, repo string, pr int) (e
 	cfg := s.cfgFor(st, repo)
 	campaign := st.EffectiveSolver(repo).OnePassCampaign
 	progress, ready := st.OnePassProgressFor(repo, pr)
-	if !cfg.OnePass || cfg.MergeMethod == "" || !ready || progress.ReadyHead == "" {
+	if v3Fenced(&st, repo) || !cfg.OnePass || cfg.MergeMethod == "" || !ready || progress.ReadyHead == "" {
 		return false, false, "", nil
 	}
 	pull, err := s.gh.GetPull(ctx, repo, pr)
@@ -480,7 +480,7 @@ func (s *Service) mergeOnePassReady(ctx context.Context, repo string, pr int) (e
 	}
 	currentCfg := s.cfgFor(current, repo)
 	currentSolver := current.EffectiveSolver(repo)
-	if !currentCfg.OnePass || currentCfg.MergeMethod == "" ||
+	if v3Fenced(&current, repo) || !currentCfg.OnePass || currentCfg.MergeMethod == "" ||
 		currentSolver.OnePassCampaign != campaign {
 		return true, false, "post-fix merge was disabled or the one-pass campaign changed", nil
 	}
@@ -495,7 +495,7 @@ func (s *Service) mergeOnePassReady(ctx context.Context, repo string, pr int) (e
 	}
 	cfg = currentCfg
 
-	result, err := s.gh.MergePull(ctx, repo, pr, pull.Head.SHA, cfg.MergeMethod)
+	result, err := s.mergeWithClaim(ctx, current.Rev, repo, pr, pull.Head.SHA, cfg.MergeMethod)
 	if err != nil {
 		return true, false, "", err
 	}
@@ -519,7 +519,7 @@ func (s *Service) invalidateOnePassReady(ctx context.Context, repo string, pr in
 	repo = NormalizeRepo(repo)
 	st, err := s.store.Update(ctx, func(st *State) error {
 		progress, ok := st.OnePassProgressFor(repo, pr)
-		if !ok || progress.ReadyHead == "" {
+		if v3Fenced(st, repo) || !ok || progress.ReadyHead == "" {
 			return ErrNoChange
 		}
 		head := progress.AttemptHead
@@ -575,6 +575,9 @@ func (s *Service) retireMerged(ctx context.Context, repo string, pr int) error {
 	}
 	repo = NormalizeRepo(repo)
 	st, err := s.store.Update(ctx, func(st *State) error {
+		if v3Fenced(st, repo) {
+			return ErrNoChange
+		}
 		changed := false
 		if round := st.Round(repo, pr); round != nil {
 			token := round.Token

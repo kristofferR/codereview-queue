@@ -1,5 +1,5 @@
-// crq-v3 owns an independent journal. GitHub access is read-only.
-// Operators can explicitly enable local T3 fix sessions.
+// crq-v3 owns an independent journal. Live effects require explicit
+// activation, and publication additionally requires a trusted validator.
 package main
 
 import (
@@ -23,14 +23,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
 
-const usage = `crq-v3 [--dir PATH] [--json] COMMAND
+const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
-  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--allow-autofix owner/repo@host]
+  serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host]
                                Own the journal, optionally permit local T3 fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
   policy [FILE]                Read or replace the ordered policy
@@ -50,6 +51,15 @@ const usage = `crq-v3 [--dir PATH] [--json] COMMAND
   autofix REPO PR --abandon N --reason TEXT   Record verified recovery of an expired receipt
   why REPO PR                  Explain the decision for a job
   wait REPO PR                 Attach until the decision leaves wait
+  next [REPO PR] [--wait]      Verify the current checkout and return one agent action
+  wait --agent [REPO PR]       Wait for an agent action on the checked out branch
+  feedback [REPO PR]           Inspect findings without claiming a job
+  unclaim [REPO PR]            Release the current checkout's manual claim
+  fixer REPO --provider ID --model NAME [--publish --validate ABSOLUTE_PATH]
+                               Run the bounded T3 fixer for an enabled repository
+  cutover check|take --repos owner/repo,... [--metered] BASELINE
+                               Check or transfer idle v2 repositories into a fresh journal
+  cutover rollback-check|rollback  Rehearse or restore v2 with the writer stopped
   next REVIEWER                Preview the next eligible handoff
   take REVIEWER [--id ID]      Record a handoff or recover its original receipt
   summary REPO PR              Render the proposed living comment
@@ -57,6 +67,8 @@ const usage = `crq-v3 [--dir PATH] [--json] COMMAND
 
 Offline commands need no server or GitHub credentials.
   catalog                      Starter reviewer catalog, no active rules
+  shadow SNAPSHOT STATUS [--repo REPO]   Compare v2 and v3 observations
+  shadow --summary REPORTS     Aggregate a JSONL comparison log
   replay TRACE [POLICY]        Replay JSONL, optionally preview a policy at the end
   replay TRACE --why REPO PR   Stream that PR's decisions at each journal record
   migrate SNAPSHOT BASELINE [--primary LOGIN] Preview a v2 export using an explicit host baseline
@@ -64,7 +76,7 @@ Offline commands need no server or GitHub credentials.
 
 Use - for stdin. event and plan also accept inline JSON.
 JSON is the default. --json also formats failures on stderr.
-The writer never executes reviewer commands or posts to GitHub.
+Watching alone never enables review posts or fixes.
 `
 
 func main() {
@@ -132,6 +144,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	fs.SetOutput(io.Discard)
 	fs.Bool("json", false, "format errors as JSON")
 	dir := fs.String("dir", defaultDir(), "directory holding the local journal and control socket")
+	agentGateway := fs.Bool("agent-gateway", false, "route interactive agent commands over the configured HTTPS gateway")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(out, usage)
@@ -147,7 +160,22 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if len(args) > 0 && args[len(args)-1] == "--json" && cmd != "summary" && cmd != "serve" {
 		args = args[:len(args)-1]
 	}
+	if *agentGateway {
+		var hasDir bool
+		fs.Visit(func(f *flag.Flag) { hasDir = hasDir || f.Name == "dir" })
+		if hasDir || !agentInvocation(cmd, args) {
+			return errors.New("--agent-gateway requires an interactive agent command without --dir")
+		}
+		gateway, err := crq.NewAgentGateway()
+		if err != nil {
+			return err
+		}
+		defer gateway.CloseIdleConnections()
+		return agentCommand(ctx, gateway, cmd, args, out)
+	}
 	switch cmd {
+	case "shadow":
+		return shadowCommand(args, in, out)
 	case "catalog":
 		if len(args) != 0 {
 			return errors.New("usage: crq-v3 catalog")
@@ -205,6 +233,17 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "serve" {
 		return serve(ctx, *dir, args)
+	}
+	if cmd == "cutover" {
+		return cutoverCommand(ctx, *dir, args, in, out)
+	}
+	if cmd == "fixer" {
+		return fixerCommand(ctx, *dir, args, out)
+	}
+	if agentInvocation(cmd, args) {
+		local := socketTransport(filepath.Join(*dir, "control.sock"))
+		defer local.CloseIdleConnections()
+		return agentCommand(ctx, local, cmd, args, out)
 	}
 	if cmd == "autofix" {
 		return fixCommand(ctx, *dir, args, in, out)
@@ -411,12 +450,16 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 	return "", "", nil, fmt.Errorf("invalid %q command or arguments, see crq-v3 help", cmd)
 }
 
-// Only the writer opens the journal. SSH can forward this Unix socket to a
-// second machine without exposing a privileged TCP endpoint.
-func request(ctx context.Context, socket, method, path string, body []byte, out io.Writer) error {
-	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+func socketTransport(socket string) *http.Transport {
+	return &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 	}}
+}
+
+// Only the writer opens the journal. Administrative and worker commands
+// remain on its private Unix socket.
+func request(ctx context.Context, socket, method, path string, body []byte, out io.Writer) error {
+	tr := socketTransport(socket)
 	defer tr.CloseIdleConnections()
 	if method == http.MethodGet && strings.HasPrefix(path, "/api/wait?") {
 		if _, err := os.Stat(socket); err != nil {

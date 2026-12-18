@@ -120,6 +120,9 @@ func (s *Service) interactiveWorkClaim(
 	persist bool,
 	forceRenewal bool,
 ) (workClaimOutcome, bool, error) {
+	if err := requireV2Owner(st, repo); err != nil {
+		return workClaimOutcome{}, false, err
+	}
 	// The unattended fix session uses `crq next` as its pre-push oracle. It
 	// already won exclusion through this exact dispatch token, so treating it
 	// as a competing interactive caller would deadlock it on its own claim.
@@ -266,9 +269,13 @@ func (s *Service) releaseInteractiveWork(ctx context.Context, repo string, pr in
 	if s.cfg.DryRun {
 		return nil
 	}
+	owner, _ := s.workClaimOwner(context.WithoutCancel(ctx))
+	return s.releaseOwnedWork(ctx, repo, pr, owner)
+}
+
+func (s *Service) releaseOwnedWork(ctx context.Context, repo string, pr int, owner string) error {
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workClaimReleaseLimit)
 	defer cancel()
-	owner, _ := s.workClaimOwner(releaseCtx)
 	_, err := s.store.Update(releaseCtx, func(st *State) error {
 		if !st.ReleaseWorkClaim(repo, pr, owner, false) {
 			return ErrNoChange
@@ -276,6 +283,53 @@ func (s *Service) releaseInteractiveWork(ctx context.Context, repo string, pr in
 		return nil
 	})
 	return err
+}
+
+// The lease bounds the request. The pending ID survives an uncertain result,
+// even if the process itself dies. A nil finish means the CAS did not win.
+func (s *Service) claimV2Write(ctx context.Context, w pendingWrite, authorize func(*State) error) (context.Context, func(bool), error) {
+	owner := w.Action + ":" + randomToken()
+	var interactive string
+	if w.Action == "tidy" {
+		interactive, _ = s.workClaimOwner(ctx)
+	}
+	st, err := s.store.Update(ctx, func(st *State) error {
+		now := s.clock().UTC()
+		claim, busy := st.WorkClaim(w.Repo, w.PR, now)
+		if busy && claim.Owner != interactive || v3Fenced(st, w.Repo) {
+			return ErrNoChange
+		}
+		for _, prior := range st.V2PendingWrites {
+			if prior.Repo == w.Repo && prior.PR == w.PR && prior.Action == w.Action {
+				return ErrNoChange
+			}
+		}
+		if err := authorize(st); err != nil {
+			return err
+		}
+		s.rememberWrite(st, owner, w)
+		// Cleanup invoked by next/loop keeps the caller's original lease.
+		if !busy {
+			st.SetWorkClaim(w.Repo, w.PR, WorkClaim{
+				Owner: owner, By: s.cfg.Host + " (" + w.Action + ")", ClaimedAt: now, ExpiresAt: now.Add(DispatchTTL),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return ctx, nil, err
+	}
+	write, ok := st.V2PendingWrites[owner]
+	if !ok {
+		return ctx, nil, nil
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, write.At.Add(DispatchTTL).Sub(s.clock()))
+	return writeCtx, func(confirmed bool) {
+		cancel()
+		if confirmed {
+			s.finishWrite(ctx, owner)
+		}
+	}, nil
 }
 
 // UnclaimWork is the explicit escape hatch when an interactive loop is being

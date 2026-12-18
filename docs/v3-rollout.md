@@ -1,0 +1,170 @@
+# Moving a repository to v3
+
+Keep the v2 gateway running throughout the transfer. Upgrade every v2
+`serve`, `autoreview` and `autofix` process to a build with writer capability
+21 before taking ownership. Verify the actual processes on both hosts.
+Wait for their capability reports and any active reviews, claims, merges
+or cleanup to settle. A missing report alone cannot prove an old process
+has stopped. Do not delete leases or force an enrollment through.
+
+If a pending v2 write blocks a transfer, inspect the reported operation with
+`crq debug recover-v2-write ID`. This reads GitHub without repeating the
+operation. Check the recorded host and sender, the exact PR and any visible
+comments. A missing comment or expired lease cannot prove that a request
+failed. Only after confirming that the sender has stopped and reconciling
+its result, run `crq debug recover-v2-write ID --confirm-stopped-and-reconciled
+--reason "how the outcome was verified"`. Then run the takeover check again.
+
+Build `./cmd/crq` and `./cmd/crq-v3` as separate executables. The v2
+binary remains the gateway and the agent entry point. Keep the v3 journal
+on one host in a mode 0700 directory outside any synchronized checkout.
+Use a different directory for each shadow, pilot or fleet writer.
+From a reviewed checkout, `CRQ_INSTALL_SOURCE_DIR="$PWD" CRQ_INSTALL_V3=1 ./install.sh`
+installs both binaries and the agent skill without restarting any daemon.
+
+## Compare in shadow mode
+
+Use a host baseline that includes the active primary. The
+[example](../examples/v3/baseline.json) shows the rule shape. For live
+use, start with `crq-v3 catalog` and supply permanent unscoped rules
+matching the actual enabled reviewers, requirements, pacing and review-once
+settings. Match the host's skip authors, labels and PR body marker to
+any fleet overrides. Shadow uses those local exclusions without reading
+live v2 state. Excluded PRs cannot qualify as a pilot cycle. A login-only
+reviewer cannot issue a command. Keep the export,
+status snapshots, comparison reports and journal private.
+
+```sh
+umask 077
+crq debug state > "$private/v2.json"
+crq-v3 migrate "$private/v2.json" "$baseline" | jq -e .policy > "$private/shadow.json"
+crq-v3 --dir "$shadow" serve --watch "$repos" --listen 127.0.0.1:7788
+```
+
+From another terminal, apply the preview once and capture pairs close in time.
+
+```sh
+crq-v3 --dir "$shadow" policy "$private/shadow.json"
+crq debug state > "$private/v2.json"
+crq-v3 --dir "$shadow" status > "$private/v3.json"
+crq-v3 shadow "$private/v2.json" "$private/v3.json" >> "$private/reports.jsonl"
+crq-v3 shadow --summary "$private/reports.jsonl"
+```
+
+The comparison also accepts gzip files and `--repo owner/repo`. Review
+coverage and capture gaps before interpreting agreement. Check different
+heads, lost holds, possible duplicate requests, withdrawn evidence and
+unverified stacks individually. A complete discovery scan can still have
+unverified PRs. A historical completion may prevent another post without
+proving the current head is clean. The shadow cannot spend a review on
+its own. Keep all agent routes on v2 during this observation.
+
+## Transfer a pilot
+
+Use the exact lowercase repository list for this writer. Start with a
+repository whose primary is disabled. Leave `--metered` off for that pilot.
+When transferring the metered fleet, give the entire account to a single
+writer in one transaction using `--metered` on both `check` and `take`.
+Other v2 metered commands will stop while this grant exists. Keep separate
+non-metered pilots out of that list.
+
+```sh
+repos=example/app
+crq-v3 --dir "$pilot" cutover check --repos "$repos" "$baseline"
+crq-v3 --dir "$pilot" cutover take --repos "$repos" "$baseline" > "$private/grant.json"
+id="$(jq -er .id "$private/grant.json")"
+crq-v3 --dir "$pilot" cutover rollback-check
+crq-v3 --dir "$pilot" serve --active "$id" --watch "$repos" --listen 127.0.0.1:7789
+```
+
+`check` reads the gateway, simulates the ownership transaction and validates
+the seed. `take` saves the previous enrollments, disables v2 for the entire
+scope in a shared compare-and-swap, saves the exact frozen export and
+creates the journal. It does not start a writer. Keep the returned ID.
+The active writer verifies the original directory, host, export, repository
+list and current ownership. Its ID incorporates a salted digest of the local
+OS machine ID. A backup on another machine cannot activate the grant even
+if that machine has the same hostname. Keep the original host available for
+rollback. The imported policy stays fixed for this transfer. When fleet
+exclusions change, restart the v3 writer to refresh the affected observations.
+A failed or interrupted takeover may have fenced the repositories. Inspect
+the saved handover and current enrollment before proceeding. Keep the
+directory for recovery.
+
+The sender reserves a command in the journal, verifies current GitHub evidence
+and v2 ownership again and sends through the single-attempt gateway. GitHub
+cannot atomically condition a comment on a branch head. A matching comment
+can recover an uncertain response after restart. A confirmed refusal
+releases the reservation without charging it. A GitHub throttle pauses
+all new comments until the recorded retry time. Missing or edited receipts
+stay reserved. Inspect `commands` and `pending_reviews` in `status`.
+Never send the command by hand to clear a wait.
+The metered slot lasts at most the v2 in-flight timeout from the original
+post. An unanswered receipt still blocks rollback and fixes for that head.
+
+Install the [agent route](v3-agent.md) only after verifying the active
+writer and its private socket. Confirm that `crq feedback` names the expected
+PR and full head on each client. Use the [second machine instructions](v3-agent.md#use-a-second-machine)
+if the checkout and the writer are on different hosts. Run one real review, fix, authorized push and fresh review
+before expanding the rollout. Check that other repositories still use v2.
+A PR with no findings tests the review path alone.
+
+## Unattended fixes
+
+Add `--allow-autofix "example/app@buildhost"` to the active writer after
+checking the v2 autofix setting. Run the fixer on the same host, with an
+explicit provider instance, model and PR scope. Start with one worker.
+
+```sh
+crq-v3 --dir "$pilot" fixer example/app --provider "$provider" --model "$model" \
+  --effort high --prs 12 --concurrency 1 --once \
+  --publish --validate "$validator"
+```
+
+Omit both publication flags to retain the result locally. Omit `--once`
+for continuous operation. Each attempt owns its receipt, T3 thread and
+private detached checkout. A question, ambiguous push, failed validation or
+recoverable interruption leaves the work available for inspection. Use the
+[receipt recovery commands](v3.md#opt-in-t3-fixes). A cancellation request
+alone cannot prove T3 stopped.
+
+The validator is a trusted absolute executable outside the checkout. A
+private copy of the verified bytes runs each time. Use absolute paths to
+any companion files. The validator
+receives no arguments and runs in a disposable worktree at the proposed
+commit with a temporary home, `PATH`, `CRQ_REPO`, `CRQ_PR`, `CRQ_BASE`
+(the original PR head) and `CRQ_COMMIT`. It must finish successfully within
+30 minutes and leave a clean worktree. The executable must stay unchanged.
+This process runs as the operator. A temporary home and a clean environment
+do not isolate the filesystem. Sandbox tests that execute repository code.
+The worker also needs a trusted project and a restricted T3 provider profile.
+Check its actual permissions. A checkout path and a prompt cannot restrict
+an agent's access to the host. Review deployment triggers before enabling
+publication. The publisher verifies
+the receipt, branch, base, current remote head and fast-forward ancestry.
+It never force-pushes. A single-use publication grant lasts six minutes.
+The writer refuses a conflicting hold or acknowledgement while Git is
+publishing, and Git must stop before the grant expires. Recheck the remote
+head after an interruption. Expiry alone never authorizes another push.
+A subsequent GitHub observation must confirm the exact new head before cleanup.
+
+## Return ownership to v2
+
+Drain the fixer and reconcile every receipt, pending review and cooldown.
+Stop the active writer. Archive its complete private directory, including
+`handover.json`, `frozen-v2.json`, `events.jsonl` and any retained checkouts.
+Keep it at the original path for rollback. Use the exact frozen bytes for
+offline rehearsal. Never restore an old export over a newer fleet state.
+
+```sh
+crq-v3 rehearse "$pilot/frozen-v2.json" "$baseline" "$pilot/events.jsonl"
+crq-v3 --dir "$pilot" cutover rollback-check
+crq-v3 --dir "$pilot" cutover rollback
+```
+
+The live check requires the exclusive journal lock. Rollback restores
+enrollments and transfers spend, holds and command history in one v2
+transaction. It can park a PR for reconciliation instead of inventing a
+clean verdict. Inspect those holds, confirm v2 ownership and remove only
+the routes for that transfer. An old writer cannot reclaim a released grant.
+Use a fresh directory for any subsequent transfer.

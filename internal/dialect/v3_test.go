@@ -61,6 +61,30 @@ func TestV3CheckRejectsNonZeroCount(t *testing.T) {
 	}
 }
 
+func TestV3ConflictingCommitMarkersCannotAnswer(t *testing.T) {
+	codex := readGolden(t, "codex/clean-summary-tada.md")
+	greptile := readGolden(t, "greptile/summary-clean.md")
+	running := readGolden(t, "codex/review-summary-running.md")
+	const prior = "605a68e7ff137a4adc5b446074aede196d4db158"
+	for _, tc := range []struct {
+		login, body, head string
+	}{
+		{CodexBotLogin, codex + strings.ReplaceAll(codex, "4d9e8bca82", "0123456789"), "4d9e8bca82"},
+		{CodexBotLogin, codex + running, "4d9e8bca82"},
+		{CodexBotLogin, codex + readGolden(t, "codex/review-error.md"), "4d9e8bca82"},
+		{GreptileLogin, greptile + strings.ReplaceAll(greptile, prior, strings.Repeat("a", 40)), prior},
+		{GreptileLogin, greptile + readGolden(t, "greptile/credits-exhausted.md"), prior},
+	} {
+		if result, _ := V3Comment(tc.login, tc.body, tc.head, time.Time{}); result == "clean" || V3ReviewedCommit(tc.login, tc.body) != "" {
+			t.Fatalf("accepted ambiguous evidence for %s", tc.login)
+		}
+	}
+	twoRuns := running + strings.ReplaceAll(running, "15d9ec9", "75d9ec9")
+	if result, _ := V3Comment(CodexBotLogin, twoRuns, "75d9ec9", time.Time{}); result != "running" {
+		t.Fatal("ignored a later running row for the current head")
+	}
+}
+
 func TestGoldenV3UnboundFinding(t *testing.T) {
 	body := readGolden(t, "greptile/additional-comments.md")
 	want := "Missing required imports timedelta and dt_util for the brew_now service"

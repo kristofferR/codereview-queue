@@ -334,21 +334,24 @@ func (s *Server) handleGatewayHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) authorizeGateway(w http.ResponseWriter, r *http.Request) bool {
-	if r.Header.Get("X-CRQ-Client") != "1" {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing crq client header"})
-		return false
-	}
-	if err := s.addressedHere(r); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-		return false
-	}
-	if !s.gatewayAuthorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{
-			"error": "the GitHub gateway requires CRQ_SERVER_TOKEN for non-loopback clients",
-		})
+	if status, reason := s.gatewayDenial(r); status != 0 {
+		writeJSON(w, status, map[string]string{"error": reason})
 		return false
 	}
 	return true
+}
+
+func (s *Server) gatewayDenial(r *http.Request) (int, string) {
+	if r.Header.Get("X-CRQ-Client") != "1" {
+		return http.StatusForbidden, "missing crq client header"
+	}
+	if err := s.addressedHere(r); err != nil {
+		return http.StatusForbidden, err.Error()
+	}
+	if !s.gatewayAuthorized(r) {
+		return http.StatusUnauthorized, "the GitHub gateway requires CRQ_SERVER_TOKEN for non-loopback clients"
+	}
+	return 0, ""
 }
 
 func (s *Server) gatewayAuthorized(r *http.Request) bool {

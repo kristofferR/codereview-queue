@@ -80,6 +80,9 @@ type Options struct {
 	// GatewayToken authenticates non-loopback gateway clients. Empty is safe
 	// only for the default loopback-bound server; the handler enforces that.
 	GatewayToken string
+	// V3AgentDir resolves an explicitly shared repo to a private local writer.
+	// Resolve each request so an operator can withdraw access immediately.
+	V3AgentDir func(repo string) (string, error)
 	// Requests reports what the gateway asked of GitHub over the last window
 	// (zero means all it has). Nil serves no accounting.
 	Requests func(window time.Duration) any
@@ -230,6 +233,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("GET /api/gateway/health", s.handleGatewayHealth)
+	mux.HandleFunc("GET /api/gateway/comment", s.handleCommentOnce)
+	mux.HandleFunc("POST /api/gateway/comment", s.handleCommentOnce)
+	mux.HandleFunc("/api/gateway/agent", s.handleV3Agent)
+	mux.HandleFunc("/api/gateway/agent/", s.handleV3Agent)
 	mux.HandleFunc("GET /api/requests", s.handleRequests)
 	mux.HandleFunc("POST /api/state-lock", s.handleStateLock)
 	mux.HandleFunc("DELETE /api/state-lock", s.handleStateUnlock)

@@ -1,0 +1,183 @@
+package v3
+
+import (
+	"fmt"
+	"time"
+)
+
+// The journal records when an interactive fixer saw its assignment. Build
+// this immutable comparison from the same evidence on live writes and replay.
+type manualAssignment struct {
+	base         string
+	confirmation uint64
+	findings     map[Finding]manualSource
+	failures     map[Check]bool
+	mergeFix     bool
+	reason       string
+}
+
+type manualSource struct {
+	Request
+	handoff   uint64
+	comment   int64
+	url, body string
+}
+
+func (j *Job) manualInputs() (*manualAssignment, []Review) {
+	p := j.Pull
+	current := &manualAssignment{confirmation: j.Rounds[p.Head].confirmationSeq, findings: make(map[Finding]manualSource),
+		failures: make(map[Check]bool), mergeFix: p.Merge == "fix", reason: p.Reason}
+	for _, c := range p.Checks {
+		if c.State == "fail" {
+			current.failures[c] = true
+		}
+	}
+	for _, f := range j.open {
+		if f.Head == "" || f.Head == p.Head {
+			current.findings[f] = manualSource{}
+		}
+	}
+	// History deduplicates redeliveries. An edit back to an earlier body
+	// can therefore be newer than the last distinct entry in history.
+	remaining := len(current.findings)
+	var evidence []Review
+	for _, rows := range [][]Review{j.observed, j.History} {
+		for i := len(rows) - 1; i >= 0 && remaining > 0; i-- {
+			r := rows[i]
+			r.Findings = nil
+			for _, f := range rows[i].Findings {
+				if seen, ok := current.findings[f]; ok && seen.Reviewer == "" {
+					current.findings[f] = manualSource{r.Request, r.Handoff, r.CommentID, r.URL, r.Body}
+					r.Findings = append(r.Findings, f)
+					remaining--
+				}
+			}
+			if len(r.Findings) > 0 {
+				evidence = append(evidence, r)
+			}
+		}
+	}
+	return current, evidence
+}
+
+func (a *manualAssignment) covers(current *manualAssignment) bool {
+	if a == nil || a.confirmation != current.confirmation || current.mergeFix && (!a.mergeFix || a.reason != current.reason) {
+		return false
+	}
+	for f, source := range current.findings {
+		if old, ok := a.findings[f]; !ok || old != source {
+			return false
+		}
+	}
+	for c := range current.failures {
+		if !a.failures[c] {
+			return false
+		}
+	}
+	return true
+}
+
+func (j *Job) recordAssignment(e WorkEvent) {
+	w := j.Work
+	if e.FixBase != "" {
+		w.assignment, _ = j.manualInputs()
+		w.assignment.base = e.FixBase
+		w.coveredCommit = ""
+	} else if e.Action == "checkpoint" && w.assignment != nil {
+		w.coveredCommit = ""
+		if e.Dirty != nil && !*e.Dirty && e.Commit != w.assignment.base {
+			if current, _ := j.manualInputs(); w.assignment.covers(current) {
+				w.coveredCommit = e.Commit
+			}
+		}
+	}
+}
+
+// ManualDecision lets an interactive fixer see past its own reservation.
+// It never grants ownership or refreshes a lease.
+func (s *State) ManualDecision(repo string, pr int, now time.Time, host string, receipt uint64) (Decision, error) {
+	d, err := s.manualDecision(repo, pr, now, host, receipt)
+	if err != nil || d.Action != "fix" && len(d.Findings) == 0 {
+		return d, err
+	}
+	current, evidence := s.Jobs[d.Pull.Key()].manualInputs()
+	d.FixEvidence = evidence
+	if w := d.Work; w != nil && w.Receipt == receipt && w.Host == host && w.Runner == "manual" && !w.Acknowledged {
+		w.Assigned = w.assignment.covers(current)
+		w.CoversFindings = w.Assigned && w.Commit != "" && w.Commit == w.coveredCommit && !w.Dirty
+	}
+	return d, nil
+}
+
+func (s *State) manualDecision(repo string, pr int, now time.Time, host string, receipt uint64) (Decision, error) {
+	d, err := s.Why(repo, pr, now)
+	if err != nil {
+		return d, err
+	}
+	p := d.Pull
+	j := s.Jobs[p.Key()]
+	if w := d.Work; w != nil && !w.Acknowledged {
+		if w.Runner != "manual" || w.Host != host || w.Receipt != receipt ||
+			w.needsAttention(now) || w.Target != p.Target || w.Pushed {
+			return d, nil
+		}
+		if w.Stack != p.Stack || w.BaseHead != p.BaseHead || w.Branch != p.Branch ||
+			w.BaseBranch != p.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+			d.Action, d.Reason = "blocked", "stack, branch or policy changed since the manual claim, reconcile the receipt"
+			return d, nil
+		}
+		d = s.evaluate(j, now, s.occupied(now))
+		d.Work = w
+		if s.busyCommand(p.Target) && !p.Closed && j.Hold == "" {
+			d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
+		}
+	}
+	if d.Action == "advance" {
+		if _, err := s.reviewActivity(j, d, p.Target); err != nil {
+			d.Action, d.Reason = "wait", err.Error()
+		}
+	}
+	if d.Action != "fix" && d.Action != "done" {
+		return d, nil
+	}
+	switch {
+	case p.ObservationOnly || !p.ManagedHead || p.ReviewBlocked || p.SkipReason != "" ||
+		p.HeadRepo != p.Repo || p.Branch == "" || p.BaseBranch == "" || p.DefaultBranch == "" || !commitRE.MatchString(p.BaseHead) ||
+		j.observedHead != p.Head || !commitRE.MatchString(p.Head):
+		d.Action, d.Reason = "blocked", "agent work needs an eligible same-repository head verified by GitHub"
+	case p.Behind:
+		d.Action, d.Reason = "blocked", "branch is behind its base, restack manually and refresh"
+	default:
+		required, err := s.reviewActivity(j, d, p.Target)
+		if err != nil {
+			d.Action, d.Reason = "wait", err.Error()
+		} else if !required {
+			d.Action, d.Reason = "blocked", "no required reviewer selected"
+		}
+	}
+	return d, nil
+}
+
+// A deadline or a concurrent GitHub answer can hide a running review
+// in the presentation status. Neither releases a worker's receipt.
+func (s *State) reviewActivity(j *Job, d Decision, target Target) (bool, error) {
+	required := false
+	for _, r := range d.Reviewers {
+		if r.Mode != "required" {
+			continue
+		}
+		required = true
+		if s.legacy && !r.InFlight && r.Status != "running" && r.Status != "requested" {
+			continue // old fix grants could outlive a deadline-masked review
+		}
+		if r.InFlight || j.Rounds[target.Head].attempts[r.Name].current.result == "running" || r.Status == "requested" {
+			return true, fmt.Errorf("wait for the active %s review before fixing", r.Name)
+		}
+		for _, req := range s.pending {
+			if req.Target == target && req.Reviewer == r.Name {
+				return true, fmt.Errorf("reconcile outstanding %s receipts before fixing", r.Name)
+			}
+		}
+	}
+	return required, nil
+}

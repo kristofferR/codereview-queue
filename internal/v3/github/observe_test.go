@@ -31,7 +31,9 @@ func connectionOf(nodes ...fields) fields {
 func pullPage() fields {
 	return fields{
 		"number": 7, "headRefOid": head, "headRefName": "feature/api", "baseRefOid": strings.Repeat("b", 40), "baseRefName": "feature/base",
-		"state": "OPEN", "title": "API change", "author": fields{"login": "alex"}, "stack": fields{"number": 17},
+		"state": "OPEN", "title": "API change", "author": fields{"login": "alex", "__typename": "User"}, "stack": fields{"number": 17},
+		"isDraft": false, "body": "", "reviewDecision": nil, "headRepository": fields{"nameWithOwner": "Org/App"},
+		"commits":   connectionOf(fields{"commit": fields{"oid": head, "committedDate": at.Add(-2 * time.Hour)}}),
 		"updatedAt": at, "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
 		"labels": connectionOf(fields{"name": "release"}), "reviews": connectionOf(),
 		"comments": connectionOf(), "reviewThreads": connectionOf(), "statusCheckRollup": nil,
@@ -49,14 +51,14 @@ func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any,
 	if !strings.HasPrefix(q, "query ") || c.calls >= len(c.pages) || vars["owner"] != "org" || vars["name"] != "app" || vars["number"] != 7 {
 		return fmt.Errorf("unexpected query %v", vars)
 	}
-	if c.noStacks && strings.Contains(q, "stack { number }") {
+	if c.noStacks && strings.Contains(q, "stack { number baseRefName }") {
 		return fmt.Errorf("Field 'stack' doesn't exist on type 'PullRequest'")
 	}
 	if c.calls == 1 && (vars["Threads"] != "cursor" || vars["skipReviews"] != true || vars["skipChecks"] != true) {
 		return fmt.Errorf("unexpected cursor %v", vars)
 	}
 	data, err := json.Marshal(fields{"repository": fields{
-		"nameWithOwner": "Org/App", "visibility": "PUBLIC", "stargazerCount": 121, "viewerPermission": c.permission,
+		"nameWithOwner": "Org/App", "visibility": "PUBLIC", "stargazerCount": 121, "viewerPermission": c.permission, "isArchived": false,
 		"licenseInfo": fields{"spdxId": "MIT"}, "defaultBranchRef": fields{"name": "feature/base"}, "pullRequest": c.pages[c.calls],
 	}})
 	c.calls++
@@ -68,9 +70,11 @@ func (c *fakeObserver) GraphQL(_ context.Context, q string, vars map[string]any,
 
 func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 	p := pullPage()
+	id := int64(4893161697)
 	approved := func(kind, sha, state string) fields {
-		return fields{"fullDatabaseId": "4893161697", "author": fields{"login": "reviewer", "__typename": kind},
-			"state": state, "commit": fields{"oid": sha}, "submittedAt": at.Add(-time.Minute)}
+		id++
+		return fields{"fullDatabaseId": fmt.Sprint(id), "author": fields{"login": "reviewer", "__typename": kind},
+			"state": state, "body": "Approved.", "commit": fields{"oid": sha}, "submittedAt": at.Add(-time.Minute)}
 	}
 	p["reviews"] = connectionOf(
 		approved("Bot", head[:9]+"123", "APPROVED"),
@@ -111,6 +115,32 @@ func TestObserveBindsEvidenceToGitHubActorAndExactHead(t *testing.T) {
 	}
 }
 
+func TestContradictorySubmissionCannotAuthorizeAFix(t *testing.T) {
+	s := queueFor(t, "codex")
+	p := pullPage()
+	body, err := os.ReadFile("../../dialect/testdata/codex/findings-outside-diff.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := fields{"__typename": "Bot", "login": "chatgpt-codex-connector"}
+	stale := fields{"fullDatabaseId": 21, "state": "COMMENTED", "author": bot,
+		"body": string(body), "submittedAt": at, "commit": fields{"oid": head}}
+	p["reviews"] = connectionOf(stale)
+	d := refresh(t, s, p)
+	claim := v3.Event{At: at, Work: &v3.WorkEvent{Target: d.Pull.Target, Action: "claim", Runner: "t3", Host: "test"}}
+	if d.Action != "review" || len(d.Findings) != 0 || d.Reviewers[0].Notice == nil || s.Check(claim) == nil {
+		t.Fatalf("contradictory review became work: %+v", d)
+	}
+	p["reviews"] = connectionOf(stale, fields{"fullDatabaseId": 22, "state": "APPROVED", "author": bot,
+		"submittedAt": at, "commit": fields{"oid": head}})
+	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
+		fields{"__typename": "StatusContext", "context": "build", "state": "FAILURE"},
+	)}
+	if d = refresh(t, s, p); d.Action != "fix" || len(d.Findings) != 0 || s.Check(claim) != nil {
+		t.Fatalf("independent CI failure should permit work without including stale feedback: %+v", d)
+	}
+}
+
 func TestOnceNeedsALivePriorSubmission(t *testing.T) {
 	p := pullPage()
 	prior := strings.Repeat("d", 40)
@@ -134,6 +164,142 @@ func TestOnceNeedsALivePriorSubmission(t *testing.T) {
 		if err != nil || d.Action != tc.action || d.Action == "done" && d.Reviewers[0].AnsweredHead != prior {
 			t.Fatalf("after %s: %+v %v", tc.state, d, err)
 		}
+	}
+}
+
+func TestOnceSummariesAndLatestHeadReviews(t *testing.T) {
+	s := v3.New()
+	cfg := v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{
+		"greptile": {Mode: "required", Once: true},
+		"codex":    {Mode: "required"},
+	}}}}
+	if _, err := s.Apply(v3.Event{At: at, Policy: &cfg}); err != nil {
+		t.Fatal(err)
+	}
+	comment := func(id int, bot, file string) fields {
+		t.Helper()
+		body, err := os.ReadFile("../../dialect/testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fields{"fullDatabaseId": id, "author": fields{"__typename": "Bot", "login": bot},
+			"createdAt": at.Add(-time.Hour), "updatedAt": at, "body": string(body)}
+	}
+	p := pullPage()
+	first := comment(7, "greptile-apps", "greptile/summary-clean.md")
+	last := comment(8, "chatgpt-codex-connector", "codex/clean-summary-tada.md")
+	p["comments"] = connectionOf(first, last)
+	const prior = "605a68e7ff137a4adc5b446074aede196d4db158"
+	if d := refresh(t, s, p); d.Action != "done" || d.Pull.Prior["greptile"].Head != prior ||
+		d.Reviewers[0].AnsweredHead != head || d.Reviewers[1].Status != "answered_once" {
+		t.Fatalf("missing prior summary or latest answer: %+v", d)
+	}
+	p["comments"] = connectionOf(last)
+	if d := refresh(t, s, p); len(d.Pull.Prior) != 0 || s.Next("greptile", at) == nil {
+		t.Fatalf("withdrawn summary still counted: %+v", d)
+	}
+	p["comments"] = connectionOf(first, last)
+	p["reviews"] = connectionOf(fields{
+		"fullDatabaseId": 9, "state": "COMMENTED", "submittedAt": at,
+		"author": fields{"__typename": "User", "login": "reviewer"},
+		"commit": fields{"oid": head[:10] + strings.Repeat("f", 30)},
+	})
+	if d := refresh(t, s, p); d.Action == "done" || d.Reviewers[0].AnsweredHead != "" {
+		t.Fatalf("ambiguous short commit counted as latest: %+v", d)
+	}
+	p["reviews"] = connectionOf()
+	p["commits"] = connectionOf(fields{"commit": fields{"oid": head, "committedDate": at.Add(time.Minute)}})
+	if d := refresh(t, s, p); d.Action == "done" || d.Reviewers[0].AnsweredHead != "" {
+		t.Fatalf("a short summary predating the commit was reused: %+v", d)
+	}
+	delete(p, "commits")
+	if d := refresh(t, s, p); d.Reviewers[0].AnsweredHead != "" {
+		t.Fatal("short summary counted without a head timestamp")
+	}
+	p["headRefOid"] = strings.Repeat("a", 40)
+	if d := refresh(t, s, p); d.Action == "done" || s.Next("codex", at) == nil || s.Next("greptile", at) != nil {
+		t.Fatalf("wrong reviewer selected on push: %+v", d)
+	}
+	first["body"] = strings.Replace(first["body"].(string), prior, prior[:10], 1)
+	if d := refresh(t, s, p); len(d.Pull.Prior) != 0 {
+		t.Fatalf("short prior commit counted for once: %+v", d)
+	}
+}
+
+func TestRunningSummaryMustNameTheCurrentHead(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/codex/review-summary-running.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := queueFor(t, "codex")
+	p := pullPage()
+	for _, commit := range []string{strings.Repeat("a", 40), head} {
+		p["comments"] = connectionOf(fields{
+			"fullDatabaseId": 12, "author": fields{"__typename": "Bot", "login": "chatgpt-codex-connector"},
+			"body": strings.ReplaceAll(string(body), "15d9ec9", commit), "createdAt": at,
+		})
+		d := refresh(t, s, p)
+		if (d.Reviewers[0].Status == "running") != (commit == head) || (s.Next("codex", at) != nil) != (commit != head) {
+			t.Fatalf("wrong activity for %s: %+v", commit, d)
+		}
+	}
+}
+
+func TestSkippedAppStatusDoesNotInvalidateReviewEvidence(t *testing.T) {
+	p := pullPage()
+	run := fields{
+		"__typename": "CheckRun", "name": "CodeRabbit", "status": "COMPLETED", "conclusion": "SKIPPED",
+		"startedAt": at, "completedAt": at.Add(-time.Second),
+		"checkSuite": fields{"app": fields{"slug": "coderabbitai"}, "commit": fields{"oid": head}},
+	}
+	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(run)}
+	s := queueFor(t, "coderabbit")
+	if d := refresh(t, s, p); d.Action != "review" || len(d.Pull.Checks) != 0 || len(s.Jobs[d.Pull.Key()].History) != 0 {
+		t.Fatalf("app-only skip was treated as evidence: %+v", d)
+	}
+	bot := s.Policy.Reviewers["greptile"]
+	run["name"] = bot.CheckName
+	run["checkSuite"].(fields)["app"] = fields{"slug": bot.AppSlug}
+	if _, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}}, s.Policy, "org/app", 7, at); err == nil {
+		t.Fatal("a configured review check finished before its start")
+	}
+	delete(run, "startedAt")
+	delete(run, "completedAt")
+	run["status"], run["conclusion"] = "QUEUED", nil
+	run["checkSuite"].(fields)["createdAt"] = at
+	if d := refresh(t, queueFor(t, "greptile"), p); d.Reviewers[0].Status != "running" || !d.Reviewers[0].ObservedAt.Equal(at) {
+		t.Fatal("the check suite did not supply the queue time")
+	}
+}
+
+func TestFailedAutomaticReviewAllowsOneHandoff(t *testing.T) {
+	s := queueFor(t, "greptile")
+	p := pullPage()
+	p["reviews"] = connectionOf(fields{
+		"fullDatabaseId": 9, "state": "APPROVED", "submittedAt": at.Add(-time.Hour),
+		"author": fields{"__typename": "Bot", "login": "greptile-apps"}, "commit": fields{"oid": head},
+	})
+	reviewer := s.Policy.Reviewers["greptile"]
+	check := fields{
+		"__typename": "CheckRun", "name": reviewer.CheckName, "status": "COMPLETED", "conclusion": "FAILURE",
+		"completedAt": at.Add(-time.Minute), "checkSuite": fields{"app": fields{"slug": reviewer.AppSlug}, "commit": fields{"oid": head}},
+	}
+	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(check)}
+	d := refresh(t, s, p)
+	offer := s.Next("greptile", at)
+	if d.Action != "review" || offer == nil || d.Reviewers[0].AnsweredHead != "" || len(d.Pull.Checks) != 0 {
+		t.Fatalf("the failure must neither certify the old answer nor fail CI: %+v", d)
+	}
+	if _, err := s.Apply(v3.Event{At: at, Request: &offer.Request}); err != nil {
+		t.Fatal(err)
+	}
+	check["completedAt"] = at
+	if d := refresh(t, s, p); d.Action != "blocked" || s.Next("greptile", at) != nil {
+		t.Fatalf("a second failure authorized another command: %+v", d)
+	}
+	delete(check, "completedAt")
+	if _, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}}, s.Policy, "org/app", 7, at); err == nil {
+		t.Fatal("accepted a failed reviewer check with no completion time")
 	}
 }
 
@@ -162,8 +328,94 @@ func TestWatchedCommandsRequireRepositoryAdministration(t *testing.T) {
 	}
 }
 
+func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
+	p := pullPage()
+	p["author"] = fields{"login": "Updater", "__typename": "Bot"}
+	p["labels"] = connectionOf(fields{"name": "release"}, fields{"name": "deferred"})
+	p["body"] = "private description"
+	filter := func(author, body string, labels []string) string {
+		if author != "updater[bot]" || body != p["body"] || !slices.Equal(labels, []string{"deferred", "release"}) {
+			t.Fatal("filter did not receive the observed author, body and labels")
+		}
+		return "skipped by policy"
+	}
+	for _, tc := range []struct {
+		repo    string
+		managed bool
+	}{{"Org/App", true}, {"fork/App", false}, {"", false}} {
+		p["headRepository"] = fields{"nameWithOwner": tc.repo}
+		client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
+		pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter)
+		if err != nil || pull.ManagedHead != tc.managed || pull.HeadRepo != strings.ToLower(tc.repo) || pull.SkipReason != "skipped by policy" {
+			t.Fatalf("pull=%+v err=%v", pull, err)
+		}
+		if data, err := json.Marshal(pull); err != nil || strings.Contains(string(data), p["body"].(string)) {
+			t.Fatal("PR body persisted with the exclusion")
+		}
+	}
+	p["author"] = nil
+	client := &fakeObserver{pages: []fields{p}, permission: "ADMIN"}
+	if pull, _, err := ObserveWithFilter(t.Context(), client, v3.Policy{}, "org/app", 7, at, filter); err != nil || pull.SkipReason == "" {
+		t.Fatalf("missing author escaped the filter: %+v %v", pull, err)
+	}
+}
+
+func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
+	person := func(login, state string, when time.Time) fields {
+		return fields{"author": fields{"login": login, "__typename": "User"}, "state": state, "submittedAt": when}
+	}
+	request := person("Sam", "CHANGES_REQUESTED", at.Add(-time.Hour))
+	for _, tc := range []struct {
+		name    string
+		changes fields
+		merge   string
+	}{
+		{"live request", fields{"reviews": connectionOf(request, person("sam", "DISMISSED", at))}, "blocked"},
+		{"simultaneous approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(-time.Hour)))}, "blocked"},
+		{"unobserved approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(time.Hour)))}, "blocked"},
+		{"new approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at))}, "fix"},
+		{"open discussion", fields{"reviewThreads": connectionOf(fields{"id": "1", "comments": connectionOf(fields{
+			"author": fields{"__typename": "User", "login": "sam"}, "url": "https://example.org/discussion",
+		})})}, "blocked"},
+		{"branch protection", fields{"mergeStateStatus": "BLOCKED"}, "blocked"},
+		{"approval required", fields{"reviewDecision": "REVIEW_REQUIRED"}, "blocked"},
+		{"approval recorded", fields{"reviewDecision": "APPROVED"}, "fix"},
+		{"changes required", fields{"reviewDecision": "CHANGES_REQUESTED"}, "blocked"},
+		{"draft", fields{"isDraft": true}, "blocked"},
+		{"unknown review", fields{"reviewDecision": "UNKNOWN"}, "wait"},
+		{"unknown mergeable", fields{"mergeable": "COMPUTING"}, "wait"},
+		{"unknown merge state", fields{"mergeStateStatus": "UNKNOWN"}, "wait"},
+		{"missing review decision", nil, "wait"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pullPage()
+			if tc.changes == nil {
+				delete(p, "reviewDecision")
+			}
+			for k, v := range tc.changes {
+				p[k] = v
+			}
+			p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
+				fields{"__typename": "StatusContext", "context": "build", "state": "FAILURE"},
+				fields{"__typename": "StatusContext", "context": "preview", "state": "PENDING"},
+			)}
+			pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
+			if err != nil || pull.Merge != tc.merge || pull.ReviewBlocked != (tc.merge != "fix") || len(pull.Checks) != 2 {
+				t.Fatalf("pull=%+v err=%v", pull, err)
+			}
+		})
+	}
+	p := pullPage()
+	p["reviewDecision"], p["mergeStateStatus"] = "REVIEW_REQUIRED", "BLOCKED"
+	s := queueFor(t, "codex")
+	if d := refresh(t, s, p); !d.Pull.ReviewBlocked || s.Next("codex", at) == nil {
+		t.Fatalf("required approval prevented requesting a review: %+v", d)
+	}
+}
+
 func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 	p := pullPage()
+	p["stack"] = fields{"number": 17, "baseRefName": "release"}
 	p["mergeStateStatus"] = "BEHIND"
 	checkRun := func(id, conclusion string) fields {
 		return fields{
@@ -186,7 +438,7 @@ func TestObserveRecordsStackBaseAndIndividualChecks(t *testing.T) {
 		client := &fakeObserver{pages: []fields{p}}
 		pull, _, err := Observe(t.Context(), client, v3.Policy{}, "org/app", 7, at)
 		if err != nil || pull.BaseBranch != "feature/base" || pull.BaseHead != strings.Repeat("b", 40) ||
-			!pull.Behind || pull.Merge != "fix" || !slices.Equal(pull.Checks, want) {
+			pull.StackBase != "release" || !pull.Behind || pull.Merge != "fix" || !slices.Equal(pull.Checks, want) {
 			t.Fatalf("pull=%+v err=%v", pull, err)
 		}
 		slices.Reverse(nodes)
@@ -217,6 +469,11 @@ func TestObservePagedThreadsAndHeadDrift(t *testing.T) {
 	if !reflect.DeepEqual(pull.Threads, map[string]bool{"thread:resolved": true, "thread:thread-id": false}) {
 		t.Fatalf("thread states=%v", pull.Threads)
 	}
+	second["commits"] = connectionOf()
+	if _, _, err := readPages(); err == nil {
+		t.Fatal("commit time disappeared during pagination")
+	}
+	second["commits"] = first["commits"]
 	first["reviewThreads"].(fields)["totalCount"] = 3
 	if _, _, err := readPages(); err == nil {
 		t.Fatal("a thread vanished during pagination")
@@ -257,7 +514,7 @@ func refresh(t *testing.T, s *v3.State, page fields) v3.Decision {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e, changed := s.Jobs[p.Key()].Observation(p, reviews); changed {
+	if e, changed := s.Observation(p, reviews); changed {
 		e.At = at
 		if _, err := s.Apply(e); err != nil {
 			t.Fatal(err)
@@ -268,6 +525,70 @@ func refresh(t *testing.T, s *v3.State, page fields) v3.Decision {
 		t.Fatal(err)
 	}
 	return d
+}
+
+func TestFencedRefreshRetiresOnlyAuthenticatedRepliesAfterClose(t *testing.T) {
+	s := v3.New()
+	apply := func(e v3.Event) uint64 {
+		t.Helper()
+		e.At = at
+		if _, err := s.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+		return s.Seq
+	}
+	cfg := queueFor(t, "codex").Policy
+	cfg.Rules[0].Scope.Repo = "org/app"
+	apply(v3.Event{Import: &v3.Import{
+		Policy: cfg, Repos: []string{"org/app"}, Primary: "coderabbit", FenceID: "pilot", WriterHost: "host",
+		SHA256: strings.Repeat("ab", 32),
+	}})
+	heads := []string{strings.Repeat("c", 40), strings.Repeat("d", 40), head}
+	p := pullPage()
+	actor := fields{"__typename": "User", "login": "chatgpt-codex-connector"}
+	var responses []fields
+	for i, sha := range heads {
+		p["headRefOid"] = sha
+		p["commits"] = connectionOf(fields{"commit": fields{"oid": sha, "committedDate": at.Add(-2 * time.Hour)}})
+		d := refresh(t, s, p)
+		req := v3.Request{Target: d.Pull.Target, Reviewer: "codex"}
+		id := apply(v3.Event{Reserve: &req})
+		apply(v3.Event{Delivery: &v3.Delivery{Handoff: id, Status: "posted", CommentID: int64(82 + i), CreatedAt: at.Add(-time.Minute), Actor: "owner"}})
+		responses = append(responses, fields{"fullDatabaseId": 90 + i, "author": actor, "state": "APPROVED", "submittedAt": at.Add(time.Duration(i-2) * time.Second), "commit": fields{"oid": sha}})
+	}
+
+	p["state"] = "CLOSED"
+	if d := refresh(t, s, p); d.Action != "closed" || len(s.PendingReviews()) != len(heads) {
+		t.Fatal("a metadata-only closure must not cancel the review", d)
+	}
+	p["reviews"] = connectionOf(responses...)
+	if d := refresh(t, s, p); d.Action != "closed" || len(s.PendingReviews()) != len(heads) {
+		t.Fatal("an unauthenticated response released the receipt", d)
+	}
+	actor["__typename"] = "Bot"
+	responses[0]["submittedAt"] = at.Add(-time.Minute)
+	body, err := os.ReadFile("../../dialect/testdata/codex/clean-summary-tada.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p["comments"] = connectionOf(fields{
+		"fullDatabaseId": 99, "author": actor, "createdAt": at.Add(-2 * time.Minute), "updatedAt": at,
+		"body": strings.Replace(string(body), head[:10], heads[0], 1),
+	})
+	if d := refresh(t, s, p); d.Action != "closed" || len(s.PendingReviews()) != 1 || s.PendingReviews()[0].Head != heads[0] {
+		t.Fatal("an unrelated or simultaneous reply or a late summary edit settled the oldest receipt", d)
+	}
+	responses[0]["submittedAt"] = at.Add(-2 * time.Second)
+	if d := refresh(t, s, p); d.Action != "closed" || len(s.PendingReviews()) != 0 || s.NextCommand("codex", at) != nil || d.Pull.Prior["codex"].Head != heads[1] {
+		t.Fatal("the closed PR did not retire all receipts or remember the latest prior answer", d)
+	}
+	p["title"] = "Edited"
+	d := refresh(t, s, p)
+	seq := s.Seq
+	refresh(t, s, p)
+	if d.Pull.Title != "Edited" || s.Seq != seq || len(s.Jobs[d.Pull.Key()].History) != 1 {
+		t.Fatal("metadata refresh lost or duplicated the answer")
+	}
 }
 
 func TestResolvedThreadKeepsOnlyTheSubmittedAnswer(t *testing.T) {
@@ -369,15 +690,22 @@ func TestObserveRequiresCompleteEvidence(t *testing.T) {
 	}{
 		{"no stack or checks", fields{"stack": nil}, "ready"},
 		{"missing connection", fields{"reviews": nil}, ""},
+		{"missing draft state", fields{"isDraft": nil}, ""},
+		{"missing body", fields{"body": nil}, ""},
 		{"missing base branch", fields{"baseRefName": ""}, ""},
 		{"missing count", fields{"reviews": fields{"nodes": []fields{}, "pageInfo": fields{"hasNextPage": false}}}, ""},
+		{"duplicate comment", fields{"comments": connectionOf(fields{"fullDatabaseId": 5}, fields{"fullDatabaseId": 5})}, ""},
 		{"truncated head", fields{"headRefOid": head[:9]}, ""},
+		{"different tip", fields{"commits": connectionOf(fields{"commit": fields{"oid": strings.Repeat("b", 40)}})}, ""},
 		{"missing tail", fields{"reviews": fields{"totalCount": 1, "nodes": []fields{}, "pageInfo": fields{}}}, ""},
 		{"different commit", fields{"statusCheckRollup": fields{"commit": fields{"oid": "other"}, "contexts": connectionOf()}}, ""},
 		{"stale check suite", fields{"statusCheckRollup": fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
 			"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": fields{"commit": fields{"oid": "other"}},
 		})}}, ""},
 		{"unknown merge status", fields{"mergeStateStatus": ""}, "wait"},
+		{"unknown conclusion", fields{"statusCheckRollup": fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
+			"__typename": "CheckRun", "status": "COMPLETED", "checkSuite": fields{"commit": fields{"oid": head}},
+		})}}, "wait"},
 		{"pending status", fields{"statusCheckRollup": fields{"commit": fields{"oid": head}, "contexts": connectionOf(fields{
 			"__typename": "StatusContext", "context": "preview", "state": "PENDING",
 		})}}, "wait"},

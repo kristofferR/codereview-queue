@@ -472,13 +472,13 @@ func TestInvalidationRequiresCompleteObservation(t *testing.T) {
 	if !d.Unverified || s.Next("bot", s.Now) != nil {
 		t.Fatal("partial observation cleared invalidation")
 	}
-	e, changed := s.Jobs[p.Key()].Observation(p, reviews)
+	e, changed := s.Observation(p, reviews)
 	if !changed || !e.Snapshot {
 		t.Fatal("identical evidence did not confirm a fresh complete observation")
 	}
 	apply(t, s, e)
 	why(t, s, p.Target, s.Now, "done")
-	if _, changed := s.Jobs[p.Key()].Observation(p, reviews); changed {
+	if _, changed := s.Observation(p, reviews); changed {
 		t.Fatal("identical verified observation was not skipped")
 	}
 }

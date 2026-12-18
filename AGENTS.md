@@ -16,6 +16,15 @@ The writer records ownership before launch. A lost heartbeat requires recovery,
 and an unacknowledged result keeps the stack reserved. Never use a live
 provider or production checkout in integration tests.
 
+Only an explicitly activated writer may send a GitHub review command.
+The [rollout guide](docs/v3-rollout.md) covers the v2 ownership transaction,
+import, agent routes and rollback. `internal/v3/dispatch` performs the final
+checks through the gateway and sends at most once per durable reservation.
+Recover an uncertain command by reading the authenticated receipt. Never
+resend it. Preserve the entire stopped writer directory for rollback.
+Only explicitly shared agent routes can use the authenticated HTTPS
+gateway from another host. Keep administrative and worker operations local.
+
 ## Contributor pull requests
 
 - PRs from contributors other than `kristofferR` must include `AI models used: None`

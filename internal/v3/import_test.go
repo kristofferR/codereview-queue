@@ -1,0 +1,198 @@
+package v3
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func pilotSeed() Import {
+	p := *fixPolicy()
+	p.Rules[0].Scope.Repo = "o/r"
+	return Import{
+		SHA256: strings.Repeat("ab", 32), Repos: []string{"o/r"}, Primary: "bot", Policy: p,
+		Jobs: map[string]ImportedJob{},
+	}
+}
+
+func TestImportedHeadCanUseAnotherMatchingReceipt(t *testing.T) {
+	j := ImportedJob{ReviewedHeads: []string{"abcdef0", "abcdef012"}}
+	rounds := map[string]*Round{"abcdef0999": {}}
+	if !j.reviewed("abcdef0123", rounds) || j.reviewed("abcdef0777", rounds) {
+		t.Fatal("an occupied short prefix hid a free receipt or counted twice")
+	}
+}
+
+func TestImportNeedsOneFreshScopedSeed(t *testing.T) {
+	for _, edit := range []func(*Import){
+		func(m *Import) { m.FenceID = "only" },
+		func(m *Import) { m.WriterHost = "only" },
+		func(m *Import) { m.FenceID, m.WriterHost = "ready", "../host" },
+		func(m *Import) { m.Policy.Rules[0].Scope.Repo = "" },
+		func(m *Import) { m.Jobs["o/else#1"] = ImportedJob{Hold: true} },
+		func(m *Import) { m.Jobs["o/r#2"] = ImportedJob{Queued: true} },
+		func(m *Import) { m.Fires = []time.Time{base.Add(time.Second)} },
+	} {
+		m := pilotSeed()
+		edit(&m)
+		if _, err := New().Apply(Event{At: base, Import: &m}); err == nil {
+			t.Fatal("accepted invalid seed")
+		}
+	}
+	m := pilotSeed()
+	s := New()
+	apply(t, s, Event{At: base, Policy: &Policy{Reviewers: m.Policy.Reviewers}})
+	apply(t, s, Event{Import: &m})
+	if _, err := s.Apply(Event{At: s.Now, Import: &m}); err == nil {
+		t.Fatal("reseeded a journal")
+	}
+	p := Pull{Target: Target{Repo: "o/r", PR: 1, Head: "a"}}
+	apply(t, s, Event{Pull: &p})
+	if !why(t, s, p.Target, s.Now, "wait").Unverified || s.Next("bot", s.Now) != nil {
+		t.Fatal("metadata alone admitted an imported job")
+	}
+	// Broadening the policy later cannot expand the imported scope.
+	apply(t, s, Event{Policy: fixPolicy()})
+	outside := Pull{Target: Target{Repo: "o/other", PR: 1, Head: "a"}}
+	apply(t, s, Event{Pull: &outside, Snapshot: true})
+	if s.Next("bot", s.Now) != nil {
+		t.Fatal("offered an out-of-scope job")
+	}
+	apply(t, s, Event{Pull: &p, Snapshot: true})
+	if offer := s.Next("bot", s.Now); offer == nil || offer.Target != p.Target {
+		t.Fatal("verified job did not become eligible")
+	}
+}
+
+func TestImportUnmeteredPilotCannotSpend(t *testing.T) {
+	m := pilotSeed()
+	m.FenceID, m.WriterHost = "id-4", "host"
+	m.Policy.Reviewers["free"] = Reviewer{Model: "local"}
+	m.Policy.Rules[0].Reviewers["free"] = Selection{Mode: "required"}
+	s := New()
+	apply(t, s, Event{At: base, Import: &m})
+	p := Pull{Target: Target{Repo: "o/r", PR: 1, Head: "a"}}
+	apply(t, s, Event{Snapshot: true, Pull: &p})
+	if s.Next("free", s.Now) == nil {
+		t.Fatal("an unmetered pilot needs no v2 account grant")
+	}
+	if s.Next("bot", s.Now) != nil {
+		t.Fatal("a pilot spent the metered reviewer's account without a grant")
+	}
+}
+
+func TestImportReplaysOrderHoldsAndWeeklySpend(t *testing.T) {
+	m := pilotSeed()
+	n := 1
+	m.WeeklyLimit = &n
+	reset := base.Add(time.Hour)
+	m.Fires = []time.Time{reset.Add(-fireWindow)}
+	m.Jobs["o/r#2"] = ImportedJob{Queued: true, Head: "aaaaaaa", Sequence: 8}
+	m.Jobs["o/r#3"] = ImportedJob{Queued: true, Head: "bbbbbbb", Sequence: -1}
+	m.Jobs["o/r#4"] = ImportedJob{Queued: true, Head: "ccccccc", Sequence: -2, Hold: true}
+	var journal bytes.Buffer
+	appendRecord := func(e Event) {
+		if e.At.IsZero() {
+			e.At = base
+		}
+		e.Version = JournalVersion
+		if err := json.NewEncoder(&journal).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replay := func() *State {
+		s, err := Replay(bytes.NewReader(journal.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	appendRecord(Event{Import: &m})
+	for i, h := range []string{"new", "aaaaaaa1", "bbbbbbb2", "ccccccc3"} {
+		appendRecord(Event{Snapshot: true, Pull: &Pull{Target: Target{Repo: "o/r", PR: i + 1, Head: h}}})
+	}
+	s := replay()
+	at := reset.Add(time.Nanosecond)
+	if s.Next("bot", reset) != nil {
+		t.Fatal("spent at the inclusive weekly boundary")
+	}
+	if next := s.Next("bot", at); next == nil || next.PR != 3 {
+		t.Fatalf("lost the imported priority: %+v", next)
+	}
+	held := s.Jobs["o/r#4"].Pull.Target
+	why(t, s, held, at, "blocked")
+	newPR := s.Jobs["o/r#1"].Pull.Target
+	appendRecord(Event{At: at, Prioritize: &newPR})
+	s = replay()
+	next := s.Next("bot", at)
+	if next == nil || next.Target != newPR {
+		t.Fatal("explicit priority did not override the import")
+	}
+	appendRecord(Event{At: at, Request: &next.Request})
+	if replay().Next("bot", at.Add(time.Second)) != nil {
+		t.Fatal("replay refunded the new metered handoff")
+	}
+}
+
+func TestImportPendingConfirmationAndCountedHeads(t *testing.T) {
+	m := pilotSeed()
+	n := 1
+	m.Policy.Rules[0].MaxReviewRounds = &n
+	cutoff := base.Add(-time.Hour)
+	m.Jobs["o/r#1"] = ImportedJob{
+		Head: "123456789", ReviewedHeads: []string{"123456789"}, ConfirmationAfter: cutoff,
+		Commands: []ImportedCommand{{Reviewer: "bot", Head: "123456789", ID: 4, At: cutoff.Add(-time.Minute)}},
+	}
+	s := New()
+	apply(t, s, Event{At: base, Import: &m})
+	p := Pull{Target: Target{Repo: "o/r", PR: 1, Head: "123456789abc"}, Merge: "ready"}
+	refresh := func(at time.Time) {
+		apply(t, s, Event{Snapshot: true, Pull: &p, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: at}}})
+	}
+	refresh(cutoff)
+	if d := why(t, s, p.Target, s.Now, "review"); d.ReviewedHeads != 1 || !d.ConfirmationAfter.Equal(cutoff) {
+		t.Fatalf("pre-confirmation evidence promoted or charged twice: %+v", d)
+	}
+	refresh(base)
+	if why(t, s, p.Target, s.Now, "done").ReviewedHeads != 1 {
+		t.Fatal("same head was charged twice")
+	}
+	p.Head = "123456789def"
+	apply(t, s, Event{Snapshot: true, Pull: &p})
+	why(t, s, p.Target, s.Now, "blocked")
+}
+
+func TestImportOnlyExplicitRetryCanReplaceAnOutstandingCommand(t *testing.T) {
+	m := pilotSeed()
+	at := base.Add(time.Hour)
+	for i := 1; i <= 4; i++ {
+		j := ImportedJob{Head: "a"}
+		switch i {
+		case 1, 2:
+			j.Commands = []ImportedCommand{{Reviewer: "bot", Head: "a", ID: int64(i), At: base}}
+			if i == 2 {
+				j.Queued = true
+				j.RetryAt = at
+			}
+		case 3:
+			j.Finalized = true
+		case 4:
+			j.Uncertain = true
+		}
+		m.Jobs[Key("o/r", i)] = j
+	}
+	s := New()
+	apply(t, s, Event{At: base, Import: &m})
+	for i := 1; i <= 4; i++ {
+		p := Pull{Target: Target{Repo: "o/r", PR: i, Head: "a"}, Merge: "ready"}
+		apply(t, s, Event{Snapshot: true, Pull: &p})
+	}
+	if s.Next("bot", s.Now) != nil {
+		t.Fatal("duplicate or premature request")
+	}
+	if next := s.Next("bot", at); next == nil || next.PR != 2 {
+		t.Fatalf("retry did not survive the response deadline: %+v", next)
+	}
+}

@@ -333,10 +333,15 @@ var (
 	detailHeaderRE = regexp.MustCompile("^`?([0-9]+)(?:\\s*-\\s*([0-9]+))?`?: *(.*)$")
 	// Per-finding summaries carry a full location below the summary instead of
 	// grouping line-only headers beneath a "<path> (N)" summary.
-	detailLocationRE = regexp.MustCompile("^`([^`]+):([0-9]+)(?:\\s*-\\s*[0-9]+)?`$")
-	promptBlockRE    = regexp.MustCompile("(?is)<summary>[^<]*(?:Prompt for all review comments with AI agents|Prompt to fix review comments)[^<]*</summary>.*?```\\s*(.*?)\\s*```")
-	promptFileRE     = regexp.MustCompile("^In (?:`@([^`]+)`|@([^:]+)):$")
-	promptBulletRE   = regexp.MustCompile("^- (?:Around line|Line)\\s+([0-9]+)(?:\\s*-\\s*([0-9]+))?:\\s*(.*)$")
+	detailLocationRE  = regexp.MustCompile("^`([^`]+):([0-9]+)(?:\\s*-\\s*[0-9]+)?`$")
+	promptBlockRE     = regexp.MustCompile("(?is)<summary>[^<]*(?:Prompt for all review comments with AI agents|Prompt to fix review comments)[^<]*</summary>.*?```\\s*(.*?)\\s*```")
+	promptFileRE      = regexp.MustCompile("^In (?:`@([^`]+)`|@([^:]+)):$")
+	promptBulletRE    = regexp.MustCompile("^- (?:Around line|Line)\\s+([0-9]+)(?:\\s*-\\s*([0-9]+))?:\\s*(.*)$")
+	preMergeFailureRE = regexp.MustCompile(`^(?:(?:[ \t]*|---|<!--[^<>\n]*-->)\n)*\*\*(Failed pre-merge checks \([1-9][0-9]*\))\*\*(?:\n|$)`)
+	preMergeMarkerRE  = regexp.MustCompile("(?i)<!--|-->|</?(?:pre|code)\\b[^>]*>|`+")
+	preMergeRangeRE   = regexp.MustCompile(`(?m)^<details>\n<summary>(?:📥 |<picture>[^\n]*</picture> )?Commits</summary>\n` +
+		`(?:<dl>\n<dd>\n<br>\n)?\n?Reviewing files that changed (?:from the base of the PR and )?between [0-9a-f]{40} and ([0-9a-f]{40})\.\n` +
+		`\n?(?:</dd>\n</dl>\n)?</details>$`)
 )
 
 func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []Finding {
@@ -423,8 +428,8 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 
 // ParseCodeRabbitSubmittedFindings keeps body-only findings, including prompt
 // items outside the diff. Inline prompt quotes are owned by review threads.
-func ParseCodeRabbitSubmittedFindings(body string, review ReviewMeta) []Finding {
-	body = StripMarkdownQuote(body)
+func ParseCodeRabbitSubmittedFindings(raw string, review ReviewMeta) []Finding {
+	body := StripMarkdownQuote(raw)
 	out := ParseDetailedReviewFindings(body, review, CodeRabbitLogin)
 	type location struct {
 		path string
@@ -439,9 +444,87 @@ func ParseCodeRabbitSubmittedFindings(body string, review ReviewMeta) []Finding 
 			out = append(out, f)
 		}
 	}
+	if title := preMergeFailure(raw, review.CommitID); title != "" {
+		out = append(out, Finding{
+			Bot: CodeRabbitLogin, Title: title, Body: raw,
+			ReviewID: review.ID, Commit: ShortOID(review.CommitID), URL: review.HTMLURL,
+			Source: "review_body", CreatedAt: review.SubmittedAt,
+		})
+	}
 	return out
 }
 
+// A check-only submission has no inline location. Require its own commit
+// section and leading heading. Never promote examples in the check text.
+func preMergeFailure(raw, head string) string {
+	if !strings.Contains(raw, "**Failed pre-merge checks (") {
+		return ""
+	}
+	body := strings.ReplaceAll(raw, "\r\n", "\n")
+	title := preMergeFailureRE.FindStringSubmatch(body)
+	if title == nil {
+		return ""
+	}
+	ranges := preMergeRangeRE.FindAllStringSubmatch(reportMetadata(body), 2)
+	if len(ranges) != 1 || ranges[0][1] != head {
+		return ""
+	}
+	return title[1]
+}
+
+// A suggested fix can quote the report itself. Read code and comment
+// boundaries in order so a literal marker in one cannot close another.
+func reportMetadata(body string) string {
+	var visible strings.Builder
+	var fence string
+	var sample []string
+	var comment bool
+	for raw := range strings.Lines(body) {
+		line := strings.TrimSpace(raw)
+		if fence != "" {
+			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if !comment && len(sample) == 0 {
+			if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+				fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
+				visible.WriteString("...\n")
+				continue
+			}
+			visible.WriteString(raw)
+		}
+		var inline string
+		for _, marker := range preMergeMarkerRE.FindAllString(line, -1) {
+			switch {
+			case comment:
+				comment = marker != "-->"
+			case inline != "":
+				if marker == inline {
+					inline = ""
+				}
+			case marker == "<!--":
+				comment = true
+			case marker[0] == '`':
+				if len(sample) == 0 {
+					inline = marker
+				}
+			case strings.HasPrefix(marker, "</"):
+				if n := len(sample); n > 0 && strings.EqualFold(marker, sample[n-1]) {
+					sample = sample[:n-1]
+				}
+			case marker[0] == '<':
+				if strings.HasPrefix(strings.ToLower(marker), "<pre") {
+					sample = append(sample, "</pre>")
+				} else {
+					sample = append(sample, "</code>")
+				}
+			}
+		}
+	}
+	return visible.String()
+}
 func ParsePromptReviewFindings(body string, review ReviewMeta, bot string) []Finding {
 	return parsePromptReviewFindings(body, review, bot, false)
 }

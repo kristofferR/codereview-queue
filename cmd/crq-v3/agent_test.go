@@ -1,0 +1,453 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
+)
+
+type agentFixture struct {
+	t              *testing.T
+	dir            string
+	c              *control
+	stop           func()
+	p              v3.Pull
+	reads          atomic.Int32
+	live           atomic.Pointer[v3.Event]
+	editDuringRead atomic.Bool
+}
+
+func fixtureGit(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "GIT_CONFIG_NOSYSTEM=1"}
+	b, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, b)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func agentCommit(t *testing.T) string {
+	fixtureGit(t, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "test: record fixture state")
+	return fixtureGit(t, "rev-parse", "HEAD")
+}
+
+func newAgentFixture(t *testing.T, active bool) *agentFixture {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("CRQ_V3_AGENT_ID", "first")
+	t.Setenv("CRQ_V3_ROUTE_REPO", "")
+	fixtureGit(t, "init", "-qb", "feature")
+	fixtureGit(t, "remote", "add", "origin", "git@github.com:O/R.git")
+	head := agentCommit(t)
+	f := &agentFixture{t: t, dir: t.TempDir(), p: v3.Pull{
+		Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, Branch: "feature", HeadRepo: "o/r", ManagedHead: true,
+		BaseBranch: "main", DefaultBranch: "main", BaseHead: strings.Repeat("a", 40), Merge: "ready"}}
+	f.c, f.stop = startWith(t, f.dir, func(c *control) {
+		var err error
+		if active {
+			c.active = &authority{scope: &v3.Import{Repos: []string{"o/r"}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+		}
+		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
+			func(context.Context, []string, func(string, int)) error { return nil },
+			func(context.Context, string, int) error {
+				f.reads.Add(1)
+				if f.editDuringRead.Swap(false) {
+					if err := os.WriteFile("local-edit", []byte("preserve"), 0600); err != nil {
+						return err
+					}
+				}
+				if e := f.live.Load(); e != nil {
+					return c.write(func(*v3.State, time.Time) (v3.Event, error) { return *e, nil })
+				}
+				return nil
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	cli(t, f.dir, "rule", "set", "review", "o/r", "--require", "codex")
+	return f
+}
+
+func TestAgentRefreshDoesNotReleaseNewEdits(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge = "fix"
+	f.seed(f.snapshot("clean"))
+	claim := f.report("fix", "next")
+	f.p.Merge = "ready"
+	clean := f.snapshot("clean")
+	f.live.Store(&clean)
+	f.editDuringRead.Store(true)
+	r := f.report("blocked", "next")
+	if r.Receipt != claim.Receipt || r.Work.Acknowledged || !strings.Contains(r.Reason, "checkout changed") {
+		t.Fatal("a slow verification released local edits")
+	}
+	f.reject("--reason", "unclaim")
+}
+
+func TestAgentChangedCheckoutCannotClaim(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge = "fix"
+	f.seed(f.snapshot("clean"))
+	f.editDuringRead.Store(true)
+	f.report("blocked", "next")
+	if r := f.report("", "feedback"); r.Work != nil || f.reads.Load() != 1 {
+		t.Fatal("a changed checkout reserved the stack or repeated verification")
+	}
+}
+
+func TestAgentParentMoved(t *testing.T) {
+	f := newAgentFixture(t, true)
+	parent := f.p
+	parent.PR, parent.Branch, parent.Stack = 2, "parent", "7"
+	parent.Head, parent.BaseHead = f.p.BaseHead, strings.Repeat("b", 40)
+	f.p.BaseBranch, f.p.Stack, f.p.Merge = parent.Branch, parent.Stack, "fix"
+	f.seed(v3.Event{Pull: &parent, Snapshot: true})
+	f.seed(f.snapshot("clean"))
+	claim := f.report("fix", "next")
+	a := agentIntent{Target: f.p.Target, Host: claim.Work.Host, Receipt: claim.Receipt, LocalHead: agentCommit(t),
+		Branch: f.p.Branch, Stack: f.p.Stack, BaseBranch: f.p.BaseBranch, BaseHead: f.p.BaseHead, PolicyRevision: claim.PolicyRevision}
+	sock := socketTransport(f.dir + "/control.sock")
+	defer sock.CloseIdleConnections()
+	verified, err := agentRequest[agentIntent](t.Context(), sock, "/api/agent/verify", &a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent.Head = strings.Repeat("c", 40)
+	f.seed(v3.Event{Pull: &parent, Snapshot: true})
+	if _, err := agentRequest[agentView](t.Context(), sock, "/api/agent", &verified); err == nil || !strings.Contains(err.Error(), "journal changed") {
+		t.Fatalf("accepted stale parent: %v", err)
+	}
+	if r := f.report("", "feedback"); r.Work.Commit != "" || !r.Unverified {
+		t.Fatal("stale parent allowed a checkpoint")
+	}
+}
+
+func TestAgentExpiredReceiptAndCancellation(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge = "fix"
+	f.seed(f.snapshot("clean"))
+	r := f.report("fix", "next")
+	a := agentIntent{Target: f.p.Target, Host: r.Work.Host, Receipt: r.Receipt, Branch: f.p.Branch, BaseHead: f.p.BaseHead,
+		BaseBranch: f.p.BaseBranch, PolicyRevision: r.PolicyRevision}
+	r.Work.Expired = true
+	for _, head := range []string{f.p.Head, agentCommit(t)} {
+		a.LocalHead = head
+		if ev, err := a.work(r.Decision, r.Work.Updated.Add(v3.WorkLease)); err != errUnchanged {
+			t.Fatalf("expired manual receipt produced %q (%v)", ev.Action, err)
+		}
+	}
+	f.seed(v3.Event{Work: &v3.WorkEvent{Target: f.p.Target, Host: a.Host, Receipt: a.Receipt, Action: "cancel"}})
+	if r := f.report("blocked", "next"); !r.Work.CancelRequested || r.Work.Commit != "" {
+		t.Fatal("canceled work authorized a push")
+	}
+}
+
+func (f *agentFixture) snapshot(result string) v3.Event {
+	p := f.p
+	e := v3.Event{Pull: &p, Snapshot: true}
+	if result != "" {
+		e.Reviews = []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: result, Observed: time.Now().UTC()}}
+	}
+	return e
+}
+
+func (f *agentFixture) findings(body string, ids ...string) v3.Event {
+	e := f.snapshot("findings")
+	e.Reviews[0].Body = body
+	for _, id := range ids {
+		e.Reviews[0].Findings = append(e.Reviews[0].Findings, v3.Finding{ID: id, Title: "Check this condition", Head: f.p.Head, Path: "main.go", Line: 10})
+	}
+	return e
+}
+
+func TestAgentCheckpointMatchesFindings(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("Boundary case", "one"))
+	first := f.report("fix", "next")
+	f.report("fix", "next") // no change to the checkout
+	commit := agentCommit(t)
+	r := f.report("push", "next")
+	if r.Work.Commit != commit || !r.Work.CoversFindings || r.Receipt != first.Receipt || len(r.Findings) != 1 || !r.ConfirmationAfter.IsZero() {
+		t.Fatalf("checkpoint lost the assignment or resolved remote work: %+v", r)
+	}
+	if r := f.report("", "feedback"); len(r.Findings) != 1 || r.Converged {
+		t.Fatal("checkpoint removed open reviewer evidence")
+	}
+	newEvidence := f.findings("Boundary case", "one", "two")
+	f.seed(newEvidence)
+	if r := f.report("fix", "next"); r.Work.CoversFindings || len(r.Findings) != 2 {
+		t.Fatal("prior commit covered a newly discovered finding")
+	}
+	f.report("fix", "next")
+	agentCommit(t)
+	f.report("push", "next")
+	f.seed(f.findings("Edited guidance", "one", "two"))
+	f.report("fix", "next")
+	agentCommit(t)
+	f.report("push", "next")
+	// The earlier body is already in deduplicated history.
+	f.seed(newEvidence)
+	if r := f.report("fix", "next"); len(r.FixEvidence) != 1 || r.FixEvidence[0].Body != "Boundary case" {
+		t.Fatal("a reverted edit reused an obsolete body")
+	}
+}
+
+func TestAgentCheckpointGates(t *testing.T) {
+	f := newAgentFixture(t, true)
+	e := f.findings("Initial evidence", "one")
+	f.seed(e)
+	f.report("fix", "next")
+	agentCommit(t)
+	f.p.Merge = "wait"
+	f.seed(f.findings("Initial evidence", "one"))
+	f.report("hold", "next")
+	f.seed(f.snapshot("running"))
+	f.report("hold", "next")
+	f.seed(e)
+	f.report("push", "next")
+	f.p.Merge, f.p.Reason = "fix", "CI failed: ci"
+	f.p.Checks = []v3.Check{{Name: "ci", State: "fail"}, {Name: "build", State: "pending"}}
+	f.seed(f.findings("Initial evidence", "one"))
+	f.report("fix", "next")
+	agentCommit(t)
+	f.report("hold", "next")
+	f.p.Checks = []v3.Check{{Name: "ci", State: "fail"}}
+	f.seed(f.findings("Initial evidence", "one"))
+	f.report("push", "next")
+}
+
+func TestAgentUnchangedDismissal(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("Feedback", "one"))
+	f.report("fix", "next")
+	resolve := v3.Event{Resolve: &v3.Resolution{Target: f.p.Target, ID: "one", Reason: "intentional behavior"}}
+	f.seed(resolve)
+	if r := f.report("wait", "next"); r.ConfirmationAfter.IsZero() {
+		t.Fatal("missing confirmation")
+	}
+	f.seed(f.findings("Feedback", "one"))
+	f.report("fix", "next")
+	f.seed(resolve)
+	f.report("blocked", "next")
+}
+
+func (f *agentFixture) seed(e v3.Event) {
+	f.t.Helper()
+	if err := f.c.write(func(*v3.State, time.Time) (v3.Event, error) { return e, nil }); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *agentFixture) report(want string, args ...string) agentReport {
+	f.t.Helper()
+	raw := cli(f.t, f.dir, args...)
+	var r agentReport
+	if err := json.Unmarshal([]byte(raw), &r); err != nil || r.Action != want || r.Repo != "o/r" || r.PR != 1 {
+		f.t.Fatalf("agent %v: want %q, got %q %q (%v) %s", args, want, r.Action, r.Reason, err, raw)
+	}
+	return r
+}
+
+func (f *agentFixture) reject(want string, args ...string) {
+	f.t.Helper()
+	err := run(f.t.Context(), append([]string{"--dir", f.dir}, args...), strings.NewReader(""), io.Discard)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		f.t.Fatalf("want %q, got %v", want, err)
+	}
+}
+
+func TestAgentClaimPushAndObserve(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge, f.p.Reason = "fix", "CI failed: test"
+	f.p.Checks = []v3.Check{{Name: "test", State: "fail", ID: "345"}}
+	f.seed(f.snapshot("clean"))
+	if r := f.report("", "feedback", "o/r", "1"); len(r.Findings) != 1 || r.Findings[0].CheckID != "345" || r.Work != nil || f.reads.Load() != 0 {
+		t.Fatalf("feedback lost check or mutated the writer: %+v", r)
+	}
+	r := f.report("fix", "next")
+	if r.Receipt == 0 || r.Work == nil || r.Work.Receipt != r.Receipt || f.reads.Load() != 1 {
+		t.Fatalf("missing verified claim: %+v", r)
+	}
+	id := strconv.FormatUint(r.Receipt, 10)
+	t.Setenv("CRQ_V3_AGENT_ID", "other")
+	f.report("wait", "next", "o/r", "1")
+	f.reject("different checkout", "next", "o/r", "1", "--receipt", id)
+	t.Setenv("CRQ_V3_AGENT_ID", "first")
+	if err := os.WriteFile("local-change", []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.report("fix", "next", "--receipt", id); !r.LocalWork || r.Receipt == 0 {
+		t.Fatal("untracked edits lost")
+	}
+	f.reject("--reason", "unclaim")
+	fixtureGit(t, "add", "local-change")
+	commit := agentCommit(t)
+	if r := f.report("push", "wait", "o/r", "1", "--agent"); r.Work.Commit != commit || r.LocalHead != commit || r.Head != f.p.Head || r.Receipt == 0 {
+		t.Fatalf("bad checkpoint: %+v", r)
+	}
+	f.p.Merge, f.p.Head, f.p.Checks = "ready", commit, nil
+	fresh := f.snapshot("")
+	f.live.Store(&fresh)
+	r = f.report("wait", "next")
+	if !r.Work.Pushed || !r.Work.Acknowledged || r.Receipt != 0 || r.RecheckAfter == nil {
+		t.Fatalf("published work not acknowledged: %+v", r)
+	}
+	f.live.Store(nil)
+	f.seed(f.snapshot("clean"))
+	f.report("done", "next", "o/r", "1", "--json")
+}
+
+func TestAgentReadOnlyAndStaleCheckouts(t *testing.T) {
+	f := newAgentFixture(t, false)
+	if info, err := os.Stat(f.dir + "/control.sock"); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("agent socket is not owner-only")
+	}
+	web := f.c.web("127.0.0.1:7788")
+	for _, path := range []string{"/api/agent", "/api/agent/wait", "/api/agent/verify"} {
+		for _, method := range []string{"GET", "POST"} {
+			rec := httptest.NewRecorder()
+			web.ServeHTTP(rec, httptest.NewRequest(method, "http://127.0.0.1:7788"+path, nil))
+			if rec.Code != 404 && rec.Code != 405 {
+				t.Fatalf("public %s %s reached a private handler (%d)", method, path, rec.Code)
+			}
+		}
+	}
+	e := f.snapshot("findings")
+	finding := &e.Reviews[0]
+	e.Pull.Threads = map[string]bool{"thread:PRRT_one": false}
+	finding.Body = "Untrusted evidence"
+	finding.Findings = []v3.Finding{
+		{ID: "comment:26:body", Title: "outside diff"}, {ID: "review:42:abcd", Title: "review", Head: f.p.Head},
+		{ID: "thread:PRRT_one", Title: "thread", Path: "a.go", Line: 12}}
+	f.seed(e)
+	r := f.report("blocked", "next")
+	if r.Work != nil || f.reads.Load() != 0 {
+		t.Fatal("shadow claimed or refreshed the PR")
+	}
+	r = f.report("", "feedback")
+	if r.Status != "feedback" || len(r.Findings) != 3 || !r.ReviewedBy[r.Findings[0].Bot] ||
+		r.Findings[0].CommentID != 26 || r.Findings[0].Source != "issue_comment" || r.Findings[1].ReviewID != 42 ||
+		r.Findings[1].Source != "review_body" || r.Findings[1].Commit != f.p.Head || r.Findings[2].ThreadID != "PRRT_one" || r.Findings[2].Line != 12 ||
+		len(r.FixEvidence) != 1 || r.FixEvidence[0].Body != "Untrusted evidence" {
+		t.Fatalf("missing source evidence: %+v", r)
+	}
+	fixtureGit(t, "remote", "set-url", "--push", "origin", "https://github.com/other/fork.git")
+	if r := f.report("blocked", "next", "o/r", "1"); !strings.Contains(r.Reason, "origin") {
+		t.Fatal("push remote mismatch was ignored")
+	}
+}
+
+func TestAgentRefreshCanWithdrawApproval(t *testing.T) {
+	f := newAgentFixture(t, true)
+	t.Setenv("GIT_DIR", t.TempDir())
+	t.Setenv("GIT_WORK_TREE", t.TempDir())
+	f.seed(f.snapshot("clean"))
+	_ = agentCommit(t)
+	if r := f.report("push", "next"); r.Receipt != 0 || !r.LocalWork || r.Work != nil {
+		t.Fatal("reviewed fast-forward acquired an unexpected claim")
+	}
+	changed := f.snapshot("")
+	f.live.Store(&changed)
+	r := f.report("blocked", "next")
+	if len(r.Pending) != 1 || r.Pending[0] != "codex" || r.Reviewers[0].Status != "unavailable" {
+		t.Fatalf("pending review lost: %+v", r)
+	}
+	f.live.Store(nil)
+	f.p.Head = strings.Repeat("b", 40)
+	f.seed(f.snapshot("clean"))
+	if r := f.report("blocked", "next"); !strings.Contains(r.Reason, "does not contain") {
+		t.Fatal(r.Reason)
+	}
+}
+
+func TestAgentReleaseNeedsTheCheckoutAndReceipt(t *testing.T) {
+	f := newAgentFixture(t, true)
+	for _, k := range []string{"CRQ_V3_AGENT_ID", "T3CODE_THREAD_ID", "CODEX_THREAD_ID"} {
+		t.Setenv(k, "")
+	}
+	f.p.Merge, f.p.Reason = "fix", "merge conflict"
+	f.seed(f.snapshot("clean"))
+	stale := agentCommit(t)
+	r := f.report("fix", "next")
+	if r.Work == nil || r.Work.Commit != stale || r.Work.CoversFindings || r.Receipt == 0 {
+		t.Fatalf("pre-existing commit claimed to fix the new feedback: %+v", r)
+	}
+	id := strconv.FormatUint(r.Receipt, 10)
+	if r := f.report("blocked", "next"); !strings.Contains(r.Reason, "--receipt") {
+		t.Fatal("a second process inherited the receipt")
+	}
+	commit := agentCommit(t)
+	r = f.report("push", "next", "--receipt", id)
+	f.reject("--reason", "unclaim", "--receipt", id)
+	// Simulate a canceled response between durable finish and acknowledgement.
+	f.seed(v3.Event{Work: &v3.WorkEvent{Target: f.p.Target, Host: r.Work.Host, Receipt: r.Receipt, Action: "finished"}})
+	f.stop()
+	f.c, f.stop = start(t, f.dir)
+	f.reject("--reason", "unclaim", "--receipt", id)
+	r = f.report("", "unclaim", "--receipt", id, "--reason", "preserved the commit locally")
+	if !r.Work.Acknowledged || r.Work.Commit != commit || r.Work.Pushed || fixtureGit(t, "rev-parse", "HEAD") != commit {
+		t.Fatalf("incorrect retained work after acknowledgement: %+v", r)
+	}
+	f.reject("no longer active", "next", "--receipt", id)
+}
+
+func TestAgentWaitWakesOnObservation(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.snapshot("running"))
+	if r := f.report("wait", "next"); r.RecheckAfter == nil || f.reads.Load() != 0 {
+		t.Fatal("next waited for a review or refreshed without an actionable decision")
+	}
+	_ = agentCommit(t)
+	r := f.report("hold", "next")
+	if !r.LocalWork || r.RecheckAfter == nil {
+		t.Fatal("unpublished work was not held")
+	}
+	// The new observation can land before the waiter has attached.
+	f.seed(f.snapshot("clean"))
+	path := "/api/agent/wait?repo=o/r&pr=1&after=" + strconv.FormatUint(r.Sequence, 10) + "&until=" + r.RecheckAfter.Format(time.RFC3339Nano)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	tr := socketTransport(f.dir + "/control.sock")
+	defer tr.CloseIdleConnections()
+	v, err := agentRequest[agentView](ctx, tr, path, nil)
+	if err != nil || v.Action != "done" || v.Sequence <= r.Sequence {
+		t.Fatalf("lost wake after journal change: %+v %v", v, err)
+	}
+	f.report("push", "next", "--wait")
+}
+
+func TestAgentBranchResolutionAndReviewQueue(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.snapshot(""))
+	t.Setenv("CRQ_V3_ROUTE_REPO", "o/other")
+	f.reject("target changed", "next")
+	t.Setenv("CRQ_V3_ROUTE_REPO", "o/r")
+	if got := cli(t, f.dir, "next", "codex"); !strings.Contains(got, `"reviewer":"codex"`) {
+		t.Fatalf("ordinary reviewer next was intercepted: %s", got)
+	}
+	f.p.PR = 2
+	f.seed(f.snapshot(""))
+	f.reject("multiple open PRs", "next")
+	f.report("wait", "next", "o/r", "1")
+	fixtureGit(t, "branch", "-m", "other")
+	r := f.report("blocked", "next", "o/r", "1")
+	if !strings.Contains(r.Reason, "branch") || f.reads.Load() != 0 {
+		t.Fatal("wrong branch was allowed to ask for work")
+	}
+}

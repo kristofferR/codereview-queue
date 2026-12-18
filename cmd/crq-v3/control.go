@@ -20,11 +20,13 @@ import (
 )
 
 type control struct {
-	store    *journal.Store
-	intake   *intake.Scheduler
-	fixHosts map[string]string
-	mu       sync.Mutex
-	changed  chan struct{}
+	store      *journal.Store
+	intake     *intake.Scheduler
+	shadowSkip func(string, string, []string) string
+	fixHosts   map[string]string
+	active     *authority
+	mu         sync.Mutex
+	changed    chan struct{}
 }
 
 func newControl(store *journal.Store) *control {
@@ -38,6 +40,8 @@ type snapshot struct {
 	FixHosts       map[string]string    `json:"autofix_hosts,omitempty"`
 	Jobs           []v3.Decision        `json:"jobs"`
 	Pending        []v3.PendingReview   `json:"pending_reviews,omitempty"`
+	Commands       []v3.Command         `json:"commands,omitempty"`
+	Active         []string             `json:"active,omitempty"`
 	Policy         v3.Policy            `json:"policy"`
 	Usage          map[string]int64     `json:"usage"`
 	Until          map[string]time.Time `json:"until"`
@@ -45,7 +49,7 @@ type snapshot struct {
 }
 
 func overview(s *v3.State, now time.Time) snapshot {
-	return snapshot{Now: now, Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Jobs: s.Decisions(now), Pending: s.PendingReviews(), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
+	return snapshot{Now: now, Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Jobs: s.Decisions(now), Pending: s.PendingReviews(), Commands: s.Commands(), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
 }
 
 // The host allowlist belongs to this writer, independent of the journal.
@@ -203,6 +207,9 @@ func (c *control) reads(mux *http.ServeMux) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)
 			view.FixHosts = c.fixHosts
+			if c.active != nil {
+				view.Active = c.active.scope.Repos
+			}
 			for i := range view.Jobs {
 				c.dispatchStatus(&view.Jobs[i])
 			}
@@ -230,6 +237,7 @@ func (c *control) reads(mux *http.ServeMux) {
 func (c *control) local() http.Handler {
 	mux := http.NewServeMux()
 	c.reads(mux)
+	c.agentRoutes(mux)
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Policy, nil })
 	})
@@ -286,7 +294,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}

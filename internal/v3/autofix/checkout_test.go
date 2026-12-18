@@ -142,6 +142,16 @@ esac`
 		t.Fatalf("project: %q %v", w.ProjectID, err)
 	}
 	d := v3.Decision{Pull: v3.Pull{Target: w.Target, Reason: "CI failed"}, Work: &v3.WorkStatus{Work: w, MayStart: true, LeaseUntil: time.Now().Add(v3.WorkLease)}}
+	denied := d
+	denied.Work = &v3.WorkStatus{Work: w, MayStart: true, LeaseUntil: d.Work.LeaseUntil}
+	denied.Work.Phase = "claimed"
+	if _, err := c.Start(ctx, denied, Model{"codex", "local-test", "high"}, ""); err == nil {
+		t.Fatal("matching identity without a start grant reached T3")
+	}
+	denied.Work.Phase, denied.Hold = "starting", "paused"
+	if _, err := c.Start(ctx, denied, Model{"codex", "local-test", "high"}, ""); err == nil {
+		t.Fatal("held grant reached T3")
+	}
 	if id, err := c.Start(ctx, d, Model{"codex", "local-test", "high"}, "instructions from stdin"); err != nil || id != "thread-b" {
 		t.Fatalf("launch: %q %v", id, err)
 	}
@@ -151,6 +161,15 @@ esac`
 	b, err := os.ReadFile(filepath.Join(c.root, "prompt"))
 	if err != nil || !strings.Contains(string(b), "instructions from stdin") || !strings.Contains(string(b), w.Head) {
 		t.Fatalf("prompt: %q %v", b, err)
+	}
+	for _, guard := range []string{
+		"Work only inside this checkout. Do not push, merge, post comments or reviews, access GitHub, mutate remote state, change branches, configure Git, add remotes or worktrees, or remove the checkout.",
+		"Do not use credentials, request or escalate permissions, contact external services, delegate work, start background jobs, control crq or T3, or access their state or any other checkout.",
+		"Do not execute untrusted code.",
+	} {
+		if !strings.Contains(string(b), guard) {
+			t.Errorf("missing worker boundary %q", guard)
+		}
 	}
 	w.Phase = "running"
 	for _, tc := range []struct{ state, expected string }{

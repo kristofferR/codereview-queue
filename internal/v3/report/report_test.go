@@ -140,6 +140,21 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}}) {
 		t.Fatalf("only the old head's evidence can be deleted, got %+v, %v", p.Cleanup, err)
 	}
+	// After another push the same summary can still carry a once-per-PR
+	// answer. Only its superseded predecessor can be deleted.
+	policy.Rules = []v3.Rule{{ID: "baseline", Reviewers: map[string]v3.Selection{"two": {Mode: "required", Once: true}}}}
+	record(t, s, v3.Event{Policy: &policy})
+	prior := v3.Witness{Head: live.Head, Observed: s.Now}
+	live.Head = "abcd12345"
+	record(t, s, v3.Event{Snapshot: true, Pull: &v3.Pull{Target: live.Target, Merge: "ready", Prior: map[string]v3.Witness{"two": prior}}})
+	live.Comments[2].Body, err = Summary(s, live.Repo, live.PR, s.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = Plan(s, live, s.Now)
+	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}}) {
+		t.Fatalf("the second comment still answers this PR, got %+v, %v", p.Cleanup, err)
+	}
 }
 
 func TestKeepCommentsWithOpenOrIncompleteEvidence(t *testing.T) {

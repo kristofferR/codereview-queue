@@ -74,6 +74,11 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 	}
 	r.Result, r.RetryAt = dialect.V3Comment(login, c.Body, target.Head, at)
 	switch r.Result {
+	case "clean", "unavailable":
+		if c.ID <= 0 || c.CreatedAt.IsZero() {
+			return v3.Review{}, false
+		}
+		r.CommentCreatedAt = c.CreatedAt
 	case "retry":
 		// An account-wide notice can delay other handoffs but cannot
 		// establish which (if any) specific request was rejected.
@@ -89,7 +94,9 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 	return r, true
 }
 
-func checkOwner(policy v3.Policy, run gh.CheckRun) string {
+// CheckOwner returns the reviewer configured to supply evidence through
+// this exact app and check name. Some reviewer statuses only suppress CI.
+func CheckOwner(policy v3.Policy, run gh.CheckRun) string {
 	for name, r := range policy.Reviewers {
 		if run.App.Slug != "" && run.App.Slug == r.AppSlug && run.Name == r.CheckName {
 			return name
@@ -101,7 +108,7 @@ func checkOwner(policy v3.Policy, run gh.CheckRun) string {
 // ReviewerCheck separates bot signals from CI. A legacy status context
 // carries no app identity and can never become review evidence via Check.
 func ReviewerCheck(policy v3.Policy, run gh.CheckRun) bool {
-	if checkOwner(policy, run) != "" {
+	if CheckOwner(policy, run) != "" {
 		return true
 	}
 	// Restrict the name-only exception to legacy statuses. An unrelated
@@ -111,8 +118,21 @@ func ReviewerCheck(policy v3.Policy, run gh.CheckRun) bool {
 		dialect.IsCodeRabbitCheck(run.App.Slug, ""))
 }
 
+// FailedCheck distinguishes a terminated run from a refusal, a skipped
+// check or an action that requires a person. Only use it after CheckFailed.
+func FailedCheck(run gh.CheckRun) bool {
+	if !strings.EqualFold(run.Status, "completed") || run.CompletedAt.IsZero() || run.CompletedAt.Before(run.StartedAt) {
+		return false
+	}
+	switch strings.ToLower(run.Conclusion) {
+	case "failure", "timed_out", "canceled", "cancelled", "stale", "startup_failure":
+		return true
+	}
+	return false
+}
+
 func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool) {
-	name := checkOwner(policy, run)
+	name := CheckOwner(policy, run)
 	if name == "" || target.Head == "" || run.HeadSHA != target.Head {
 		return v3.Review{}, false
 	}
@@ -126,7 +146,12 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		r.Result = "clean"
 	case dialect.CheckInProgress:
 		r.Result, r.Observed = "running", run.StartedAt
-	case dialect.CheckFailed, dialect.CheckUnable:
+	case dialect.CheckFailed:
+		r.Result = "unavailable"
+		if FailedCheck(run) {
+			r.Result = "failed"
+		}
+	case dialect.CheckUnable:
 		r.Result = "unavailable"
 	default:
 		return v3.Review{}, false
@@ -149,6 +174,7 @@ func Submitted(policy v3.Policy, target v3.Target, review gh.Review) (v3.Review,
 	if state != "APPROVED" && state != "COMMENTED" && state != "CHANGES_REQUESTED" {
 		return v3.Review{}, false
 	}
+	bound := dialect.V3ReviewMatches(login, review.Body, target.Head)
 	r := v3.Review{
 		Request:  v3.Request{Target: target, Reviewer: name},
 		Observed: review.SubmittedAt, Body: review.Body, URL: review.HTMLURL,
@@ -176,11 +202,19 @@ func Submitted(policy v3.Policy, target v3.Target, review gh.Review) (v3.Review,
 	case state == "CHANGES_REQUESTED":
 		r.Result = "findings"
 		r.Findings = []v3.Finding{{ID: fmt.Sprintf("review:%d", review.ID), Title: name + " requested changes", URL: review.HTMLURL, Head: target.Head}}
+	case !bound:
+		return v3.Review{}, false
 	case state == "APPROVED", dialect.V3CleanReview(login, review.Body),
 		state == "COMMENTED" && dialect.V3CustomCleanReview(login, review.Body, policy.Reviewers[name].CleanReviews):
 		r.Result = "clean"
 	default:
 		return v3.Review{}, false
+	}
+	if !bound {
+		// A missing finding head means carry-over work. A contradictory
+		// commit is evidence for inspection only, never work for this PR.
+		r.Result, r.Unbound, r.Findings = "notice", true, nil
+		r.Notice = "Review text conflicts with its submitted commit. Verify the source before acting."
 	}
 	return r, true
 }

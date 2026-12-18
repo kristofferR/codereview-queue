@@ -111,7 +111,8 @@ function detail(job) {
       Hold: job.hold && (p.closed ? `Dormant · ${job.hold}` : job.hold),
       "Fix host": job.autofix_host ?? snapshot.autofix_hosts?.[p.repo] ?? "Disabled",
       "GitHub access": p.observation_only ? "Observation only" : null,
-      "Fix paused": job.autofix_blocked ?? job.proposal_blocked,
+      "Fix paused": job.stack_plan ? null : job.autofix_blocked ?? job.proposal_blocked,
+      "Stack update": job.stack_plan && `Parent fix ${job.stack_plan.parent_receipt} eligible for validation`,
       Recheck: job.recheck_at && date(job.recheck_at),
       "Matched rules": job.matched_rules?.join(" → ") || "None",
       Disabled: job.disabled && Object.entries(job.disabled).map(([name, rule]) => `${name} (${rule})`).join(", "),
@@ -121,14 +122,18 @@ function detail(job) {
   if (job.unverified) body.append(el("p", "orange", "Waiting for a complete GitHub observation."));
   const work = job.work;
   if (work) {
-    body.append(el("h3", "", work.acknowledged ? "Last fix" : "Fix session"),
+    const stack = work.runner === "stack";
+    const title = stack ? (work.acknowledged ? "Last stack update" : "Pending stack update") : (work.acknowledged ? "Last fix" : "Fix session");
+    body.append(el("h3", "", title),
       el("p", work.expired || work.cancel_requested ? "orange" : "", work.next),
       facts({
         Owner: `${work.host} · ${work.runner}`, Receipt: work.receipt,
         Phase: work.phase, "Last update": date(work.updated),
         Heartbeat: work.lease_until && (work.expired ? "Overdue" : `Due by ${date(work.lease_until)}`),
         "T3 thread": work.thread_id, "Assigned head": commit(work),
-        "Saved commit": work.commit && (work.pushed ? commit({...work, head: work.commit}) : `${work.commit} · local`),
+        "Parent receipt": work.propagation?.parent_receipt,
+        "Publish until": stack && !work.acknowledged ? date(work.publish_until) : null,
+        "Saved commit": work.commit && (work.pushed ? commit({...work, head: work.commit}) : `${work.commit} · ${stack ? "unconfirmed" : "local"}`),
         Checkout: work.dirty ? "Edits retained" : null,
       }));
   }

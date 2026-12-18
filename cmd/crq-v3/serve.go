@@ -27,7 +27,11 @@ func serve(ctx context.Context, dir string, args []string) error {
 	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
 	repos := fs.String("watch", "", "comma-separated owner/repo list to observe through the GitHub gateway")
 	allowed := fs.String("allow-autofix", "", "permit a worker for watched owner/repo@host[:t3|codex] pairs")
+	propagate := fs.String("allow-propagation", "", "repositories allowed to propagate reviewed fixes up a native stack")
 	active := fs.String("active", "", "enable dispatch on the exact imported ownership ID")
+	allowReports := fs.String("allow-reports", "", "repositories allowed to publish summaries")
+	allowCleanup := fs.String("allow-cleanup", "", "repositories allowed to remove archived bot comments")
+	allowReruns := fs.String("allow-reruns", "", "repositories allowed to retry failed Actions jobs")
 	var opts intake.Config
 	fs.DurationVar(&opts.SweepInterval, "sweep", 15*time.Minute, "fallback discovery interval")
 	fs.IntVar(&opts.WebhookPerHour, "webhook-budget", 240, "maximum webhook observations per hour")
@@ -73,6 +77,12 @@ func serve(ctx context.Context, dir string, args []string) error {
 		}
 	}
 	if err := c.activate(ctx, dir, *active, opts.Repos, openFleet); err != nil {
+		return err
+	}
+	if err := c.configureReports(ctx, *allowReports, *allowCleanup, *allowReruns); err != nil {
+		return err
+	}
+	if err := c.configurePropagation(*propagate); err != nil {
 		return err
 	}
 	local, err := listenLocal(dir)

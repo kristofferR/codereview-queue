@@ -19,6 +19,16 @@ func TestValidationProfileRejectsInvalidInput(t *testing.T) {
 		{base + `,"timeout_seconds":0`, "timeout"},
 		{base + `,"timeout_seconds":1801`, "timeout"},
 		{base + `,"timeout_seconds":null`, "invalid field"},
+		{base + `,"allowed_paths":null`, "invalid field"},
+		{base + `,"allowed_paths":"src/"`, "invalid field"},
+		{base + `,"allowed_paths":[]`, "allowed_paths"},
+		{base + `,"allowed_paths":[null]`, "allowed_paths"},
+		{base + `,"allowed_paths":["src/"],"allowed_paths":["tests/"]`, "repeated"},
+		{base + `,"allowed_paths":["src/","src/"]`, "duplicate"},
+		{base + `,"allowed_paths":["src","src/"]`, "duplicate"},
+		{base + `,"allowed_paths":["src/bin/job","src/"]`, "overlapping"},
+		{base + `,"allowed_paths":["src","src/code"]`, "overlapping"},
+		{base + `,"allowed_paths":["\ud800"]`, "allowed_paths"},
 		{base + `,"toolchains":{"go":"/opt/go"}`, "unknown"},
 		{base + `,"env":{"GH_TOKEN":"bad"}`, "unknown"},
 		{strings.Replace(base, `"o/r"`, `"other/repo"`, 1), "exact repository"},
@@ -52,6 +62,30 @@ func TestValidationProfileRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestCoverageRequiresLiteralFilesOrSubtrees(t *testing.T) {
+	for _, name := range []string{"", ".", "/", "./", "./src", "../src", "/src/", "C:/src", "a/../b", "a/./b",
+		"src//", "a//b", "a/.GiT/file", "a/ b", "b /c", "src/**", "a?", "[a]", ":(exclude)src", "a\\b", "a\nb"} {
+		if _, err := newCoverage([]string{name}); err == nil {
+			t.Errorf("accepted ambiguous rule %q", name)
+		}
+	}
+	c, err := newCoverage([]string{"src/", "root file.py", "lib/one.py"})
+	if err != nil || !c.Scoped() {
+		t.Fatal(c, err)
+	}
+	for _, name := range []string{"src/name.py", "src/[user]/file.py", "root file.py", "lib/one.py"} {
+		if !c.Allows(name) {
+			t.Errorf("did not match %q", name)
+		}
+	}
+	for _, name := range []string{"", "src", "src/", "src-peer/name", "Src/name", "src/./file", "src/../test",
+		"src/a\nb", "src/.git/config", "root file.py/another", "lib/one.pyc", "lib/two.py"} {
+		if c.Allows(name) {
+			t.Errorf("matched %q", name)
+		}
+	}
+}
+
 func TestCodexRequiresValidationProfile(t *testing.T) {
 	c, p, w, _ := localPublication(t)
 	w.Runner, w.Commit = "codex", strings.Repeat("a", 40)
@@ -63,8 +97,8 @@ func TestCodexRequiresValidationProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if also, err := ValidateForRepo(path, p.Repo); err != nil || id != also {
-		t.Fatal("existing executable identity changed", err)
+	if also, coverage, err := ValidateForRepoWithCoverage(path, p.Repo); err != nil || id != also || coverage.Scoped() || !coverage.Allows("") {
+		t.Fatal("existing executable identity or scope changed", err)
 	}
 	if err := c.Publish(t.Context(), p, w, Validator{Path: path, ID: id}, func(context.Context) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("unexpected authorization")

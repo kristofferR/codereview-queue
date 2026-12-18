@@ -21,6 +21,9 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 		return errors.New("rollback requires the stopped fenced journal and its current v2 state")
 	}
 	m := s.Imported
+	if s.HasPendingReports() {
+		return errors.New("reconcile every outstanding report action before rollback")
+	}
 	for _, repo := range m.Repos {
 		e, ok := st.Enrollment(repo)
 		if !ok || e.Enabled || e.Reason != state.V3FencePrefix+m.FenceID || st.ResolveRepo(repo) != repo {

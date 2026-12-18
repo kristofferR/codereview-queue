@@ -27,14 +27,14 @@ func (m Model) ValidateCodex() error {
 	return errors.New("invalid codex reasoning effort")
 }
 
-// The coordinator commits with an operator-selected public identity. Never
-// borrow the author's identity from PR content or the user's Git defaults.
 var publicEmail = regexp.MustCompile(`^[a-zA-Z0-9_.+-]+@users\.noreply\.github\.com$`)
 
-func proposalAuthor() (string, string, error) {
+// CommitAuthor requires an operator-selected public identity for proposals
+// and stack updates. Never borrow an identity from PR content or Git defaults.
+func CommitAuthor() (string, string, error) {
 	name, email := os.Getenv("CRQ_V3_GIT_NAME"), os.Getenv("CRQ_V3_GIT_EMAIL")
 	if !optionName.MatchString(name) || !publicEmail.MatchString(email) {
-		return "", "", errors.New("configure CRQ_V3_GIT_NAME and a GitHub noreply CRQ_V3_GIT_EMAIL before enabling the proposal worker")
+		return "", "", errors.New("configure CRQ_V3_GIT_NAME and a GitHub noreply CRQ_V3_GIT_EMAIL before enabling automatic commits")
 	}
 	return name, email, nil
 }
@@ -139,7 +139,7 @@ func CheckCodex(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err = proposalAuthor(); err != nil {
+	if _, _, err = CommitAuthor(); err != nil {
 		return err
 	}
 	ctx, stop := context.WithTimeout(ctx, 20*time.Second)

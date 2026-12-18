@@ -2,6 +2,7 @@ package autofix
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -207,6 +208,66 @@ test -z "$(git config test.worker)"
 	}
 }
 
+func TestCoverageChecksEveryCommitAndBothFileModes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	git(t, dir, "init", "-q", "--template=")
+	// An existing ignore rule would hide the gitlink from a default git log.
+	const modules = "[submodule \"fixture\"]\n path = src/subproject\n ignore = all\n"
+	if err := os.WriteFile(filepath.Join(dir, ".gitmodules"), []byte(modules), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "add", ".gitmodules")
+	commit(t, dir)
+	base := git(t, dir, "rev-parse", "HEAD")
+	blob := git(t, dir, "hash-object", "-w", "--stdin")
+	// Build small trees, including histories no longer visible
+	// in the final diff. No submodule checkout or link traversal is needed.
+	revision := func(mode, name string, parents ...string) string {
+		t.Helper()
+		git(t, dir, "read-tree", base)
+		id := blob
+		if mode == "160000" {
+			id = base
+			git(t, dir, "update-index", "--add", "--cacheinfo", "100644,"+blob+",src/code")
+		}
+		git(t, dir, "update-index", "--add", "--cacheinfo", mode+","+id+","+name)
+		tree := git(t, dir, "write-tree")
+		args := []string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit-tree", tree, "-m", "fixture"}
+		for _, parent := range parents {
+			args = append(args, "-p", parent)
+		}
+		return git(t, dir, args...)
+	}
+	code := revision("100644", "src/code", base)
+	tool := revision("100755", "tool", base)
+	foreign := revision("100644", "nested/file", base)
+	merged := revision("100644", "nested/file", code, tool)
+	link := revision("120000", "src/alias", base)
+	module := revision("160000", "src/subproject", base)
+	c, err := newCoverage([]string{"src/", "tool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, from, to string
+		allow          bool
+	}{
+		{"covered merge", base, revision("100755", "src/test", code, tool), true},
+		{"deletion in rename", foreign, revision("100644", "src/file", foreign), false},
+		{"discarded side branch", base, revision("100644", "src/code", code, foreign), false},
+		{"merge-only change reverted", base, revision("100644", "src/code", merged), false},
+		{"symlink removed", link, revision("100644", "src/code", link), false},
+		{"ignored gitlink alongside code", base, module, false},
+		{"symlink replaced", base, revision("100644", "src/alias", link), false},
+	} {
+		err := c.checkRange(t.Context(), Checkout{Path: dir}, v3.Work{Target: v3.Target{Head: tc.from}, Commit: tc.to})
+		if (err == nil) != tc.allow {
+			t.Errorf("%s: got %v, want allowed=%v", tc.name, err, tc.allow)
+		}
+	}
+}
+
 func TestSensitivePublicationRetainsCommit(t *testing.T) {
 	c, p, w, remote := localPublication(t)
 	workflow := filepath.Join(c.Path, ".github", "workflows", "check.yml")
@@ -228,8 +289,18 @@ func TestSensitivePublicationRetainsCommit(t *testing.T) {
 		t.Fatal("sensitive history reached grant")
 		return time.Time{}, nil
 	}
-	if err := c.Publish(t.Context(), p, w, Validator{Path: "/bin/false", ID: "unused"}, approve); err == nil || !strings.Contains(err.Error(), "sensitive files") {
-		t.Fatal("published a transient workflow", err)
+	profile := filepath.Join(t.TempDir(), "validation.json")
+	data := []byte(`{"version":1,"repo":"o/r","commands":[["python3","-m","unittest"]],"allowed_paths":[".github/","notes"]}`)
+	if err := os.WriteFile(profile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, validator := range []Validator{
+		{Path: "/bin/false", ID: "unused"},
+		{Path: profile, ID: fmt.Sprintf("%s:%x", profile, sha256.Sum256(data))},
+	} {
+		if err := c.Publish(t.Context(), p, w, validator, approve); err == nil || !strings.Contains(err.Error(), "sensitive files") {
+			t.Fatal("published a transient workflow", err)
+		}
 	}
 	if git(t, remote, "rev-parse", "refs/heads/"+p.Branch) != p.Head {
 		t.Fatal("remote changed")

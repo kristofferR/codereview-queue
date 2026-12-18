@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 6 binds automated worker starts to the evidence they saw.
-const JournalVersion = 6
+// Version 8 adds one-shot grants for propagating an approved fix up a stack.
+const JournalVersion = 8
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.
@@ -69,6 +69,7 @@ func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 	if err := scan.Err(); err != nil {
 		return nil, fmt.Errorf("record %d: %w", s.Seq+1, err)
 	}
+	view.sealReplayedReports()
 	return view, nil
 }
 

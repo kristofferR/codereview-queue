@@ -159,18 +159,21 @@ type Event struct {
 	ReadStartedAt time.Time `json:"read_started_at,omitzero"`
 	// A failed live refresh or writer restart suspends admission and
 	// positive verdicts until the next complete observation.
-	Invalidate []Target    `json:"invalidate,omitempty"`
-	Prioritize *Target     `json:"prioritize,omitempty"`
-	Request    *Request    `json:"request,omitempty"`
-	Reserve    *Request    `json:"reserve,omitempty"`
-	Delivery   *Delivery   `json:"delivery,omitempty"`
-	RequestID  string      `json:"request_id,omitempty"`
-	Review     *Review     `json:"review,omitempty"`
-	Resolve    *Resolution `json:"resolve,omitempty"`
-	Hold       *Hold       `json:"hold,omitempty"`
-	Work       *WorkEvent  `json:"work,omitempty"`
-	Tick       bool        `json:"tick,omitempty"`
-	Version    uint8       `json:"version,omitempty"` // journal format, assigned by the writer
+	Invalidate  []Target       `json:"invalidate,omitempty"`
+	Prioritize  *Target        `json:"prioritize,omitempty"`
+	Request     *Request       `json:"request,omitempty"`
+	Reserve     *Request       `json:"reserve,omitempty"`
+	Delivery    *Delivery      `json:"delivery,omitempty"`
+	Report      *ReportGrant   `json:"report,omitempty"`
+	Reported    *ReportOutcome `json:"reported,omitempty"`
+	RequestID   string         `json:"request_id,omitempty"`
+	Review      *Review        `json:"review,omitempty"`
+	Resolve     *Resolution    `json:"resolve,omitempty"`
+	Hold        *Hold          `json:"hold,omitempty"`
+	Work        *WorkEvent     `json:"work,omitempty"`
+	Propagation *Propagation   `json:"propagation,omitempty"`
+	Tick        bool           `json:"tick,omitempty"`
+	Version     uint8          `json:"version,omitempty"` // journal format, assigned by the writer
 }
 
 // Decode rejects misspelled selectors rather than broadening their scope.
@@ -218,6 +221,7 @@ type reviewUpdate struct {
 	// Checks and editable summaries must also start after the request.
 	since        time.Time
 	datedSummary bool
+	check        bool
 }
 
 func (u reviewUpdate) after(cutoff time.Time) bool {
@@ -330,6 +334,10 @@ type Job struct {
 	Pull          Pull
 	Hold          string
 	v2Repaired    bool
+	lastReport    int             // one-based index into the writer's report history
+	propagated    map[string]bool // a rewind cannot rearm either tip of a spent grant
+	childGrant    *Work           // still reserved if a new observation removes the stack
+	lastStack     *Work           // inspect the last grant even after a new fix starts
 	Work          *Work
 	observedHead  string
 	readStartedAt time.Time
@@ -460,6 +468,7 @@ type State struct {
 	pending        map[uint64]Request // survives expiry and replacement by a confirmation
 	receipts       map[string]Receipt
 	commands       map[uint64]Command
+	reports        []ReportRecord
 	latestCommand  map[Request]uint64
 	commentRetryAt time.Time // shared GitHub throttle, separate from vendor allowance
 
@@ -620,11 +629,14 @@ func (s *State) Check(e Event) error {
 	if e.Version > JournalVersion {
 		return fmt.Errorf("unsupported journal version %d", e.Version)
 	}
+	if e.Version < 7 && (e.Report != nil || e.Reported != nil) {
+		return fmt.Errorf("report receipts require journal version 7 or later")
+	}
 	if e.At.IsZero() || e.At.Before(s.Now) {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Policy != nil, e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Tick} {
+	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
 		}
@@ -653,6 +665,15 @@ func (s *State) Check(e Event) error {
 		}
 	case e.Delivery != nil:
 		return s.checkDelivery(*e.Delivery, e.At)
+	case e.Report != nil:
+		return s.checkReport(*e.Report, e.At, 0)
+	case e.Reported != nil:
+		return s.checkReported(*e.Reported)
+	case e.Propagation != nil:
+		if e.Version < 8 {
+			return fmt.Errorf("stack propagation requires journal version 8 or later")
+		}
+		return s.checkPropagation(*e.Propagation, e.At)
 	case e.Work != nil:
 		return s.checkWork(*e.Work, e.At, e.Version)
 	case e.Hold != nil:
@@ -824,6 +845,12 @@ func (s *State) Accept(e Event) uint64 {
 		s.reserveCommand(*e.Reserve)
 	case e.Delivery != nil:
 		s.acceptDelivery(e.Delivery)
+	case e.Report != nil:
+		s.reserveReport(*e.Report)
+	case e.Reported != nil:
+		s.acceptReported(*e.Reported)
+	case e.Propagation != nil:
+		s.acceptPropagation(*e.Propagation)
 	case e.Work != nil:
 		s.acceptWork(*e.Work)
 	case e.Hold != nil:
@@ -1192,7 +1219,7 @@ func (s *State) acceptReview(r Review, external bool) {
 	// A same-second GitHub response may predate a live comment. It can
 	// surface findings but cannot certify or settle this command.
 	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since,
-		datedSummary: r.DatedSummary && r.Result == "clean"}
+		datedSummary: r.DatedSummary && r.Result == "clean", check: r.CheckID != ""}
 	if c, ok := s.commands[a.handoff]; external && ok && !c.Unconfirmed() && !u.after(c.Outcome.CreatedAt) {
 		return
 	}

@@ -24,6 +24,7 @@ type coordinator struct {
 	checkout  autofix.Checkout
 	owner     v3.Work
 	automatic bool
+	coverage  autofix.Coverage
 }
 
 func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
@@ -174,10 +175,12 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 	if e.Action != "claim" {
 		e.Target, e.Host, e.Receipt = c.owner.Target, c.owner.Host, c.owner.Receipt
 	}
+	req := workRequest{WorkEvent: e}
 	if c.automatic && (e.Action == "claim" || e.Action == "start") {
-		e.Action = "auto_" + e.Action
+		req.Action = "auto_" + e.Action
+		req.Coverage = c.coverage
 	}
-	body, err := json.Marshal(e)
+	body, err := json.Marshal(req)
 	if err != nil {
 		return v3.Decision{}, err
 	}

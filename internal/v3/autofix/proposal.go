@@ -285,7 +285,7 @@ func (c Checkout) ApplyProposal(ctx context.Context, w v3.Work, p Proposal) erro
 	if err = c.Ready(ctx, w.Head); err != nil {
 		return err
 	}
-	author, email, err := proposalAuthor()
+	author, email, err := CommitAuthor()
 	if err != nil {
 		return err
 	}

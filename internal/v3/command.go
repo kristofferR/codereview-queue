@@ -111,7 +111,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64) *Command 
 		p := j.Pull
 		if !m.Contains(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
 			j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
-			j.Rounds[p.Head].repeatedDismissal || first != nil && !s.ahead(j, first.Target) {
+			j.Rounds[p.Head].repeatedDismissal || s.PendingReport(p.Key()) != nil || first != nil && !s.ahead(j, first.Target) {
 			continue
 		}
 		if owner := s.workOwner(p); owner != nil && (owner.Runner != "manual" || owner.Target != p.Target) {

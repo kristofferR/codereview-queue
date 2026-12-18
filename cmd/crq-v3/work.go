@@ -20,10 +20,33 @@ func proposalSources(s *v3.State, d v3.Decision) error {
 	return autofix.CheckSources(d)
 }
 
+// Path scope is a launch precondition, not a journal policy. Older writers
+// reject the extra field rather than silently ignoring the restriction.
+type workRequest struct {
+	v3.WorkEvent
+	Coverage autofix.Coverage `json:"allowed_paths,omitzero"`
+}
+
+func checkCoverage(coverage autofix.Coverage, d v3.Decision) error {
+	if !coverage.Scoped() {
+		return nil
+	}
+	for _, f := range d.Findings {
+		if !coverage.Allows(f.Path) {
+			return errors.New("finding outside the validator's allowed_paths or missing a file location, manual review required")
+		}
+	}
+	return nil
+}
+
 // Preparation and launch are two different operations. The source checkout
 // may take a while to materialize. Revalidate after it is ready, through the
 // same serialized and budgeted observer that serves signed hints.
-func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error) {
+func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error) {
+	e := req.WorkEvent
+	if req.Coverage.Scoped() && e.Action != "auto_claim" && e.Action != "auto_start" {
+		return v3.Decision{}, errors.New("allowed_paths applies only to automatic claim and start")
+	}
 	// A local bind still precedes execution. A T3 bind records a thread
 	// already launched and must remain possible after authorization changes.
 	localBind := e.Action == "bind" && e.ThreadID == ""
@@ -147,13 +170,19 @@ func (c *control) work(ctx context.Context, e v3.WorkEvent) (v3.Decision, error)
 		if localBind && !s.Jobs[e.Key()].ProposalCurrent() {
 			return v3.Event{}, errors.New("local worker assignment changed before execution")
 		}
-		if e.Action == "claim" && e.Runner == "codex" || launch && c.runner(e.Repo) == "codex" {
+		proposal := e.Action == "claim" && e.Runner == "codex" || launch && c.runner(e.Repo) == "codex"
+		if proposal || req.Coverage.Scoped() {
 			current, err := s.Why(e.Repo, e.PR, now)
 			if err != nil {
 				return v3.Event{}, err
 			}
-			if err := proposalSources(s, current); err != nil {
+			if err := checkCoverage(req.Coverage, current); err != nil {
 				return v3.Event{}, err
+			}
+			if proposal {
+				if err := proposalSources(s, current); err != nil {
+					return v3.Event{}, err
+				}
 			}
 		}
 		return v3.Event{Work: &e}, nil

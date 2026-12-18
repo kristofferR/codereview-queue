@@ -45,6 +45,9 @@ func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fix
 	}
 	for _, d := range view.Jobs {
 		if _, allowed := jobs[d.Pull.Repo]; allowed {
+			if !view.Propagation[d.Pull.Repo] {
+				d.StackPlan = nil
+			}
 			jobs[d.Pull.Repo] = append(jobs[d.Pull.Repo], d)
 		}
 	}
@@ -185,9 +188,7 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 				active[d.Pull.Key()] = true
 				workers.Go(func() {
 					r := fixResult{Repo: f.repo, PR: d.Pull.PR}
-					if err := f.beforeClaim(ctx, d); err != nil {
-						r.Problem = err.Error()
-					} else if err := f.process(ctx, d, &r); err != nil {
+					if err := f.runJob(ctx, d, &r); err != nil {
 						r.Problem = err.Error()
 					}
 					results <- r
@@ -216,4 +217,14 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 			}
 		}
 	}
+}
+
+func (f fixer) runJob(ctx context.Context, d v3.Decision, r *fixResult) error {
+	if f.propagate && (d.StackPlan != nil || d.Work != nil && !d.Work.Acknowledged && d.Work.Runner == "stack") {
+		return f.updateStack(ctx, d, r)
+	}
+	if err := f.beforeClaim(ctx, d); err != nil {
+		return err
+	}
+	return f.process(ctx, d, r)
 }

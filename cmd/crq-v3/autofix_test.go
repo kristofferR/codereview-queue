@@ -208,11 +208,11 @@ func testLaunchRefresh(t *testing.T, runner, want string) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	d, err := c.work(ctx, v3.WorkEvent{Target: p.Target, Host: "local", Runner: runner, Action: "claim"})
+	d, err := c.work(ctx, workRequest{WorkEvent: v3.WorkEvent{Target: p.Target, Host: "local", Runner: runner, Action: "claim"}})
 	if err != nil || d.Work == nil || d.AutofixHost != "local" {
 		t.Fatal(d, err)
 	}
-	launch := v3.WorkEvent{Target: p.Target, Host: "local", Receipt: d.Work.Receipt, Action: "start"}
+	launch := workRequest{WorkEvent: v3.WorkEvent{Target: p.Target, Host: "local", Receipt: d.Work.Receipt, Action: "start"}}
 	wantPhase := "claimed"
 	if runner == "codex" {
 		if _, err := c.work(ctx, launch); err != nil {

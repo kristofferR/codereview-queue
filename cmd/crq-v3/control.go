@@ -25,7 +25,10 @@ type control struct {
 	shadowSkip func(string, string, []string) string
 	fixHosts   map[string]string
 	fixRunners map[string]string
+	propagate  map[string]bool
 	active     *authority
+	reports    reportPermissions
+	reporting  sync.Map // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
 }
@@ -40,6 +43,7 @@ type snapshot struct {
 	PolicyRevision uint64               `json:"policy_revision"`
 	FixHosts       map[string]string    `json:"autofix_hosts,omitempty"`
 	FixRunners     map[string]string    `json:"autofix_runners,omitempty"`
+	Propagation    map[string]bool      `json:"allow_propagation,omitempty"`
 	Jobs           []v3.Decision        `json:"jobs"`
 	Pending        []v3.PendingReview   `json:"pending_reviews,omitempty"`
 	Commands       []v3.Command         `json:"commands,omitempty"`
@@ -219,12 +223,18 @@ func (c *control) reads(mux *http.ServeMux) {
 			view := overview(s, now)
 			view.FixHosts = c.fixHosts
 			view.FixRunners = c.fixRunners
+			view.Propagation = c.propagate
 			if c.active != nil {
 				view.Active = c.active.scope.Repos
 			}
 			for i := range view.Jobs {
 				d := &view.Jobs[i]
 				c.dispatchStatus(d)
+				if c.propagate[d.Pull.Repo] && d.RestackOnto != nil {
+					if plan, err := s.PlanStack(d.Pull.Target, now); err == nil && plan.Host == d.AutofixHost && plan.Runner == d.AutofixRunner {
+						d.StackPlan = &plan
+					}
+				}
 				if d.AutofixRunner == "codex" && d.Action == "fix" && d.AutofixBlocked == "" {
 					if err := proposalSources(s, *d); err != nil {
 						d.ProposalBlocked = err.Error()
@@ -257,6 +267,8 @@ func (c *control) local() http.Handler {
 	c.registerV2Reconciliation(mux)
 	c.reads(mux)
 	c.agentRoutes(mux)
+	c.reportRoutes(mux)
+	c.stackRoutes(mux)
 	mux.HandleFunc("GET /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Policy, nil })
 	})
@@ -313,7 +325,9 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Tick {
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
+			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil ||
+			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}
@@ -350,7 +364,7 @@ func (c *control) local() http.Handler {
 		respond(w, d, err)
 	})
 	mux.HandleFunc("POST /api/work", func(w http.ResponseWriter, r *http.Request) {
-		var e v3.WorkEvent
+		var e workRequest
 		if !decodeRequest(w, r, &e) {
 			return
 		}

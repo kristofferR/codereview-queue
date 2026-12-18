@@ -1,0 +1,234 @@
+package v3
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func fixPolicy() *Policy {
+	return &Policy{Reviewers: map[string]Reviewer{"bot": {Model: "test"}}, Rules: []Rule{{ID: "gate", Reviewers: map[string]Selection{"bot": {Mode: "required"}}}}}
+}
+
+func TestReviewActivityOutlivesDeadline(t *testing.T) {
+	for _, source := range []string{"github", "worker", "silent"} {
+		t.Run(source, func(t *testing.T) {
+			s := New()
+			p := Pull{Target: Target{"example/app", 1, strings.Repeat("a", 40)}, ManagedHead: true, Merge: "ready"}
+			apply(t, s, Event{At: base, Policy: fixPolicy()})
+			apply(t, s, Event{Pull: &p, Snapshot: true})
+			req := Request{p.Target, "bot"}
+			running := Review{Request: req, Result: "running", Observed: s.Now}
+			reviews := []Review{{Request: req, Unbound: true, Result: "findings", Observed: s.Now, Findings: []Finding{{ID: "f", Title: "other feedback"}}}}
+			if source == "github" {
+				reviews = append(reviews, running)
+			} else {
+				running.Handoff = apply(t, s, Event{Request: &req})
+				if source == "worker" {
+					running.Observed = s.Now
+					apply(t, s, Event{Review: &running})
+				}
+			}
+			apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: reviews})
+			later := base.Add(time.Hour)
+			d := why(t, s, p.Target, later, "fix")
+			claim := Event{At: later, Work: &WorkEvent{Target: p.Target, Action: "claim", Runner: "t3", Host: "test"}}
+			if d.Reviewers[0].Status != "timed_out" || d.AutofixBlocked == "" || s.Check(claim) == nil {
+				t.Fatal("deadline authorized work despite an outstanding review", d)
+			}
+			if err := s.checkRecord(claim); err != nil {
+				t.Fatal("cannot recover a previously issued claim", err)
+			}
+			if source == "github" {
+				apply(t, s, Event{Resolve: &Resolution{p.Target, "f", "intentional"}})
+				if err := s.checkRecord(Event{At: s.Now, Request: &req}); err != nil {
+					t.Fatal("cannot recover a previously issued confirmation", err)
+				}
+				for i := 0; i < 2; i++ {
+					d := why(t, s, p.Target, s.Now, "wait")
+					if d.Reviewers[0].Status != "running" || len(s.PendingReviews()) != 1 || s.Next("bot", s.Now) != nil {
+						t.Fatal("confirmation lost active review", d)
+					}
+					apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{running}})
+				}
+				answer := Review{Request: req, Result: "clean", Observed: s.Now}
+				apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{running, answer}})
+				why(t, s, p.Target, s.Now, "done")
+			}
+		})
+	}
+}
+
+func TestFixOwnershipSurvivesLostHandoffs(t *testing.T) {
+	s := New()
+	var log bytes.Buffer
+	add := func(e Event) uint64 {
+		t.Helper()
+		if e.At.IsZero() {
+			e.At = s.Now.Add(time.Second)
+		}
+		if err := json.NewEncoder(&log).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+		return apply(t, s, e)
+	}
+	restart := func() {
+		t.Helper()
+		var err error
+		if s, err = Replay(bytes.NewReader(log.Bytes())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := Pull{Target: Target{"example/app", 2, strings.Repeat("a", 40)}, Stack: "3", Branch: "two", BaseHead: "one", BaseBranch: "main", DefaultBranch: "main", Merge: "fix", ManagedHead: true}
+	q := p
+	q.PR, q.Branch = 3, "three"
+	add(Event{At: base, Policy: fixPolicy()})
+	add(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: base}}})
+	add(Event{Pull: &q, Snapshot: true})
+	claim := WorkEvent{Target: p.Target, Action: "claim", Runner: "t3", Host: "linux"}
+	send := func(e WorkEvent) uint64 { t.Helper(); return add(Event{Work: &e}) }
+	reject := func(e WorkEvent) {
+		t.Helper()
+		if _, err := s.Apply(Event{At: s.Now, Work: &e}); err == nil {
+			t.Fatalf("accepted %+v", e)
+		}
+	}
+	w := WorkEvent{Target: p.Target, Host: claim.Host, Receipt: send(claim)}
+	reject(WorkEvent{Target: q.Target, Action: "claim", Host: "other", Runner: "manual"})
+	reject(WorkEvent{Target: p.Target, Action: "heartbeat", Receipt: w.Receipt, Host: "other"})
+	w.Action, w.ProjectID = "start", "p1"
+	send(w)
+	restart()
+	reject(w)
+	add(Event{At: s.Now.Add(WorkLease), Tick: true})
+	if d := why(t, s, p.Target, s.Now, "blocked"); !d.Work.Expired || d.Work.Attempts != 0 {
+		t.Fatal(d.Work)
+	}
+	reject(claim)
+	w.Action, w.ProjectID, w.ThreadID = "bind", "", "thread-1"
+	send(w)
+	reject(w)
+	w.Action, w.ThreadID = "question", ""
+	send(w)
+	restart()
+	d := why(t, s, p.Target, s.Now, "blocked")
+	if d.Work.ThreadID != "thread-1" || d.Work.Phase != "question" || d.Work.Attempts != 1 {
+		t.Fatal(d.Work)
+	}
+	if overdue := why(t, s, p.Target, s.Now.Add(WorkLease), "blocked"); !strings.Contains(overdue.Work.Next, "recover") {
+		t.Fatal(overdue.Work)
+	}
+	w.Action = "heartbeat"
+	send(w)
+	w.Action, w.Commit = "checkpoint", strings.Repeat("b", 40)
+	send(w)
+	p.Head = w.Commit
+	add(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: s.Now}}})
+	restart()
+	if d := why(t, s, p.Target, s.Now, "blocked"); !d.Work.Pushed {
+		t.Fatal("worker crashed after push", d.Work)
+	}
+	w.Action, w.Commit = "finished", ""
+	send(w)
+	reject(claim)
+	p.Head = strings.Repeat("c", 40)
+	add(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: s.Now}}})
+	current := claim
+	current.Target = p.Target
+	reject(current)
+	w.Action = "ack"
+	send(w)
+	if d := why(t, s, p.Target, s.Now, "fix"); !d.Work.Acknowledged || !d.Work.Pushed {
+		t.Fatal(d.Work)
+	}
+	reject(claim)
+	send(current)
+}
+
+func TestFixCancellationAndRetry(t *testing.T) {
+	s := New()
+	p := Pull{Target: Target{"example/app", 1, strings.Repeat("a", 40)}, ManagedHead: true, Merge: "fix"}
+	apply(t, s, Event{At: base, Policy: fixPolicy()})
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: base}}})
+	claim := WorkEvent{Target: p.Target, Action: "claim", Runner: "t3", Host: "machine"}
+	send := func(e WorkEvent) uint64 { t.Helper(); return apply(t, s, Event{Work: &e}) }
+	reject := func(e WorkEvent) {
+		t.Helper()
+		if s.Check(Event{At: s.Now, Work: &e}) == nil {
+			t.Fatal("accepted", e)
+		}
+	}
+	w := WorkEvent{Target: p.Target, Host: "machine", Receipt: send(claim), Action: "start", ProjectID: "project"}
+	send(w)
+	w.Action, w.ProjectID, w.ThreadID = "bind", "", "thread"
+	send(w)
+	w.Action, w.ThreadID = "cancel", ""
+	heartbeat := s.Now
+	send(w)
+	if d := why(t, s, p.Target, heartbeat.Add(WorkLease), "blocked"); !d.Work.Expired || !d.Work.Updated.Equal(heartbeat) {
+		t.Fatal("cancel renewed lease", d.Work)
+	}
+	w.Action = "ack"
+	reject(w)
+	reject(claim)
+	if d := why(t, s, p.Target, s.Now, "blocked"); !d.Work.CancelRequested || d.Work.Phase != "running" {
+		t.Fatal(d.Work)
+	}
+	dirty := true
+	w.Action, w.Dirty, w.Commit = "checkpoint", &dirty, strings.Repeat("b", 40)
+	send(w)
+	p.Head = w.Commit
+	apply(t, s, Event{Pull: &p, Snapshot: true})
+	w.Action, w.Dirty, w.Commit = "canceled", nil, ""
+	send(w)
+	w.Action = "ack"
+	reject(w)
+	p.Head = claim.Head
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "clean", Observed: s.Now}}})
+	w.Reason = "saved the patch separately"
+	send(w)
+	reject(claim)
+	claim.Retry = true
+	send(claim)
+	reject(w)
+}
+
+func TestRecheckBeforeFixLaunch(t *testing.T) {
+	for _, change := range []string{"base", "closed", "draft", "behind", "permission", "pending", "unverified", "hold", "review"} {
+		t.Run(change, func(t *testing.T) {
+			s := New()
+			p := Pull{Target: Target{"example/app", 1, strings.Repeat("a", 40)}, ManagedHead: true, Merge: "fix", BaseHead: "old"}
+			apply(t, s, Event{At: base, Policy: fixPolicy()})
+			apply(t, s, Event{Pull: &p, Snapshot: true})
+			apply(t, s, Event{Review: &Review{Request: Request{p.Target, "bot"}, Result: "findings", Findings: []Finding{{ID: "f", Title: "issue"}}}})
+			id := apply(t, s, Event{Work: &WorkEvent{Target: p.Target, Host: "worker", Action: "claim", Runner: "t3"}})
+			e := Event{Pull: &p, Snapshot: true}
+			switch change {
+			case "base":
+				p.BaseHead = "new"
+			case "closed":
+				p.Closed = true
+			case "draft":
+				p.Draft = true
+			case "behind":
+				p.Behind = true
+			case "permission":
+				p.ManagedHead = false
+			case "pending":
+				p.Checks = []Check{{Name: "test", State: "pending"}}
+			case "unverified":
+				e = Event{Invalidate: []Target{p.Target}}
+			case "hold":
+				e = Event{Hold: &Hold{Target: p.Target, Reason: "checking manually"}}
+			case "review":
+				e = Event{Review: &Review{Request: Request{p.Target, "bot"}, Result: "running"}}
+			}
+			apply(t, s, e)
+			if _, err := s.Apply(Event{At: s.Now, Work: &WorkEvent{Target: p.Target, Host: "worker", Receipt: id, Action: "start", ProjectID: "project"}}); err == nil {
+				t.Fatal("launched from stale claim")
+			}
+		})
+	}
+}

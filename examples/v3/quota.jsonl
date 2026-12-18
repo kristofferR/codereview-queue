@@ -1,0 +1,9 @@
+{"at":"2026-12-11T01:10:00Z","policy":{"reviewers":{"metered":{"model":"review-a","slots":1,"interval":"1m"},"parallel":{"model":"review-b"}},"rules":[{"id":"all","scope":{},"deadline":"30m","reviewers":{"metered":{"mode":"required"},"parallel":{"mode":"optional"}}}]}}
+{"at":"2026-12-11T01:12:00Z","pull":{"repo":"example/library","pr":7,"head":"ac2019a"}}
+{"at":"2026-12-11T01:13:00Z","pull":{"repo":"example/app","pr":12,"head":"fe190ab"}}
+{"at":"2026-12-11T01:14:00Z","prioritize":{"repo":"example/app","pr":12,"head":"fe190ab"}}
+{"at":"2026-12-11T01:15:17Z","request":{"repo":"example/app","pr":12,"head":"fe190ab","reviewer":"metered"}}
+{"at":"2026-12-11T01:15:28Z","review":{"repo":"example/app","pr":12,"head":"fe190ab","reviewer":"metered","handoff":5,"result":"retry","retry_at":"2026-12-11T01:27:28Z"}}
+{"at":"2026-12-11T01:16:00Z","review":{"repo":"example/library","pr":7,"head":"ac2019a","reviewer":"metered","result":"retry","retry_at":"2026-12-11T01:18:00Z"}}
+{"at":"2026-12-11T01:18:00Z","request":{"repo":"example/app","pr":12,"head":"fe190ab","reviewer":"parallel"}}
+{"at":"2026-12-11T01:26:58Z","tick":true}

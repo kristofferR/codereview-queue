@@ -89,6 +89,16 @@ func (p validationProfile) tool(name string) (*os.File, string, error) {
 	return file, mount, nil
 }
 
+// addressSpace caps a command's virtual memory. JavaScriptCore reserves
+// address space it never touches, and Bun 1.2 aborts at startup below about
+// 7 GiB, so Bun gets more room. The cap still bounds a runaway test.
+func addressSpace(tool string) string {
+	if tool == "bun" {
+		return "17179869184"
+	}
+	return "4294967296"
+}
+
 func (p validationProfile) run(ctx context.Context, tree string, argv []string) error {
 	file, mount, err := p.tool(argv[0])
 	if err != nil {
@@ -122,7 +132,7 @@ func (p validationProfile) run(ctx context.Context, tree string, argv []string) 
 		args = append(args, "--ro-bind", p.installed, "/"+p.dependencies.folder)
 	}
 	args = append(args, "--remount-ro", "/", "--", prlimit,
-		"--as=4294967296", "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
+		"--as="+addressSpace(argv[0]), "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
 		"--cpu="+strconv.Itoa(p.timeout), "--", bin)
 	if argv[0] == "python3" {
 		// Resolve the test runner before the candidate is on sys.path.

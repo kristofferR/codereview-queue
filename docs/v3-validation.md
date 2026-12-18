@@ -155,7 +155,8 @@ change.
 - The combined wall-time budget defaults to 300 seconds and accepts 1–1800.
 - Each command gets 512 MiB of temporary space and 64 MiB of shared memory.
 - Linux process limits cap CPU time at the configured number of seconds,
-  address space at 4 GiB, an individual file at 128 MiB, open descriptors at
+  address space at 4 GiB (16 GiB for Bun, whose engine reserves address space
+  it never touches), an individual file at 128 MiB, open descriptors at
   256 and user processes at 128. Core dumps are disabled. Address space and
   CPU limits apply per process. Use host resource controls for an aggregate
   job budget.

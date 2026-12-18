@@ -138,6 +138,32 @@ class Checks(unittest.TestCase):
 	}
 }
 
+// JavaScriptCore reserves address space it never touches. Bun has to start
+// under its cap, as a 4 GiB limit made Bun 1.2 abort before any test ran.
+func TestBunAddressSpace(t *testing.T) {
+	requireSandbox(t)
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	reserve := "#!/usr/bin/python3\nimport mmap\nmmap.mmap(-1, 8 << 30, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0)\n"
+	if err := os.WriteFile(filepath.Join(root, "bin", "bun"), []byte(reserve), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "check.json")
+	body := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["bun","test"]],"toolchains":{"bun":%q}}`, root)
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := readProfile(path, "o/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.run(t.Context(), t.TempDir(), p.commands[0]); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestExplicitToolchainAndTimeout(t *testing.T) {
 	requireSandbox(t)
 	root := t.TempDir()

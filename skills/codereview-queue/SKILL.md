@@ -60,6 +60,11 @@ then use a normal fast-forward push if authorized. Call `next` again.
 If a new review already needs a fix, `next` can acknowledge the push and
 return `fix` with a new receipt. Use the latest top-level `receipt` from then on.
 Stop at `done`. When blocked, inspect `reason`, `pending` and `work`.
+A `blocked` that names a review deadline means a required reviewer stayed
+silent. Report it instead of waiting. Only the writer operator can skip
+that reviewer, with `crq-v3 rule set ... --deadline-for NAME --deadline 30m
+--on-timeout skip`. `crq reviewers` marks these repositories
+`v3_owner: true` and refuses `set` and `clear` on them.
 New interactive claims last two hours between heartbeats. Check
 `work.lease_until` before long edits. Expiry still reserves ownership.
 After expiry, only the original owner in the same session and clean

@@ -2,6 +2,7 @@ package v3
 
 import (
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -164,7 +165,7 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 		}
 	}
 	if d.Action == "advance" {
-		if _, err := s.reviewActivity(j, d, p.Target); err != nil {
+		if _, err := s.reviewActivity(j, d, p.Target, true); err != nil {
 			d.Action, d.Reason = "wait", err.Error()
 		}
 	}
@@ -179,7 +180,7 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 	case p.Behind:
 		d.Action, d.Reason = "blocked", "branch is behind its base, restack manually and refresh"
 	default:
-		required, err := s.reviewActivity(j, d, p.Target)
+		required, err := s.reviewActivity(j, d, p.Target, true)
 		if err != nil {
 			d.Action, d.Reason = "wait", err.Error()
 		} else if !required {
@@ -191,7 +192,12 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 
 // A deadline or a concurrent GitHub answer can hide a running review
 // in the presentation status. Neither releases a worker's receipt.
-func (s *State) reviewActivity(j *Job, d Decision, target Target) (bool, error) {
+//
+// A delivered command is different. GitHub shows its work, so a window
+// that closed with no review running leaves nothing to wait for or
+// reconcile. An interactive fixer may then start, and the timeout policy
+// still decides whether the result can be published. Unattended work waits.
+func (s *State) reviewActivity(j *Job, d Decision, target Target, interactive bool) (bool, error) {
 	required := false
 	for _, r := range d.Reviewers {
 		if r.Status == "skipped" {
@@ -208,11 +214,24 @@ func (s *State) reviewActivity(j *Job, d Decision, target Target) (bool, error) 
 		if r.InFlight || j.Rounds[target.Head].attempts[r.Name].current.result == "running" || r.Status == "requested" {
 			return true, fmt.Errorf("wait for the active %s review before fixing", r.Name)
 		}
-		for _, req := range s.pending {
-			if req.Target == target && req.Reviewer == r.Name {
-				return true, fmt.Errorf("reconcile outstanding %s receipts before fixing", r.Name)
+		for id, req := range s.pending {
+			if req.Target != target || req.Reviewer != r.Name {
+				continue
 			}
+			if interactive && r.Status == "timed_out" && s.silent(j, id) {
+				continue
+			}
+			return true, fmt.Errorf("reconcile outstanding %s receipts before fixing", r.Name)
 		}
 	}
 	return required, nil
+}
+
+// A review that began at or before its command cannot answer it, yet is
+// plainly still at work. Any running review on the head breaks the silence.
+func (s *State) silent(j *Job, handoff uint64) bool {
+	c, sent := s.commands[handoff]
+	return sent && !c.Unconfirmed() && !slices.ContainsFunc(j.observed, func(seen Review) bool {
+		return seen.Request == c.Request && seen.Result == "running"
+	})
 }

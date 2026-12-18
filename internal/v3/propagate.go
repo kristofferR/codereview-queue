@@ -67,7 +67,7 @@ func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 	if d.Action != "fix" || d.RestackOnto == nil || len(d.Findings) > 0 || d.Unverified || d.roundLimit() {
 		return empty, errors.New("need an unambiguous stack parent, review budget and no open findings")
 	}
-	if required, err := s.reviewActivity(child, d, t); err != nil || !required {
+	if required, err := s.reviewActivity(child, d, t, false); err != nil || !required {
 		return empty, errors.New("child needs a required reviewer and no outstanding review")
 	}
 	parent := s.Jobs[d.RestackOnto.Key()]

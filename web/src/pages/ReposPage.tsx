@@ -1,8 +1,9 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { AddRepo, EnrollmentEditor } from "../AddRepo";
-import { act } from "../actions";
-import type { BotCard, FleetImpact, HeldRow, RepoRow, Snapshot } from "../api";
+import { byHand, displayName, isAccountOf, outLine, ownerOf, repoImpact } from "../accounts";
+import { type ActionBody, act } from "../actions";
+import type { AccountOut, BotCard, FleetImpact, HeldRow, RepoRow, Snapshot } from "../api";
 import { CampaignEditor } from "../CampaignEditor";
 import { Confirm } from "../Confirm";
 import { HOLD_ACTIONS_ENABLED } from "../features";
@@ -43,11 +44,13 @@ const ENROLLMENT: Record<
 export function ReposPage({
   repos,
   bots,
+  accounts,
   held,
   onSnapshot,
 }: {
   repos: RepoRow[];
   bots: BotCard[];
+  accounts: AccountOut[];
   held: HeldRow[];
   onSnapshot?: (s: Snapshot) => void;
 }) {
@@ -179,7 +182,13 @@ export function ReposPage({
             now={now}
             onSnapshot={onSnapshot}
           />
-          <ReviewerEditor key={selected.repo} repo={selected} bots={bots} onSnapshot={onSnapshot} />
+          <ReviewerEditor
+            key={selected.repo}
+            repo={selected}
+            bots={bots}
+            accounts={accounts}
+            onSnapshot={onSnapshot}
+          />
           <AutofixEditor
             key={`${selected.repo}-autofix`}
             repo={selected}
@@ -353,8 +362,8 @@ function HeldHere({
 // Set-up bots first, then unproven, then ones crq has asked and never heard
 // from — worst last, because that is the order in which they are worth
 // considering.
-function rank(b: BotCard, owner: string) {
-  if (b.unable_owners?.includes(owner)) return 2;
+function rank(b: BotCard, out: boolean) {
+  if (out) return 2;
   return b.status === "working" ? 0 : b.status === "silent" ? 2 : 1;
 }
 
@@ -362,18 +371,31 @@ function rank(b: BotCard, owner: string) {
 function ReviewerEditor({
   repo,
   bots,
+  accounts,
   onSnapshot,
 }: {
   repo: RepoRow;
   bots: BotCard[];
+  accounts: AccountOut[];
   onSnapshot?: (s: Snapshot) => void;
 }) {
-  const owner = repo.repo.split("/")[0]?.toLowerCase() ?? "";
+  const owner = ownerOf(repo.repo);
+  // Accounts out under this repository's owner, and the ones among them that
+  // review here, which is what the banner is about.
+  const outHere = accounts.filter((a) => a.account.toLowerCase() === owner);
+  const outFor = (b: BotCard) => outHere.find((a) => isAccountOf(a, b));
+  const banners = outHere.filter((a) =>
+    repo.reviewers.some((n) => n.toLowerCase() === a.name.toLowerCase()),
+  );
   const [runs, setRuns] = useState<string[]>(repo.reviewers);
   const [required, setRequired] = useState<string[]>(repo.required);
   const [saveImpact, setSaveImpact] = useState<FleetImpact | null>(null);
   const [resetImpact, setResetImpact] = useState<FleetImpact | null>(null);
   const { run: runOperation, running: busy, error, clearError } = useOperation();
+  // Account and block-when-out changes save at once, like the autofix switch,
+  // so they run apart from the reviewer draft and never abort its save.
+  const { run: runNow, running: savingNow, error: nowError } = useOperation();
+  const [blockDraft, setBlockDraft] = useState<{ name: string; block: boolean } | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const serverRuns = [...repo.reviewers].sort().join("\0");
   const serverRequired = [...repo.required].sort().join("\0");
@@ -441,6 +463,26 @@ function ReviewerEditor({
     );
   };
 
+  const applyNow = (action: "account" | "block-when-out", body: ActionBody) => {
+    setWarning(null);
+    runNow(act(action, body), {
+      onSuccess: ({ snapshot, warning: nextWarning }) => {
+        onSnapshot?.(snapshot);
+        setWarning(nextWarning ?? null);
+      },
+      onFinally: () => setBlockDraft(null),
+    });
+  };
+  // The action takes the whole list, so a change is the saved list plus or
+  // minus one name.
+  const setBlock = (name: string, block: boolean) => {
+    setBlockDraft({ name, block });
+    const rest = repo.block_when_out.filter((n) => n !== name);
+    applyNow("block-when-out", { repo: repo.repo, reviewers: block ? [...rest, name] : rest });
+  };
+  const blocks = (name: string) =>
+    blockDraft?.name === name ? blockDraft.block : repo.block_when_out.includes(name);
+
   const previewReset = () =>
     runOperation(act("reviewers", { repo: repo.repo, clear: true, preview: true }), {
       onSuccess: (impact) => setResetImpact(impact),
@@ -458,6 +500,35 @@ function ReviewerEditor({
   return (
     <Card title="Reviewers" end={repo.override ? "override" : "inherited from the fleet"}>
       <div className="px-[18px] pb-4">
+        {banners.length > 0 && (
+          <div className="mt-2.5 mb-2.5 grid gap-2">
+            {banners.map((a) => {
+              const manual = byHand(a);
+              return (
+                <div
+                  key={`${a.name}-${a.account}`}
+                  className="flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-lg border border-bad-edge bg-bad-bg px-3 py-2 text-[12.5px] text-bad"
+                >
+                  <span className="min-w-0 flex-1">
+                    <b>{displayName(a.name)}</b> is {outLine(a)}
+                    {manual && `, ${manual}`}. {repoImpact(a, repo)}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingNow}
+                    onClick={() =>
+                      applyNow("account", { reviewer: a.name, account: a.account, out: false })
+                    }
+                    title={`${displayName(a.name)} is required again on every repository under ${a.account}`}
+                    className="shrink-0 font-semibold text-acc hover:underline disabled:opacity-45"
+                  >
+                    Credits are back
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
         <p className="mb-2.5 text-[12.5px] text-faint">
           <b>Runs</b> — the bot reviews this repo. <b>Required</b> — convergence waits for it.
           Requiring a bot turns Runs on; the required set cannot be empty. Turning the primary off
@@ -471,6 +542,7 @@ function ReviewerEditor({
               <Th>Reviewer</Th>
               <Th className="w-20 text-center">Runs</Th>
               <Th className="w-24 text-center">Required</Th>
+              <Th className="w-44">If out of credits</Th>
               <Th className="c-host">Role</Th>
             </tr>
           </thead>
@@ -483,32 +555,33 @@ function ReviewerEditor({
                 crq posts a trigger on every round and waits for an answer that
                 never comes. */}
             {[...bots]
-              .sort((a, b) => rank(a, owner) - rank(b, owner))
+              .sort((a, b) => rank(a, outFor(a) !== undefined) - rank(b, outFor(b) !== undefined))
               .map((b) => {
-                const unableHere = b.unable_owners?.includes(owner) ?? false;
+                const out = outFor(b);
+                const waived = repo.waived.includes(b.name);
+                // Saved state, not the draft: the choice only means something
+                // for a reviewer that already runs here.
+                const runsHere = repo.reviewers.includes(b.name);
                 return (
-                  <tr
-                    key={b.login}
-                    className={b.status === "working" && !unableHere ? "" : "opacity-75"}
-                  >
+                  <tr key={b.login} className={b.status === "working" && !out ? "" : "opacity-75"}>
                     <Td>
                       <span className="flex items-center gap-2.5">
                         <BotIcon login={b.login} name={b.name} size={20} />
                         <span className="font-[550]">{b.name}</span>
-                        {(unableHere || b.status !== "working") && (
+                        {(out || b.status !== "working") && (
                           <Link
                             to="/bots"
                             title={
-                              unableHere
-                                ? `it said it cannot review under ${owner}: ${b.unable_reason ?? "see Bots"}`
+                              out
+                                ? `${outLine(out)} — see Bots`
                                 : b.status === "silent"
                                   ? "crq has asked it and never seen an answer — most likely not set up"
                                   : "crq has never seen this bot work here"
                             }
                           >
-                            <Pill tone={unableHere || b.status === "silent" ? "bad" : "mut"}>
-                              {unableHere
-                                ? (b.unable_reason ?? "can't review")
+                            <Pill tone={out || b.status === "silent" ? "bad" : "mut"}>
+                              {out
+                                ? "out of credits"
                                 : b.status === "silent"
                                   ? "never answered"
                                   : "not set up?"}
@@ -544,6 +617,33 @@ function ReviewerEditor({
                         }
                         onClick={() => toggleRequired(b.name)}
                       />
+                      {waived && (
+                        <div
+                          className="text-[11px] font-medium text-warn"
+                          title="required, but waived while its account is out of credits"
+                        >
+                          waived
+                        </div>
+                      )}
+                    </Td>
+                    <Td>
+                      {b.primary ? (
+                        <span className="text-[12.5px] text-faint">waits for its window</span>
+                      ) : b.configurable && runsHere ? (
+                        <select
+                          aria-label={`If ${b.name} is out of credits on ${repo.repo}`}
+                          value={blocks(b.name) ? "block" : "continue"}
+                          disabled={savingNow}
+                          onChange={(e) => setBlock(b.name, e.target.value === "block")}
+                          title="saves at once; it only matters while this reviewer is required"
+                          className="rounded-lg border border-edge bg-[#FBFBFC] px-2 py-1 text-[12.5px] disabled:opacity-45"
+                        >
+                          <option value="continue">Continue without it</option>
+                          <option value="block">Block</option>
+                        </select>
+                      ) : (
+                        <span className="text-faint">—</span>
+                      )}
                     </Td>
                     <Td className="c-host text-[12.5px] text-faint">
                       {b.primary
@@ -557,6 +657,10 @@ function ReviewerEditor({
               })}
           </tbody>
         </table>
+        <p className="mt-2 text-[12px] text-faint">
+          Required stays on. While the account is out it is waived, never removed. Pick <b>Block</b>{" "}
+          to keep waiting for it on this repo.
+        </p>
 
         {warning && (
           <div className="mt-3 rounded-lg border border-warn-edge bg-warn-bg px-3 py-2 text-[12.5px] text-warn">
@@ -566,6 +670,11 @@ function ReviewerEditor({
         {error && !saveImpact && !resetImpact && (
           <div className="mt-3 rounded-lg border border-bad-edge bg-bad-bg px-3 py-2 text-[12.5px] text-bad">
             {error}
+          </div>
+        )}
+        {nowError && (
+          <div className="mt-3 rounded-lg border border-bad-edge bg-bad-bg px-3 py-2 text-[12.5px] text-bad">
+            {nowError}
           </div>
         )}
 

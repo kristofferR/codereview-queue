@@ -19,7 +19,9 @@ export type ActionName =
   | "reviewers"
   | "resolve"
   | "decline"
-  | "dismiss";
+  | "dismiss"
+  | "account"
+  | "block-when-out";
 
 export type ActionBody = {
   /** Empty for fleet settings, which are the answer for every repository. */
@@ -49,6 +51,12 @@ export type ActionBody = {
     expected_rev?: number;
     clear?: boolean;
   };
+  /** A reviewer account: `out: false` says its credits are back. */
+  reviewer?: string;
+  account?: string;
+  out?: boolean;
+  /** Every reviewer a repository keeps waiting for while its account is out. */
+  reviewers?: string[];
   /** Ask what a change would do without making it. */
   preview?: boolean;
   /** One setting, addressed by its environment-variable name. */

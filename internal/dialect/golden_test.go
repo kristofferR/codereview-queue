@@ -91,6 +91,11 @@ func TestGoldenClassification(t *testing.T) {
 		{file: "coderabbit/rate-limit-legacy.md", rateLimited: true, availableIn: 3 * time.Minute},
 		// No parseable window: the engine must fall back to its conservative fixed block.
 		{file: "coderabbit/rate-limit-no-window.md", rateLimited: true, autoReply: true},
+		{file: "coderabbit/command-quota.md", rateLimited: true, autoReply: true, author: CodeRabbitLogin, wantKind: EvRateLimited},
+		{file: "coderabbit/command-quota-window.md", rateLimited: true, autoReply: true, availableIn: 40 * time.Minute,
+			author: CodeRabbitLogin, wantKind: EvRateLimited},
+		{file: "coderabbit/command-no-files.md", autoReply: true},
+		{file: "coderabbit/command-skipped.md", autoReply: true},
 		{file: "coderabbit/review-in-progress.md", inProgress: true},
 		{file: "coderabbit/review-failed.md", failed: true},
 		{file: "coderabbit/review-closed.json", failed: true},
@@ -307,6 +312,14 @@ func TestGoldenFindings(t *testing.T) {
 		want []want
 	}{
 		{
+			file: "coderabbit/findings-counted-file.md",
+			bot:  "coderabbitai[bot]",
+			want: []want{
+				{path: "tests/test_state.py", line: 129, source: "review_body"},
+				{path: "tests/test_state.py", line: 198, source: "review_body"},
+			},
+		},
+		{
 			file: "coderabbit/findings-outside-diff.md",
 			bot:  "coderabbitai[bot]",
 			want: []want{{path: "internal/foo.go", line: 42, severity: "major", title: "Fix the cancellation path.", source: "review_body"}},
@@ -379,7 +392,62 @@ func TestGoldenFindings(t *testing.T) {
 	}
 }
 
+func TestSameLinePromptFindings(t *testing.T) {
+	const first = "- Around line 4365-4366: Update the disconnect flow"
+	const separate = "- Around line 4365-4366: Handle the later timeout separately."
+	raw := readGolden(t, "coderabbit/findings-outside-diff-summary.md")
+	withSample := func(sample string) string {
+		const header = "> <details>\n> <summary>🤖"
+		return strings.Replace(raw, header, "> "+strings.ReplaceAll(sample, "\n", "\n> ")+"\n"+header, 1)
+	}
+	for name, body := range map[string]string{
+		"CRLF":                strings.ReplaceAll(raw, "\n", "\r\n"),
+		"indented example":    withSample("    ~~~"),
+		"tabbed example":      withSample("\t```"),
+		"list example":        withSample("1. Example\n   ~~~\n   sample\n    ~~~\n"),
+		"thematic break":      withSample("- - -\n  ~~~\nsample\n  ~~~"),
+		"number in paragraph": withSample("Some text\n2. Example\n   ~~~\nsample\n   ~~~"),
+		"review comment": strings.Replace(raw, "In `@custom_components/adjustable_bed/coordinator.py` around lines 4365 - 4366,",
+			"Review comment at @custom_components/adjustable_bed/coordinator.py around lines 4365 - 4366:", 1),
+	} {
+		if got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{}); len(got) != 2 || got[1].Line != 4236 || got[1].Source != "review_body" {
+			t.Errorf("%s: expected both original details and no repeated instruction", name)
+		}
+	}
+	example := strings.Replace(raw, "🤖 Prompt for AI Agents", "Suggested example", 1)
+	if got := ParseCodeRabbitSubmittedFindings(example, ReviewMeta{}); len(got) != 3 || got[2].Source != "review_prompt" {
+		t.Error("a fenced example suppressed an independent prompt")
+	}
+	for _, fence := range []string{"~~~", "````"} {
+		quoted := strings.Replace(raw, "> <details>\n> <summary>🤖", "> "+fence+"markdown\n> <details>\n> <summary>🤖", 1)
+		quoted = strings.Replace(quoted, "> </details>", "> </details>\n> "+fence, 1)
+		if got := ParseCodeRabbitSubmittedFindings(quoted, ReviewMeta{}); len(got) != 3 || got[2].Source != "review_prompt" {
+			t.Errorf("a prompt quoted inside %s suppressed an independent finding", fence)
+		}
+	}
+	for _, body := range []string{
+		strings.Replace(raw, first, separate+"\n"+first, 1),
+		strings.Replace(raw, "\n\nAfter applying", "\n"+separate+"\n\nAfter applying", 1),
+	} {
+		got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{})
+		if len(got) != 3 || got[2].Source != "review_prompt" || got[2].Line != 4365 || got[2].Path != got[0].Path || !strings.HasPrefix(got[2].Body, "Handle the later timeout separately.") {
+			t.Fatalf("wanted two details and one distinct prompt, got %d findings", len(got))
+		}
+	}
+}
+
 func TestCodeRabbitSubmittedFindings(t *testing.T) {
+	t.Run("file groups do not inherit closed sections", func(t *testing.T) {
+		category := "<details>\n<summary>Follow-ups (2)</summary><blockquote>\n"
+		unbound := "\n`10`: Major\n**Use the correct location.**\n</blockquote></details>\n"
+		files := readGolden(t, "coderabbit/findings-counted-file.md")
+		files = strings.Replace(files, "<summary>Suggested test</summary>", "<summary>Related tests: 1</summary>", 1)
+		body := category + unbound + files + unbound
+		got := ParseCodeRabbitSubmittedFindings(body, ReviewMeta{})
+		if len(got) != 2 || got[0].Path != "tests/test_state.py" || got[1].Path != got[0].Path {
+			t.Fatalf("misplaced line-only finding: %#v", got)
+		}
+	})
 	for _, tc := range []struct {
 		file  string
 		lines []int

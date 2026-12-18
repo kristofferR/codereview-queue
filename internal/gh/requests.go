@@ -66,6 +66,7 @@ type requestLog struct {
 	minutes [requestLogMinutes]map[requestKey]int
 	stamps  [requestLogMinutes]int64
 	quota   map[string]QuotaSeen
+	day     *requestDayLog
 }
 
 // QuotaSeen is an allowance as GitHub last reported it on a response.
@@ -98,6 +99,21 @@ type RequestRow struct {
 	Outcomes map[string]int `json:"outcomes"`
 }
 
+func (r *RequestRow) add(outcome string, n int) {
+	switch {
+	case outcome == outcomeCached || outcome == outcomeThrottled:
+		r.Local += n
+	case outcome == strconv.Itoa(http.StatusNotModified):
+		r.Free += n
+	case outcome == outcomeLimited:
+		r.Refused += n
+	case outcome == outcomeError || strings.HasPrefix(outcome, "5"):
+		r.Failed += n
+	default:
+		r.Counted += n
+	}
+}
+
 // RequestReport is the gateway's request accounting over a recent window.
 type RequestReport struct {
 	// Since is when counting began. A window reaching back past it is short.
@@ -108,6 +124,7 @@ type RequestReport struct {
 	Local   int          `json:"local"`
 	Quota   []QuotaSeen  `json:"quota"`
 	Rows    []RequestRow `json:"rows"`
+	Day     *RequestDay  `json:"day,omitempty"`
 }
 
 // EnableRequestLog starts counting this client's requests. crq serve turns it
@@ -115,6 +132,11 @@ type RequestReport struct {
 // process makes on its own account.
 func (g *GitHub) EnableRequestLog(self string) {
 	g.requests = &requestLog{self: self, since: time.Now(), quota: map[string]QuotaSeen{}}
+	// Proxied clients consult their own recent quotas on each observation.
+	// Only the gateway has the upstream traffic for a fleet report.
+	if g.gatewayURL == "" {
+		g.requests.day = new(requestDayLog)
+	}
 }
 
 func (g *GitHub) countRequest(ctx context.Context, method, fullURL, outcome string) {
@@ -127,10 +149,13 @@ func (g *GitHub) countRequest(ctx context.Context, method, fullURL, outcome stri
 		caller = log.self
 	}
 	key := requestKey{caller: caller, method: method, route: requestRoute(fullURL), outcome: outcome}
-	minute := time.Now().Unix() / 60
-	slot := minute % requestLogMinutes
 	log.mu.Lock()
 	defer log.mu.Unlock()
+	minute := time.Now().Unix() / 60
+	slot := minute % requestLogMinutes
+	if log.day != nil {
+		log.day.bucket(minute).record(key)
+	}
 	if log.stamps[slot] != minute || log.minutes[slot] == nil {
 		log.stamps[slot], log.minutes[slot] = minute, map[requestKey]int{}
 	}
@@ -154,15 +179,20 @@ func (g *GitHub) noteQuota(header http.Header) {
 		n, _ := strconv.Atoi(header.Get(name))
 		return n
 	}
+	remaining, parseErr := strconv.Atoi(header.Get("X-RateLimit-Remaining"))
 	seen := QuotaSeen{
 		Resource: resource, Limit: number("X-RateLimit-Limit"), Used: number("X-RateLimit-Used"),
-		Remaining: number("X-RateLimit-Remaining"), SeenAt: time.Now().UTC(),
+		Remaining: remaining,
 	}
 	if epoch, err := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
 		seen.Reset = time.Unix(epoch, 0).UTC()
 	}
 	log.mu.Lock()
+	seen.SeenAt = time.Now().UTC()
 	log.quota[resource] = seen
+	if log.day != nil && parseErr == nil && remaining >= 0 {
+		log.day.bucket(seen.SeenAt.Unix()/60).note(resource, remaining)
+	}
 	log.mu.Unlock()
 }
 
@@ -177,11 +207,15 @@ func (g *GitHub) Requests(window time.Duration) RequestReport {
 	if log == nil {
 		return report
 	}
-	oldest := time.Now().Add(-window).Unix() / 60
 	type rowKey struct{ caller, method, route string }
 	rows := map[rowKey]*RequestRow{}
 	log.mu.Lock()
+	now := time.Now()
+	oldest := now.Add(-window).Unix() / 60
 	report.Since = log.since.UTC()
+	if log.day != nil {
+		report.Day = log.day.summary(log.since, now)
+	}
 	for slot, counts := range log.minutes {
 		// The minute the window begins in is included whole: counts are kept
 		// by the minute, and leaving it out reported nothing at all for a
@@ -197,18 +231,7 @@ func (g *GitHub) Requests(window time.Duration) RequestReport {
 				rows[id] = row
 			}
 			row.Outcomes[key.outcome] += n
-			switch {
-			case key.outcome == outcomeCached || key.outcome == outcomeThrottled:
-				row.Local += n
-			case key.outcome == strconv.Itoa(http.StatusNotModified):
-				row.Free += n
-			case key.outcome == outcomeLimited:
-				row.Refused += n
-			case key.outcome == outcomeError || strings.HasPrefix(key.outcome, "5"):
-				row.Failed += n
-			default:
-				row.Counted += n
-			}
+			row.add(key.outcome, n)
 		}
 	}
 	for _, seen := range log.quota {

@@ -119,16 +119,22 @@ func resumeProblem(w v3.Work) error {
 func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	c := coordinator{socket: filepath.Join(f.dir, "control.sock"), automatic: true}
 	launch := d.Work == nil || d.Work.Acknowledged
+	var source autofix.FixSource
 	var err error
 	if launch {
-		validator, coverage, err := autofix.ValidateForRepoWithCoverage(f.validator, f.repo)
-		if err != nil || validator != f.validatorID {
-			return errors.New("validator changed since startup, inspect it before launch")
-		}
-		if err := checkCoverage(coverage, d); err != nil {
+		if err := checkCoverage(f.coverage, d); err != nil {
 			return err
 		}
-		c.coverage = coverage
+		validator := autofix.Validator{Path: f.validator, ID: f.validatorID}
+		source, err = validator.CheckSource(ctx, f.dir, d.Pull)
+		if err != nil {
+			if errors.Is(err, autofix.ErrDependencyInputs) {
+				r.Phase, r.skippedHead = "manual_review", d.Pull.Head
+			}
+			return err
+		}
+		defer source.Close()
+		c.coverage = f.coverage
 		revision := d.PolicyRevision
 		d, err = c.send(ctx, v3.WorkEvent{Action: "claim", Target: d.Pull.Target, Host: f.host, Runner: f.Runner()})
 		if err != nil {
@@ -139,7 +145,7 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 			d.PolicyRevision != revision || !sameFix(d, d.Work.Work) {
 			return errors.New("claim changed or no longer eligible, inspect the receipt before starting")
 		}
-		if err := reserveFix(f.markerPath(d.Work.Target), fixerReceipt{d.Work.Target, f.host, d.Work.Receipt, validator, f.Runner()}); err != nil {
+		if err := reserveFix(f.markerPath(d.Work.Target), fixerReceipt{d.Work.Target, f.host, d.Work.Receipt, validator.ID, f.Runner()}); err != nil {
 			return fmt.Errorf("cannot record this attempt, reconcile the claim: %w", err)
 		}
 	} else if err := resumeProblem(d.Work.Work); err != nil {
@@ -160,7 +166,7 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 		if c.owner.Runner == "t3" {
 			instructions = "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread."
 		}
-		d, err = c.launch(ctx, func(ctx context.Context) error { return c.checkout.PrepareRemote(ctx, p) }, f.model, instructions)
+		d, err = c.launch(ctx, func(ctx context.Context) error { return source.Prepare(ctx, c.checkout, p) }, f.model, instructions)
 	} else if c.owner.Phase == "starting" {
 		id, recoverErr := c.checkout.Recover(ctx, c.owner)
 		if recoverErr != nil {

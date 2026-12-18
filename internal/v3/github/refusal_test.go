@@ -40,6 +40,20 @@ func (f *editObserver) GraphQL(ctx context.Context, query string, vars map[strin
 	return json.Unmarshal(b, out)
 }
 
+// Put the original revision behind a full first page of newer edits.
+func (f *editObserver) pageHistory(last, run, original fields) {
+	rows := []fields{last, run}
+	created := original["editedAt"].(time.Time)
+	for i := 23; i > 0; i-- {
+		rows = append(rows, fields{"editor": original["editor"], "editedAt": created.Add(time.Duration(i) * time.Minute), "diff": "older summary"})
+	}
+	first, second := connectionOf(rows...), connectionOf(original)
+	first["totalCount"], second["totalCount"] = 26, 26
+	first["pageInfo"] = fields{"hasNextPage": true, "endCursor": "page2"}
+	f.history["userContentEdits"] = first
+	f.next = fields{"fullDatabaseId": f.history["fullDatabaseId"], "userContentEdits": second}
+}
+
 func TestReusedCleanSummaryNeedsTheExactPrecedingRun(t *testing.T) {
 	data, err := os.ReadFile("../../dialect/testdata/coderabbit/review-closed.json")
 	if err != nil {
@@ -130,7 +144,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 	created, start := at.Add(-time.Hour), at.Add(-time.Minute)
 	failure := fixture.Prefix + fixture.Failure + strings.ReplaceAll(fixture.Commit, "HEAD", head)
 	progress := fixture.Prefix + strings.ReplaceAll(fixture.Progress, "HEAD", head)
-	for _, test := range []string{"closed", "merged", "no walkthrough", "wrong prior head", "open", "other head", "quoted", "fenced head", "wrong run", "foreign", "same second", "reused", "gap", "uncertain", "app check", "legacy status", "pending review"} {
+	for _, test := range []string{"closed", "merged", "long history", "earlier run", "no walkthrough", "wrong prior head", "open", "other head", "quoted", "fenced head", "wrong run", "foreign", "same second", "reused", "gap", "uncertain", "app check", "legacy status", "pending review"} {
 		t.Run(test, func(t *testing.T) {
 			page := pullPage()
 			page["state"] = "CLOSED"
@@ -183,6 +197,12 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 			}
 			page["comments"] = connectionOf(fields{"id": "node", "fullDatabaseId": "47", "author": bot, "createdAt": created, "updatedAt": at, "body": latest["diff"]})
 			f := &editObserver{fakeObserver: fakeObserver{pages: []fields{page}}, history: fields{"fullDatabaseId": "47", "userContentEdits": history}}
+			if test == "long history" || test == "earlier run" {
+				if test == "earlier run" {
+					original["diff"] = progress
+				}
+				f.pageHistory(latest, run, original)
+			}
 			_, rs, err := ObserveWith(t.Context(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{c}})
 			if err != nil || len(rs) != 1 || rs[0].Result != "notice" || !rs[0].Unbound || rs[0].RetryAt != nil {
 				t.Fatal("cancellation became a review or a cooldown", err, rs)
@@ -191,7 +211,7 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 			if (test == "app check" || test == "legacy status" || test == "pending review") && f.reads > 0 {
 				t.Fatal("fetched cancellation proof despite active reviewer")
 			}
-			if test == "closed" || test == "merged" || test == "no walkthrough" {
+			if test == "closed" || test == "merged" || test == "no walkthrough" || test == "long history" {
 				if proof == nil || proof.Head != head || proof.ID == "" || !proof.IntroducedAt.Equal(start) {
 					t.Fatal("missing run proof", proof)
 				}
@@ -220,7 +240,7 @@ func TestRefusalUsesFirstAuthenticatedRevisionOfRun(t *testing.T) {
 	c.Request = v3.Request{Target: v3.Target{Repo: "org/app", PR: 7, Head: "f605fda0021909cc6de227411c5dd03b38eaab75"}, Reviewer: "coderabbit"}
 	c.ReservedAt = first.Add(-time.Minute)
 	c.Outcome = &v3.Delivery{CreatedAt: c.ReservedAt.Add(time.Second)}
-	for _, test := range []string{"authenticated", "first read failed", "unrelated", "before post", "uncertain", "cosmetic", "missing", "foreign editor", "redacted", "changed", "unavailable", "wrong comment", "unordered", "delayed update", "mismatched edit"} {
+	for _, test := range []string{"authenticated", "long history", "earlier refusal", "first read failed", "unrelated", "before post", "uncertain", "cosmetic", "missing", "foreign editor", "redacted", "changed", "unavailable", "wrong comment", "unordered", "delayed update", "mismatched edit"} {
 		t.Run(test, func(t *testing.T) {
 			page := pullPage()
 			comment := maps.Clone(comment)
@@ -231,14 +251,21 @@ func TestRefusalUsesFirstAuthenticatedRevisionOfRun(t *testing.T) {
 			history := connectionOf(last, intro, original)
 			f := &editObserver{fakeObserver: fakeObserver{pages: []fields{page}}, history: fields{"fullDatabaseId": "47", "userContentEdits": history}}
 			candidate := c
-			wantReads := 1
+			wantReads, wantReviews := 1, 1
 			switch test {
 			case "delayed update", "mismatched edit":
 				comment["lastEditedAt"] = at.Add(-time.Second)
 				if test == "delayed update" {
 					last["editedAt"] = comment["lastEditedAt"]
 				}
+			case "long history", "earlier refusal":
+				if test == "earlier refusal" {
+					original["diff"] = body
+				}
+				f.pageHistory(last, intro, original)
+				wantReads = 2
 			case "first read failed":
+				wantReviews = 2
 				before := fields{"id": "missing", "fullDatabaseId": "45", "author": bot, "createdAt": created, "updatedAt": first, "body": strings.ReplaceAll(body, "9989d924-", "aa89d924-")}
 				page["comments"] = connectionOf(before, comment)
 				wantReads = 2
@@ -269,11 +296,11 @@ func TestRefusalUsesFirstAuthenticatedRevisionOfRun(t *testing.T) {
 				intro["editedAt"] = at
 			}
 			_, rs, err := ObserveWith(context.Background(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{candidate}})
-			if err != nil || len(rs) != max(wantReads, 1) || rs[len(rs)-1].RefusedRun == nil || rs[len(rs)-1].RetryAt == nil || f.reads != wantReads {
+			if err != nil || len(rs) != wantReviews || rs[len(rs)-1].RefusedRun == nil || rs[len(rs)-1].RetryAt == nil || f.reads != wantReads {
 				t.Fatalf("missing notice or wrong read count: reviews=%d reads=%d err=%v", len(rs), f.reads, err)
 			}
 			want := time.Time{}
-			if test == "authenticated" || test == "first read failed" || test == "delayed update" {
+			if test == "authenticated" || test == "long history" || test == "first read failed" || test == "delayed update" {
 				want = first
 			}
 			if got := rs[len(rs)-1].RefusedRun.IntroducedAt; !got.Equal(want) {

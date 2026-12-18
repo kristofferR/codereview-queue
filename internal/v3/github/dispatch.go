@@ -28,7 +28,7 @@ type DispatchView struct {
 
 type DispatchComment struct {
 	gh.IssueComment
-	Owner, Collaborator, Bot bool
+	Owner, Collaborator, Bot, Edited bool
 }
 
 const receiptQuery = `query RecoverReviewCommand($owner:String!, $name:String!, $number:Int!, $Comments:String) {
@@ -39,7 +39,7 @@ const receiptQuery = `query RecoverReviewCommand($owner:String!, $name:String!, 
       number updatedAt
       comments(first:100, after:$Comments) {
         totalCount pageInfo { hasNextPage endCursor }
-        nodes { fullDatabaseId author { login __typename } viewerDidAuthor body createdAt updatedAt }
+        nodes { fullDatabaseId author { login __typename } viewerDidAuthor body createdAt updatedAt lastEditedAt }
       }
     }
   }
@@ -93,7 +93,7 @@ func dispatchComments(rows []message, viewer string, now time.Time) ([]DispatchC
 			return nil, errors.New("unverifiable issue comment")
 		}
 		ids[id] = true
-		item := DispatchComment{IssueComment: gh.IssueComment{
+		item := DispatchComment{Edited: !c.LastEditedAt.IsZero() || c.UpdatedAt.After(c.CreatedAt), IssueComment: gh.IssueComment{
 			ID: id, Body: c.Body, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, URL: c.URL,
 		}}
 		item.User.Login = c.Author.Login

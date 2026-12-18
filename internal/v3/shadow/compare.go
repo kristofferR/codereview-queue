@@ -296,7 +296,7 @@ func (r *Report) compareJob(row *Row, old *state.State, round state.Round, d v3.
 	primary := login(cmp.Or(strings.TrimSpace(old.Fleet.Env["CRQ_BOT"]), dialect.CodeRabbitLogin))
 	policyChanged := !d.Pull.Closed && changedRequirements(old, d, policy, primary, r.At, alert)
 	required, answers, matched := 0, 0, 0
-	confirmationMissing := false
+	confirmationMissing, waived := false, false
 	for _, status := range d.Reviewers {
 		name := login(policy.Reviewers[status.Name].Login)
 		evidence := v2Evidence(old, round, same, d, name, primary, r.At)
@@ -306,6 +306,7 @@ func (r *Report) compareJob(row *Row, old *state.State, round state.Round, d v3.
 			alert("possible_duplicate_request", status.Name)
 		}
 		if status.Mode != "required" {
+			waived = waived || policy.TimeoutWaiver(d, status, r.At)
 			continue
 		}
 		required++
@@ -329,7 +330,7 @@ func (r *Report) compareJob(row *Row, old *state.State, round state.Round, d v3.
 		}
 	}
 	if d.Action == "done" {
-		if required == 0 || answers != required || d.Pull.Merge != "ready" || d.Pull.Closed || d.Pull.Draft || d.Pull.Behind || d.Pull.SkipReason != "" || d.Hold != "" || row.Findings != 0 {
+		if required == 0 && !waived || answers != required || d.Pull.Merge != "ready" || d.Pull.Closed || d.Pull.Draft || d.Pull.Behind || d.Pull.SkipReason != "" || d.Hold != "" || row.Findings != 0 {
 			alert("inconsistent_done", "")
 		}
 		if !same {
@@ -353,6 +354,8 @@ func (r *Report) compareJob(row *Row, old *state.State, round state.Round, d v3.
 		return "different_heads"
 	case d.Pull.Draft:
 		return "draft"
+	case waived:
+		return "policy_difference"
 	case required == 0:
 		return "no_review_gate"
 	case policyChanged:
@@ -426,7 +429,7 @@ func changedRequirements(old *state.State, d v3.Decision, policy v3.Policy, prim
 			alert("v2_primary_disabled", s.Name)
 			changed = true
 		}
-		if s.Mode == "required" || policy.SummaryWaiver(d, s, at) {
+		if s.Mode == "required" || policy.SummaryWaiver(d, s, at) || policy.TimeoutWaiver(d, s, at) {
 			if known && !gates[name] {
 				alert("additional_v3_requirement", s.Name)
 				changed = true

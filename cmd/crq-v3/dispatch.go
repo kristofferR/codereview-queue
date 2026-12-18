@@ -26,17 +26,32 @@ func (c *control) sendCommands(ctx context.Context) {
 		if syncErr != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "crq-v3: shared reviewer settlement: %v\n", syncErr)
 		}
-		var old []v3.Command
-		c.store.Read(func(s *v3.State) { old = s.Commands() })
-		for _, cmd := range old {
-			if !cmd.Unconfirmed() {
+		now := time.Now().UTC()
+		var due []v3.Command
+		c.store.Read(func(s *v3.State) {
+			for _, cmd := range s.Commands() {
+				if now.Before(nextRead[cmd.Handoff]) {
+					continue
+				}
 				delete(nextRead, cmd.Handoff)
+				if !cmd.Unconfirmed() {
+					if cmd.RetryOf == 0 || cmd.Ack != nil {
+						continue
+					}
+					if retry, ok := s.RetryForCheck(cmd.Request, now); !ok || retry.Handoff != cmd.Handoff {
+						continue
+					}
+				}
+				due = append(due, cmd)
+			}
+		})
+		for _, cmd := range due {
+			nextRead[cmd.Handoff] = now.Add(5 * time.Minute)
+			if !cmd.Unconfirmed() {
+				// Check both comments through the normal intake budget.
+				c.intake.Hint(cmd.Repo, cmd.PR)
 				continue
 			}
-			if time.Now().Before(nextRead[cmd.Handoff]) {
-				continue
-			}
-			nextRead[cmd.Handoff] = time.Now().Add(5 * time.Minute)
 			if err := c.executeCommand(ctx, cmd, true); err != nil && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "crq-v3: reconciling receipt %d: %v\n", cmd.Handoff, err)
 			}
@@ -87,7 +102,7 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 			return v3.Event{}, err
 		}
 		next := s.NextCommand(name, now)
-		if verified != s.Seq || next == nil || next.Request != candidate.Request {
+		if verified != s.Seq || next == nil || next.Request != candidate.Request || next.RetryOf != candidate.RetryOf {
 			return v3.Event{}, errUnchanged
 		}
 		cmd = *next
@@ -107,10 +122,17 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	var p v3.Pull
+	var original *v3.Command
+	if cmd.RetryOf != 0 {
+		original = new(v3.Command) // missing proof must fail closed
+	}
 	spent := map[int64]bool{}
 	c.store.Read(func(s *v3.State) {
 		p = s.Jobs[cmd.Key()].Pull
 		for _, old := range s.Commands() {
+			if original != nil && old.Handoff == cmd.RetryOf {
+				*original = old
+			}
 			if old.Outcome != nil && old.Outcome.CommentID > 0 {
 				spent[old.Outcome.CommentID] = true
 			}
@@ -118,7 +140,7 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	})
 	a := c.active
 	job := dispatch.Job{
-		Receipt: cmd.Receipt, ReservedAt: cmd.ReservedAt, Expected: &p, BaseHead: p.BaseHead,
+		Receipt: cmd.Receipt, RetryOf: original, ReservedAt: cmd.ReservedAt, Expected: &p, BaseHead: p.BaseHead,
 		After: cmd.After, ConfirmationAfter: cmd.ConfirmationAfter, StartedAt: cmd.StartedAt,
 		SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
 		Spent: func(id int64) bool { return spent[id] || a.scope.Jobs[cmd.Key()].HasCommand(id) },

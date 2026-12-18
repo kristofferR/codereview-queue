@@ -31,10 +31,12 @@ type fakeClient struct {
 	body        string
 	probe, post error
 	sends       int
+	reactions   []gh.Reaction
+	reactionErr error
 }
 
 func (f *fakeClient) GraphQL(_ context.Context, q string, vars map[string]any, out any) error {
-	if !strings.HasPrefix(q, "query ") || !strings.Contains(q, "viewerDidAuthor") ||
+	if !strings.HasPrefix(q, "query ") || !strings.Contains(q, "viewerDidAuthor") || !strings.Contains(q, "lastEditedAt") ||
 		!strings.Contains(q, "committedDate") && !strings.HasPrefix(q, "query RecoverReviewCommand(") ||
 		vars["owner"] != "org" || vars["name"] != "app" || vars["number"] != 7 {
 		return errors.New("unexpected query")
@@ -47,6 +49,13 @@ func (f *fakeClient) GraphQL(_ context.Context, q string, vars map[string]any, o
 }
 
 func (f *fakeClient) CheckCommentGateway(context.Context) error { return f.probe }
+
+func (f *fakeClient) ListCommentReactions(_ context.Context, repo string, id int64) ([]gh.Reaction, error) {
+	if repo != "org/app" || id != 501 {
+		return nil, errors.New("unexpected reaction target")
+	}
+	return f.reactions, f.reactionErr
+}
 
 func (f *fakeClient) PostIssueCommentOnce(_ context.Context, repo string, pr int, body string) (gh.IssueComment, error) {
 	f.sends++
@@ -132,6 +141,7 @@ func TestLostResponseReconcilesOnlyExactOwnedReceipt(t *testing.T) {
 		{"other actor", func(c data) { c["author"] = data{"login": "visitor", "__typename": "User"} }, Uncertain},
 		{"missing viewer witness", func(c data) { c["viewerDidAuthor"] = false }, Uncertain},
 		{"edited", func(c data) { c["body"] = "changed " + f.body }, Uncertain},
+		{"same-second edit", func(c data) { c["lastEditedAt"] = c["createdAt"] }, Uncertain},
 		{"other receipt", func(c data) { c["body"] = strings.Replace(f.body, " 12 ", " 11 ", 1) }, Uncertain},
 		{"unmarked", func(c data) { c["body"] = j.ReviewerConfig.Command }, Uncertain},
 	} {
@@ -430,6 +440,32 @@ func TestLateSummaryOnlySettlesEarlierActivity(t *testing.T) {
 	}
 }
 
+func TestCommandCooldownUsesBodyTime(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/coderabbit/command-quota.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, edited := range []bool{false, true} {
+		j, f := fixture("coderabbit")
+		c := comment(string(body), now.Add(-2*time.Hour))
+		c["author"], c["viewerDidAuthor"] = data{"login": dialect.NormalizeBotName(j.ReviewerConfig.Login), "__typename": "Bot"}, false
+		c["updatedAt"] = now
+		if edited {
+			c["lastEditedAt"] = now.Add(-time.Minute)
+		}
+		f.pull["comments"] = page(c)
+		r, err := Execute(t.Context(), f, j, allow)
+		if edited {
+			if err != nil || r.Status != Blocked || !r.ReviewerUntil.Equal(now.Add(59*time.Minute)) || f.sends != 0 {
+				t.Fatalf("body edit lost its reset: %+v %v", r, err)
+			}
+		} else if err != nil || r.Status != Posted || f.sends != 1 {
+			t.Fatalf("metadata renewed an old cooldown: %+v %v", r, err)
+		}
+	}
+}
+
 func TestDispatchFreshCheckAndCooldown(t *testing.T) {
 	j, f := fixture("greptile")
 	j.Mode = "selfheal"
@@ -604,6 +640,106 @@ func TestAutomaticReviewDisabledStillAllowsAnExplicitRequest(t *testing.T) {
 			f.pull["comments"] = page(c)
 			if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != tc.want || (tc.want == Posted) != (f.sends == 1) {
 				t.Fatalf("result = %+v, %v, sends=%d", r, err, f.sends)
+			}
+		})
+	}
+}
+
+func TestSilentRetryFinalObservation(t *testing.T) {
+	read := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile("../../dialect/testdata/codex/" + name + ".md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	notice, limit := read("review-error"), read("usage-limit")
+	running, completed := read("review-summary-running-v1"), read("review-summary-completed")
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"only old summary", Posted}, {"transient error", Posted}, {"error during review", Blocked},
+		{"usage limit", Blocked}, {"missing receipt", Blocked}, {"edited receipt", Blocked},
+		{"same-second edit", Blocked}, {"instructions", Blocked},
+		{"other owner", Blocked}, {"another request", Blocked}, {"reaction", Blocked}, {"reaction read failed", Blocked},
+		{"late submission", Blocked}, {"completion without start", Blocked}, {"lost retry response", Uncertain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j, f := fixture("codex")
+			j.ReservedAt = j.StartedAt
+			first, _ := j.trigger()
+			posted := j.StartedAt.Add(time.Second)
+			j.RetryOf = &v3.Command{Receipt: j.Receipt, ReservedAt: j.ReservedAt,
+				Outcome: &v3.Delivery{Handoff: j.Handoff, Status: Posted, CommentID: 501, Actor: "operator", CreatedAt: posted}}
+			j.Handoff, j.After, j.ReservedAt = 24, posted, posted.Add(15*time.Minute)
+			j.Spent = func(id int64) bool { return id == 501 }
+			original := comment(first.body, posted)
+			original["fullDatabaseId"] = "501"
+			comments := []data{original}
+			actor := data{"login": dialect.NormalizeBotName(j.ReviewerConfig.Login), "__typename": "Bot"}
+			at := posted.Add(time.Minute)
+			add := func(id, body string) {
+				bot := comment(body, at)
+				bot["fullDatabaseId"], bot["author"], bot["viewerDidAuthor"] = id, actor, false
+				comments = append(comments, bot)
+			}
+			here := strings.NewReplacer("4d9e8bca82123456789012345678901234567890", j.Head, "4d9e8bc", j.Head[:7],
+				"2026-12-14T19:49:04.458235Z", at.Format(time.RFC3339),
+				"2026-12-14T19:14:54.500432Z", at.Format(time.RFC3339))
+			switch tc.name {
+			case "only old summary":
+				add("503", completed)
+			case "transient error":
+				add("503", notice)
+			case "error during review":
+				add("503", notice)
+				add("504", here.Replace(running))
+			case "usage limit":
+				add("503", limit)
+			case "missing receipt":
+				comments = nil
+			case "edited receipt":
+				original["updatedAt"] = at
+			case "same-second edit":
+				original["lastEditedAt"] = posted
+			case "other owner":
+				original["viewerDidAuthor"] = false
+			case "another request":
+				comments = append(comments, comment(j.ReviewerConfig.Command, posted))
+			case "instructions":
+				co, _ := dialect.CoReviewerByName(j.ReviewerConfig.Login)
+				other := comment(co.TriggerAliases[0]+"\n\nPlease focus on the updated files.", at)
+				other["viewerDidAuthor"], other["authorAssociation"] = false, "COLLABORATOR"
+				other["author"] = data{"login": "teammate", "__typename": "User"}
+				comments = append(comments, other)
+			case "reaction":
+				var ack gh.Reaction
+				ack.User.Login, ack.Content = j.ReviewerConfig.Login, "eyes"
+				f.reactions = []gh.Reaction{ack}
+			case "reaction read failed":
+				f.reactionErr = errors.New("interrupted")
+			case "late submission":
+				f.pull["reviews"] = page(data{"fullDatabaseId": "17", "author": actor, "state": "APPROVED", "submittedAt": at, "commit": data{"oid": j.Head}})
+			case "completion without start":
+				add("503", here.Replace(completed))
+			case "lost retry response":
+				f.post = errors.New("lost reply")
+			}
+			f.pull["comments"] = page(comments...)
+			result, err := Execute(t.Context(), f, j, allow)
+			if result.Status != tc.want || (err != nil) != (tc.name == "reaction read failed" || tc.want == Uncertain) ||
+				(f.sends == 1) != (tc.want != Blocked) || f.sends > 1 {
+				t.Fatalf("unexpected retry: %+v, %v, sends=%d", result, err, f.sends)
+			}
+			if tc.want == Uncertain {
+				j.Recover = true
+				comments = append(comments, comment(f.body, time.Now().UTC()))
+				f.pull["comments"] = page(comments...)
+				if got, err := Execute(t.Context(), f, j, nil); err != nil || got.Status != Adopted || got.CommentID != 812 || f.sends != 1 {
+					t.Fatalf("did not reconcile only the new receipt: %+v, %v", got, err)
+				}
 			}
 		})
 	}

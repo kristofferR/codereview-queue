@@ -162,7 +162,7 @@ func (v agentView) plan(local agentCheckout) agentReport {
 	case v.Action == "fix" || v.Action == "done":
 		switch {
 		case len(r.Pending) != 0:
-			r.Action, r.Reason = "hold", "wait for all required reviews"
+			r.Action, r.Reason = v.pendingAction()
 		case v.Pull.Merge == "blocked" || v.Pull.ReviewBlocked || v.Pull.Behind:
 			r.Action, r.Reason = "blocked", "resolve the merge blocker before pushing"
 		case v.Pull.Merge != "ready" && v.Pull.Merge != "fix":
@@ -203,4 +203,23 @@ func (v agentView) plan(local agentCheckout) agentReport {
 	}
 	r.Converged = r.Action == "done"
 	return r
+}
+
+// A fix can take precedence over a missed review. Check the remaining
+// publication gates only after the checkpoint covers the assignment.
+func (v agentView) pendingAction() (string, string) {
+	for _, reviewer := range v.Reviewers {
+		if reviewer.Mode != "required" || reviewer.AnsweredHead != "" {
+			continue
+		}
+		switch reviewer.Status {
+		case "timed_out":
+			return "blocked", "review deadline passed for " + reviewer.Name + ", inspect the policy and outstanding reviews"
+		case "budget":
+			return "blocked", "review budget prevents a request to " + reviewer.Name
+		case "unavailable":
+			return "blocked", "required reviewer " + reviewer.Name + " is unavailable"
+		}
+	}
+	return "hold", "wait for all required reviews"
 }

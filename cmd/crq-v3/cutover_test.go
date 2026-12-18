@@ -28,6 +28,10 @@ type pilotGateway struct {
 
 func (*pilotGateway) CheckCommentGateway(context.Context) error { return nil }
 
+func (*pilotGateway) ListCommentReactions(context.Context, string, int64) ([]gh.Reaction, error) {
+	return nil, nil
+}
+
 func (g *pilotGateway) GraphQL(_ context.Context, query string, _ map[string]any, out any) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()

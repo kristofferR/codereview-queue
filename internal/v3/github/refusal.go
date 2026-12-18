@@ -37,7 +37,7 @@ type editHistory struct {
 	}
 }
 
-func readSummaryEdits(ctx context.Context, client Observer, m message) editHistory {
+func readCommentEdits(ctx context.Context, client Observer, m message) editHistory {
 	var data editHistory
 	data.Node.FullDatabaseID = m.FullDatabaseID
 	vars := map[string]any{"id": m.ID}
@@ -75,7 +75,7 @@ func (s snapshot) verifySummaries(ctx context.Context, client Observer, reviews 
 			if cutoff.IsZero() {
 				break
 			}
-			data := readSummaryEdits(ctx, client, m)
+			data := readCommentEdits(ctx, client, m)
 			_, r.SummaryStartedAt = data.precedingRun(m, r.Head, cutoff, false)
 			break
 		}
@@ -124,12 +124,9 @@ func (s snapshot) verifyRefusals(ctx context.Context, client Observer, reviews [
 						break
 					}
 				}
-				var data editHistory
-				if err := client.GraphQL(ctx, reviewEdits, map[string]any{"id": m.ID}, &data); err != nil {
-					// History is optional. Keep the authenticated cooldown and
-					// leave the receipt pending until a later read can prove it.
-					break
-				}
+				// Incomplete history leaves the receipt pending. The observed
+				// account cooldown still applies.
+				data := readCommentEdits(ctx, client, m)
 				if closed {
 					if id, start := data.precedingRun(m, head, cutoff, true); id != "" {
 						r.RefusedRun = &v3.RefusedRun{ID: id, Head: head, IntroducedAt: start}

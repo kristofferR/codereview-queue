@@ -135,10 +135,13 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 		if cmd == "dismiss" && (!v.Enabled || v.Receipt == 0) {
 			return errors.New("dismiss needs an active manual receipt from next")
 		}
-		if release || cmd == "dismiss" || update && v.Enabled {
+		if o.Renew && (!v.Enabled || v.Receipt != o.Receipt || w == nil || !w.Expired) {
+			return errors.New("renewal needs an expired manual receipt on the active writer, inspect next")
+		}
+		if release || cmd == "dismiss" || o.Renew || update && v.Enabled {
 			intent := agentIntent{Target: p.Target, Branch: local.branch, BaseHead: p.BaseHead, BaseBranch: p.BaseBranch,
 				Stack: p.Stack, PolicyRevision: v.PolicyRevision, Host: local.host, Receipt: v.Receipt,
-				LocalHead: local.head, Dirty: local.dirty, Release: release, Reason: o.Reason, Dismiss: o.Dismiss}
+				LocalHead: local.head, Dirty: local.dirty, Release: release, Renew: o.Renew, Reason: o.Reason, Dismiss: o.Dismiss}
 			if !release {
 				intent, err = agentRequest[agentIntent](ctx, link, "/api/agent/verify", &intent)
 				if err != nil {
@@ -162,7 +165,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			// inspecting the checkout again, against the same journal revision.
 			if v.canRelease(local) {
 				intent.Target, intent.Receipt, intent.BaseHead = v.Pull.Target, v.Receipt, v.Pull.BaseHead
-				intent.Release, intent.Verified = true, v.Sequence
+				intent.Release, intent.Verified, intent.Renew = true, v.Sequence, false
 				v, err = agentRequest[agentView](ctx, link, "/api/agent", &intent)
 				if err != nil {
 					return err

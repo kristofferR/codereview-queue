@@ -90,13 +90,22 @@ The v3 fixture uses the same fleet sizes, 50 superseded heads, ten pending
 jobs and four required reviewers. Other jobs have four short answers. The
 records intentionally omit most of the text a real bot would send. Each
 number is a median of three samples on the same machine as the v2 baseline.
+The in-memory queries use a version 14 journal and a single reviewer rule.
 
 | Operation | 60 jobs | 250 jobs |
 | --- | ---: | ---: |
-| Explain one job in memory | 1.18 µs / 1.6 kB | 1.26 µs / 1.6 kB |
-| Select a job for one reviewer | 6.5 µs / 5.2 kB | 15.8 µs / 6.1 kB |
-| Build all decisions | 83 µs / 136 kB | 374 µs / 544 kB |
-| Replay the journal from memory | 1.30 ms / 0.99 MB | 4.13 ms / 2.90 MB |
+| Explain one job in memory | 0.99 µs / 1.1 kB | 1.01 µs / 1.1 kB |
+| Select a job for one reviewer | 5.3 µs / 3.1 kB | 12.3 µs / 4.1 kB |
+| Build all decisions | 77 µs / 132 kB | 318 µs / 529 kB |
+| Replay the current journal from memory | 1.28 ms / 1.20 MB | 3.79 ms / 3.54 MB |
+| Replay an unversioned journal from memory | 1.61 ms / 1.78 MB | 5.02 ms / 5.38 MB |
+
+The writer reuses the first matching rule's reviewer selections until a
+second rule adds or overrides a selection. At 250 jobs, this reduced the
+allocation for all decisions from 729 kB to 529 kB. Selection time also
+depends on the order in which Go visits the pending jobs. Recovery of
+unversioned records maintains a second projection to preserve the slot
+deadlines of handoffs granted under the original rules.
 
 These operations do different work from the v2 store. The writer tracks
 outstanding claims, skips answered jobs during selection and pays the JSON

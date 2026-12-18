@@ -73,6 +73,23 @@ func (d CodeRabbit) IsAutoReply(body string) bool {
 	return strings.Contains(strings.ToLower(body), strings.ToLower(marker))
 }
 
+// The same help about previously reviewed commits follows every command
+// outcome. Read the first sentence in the bot's failure block, never a
+// quoted command reply or the explanatory footer.
+var failedCommandRE = regexp.MustCompile(`^(?:<!-- coderabbit-ai-generated:v1 -->\n\n)?` +
+	`<!-- this is an auto-generated reply by coderabbit -->\n` +
+	`<!-- coderabbit review command invocation: (?:v2:[a-f0-9]{64}|[a-f0-9-]{36}) -->\n` +
+	`<details>\n<summary>(?:⚠️ )?action not completed</summary>\n(?:<dl>\n<dd>\n(?:<br>\n)?)?\n([^\n.]+)\.`)
+
+func failedCommandReason(lower string) string {
+	if strings.Contains(lower, "action not completed") {
+		if m := failedCommandRE.FindStringSubmatch(strings.ReplaceAll(lower, "\r\n", "\n")); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
 // IsRateLimited reports whether a CodeRabbit comment is a rate-limit notice. It
 // matches the configured CRQ_RL_MARKER plus CodeRabbit's current phrasings (the
 // "Fair Usage Limits Policy" / "currently rate limited" message), which the old
@@ -85,7 +102,8 @@ func (d CodeRabbit) IsRateLimited(body string) bool {
 	}
 	return strings.Contains(l, "currently rate limited") ||
 		strings.Contains(l, "rate limited under") ||
-		strings.Contains(l, "fair usage limits policy")
+		strings.Contains(l, "fair usage limits policy") ||
+		failedCommandReason(l) == "review rate limited"
 }
 
 // IsReviewsPaused reports whether a CodeRabbit comment is the "Reviews paused"
@@ -115,7 +133,7 @@ func (d CodeRabbit) IsReviewAlreadyDone(body string) bool {
 		!strings.Contains(l, "already reviewed commit") {
 		return false
 	}
-	return !d.IsRateLimited(l)
+	return failedCommandReason(l) == "" && !d.IsRateLimited(l)
 }
 
 // IsSummaryOnlyPlan reports whether a CodeRabbit comment declares that the
@@ -328,6 +346,8 @@ func ParseRemainingReviews(text string) *int {
 
 var (
 	detailSummaryRE = regexp.MustCompile(`(?i)<summary>\s*([^<]+?)\s+\([0-9]+\)\s*</summary>`)
+	// New CodeRabbit file groups use "path: N" alongside older "path (N)" headings.
+	codeRabbitSummaryRE = regexp.MustCompile(`(?i)<summary>\s*([^<]+?)(?:\s+\([0-9]+\)|:\s+[0-9]+)\s*</summary>`)
 	// Line headers come backticked in "Outside diff range comments" (`12-15`:) and
 	// un-backticked in "Comments failed to post" (12-15:) — accept both.
 	detailHeaderRE = regexp.MustCompile("^`?([0-9]+)(?:\\s*-\\s*([0-9]+))?`?: *(.*)$")
@@ -347,22 +367,103 @@ var (
 )
 
 func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []Finding {
+	return parseDetailedReviewFindings(body, review, bot, nil)
+}
+
+// A fenced example can itself contain a complete review and shorter fences.
+type reviewFence string
+
+func (f *reviewFence) consume(line string) bool {
+	if marker := string(*f); marker != "" {
+		if strings.HasPrefix(line, marker) && strings.Trim(line, marker[:1]) == "" {
+			*f = ""
+		}
+		return true
+	}
+	if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+		*f = reviewFence(line[:len(line)-len(strings.TrimLeft(line, line[:1]))])
+		return true
+	}
+	return false
+}
+
+type detailFence struct {
+	marker    reviewFence
+	margin    int
+	paragraph bool
+}
+
+var listPrefixRE = regexp.MustCompile(`^(?:[-*+]|[0-9]{1,9}[.)]) {1,4}`)
+
+func listPrefix(line string, paragraph bool) string {
+	prefix := listPrefixRE.FindString(line)
+	if prefix == "" {
+		return ""
+	}
+	// A thematic break wins over a bullet. Only an ordered list
+	// starting at one can interrupt an existing paragraph.
+	if (line[0] == '-' || line[0] == '*') && strings.Trim(line, line[:1]+" \t") == "" {
+		return ""
+	}
+	if paragraph && line[0] >= '0' && line[0] <= '9' && prefix[:2] != "1." && prefix[:2] != "1)" {
+		return ""
+	}
+	return prefix
+}
+
+func (f *detailFence) consume(raw string) bool {
+	raw = strings.TrimRight(raw, " \t\r")
+	line := strings.TrimLeft(raw, " ")
+	if line == "" {
+		f.paragraph = false
+		return f.marker != ""
+	}
+	// Inside a list the three-space allowance starts at the item's text.
+	indent := len(raw) - len(line)
+	if indent < f.margin {
+		*f = detailFence{}
+	}
+	if indent > f.margin+3 {
+		return f.marker != ""
+	}
+	if f.marker == "" {
+		if prefix := listPrefix(line, f.paragraph); prefix != "" {
+			f.margin = indent + len(prefix)
+			line = line[len(prefix):]
+		}
+	}
+	inFence := f.marker.consume(line)
+	f.paragraph = !inFence
+	return inFence
+}
+
+func parseDetailedReviewFindings(body string, review ReviewMeta, bot string, repeated map[reviewText]bool) []Finding {
 	lines := strings.Split(body, "\n")
 	var out []Finding
 	currentPath := ""
-	inFence := false
+	var fence detailFence
 	codeRabbit := NormalizeBotName(bot) == NormalizeBotName(CodeRabbitLogin)
+	group := detailSummaryRE
+	if codeRabbit {
+		group = codeRabbitSummaryRE
+	}
 	for i := 0; i < len(lines); i++ {
+		if fence.consume(lines[i]) {
+			continue
+		}
 		line := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(line, "```") {
-			inFence = !inFence
-			continue
+		if codeRabbit && strings.HasSuffix(line, "</details>") {
+			currentPath = ""
 		}
-		if inFence {
-			continue
-		}
-		if match := detailSummaryRE.FindStringSubmatch(line); match != nil {
+		if match := group.FindStringSubmatch(line); match != nil {
 			summary := strings.TrimSpace(match[1])
+			if codeRabbit {
+				// A category such as Follow-ups is not a root-level filename.
+				currentPath = ""
+				if summary == "Follow-ups" {
+					continue
+				}
+			}
 			if LooksLikePath(summary) {
 				currentPath = summary
 			}
@@ -383,20 +484,35 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 		}
 		start := i + 1
 		end := len(lines)
-		depth, blockFence := 0, false
+		depth := 0
+		var blockFence detailFence
+		inPrompt, promptStart := false, 0
+		var prompt string
 		for j := start; j < len(lines); j++ {
+			if blockFence.consume(lines[j]) {
+				if inPrompt && promptStart == 0 {
+					promptStart = j + 1
+				} else if promptStart != 0 && blockFence.marker == "" {
+					prompt = strings.Join(lines[promptStart:j], "\n")
+					inPrompt, promptStart = false, 0
+				}
+				continue
+			}
 			next := strings.TrimSpace(lines[j])
-			if strings.HasPrefix(next, "```") {
-				blockFence = !blockFence
-				continue
-			}
-			if blockFence {
-				continue
-			}
 			// Nested AI prompts belong to this finding; the enclosing details
 			// close ends it, before later findings or review metadata can leak in.
 			depth += strings.Count(next, "<details>") - strings.Count(next, "</details>")
-			if depth < 0 || detailHeaderRE.MatchString(next) || (codeRabbit && detailLocationRE.MatchString(next)) || detailSummaryRE.MatchString(next) {
+			if repeated != nil {
+				if depth == 1 && detailPromptRE.MatchString(next) {
+					inPrompt = true
+				} else if depth <= 0 {
+					inPrompt = false
+				}
+			}
+			if codeRabbit && depth > 0 {
+				continue
+			}
+			if depth < 0 || detailHeaderRE.MatchString(next) || (codeRabbit && detailLocationRE.MatchString(next)) || group.MatchString(next) {
 				end = j
 				break
 			}
@@ -422,27 +538,46 @@ func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []F
 		}
 		if IsActionableFinding(finding) {
 			out = append(out, finding)
+			if repeated != nil {
+				repeated[reviewText{finding.Path, startLine, strings.ReplaceAll(finding.Body, "\n", " ")}] = true
+				// The per-finding prompt often rewrites the visible description.
+				// Compare its exact instruction before the compact body loses it.
+				if m := detailInstructionRE.FindStringSubmatch(prompt); m != nil && firstNonEmpty(m[1], m[2]) == finding.Path && m[3] == lineNumber {
+					repeated[reviewText{finding.Path, startLine, promptWrapRE.ReplaceAllString(strings.TrimSpace(m[4]), " ")}] = true
+				}
+			}
 		}
 		i = end - 1
 	}
 	return out
 }
 
+type reviewText struct {
+	path string
+	line int
+	text string
+}
+
+var (
+	detailPromptRE      = regexp.MustCompile(`^<summary>(?:🤖 |<picture>.*</picture> )?Prompt for AI Agents</summary>$`)
+	detailInstructionRE = regexp.MustCompile("(?ms)^(?:In `@([^`\\n]+)`|Review comment at @([^\\n]+?)) around lines? ([0-9]+)(?:\\s*-\\s*[0-9]+)?[,:]\\s+(.+)")
+	promptWrapRE        = regexp.MustCompile(`[ \t]*\n[ \t\n]*`)
+)
+
 // ParseCodeRabbitSubmittedFindings keeps body-only findings, including prompt
 // items outside the diff. Inline prompt quotes are owned by review threads.
 func ParseCodeRabbitSubmittedFindings(raw string, review ReviewMeta) []Finding {
-	body := StripMarkdownQuote(raw)
-	out := ParseDetailedReviewFindings(body, review, CodeRabbitLogin)
-	type location struct {
-		path string
-		line int
+	body := StripMarkdownQuote(strings.ReplaceAll(raw, "\r\n", "\n"))
+	prompts := parsePromptReviewFindings(body, review, CodeRabbitLogin, true)
+	var detailed map[reviewText]bool
+	if len(prompts) > 0 {
+		detailed = make(map[reviewText]bool)
 	}
-	detailed := map[location]bool{}
-	for _, f := range out {
-		detailed[location{f.Path, f.Line}] = true
-	}
-	for _, f := range parsePromptReviewFindings(body, review, CodeRabbitLogin, true) {
-		if !detailed[location{f.Path, f.Line}] {
+	out := parseDetailedReviewFindings(body, review, CodeRabbitLogin, detailed)
+	for _, f := range prompts {
+		const footer = " After applying the fix, consider running `coderabbit review --agent` for local review. Visit https://docs.coderabbit.ai/cli?utm_source=ghpr"
+		text := strings.TrimSuffix(f.Body, footer)
+		if !detailed[reviewText{f.Path, f.Line, text}] {
 			out = append(out, f)
 		}
 	}
@@ -482,21 +617,17 @@ func preMergeFailure(raw, head string) string {
 // boundaries in order so a literal marker in one cannot close another.
 func reportMetadata(body string) string {
 	var visible strings.Builder
-	var fence string
+	var fence reviewFence
 	var sample []string
 	var comment bool
 	for raw := range strings.Lines(body) {
 		line := strings.TrimSpace(raw)
-		if fence != "" {
-			if strings.HasPrefix(line, fence) && strings.Trim(line, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
 		if !comment && len(sample) == 0 {
-			if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
-				fence = line[:len(line)-len(strings.TrimLeft(line, line[:1]))]
-				visible.WriteString("...\n")
+			wasOpen := fence != ""
+			if fence.consume(line) {
+				if !wasOpen {
+					visible.WriteString("...\n")
+				}
 				continue
 			}
 			visible.WriteString(raw)

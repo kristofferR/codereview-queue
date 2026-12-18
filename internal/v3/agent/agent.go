@@ -19,6 +19,7 @@ type Options struct {
 	PR      int
 	Wait    bool
 	Receipt uint64
+	Renew   bool
 	Reason  string
 	Dismiss []string
 }
@@ -34,6 +35,8 @@ func Parse(cmd string, args []string) (Options, error) {
 		case arg == "--agent" && cmd == "wait":
 		case arg == "--wait" && cmd == "next":
 			o.Wait = true
+		case arg == "--renew" && cmd == "next" && !o.Renew:
+			o.Renew = true
 		case arg == "--receipt" && len(args) > 0 && o.Receipt == 0 && cmd != "feedback":
 			n, err := strconv.ParseUint(args[0], 10, 64)
 			if err != nil || n == 0 {
@@ -49,6 +52,9 @@ func Parse(cmd string, args []string) (Options, error) {
 		default:
 			positional = append(positional, arg)
 		}
+	}
+	if o.Renew && (o.Receipt == 0 || o.Wait) {
+		return o, errors.New("--renew needs an explicit --receipt on next without --wait")
 	}
 	if cmd == "dismiss" {
 		if len(positional) < 3 || o.Reason == "" {

@@ -6,6 +6,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +31,7 @@ func TestPinnedPackages(t *testing.T) {
 	}
 	write("pyproject.toml", manifest)
 	write("uv.lock", lock)
+	write("requirements.txt", "demo==1\n")
 	write("pytest.py", "raise RuntimeError('wrong runner')")
 	write("app.py", "answer = 42\n")
 	git(t, c.Path, "add", ".")
@@ -40,7 +43,7 @@ func TestPinnedPackages(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, source := range map[string]string{
-		"pyproject.toml": manifest, "uv.lock": lock,
+		"pyproject.toml": manifest, "uv.lock": lock, "requirements.txt": "demo==1\n",
 		"site-packages/vendor.pth": `import sys; sys.path = [p for p in sys.path if not p.endswith(".zip")]
 import sys; sys.path.append("/site-packages/vendor")
 vendor
@@ -73,7 +76,14 @@ assert not os.path.exists('/site-packages/uv.lock')
 	if err := os.WriteFile(archive, buf.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["python3","-m","pytest"]],"dependencies":{"archive":%q,"sha256":"%x"}}`, archive, sha256.Sum256(buf.Bytes()))
+	body := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["python3","-m","pytest"]],"dependencies":{"archive":%q,"sha256":"%x","inputs":["requirements.txt"]}}`, archive, sha256.Sum256(buf.Bytes()))
+	missing := strings.Replace(body, `"requirements.txt"`, `"requirements.txt","app/manifest.json"`, 1)
+	if err := os.WriteFile(profile, []byte(missing), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ValidateForRepo(profile, p.Repo); err == nil || !strings.Contains(err.Error(), "app/manifest.json") {
+		t.Fatalf("missing bundled input passed preflight: %v", err)
+	}
 	if err := os.WriteFile(profile, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -85,14 +95,156 @@ assert not os.path.exists('/site-packages/uv.lock')
 		}
 	}
 	check(w.Commit, "")
+	v := Validator{Path: profile}
+	var err error
+	if v.ID, err = ValidateForRepo(profile, p.Repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CheckSource(t.Context(), dir, p); !errors.Is(err, ErrDependencyInputs) {
+		t.Fatal("original PR without the bundle's manifests must not be claimed", err)
+	}
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	p.Head = w.Commit
+	source, err := v.CheckSource(t.Context(), dir, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	assigned, err := Local(dir, 43)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := p
+	other.Branch = "other"
+	if err := source.Prepare(t.Context(), assigned, other); err == nil {
+		t.Fatal("reused inputs for another branch")
+	}
 	write("uv.lock", "changed\n")
 	git(t, c.Path, "add", "uv.lock")
 	commit(t, c.Path)
 	check(git(t, c.Path, "rev-parse", "HEAD"), "uv.lock")
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	next := p
+	next.Head = git(t, c.Path, "rev-parse", "HEAD")
+	if _, err := v.CheckSource(t.Context(), dir, next); !errors.Is(err, ErrDependencyInputs) || !strings.Contains(err.Error(), "uv.lock") {
+		t.Fatal("changed lock must fail before claiming", err)
+	}
+	write("uv.lock", lock)
+	write("requirements.txt", "demo==2\n")
+	git(t, c.Path, "add", "uv.lock", "requirements.txt")
+	commit(t, c.Path)
+	next.Head = git(t, c.Path, "rev-parse", "HEAD")
+	git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+	if _, err := v.CheckSource(t.Context(), dir, next); !errors.Is(err, ErrDependencyInputs) || !strings.Contains(err.Error(), "requirements.txt") {
+		t.Fatal("changed dependency input must fail before claiming", err)
+	}
+	check(next.Head, "requirements.txt")
+	if err := source.Prepare(t.Context(), assigned, p); err != nil {
+		t.Fatal("receipt checkout must use the inspected object without another remote fetch", err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, ".crq-inputs-*")); err != nil || len(matches) > 0 {
+		t.Fatal("left temporary source after preflight", matches, err)
+	}
+	if err := assigned.Ready(t.Context(), p.Head); err != nil {
+		t.Fatal("assigned checkout depended on removed preflight directory", err)
+	}
 	if err := os.WriteFile(archive, append(buf.Bytes(), 0), 0600); err != nil {
 		t.Fatal(err)
 	}
 	check(w.Commit, "SHA-256")
+}
+
+func TestPinnedProjectLocks(t *testing.T) {
+	requireSandbox(t)
+	c, p, w, remote := localPublication(t)
+	dir, ctx := filepath.Dir(remote), t.Context()
+	v := Validator{Path: filepath.Join(dir, "checks.json")}
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const manifest = "[project]\nname='demo'\n"
+	pin := func(lock string) string {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for name, body := range map[string]string{
+			"pyproject.toml": manifest, "uv.lock": lock, "site-packages/pin.py": fmt.Sprintf("lock = %q", lock),
+		} {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(body))}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, lock+".tar")
+		write(path, buf.String())
+		return fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_sha256":"%x"}`, path, sha256.Sum256(buf.Bytes()), sha256.Sum256([]byte(lock)))
+	}
+	first, second := pin("first"), pin("second")
+	profile := fmt.Sprintf(`{"version":1,"repo":"o/r","commands":[["python3","-m","unittest","test_pin"]],
+		"dependencies":{"archives":[%s,%s]}}`, first, second)
+	for _, bad := range []string{
+		strings.Replace(profile, second, first, 1),
+		strings.Replace(profile, `"archives"`, `"lock_source":"operator","archives"`, 1),
+		strings.Replace(profile, `"archives"`, `"archive":"/other.tar","archives"`, 1),
+		strings.Replace(profile, fmt.Sprintf("%x", sha256.Sum256([]byte("second"))), strings.Repeat("a", 64), 1),
+	} {
+		write(v.Path, bad)
+		if _, err := ValidateForRepo(v.Path, p.Repo); err == nil {
+			t.Fatal("preflight accepted invalid archive selection")
+		}
+	}
+	write(v.Path, profile)
+	var err error
+	if v.ID, err = ValidateForRepo(v.Path, p.Repo); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(c.Path, "pyproject.toml"), manifest)
+	write(filepath.Join(c.Path, "test_pin.py"), `import pathlib, pin, unittest
+class TestPin(unittest.TestCase):
+    def test_choice(self):
+        self.assertEqual(pin.lock, pathlib.Path("uv.lock").read_text())
+`)
+	for _, lock := range []string{"first", "second", "unknown"} {
+		write(filepath.Join(c.Path, "uv.lock"), lock)
+		git(t, c.Path, "add", ".")
+		commit(t, c.Path)
+		p.Head = git(t, c.Path, "rev-parse", "HEAD")
+		git(t, remote, "fetch", "-q", c.Path, "HEAD:refs/heads/"+p.Branch)
+		source, err := v.CheckSource(ctx, dir, p)
+		if lock == "unknown" {
+			if !errors.Is(err, ErrDependencyInputs) {
+				t.Fatal("unlisted lock must stop claim", err)
+			}
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := source.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ValidateCommit(ctx, p.Repo, c.Path, p.Head, v.Path); err != nil {
+			t.Fatal(lock, err)
+		}
+		if lock == "second" {
+			w.Commit = p.Head
+			if err := v.runIsolated(ctx, c, t.TempDir(), w); err == nil || !strings.Contains(err.Error(), "unchanged uv.lock") {
+				t.Fatal("worker switched between approved locks", err)
+			}
+		}
+		w.Head = p.Head
+	}
 }
 
 func TestPinnedFrontendChecks(t *testing.T) {
@@ -207,7 +359,7 @@ func TestBunWorkspaceInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pack := func(manifest, member, source string) validationProfile {
+	pack := func(manifest, member, source string, extra ...string) validationProfile {
 		t.Helper()
 		var buf bytes.Buffer
 		tw := tar.NewWriter(&buf)
@@ -234,7 +386,11 @@ func TestBunWorkspaceInputs(t *testing.T) {
 		if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
 			t.Fatal(err)
 		}
-		d, err := parseDependencies([]byte(fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_source":%q}`, path, sha256.Sum256(buf.Bytes()), source)), [][]string{{"bun", "test"}})
+		files, err := json.Marshal(append([]string{}, extra...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, err := parseDependencies([]byte(fmt.Sprintf(`{"archive":%q,"sha256":"%x","lock_source":%q,"inputs":%s}`, path, sha256.Sum256(buf.Bytes()), source, files)), [][]string{{"bun", "test"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -242,6 +398,7 @@ func TestBunWorkspaceInputs(t *testing.T) {
 	}
 	for _, bad := range []validationProfile{
 		pack(root, child, "operator"), pack(root, "wrong/package.json", "project"),
+		pack(root, child, "project", child),
 		pack(`{"workspaces":["api"]}`, child, "project"),
 		pack(`{"workspaces":[],"workspaces":["api","tools/cli"]}`, child, "project"),
 		pack(`{"workspaces":["api","tools/*"]}`, "tools/*/package.json", "project"),
@@ -249,6 +406,10 @@ func TestBunWorkspaceInputs(t *testing.T) {
 		if err := bad.preparePackages(t.Context(), "", t.TempDir()); err == nil {
 			t.Fatal("unsupported workspace passed preflight")
 		}
+	}
+	fixture := pack(`{"workspaces":["api"]}`, child, "project", child)
+	if err := fixture.preparePackages(t.Context(), "", t.TempDir()); err != nil {
+		t.Fatal("explicit manifest outside the workspace", err)
 	}
 	p := pack(root, child, "project")
 	for _, candidate := range []string{"", tree} {

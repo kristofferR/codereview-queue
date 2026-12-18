@@ -290,16 +290,40 @@ func TestPlanDoesNotEvictEvidenceOnOverflow(t *testing.T) {
 	}
 }
 
+func TestFindingLocations(t *testing.T) {
+	s := fixture(t)
+	const link = "https://github.com/o/r/pull/19#pullrequestreview-31"
+	record(t, s, v3.Event{Review: &v3.Review{
+		Request: v3.Request{Target: target, Reviewer: "one"}, Result: "findings", URL: link,
+		Findings: []v3.Finding{
+			{ID: "a", Title: "Check error", Path: "lib/api.go", Line: 12, URL: link},
+			{ID: "b", Title: "Check error", Path: "lib/api.go", Line: 93, URL: link},
+			{ID: "c", Title: "Rename", Path: "@user/<details>.go", URL: link},
+		},
+	}})
+	for _, verified := range []bool{false, true} {
+		p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Verified: verified}, s.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, location := range []string{"lib/api.go:12", "lib/api.go:93", "&#64;\u200buser/&#60;details&#62;.go"} {
+			if !strings.Contains(p.Body, location+" · [source]("+link+")") {
+				t.Errorf("missing reported location %q in %s", location, p.Body)
+			}
+		}
+	}
+}
+
 func TestPublishedReportOmitsLocalCommentsAndRulings(t *testing.T) {
 	s := fixture(t)
 	private := "internalDiagnostic"
 	record(t, s, v3.Event{Pull: &v3.Pull{Target: target, Merge: "fix", Reason: private}})
 	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: target, Reviewer: "one"},
-		Result: "findings", Body: private, Findings: []v3.Finding{{ID: "old", Title: private}, {ID: "open", Title: private}}}})
+		Result: "findings", Body: private, Findings: []v3.Finding{{ID: "old", Title: private}, {ID: "open", Title: private, Path: "local.go", Line: 21}}}})
 	record(t, s, v3.Event{Resolve: &v3.Resolution{Target: target, ID: "old", Reason: private}})
 	live := Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true}
 	p, err := PlanAs(s, live, s.Now, "Example Model Pro")
-	if err != nil || strings.Contains(p.Body, private) || !strings.Contains(p.Body, "Open findings (1)") {
+	if err != nil || strings.Contains(p.Body, private) || strings.Contains(p.Body, "local.go") || !strings.Contains(p.Body, "Open findings (1)") {
 		t.Fatalf("published a local diagnostic or lost open work: %v %s", err, p.Body)
 	}
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
@@ -48,6 +49,13 @@ func agentCommit(t *testing.T) string {
 
 func newAgentFixture(t *testing.T, active bool) *agentFixture {
 	t.Helper()
+	f := newAgentWriter(t, active, nil)
+	cli(t, f.dir, "rule", "set", "review", "o/r", "--require", "codex")
+	return f
+}
+
+func newAgentWriter(t *testing.T, active bool, initial *v3.Event) *agentFixture {
+	t.Helper()
 	t.Chdir(t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -61,6 +69,11 @@ func newAgentFixture(t *testing.T, active bool) *agentFixture {
 		BaseBranch: "main", DefaultBranch: "main", BaseHead: strings.Repeat("a", 40), Merge: "ready"}}
 	f.c, f.stop = startWith(t, f.dir, func(c *control) {
 		var err error
+		if initial != nil {
+			if err := c.store.Apply(*initial); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if active {
 			c.active = &authority{scope: &v3.Import{Repos: []string{"o/r"}}, check: func(context.Context, v3.Target, bool) error { return nil }}
 		}
@@ -85,7 +98,9 @@ func newAgentFixture(t *testing.T, active bool) *agentFixture {
 			t.Fatal(err)
 		}
 	})
-	cli(t, f.dir, "rule", "set", "review", "o/r", "--require", "codex")
+	if initial != nil {
+		cli(t, f.dir, "status") // finish startup invalidation before seeding historical snapshots
+	}
 	return f
 }
 
@@ -209,6 +224,83 @@ func TestAgentPublishedStackMove(t *testing.T) {
 	}
 }
 
+func expiredAgentFix(t *testing.T) (*agentFixture, string) {
+	t.Helper()
+	at := time.Now().UTC().Add(-3 * time.Hour)
+	rule, err := parseRule([]string{"review", "o/r", "--require", "codex", "--deadline", "4h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newAgentWriter(t, true, &v3.Event{At: at, Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{rule}}})
+	owner, err := agentLocal(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings := f.findings("Boundary case", "one")
+	findings.Reviews[0].Observed = at
+	commit := agentCommit(t)
+	clean := false
+	for _, e := range []v3.Event{
+		findings,
+		{Work: &v3.WorkEvent{Target: f.p.Target, Action: "claim", Host: owner.host, Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: f.p.Head}},
+		{Work: &v3.WorkEvent{Target: f.p.Target, Action: "checkpoint", Host: owner.host, Receipt: 3, Commit: commit, Dirty: &clean}},
+	} {
+		e.At = at
+		if err := f.c.store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f, commit
+}
+
+func TestAgentRenewSavedFix(t *testing.T) {
+	f, commit := expiredAgentFix(t)
+	args := []string{"next", "--receipt", "3", "--renew"}
+	f.reject("explicit --receipt", "next", "--renew")
+	f.reject("stale manual receipt", "next", "--renew", "--receipt", "4")
+	t.Setenv("CRQ_V3_AGENT_ID", "other")
+	f.reject("different checkout", args...)
+	t.Setenv("CRQ_V3_AGENT_ID", "first")
+	if r := f.report("blocked", "next", "--receipt", "3"); !r.Work.Expired || r.Receipt != 3 {
+		t.Fatal("ordinary next revived the receipt")
+	}
+	if err := os.WriteFile("local-edit", []byte("unfinished"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.reject("clean checkout", args...)
+	if err := os.Remove("local-edit"); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if r := f.report("push", args...); r.Work.Expired || r.Receipt != 3 || !r.Work.CoversFindings ||
+		r.Work.Commit != commit || r.Work.LeaseUntil.Before(before.Add(v3.ManualLease)) || r.Push == nil || r.Push.Commit != commit {
+		t.Fatalf("lost the original checkpoint or assignment: %+v", r)
+	}
+	f.reject("expired manual", args...)
+}
+
+func TestAgentRenewAssignsNewFindingsAtSavedCommit(t *testing.T) {
+	f, commit := expiredAgentFix(t)
+	args := []string{"next", "--receipt", "3", "--renew"}
+	changed := f.findings("New evidence", "one", "two")
+	changed.Pull.ManagedHead = false
+	f.live.Store(&changed)
+	f.reject("original verified PR", args...)
+	if r := f.report("blocked", "next"); !r.Work.Expired {
+		t.Fatal("renewed after losing repository permissions")
+	}
+	fresh := f.findings("New evidence", "one", "two")
+	f.live.Store(&fresh)
+	if r := f.report("fix", args...); r.Work.Expired || r.Receipt != 3 || r.Work.Commit != commit ||
+		r.Work.CoversFindings || r.Push != nil || len(r.Findings) != 2 {
+		t.Fatal("lease renewal credited the old commit for new findings")
+	}
+	fixed := agentCommit(t)
+	if r := f.report("push", "next", "--receipt", "3"); r.Work.Commit != fixed || !r.Work.CoversFindings || r.Push == nil || r.Push.Commit != fixed {
+		t.Fatal("the first commit after renewal must be eligible to cover the new assignment")
+	}
+}
+
 func TestAgentExpiredReceiptAndCancellation(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.p.Merge = "fix"
@@ -301,6 +393,84 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.p.Checks = []v3.Check{{Name: "ci", State: "fail"}}
 	f.seed(f.findings("Initial evidence", "one"))
 	f.report("push", "next")
+}
+
+func TestAgentDeadlineSkip(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	selection, err := parseRule([]string{"review", "o/r", "--must-answer", "coderabbit,codex", "--deadline", "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newAgentWriter(t, true, &v3.Event{At: at, Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{selection}}})
+	first := f.snapshot("")
+	first.At = at
+	if err := f.c.store.Apply(first); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"busy", "o/r", "--deadline-for", "coderabbit", "--deadline", "30m", "--on-timeout", "skip"}
+	cli(t, f.dir, append([]string{"rule", "preview"}, args...)...)
+	if r := f.report("wait", "next"); len(r.Pending) != 2 {
+		t.Fatal("preview changed the active policy", r)
+	}
+	cli(t, f.dir, append([]string{"rule", "set"}, args...)...)
+	r := f.report("wait", "next")
+	if len(r.Pending) != 1 || r.Pending[0] != "codex" || r.Reviewers[0].Status != "skipped" || r.Reviewers[0].AnsweredHead != "" {
+		t.Fatal("only the expired reviewer should be skipped", r)
+	}
+	f.seed(f.findings("Actionable late feedback", "one"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	r = f.report("push", "next")
+	if r.Receipt != claim.Receipt || r.Push.Commit != commit || len(r.Pending) != 0 ||
+		len(r.Findings) != 1 || len(r.ReviewedBy) != 1 || r.Reviewers[0].Status != "skipped" {
+		t.Fatal("skip hid feedback or fabricated approval", r)
+	}
+}
+
+func TestAgentStopsAfterFixingALateReview(t *testing.T) {
+	at := time.Now().UTC().Add(-time.Hour)
+	rule, err := parseRule([]string{"review", "o/r", "--must-answer", "codex", "--deadline", "30m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newAgentWriter(t, true, &v3.Event{At: at, Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{rule}}})
+	first := f.snapshot("")
+	first.At = at
+	if err := f.c.store.Apply(first); err != nil {
+		t.Fatal(err)
+	}
+	f.seed(f.findings("Real issue after the deadline", "one"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	for _, cmd := range [][]string{{"next"}, {"wait", "--agent"}} {
+		r := f.report("blocked", cmd...)
+		if r.Receipt != claim.Receipt || !r.Work.CoversFindings || r.Work.Commit != commit || r.Work.Acknowledged ||
+			r.RecheckAfter != nil || r.Converged || !strings.Contains(r.Reason, "deadline") || !strings.Contains(r.Reason, "codex") {
+			t.Fatal("missed deadline must stop the wait and retain the checkpoint", r)
+		}
+	}
+}
+
+func TestAgentWaitForPendingReviews(t *testing.T) {
+	for _, tc := range []struct {
+		action, status, want string
+	}{
+		{"fix", "budget", "blocked"},
+		{"fix", "unavailable", "blocked"},
+		{"fix", "cooldown", "hold"},
+		// The deadline can mask a running review that keeps a new
+		// assignment from being offered until the receipt settles.
+		{"wait", "timed_out", "hold"},
+	} {
+		v := agentView{Enabled: true, Receipt: 7, Now: time.Now()}
+		v.Pull.Head, v.Action = "original", tc.action
+		v.Work = &v3.WorkStatus{Work: v3.Work{Runner: "manual", Receipt: 7, Commit: "local"}, CoversFindings: tc.action == "fix"}
+		v.Reviewers = []v3.ReviewerStatus{{Name: "audit", Status: tc.status, Selection: v3.Selection{Mode: "required"}}}
+		r := v.plan(agentCheckout{head: "local"})
+		if r.Action != tc.want || (r.RecheckAfter == nil) != (tc.want == "blocked") || r.Push != nil || r.Converged {
+			t.Errorf("%+v produced %s with wake %v", tc, r.Action, r.RecheckAfter)
+		}
+	}
 }
 
 func TestAgentCanFinishLongEditAfterRestart(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 
 const MaxRecordSize = 16 << 20
 
-// Version 14 records optional changed files and path-based check suggestions.
-const JournalVersion = 14
+// Version 17 admits one retry of a confirmed, unacknowledged command.
+const JournalVersion = 17
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

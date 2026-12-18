@@ -217,13 +217,21 @@ the complete lowercase SHA-256 from the previous step.
 }
 ```
 
-The fixer checks the archive before claiming work and verifies the bytes it
-extracts again before running checks. By default (`"lock_source":"project"`)
-both project files must match the candidate byte for byte. A change needs
-a new reviewed bundle and profile.
+For a publishing fixer with a bundle, the host check verifies the archive.
+When the fixer selects a PR it also fetches the exact branch tip into private
+temporary storage and checks the inputs before claiming work. A mismatch
+reports `manual_review` without reserving a receipt or launching a worker.
+The running fixer skips that commit on later scans so other PRs can proceed.
+After updating the profile, restart the fixer to load it and reconsider the
+commit. Neither `--check` nor `--check-host` fetches PR source.
+
+The receipt checkout uses the same fetched commit. Publication repeats the
+archive verification and checks the finished tree before running its tests.
+By default (`"lock_source":"project"`) both project files must match the
+bundle byte for byte. A change needs a new reviewed bundle and profile.
 Keep each input file under 8 MiB. The archive and its contents must each
 fit within 512 MiB and 65,536 entries. Use regular files and directories
-only, with no links, duplicate paths or extra top-level entries. See below
+only, with no links, duplicate paths or undeclared entries. See below
 for the additional inputs required for Bun workspaces.
 
 Package files lose all executable bits by default. If a test needs a
@@ -236,6 +244,66 @@ Each entry must be a distinct, nonempty regular file below the package
 directory with owner execute set in the archive. Missing files, directories,
 links and globs fail preflight. Only the listed files regain owner execute
 after the archive digest matches. The package mount stays read-only.
+
+### Additional dependency files
+
+If a test environment also depends on `requirements.txt` or an application
+manifest, include the reviewed files at their repository paths in each
+archive. List them in `dependencies.inputs` in the profile.
+
+```json
+{
+  "dependencies": {
+    "archive": "/opt/crq/app/tests.tar",
+    "sha256": "replace-with-the-64-hex-digit-archive-digest",
+    "inputs": ["requirements.txt", "app/manifest.json"]
+  }
+}
+```
+
+Add the files to the tar command by name, without entries for their
+parent directories. Use distinct, literal repository-relative paths.
+Keep the lock, the root package manifest, Bun workspace manifests and
+the installed packages out of this list. They have separate checks.
+The host checks each archive for every listed file. Both the PR head
+and the proposed commit must match these files byte for byte, including
+when `lock_source` is `operator`. A missing file or a link anywhere in
+its path stops validation. The validator does not discover transitive
+inputs. Include any referenced files used to build the bundle.
+
+### Branches with different project locks
+
+If several PRs need different dependencies, replace `archive` and `sha256`
+with `archives`. Pin two to four bundles. Use `sha256sum uv.lock` or
+`sha256sum bun.lock` on each reviewed input for its `lock_sha256`.
+
+```json
+{
+  "archives": [
+    {
+      "archive": "/opt/crq/app/current.tar",
+      "sha256": "sha256-of-current-tar",
+      "lock_sha256": "sha256-of-current-lock"
+    },
+    {
+      "archive": "/opt/crq/app/next.tar",
+      "sha256": "sha256-of-next-tar",
+      "lock_sha256": "sha256-of-next-lock"
+    }
+  ]
+}
+```
+
+Use this object as `dependencies`. Replace each digest with 64 lowercase
+hex digits. Host preflight checks every archive and its enclosed lock.
+Each project lock must be distinct. Operator-supplied locks use a single
+archive. Commands, allowed paths and executable helpers apply to every branch.
+
+The exact project lock selects one archive before checking all manifests.
+An unknown lock, a mismatched input or a test failure stops validation.
+The fixer never tries a different bundle after a failure. Publication
+also requires the lock to match the assigned commit, even if the proposed
+change switches to another listed lock.
 
 ### Bun workspaces with one hoisted install
 
@@ -281,7 +349,8 @@ lock, including a switch to a recognized alternative such as `yarn.lock`,
 back to project mode and prepare a new archive. Other package managers
 need a separate validation plan.
 The worker never resolves or downloads packages. Use this option only
-for root packages without extra dependency inputs or workspace members.
+for root packages without workspace members. Pin any other files used
+by the installer as [additional dependency files](#additional-dependency-files).
 
 ## Try the profile offline
 

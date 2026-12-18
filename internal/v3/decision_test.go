@@ -632,6 +632,27 @@ func TestFiniteSlotKeepsOriginalDeadline(t *testing.T) {
 	}
 }
 
+func TestReviewerOverridesStayInScope(t *testing.T) {
+	pr := Scope{Repo: "o/r", PRs: []int{1}}
+	p := Policy{Rules: []Rule{
+		{ID: "all", Reviewers: map[string]Selection{"a": {Mode: "required"}, "b": {Mode: "optional"}}},
+		{ID: "skip", Scope: pr, Reviewers: map[string]Selection{"a": {Mode: "off"}}},
+		{ID: "extra", Scope: pr, Reviewers: map[string]Selection{"c": {Mode: "required"}}},
+	}}
+	resolve := func(n int) effective { return p.resolve(Pull{Target: Target{Repo: "o/r", PR: n}}, base) }
+	before := resolve(2)
+	one := resolve(1)
+	if one.reviewers["a"].Mode != "off" || one.reviewerRule("a") != "skip" ||
+		one.reviewerRule("b") != "all" || one.reviewers["c"].Mode != "required" || one.reviewerRule("c") != "extra" {
+		t.Fatal("wrong reviewer selection or attribution", one)
+	}
+	for _, other := range []effective{before, resolve(2)} {
+		if len(other.reviewers) != 2 || other.reviewers["a"].Mode != "required" || other.reviewerRule("a") != "all" {
+			t.Fatal("scoped selection changed another PR", other)
+		}
+	}
+}
+
 func TestRuleScopeMustBeUnique(t *testing.T) {
 	for _, scope := range []string{
 		`"scope":{"repo":"example/app"},"scope":{}`,

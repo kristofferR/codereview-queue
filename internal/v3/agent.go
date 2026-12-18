@@ -194,6 +194,10 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 func (s *State) reviewActivity(j *Job, d Decision, target Target) (bool, error) {
 	required := false
 	for _, r := range d.Reviewers {
+		if r.Status == "skipped" {
+			required = true // selected by policy, waived for this round only
+			continue
+		}
 		if r.Mode != "required" {
 			continue
 		}

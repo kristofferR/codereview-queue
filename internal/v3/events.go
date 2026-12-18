@@ -101,8 +101,8 @@ type Check struct {
 
 func (c Check) Outcome() string { return cmp.Or(c.PassReason, c.State) }
 
-// Request records a handoff, not an attempt to execute a command. Once a
-// worker takes it, silence or a lost response must never cause a second post.
+// Request identifies the logical review. A lost response never authorizes
+// another write, even when a confirmed delivery would qualify for a retry.
 type Request struct {
 	Target
 	Reviewer string `json:"reviewer"`
@@ -159,7 +159,8 @@ type Event struct {
 	Pull     *Pull     `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
-	Reviews []Review `json:"reviews,omitempty"`
+	Reviews []Review    `json:"reviews,omitempty"`
+	Ack     *CommandAck `json:"command_ack,omitempty"`
 	// Snapshot replaces all GitHub verdicts on this head. Omitting it
 	// appends individual results, as when a worker reports back.
 	Snapshot bool `json:"snapshot,omitempty"`
@@ -659,14 +660,14 @@ func (s *State) Check(e Event) error {
 			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
 		}
 	}
-	if e.Version < 14 && (e.Policy != nil || e.Import != nil) {
+	if e.Version < 16 && (e.Policy != nil || e.Import != nil) {
 		p := e.Policy
 		if e.Import != nil {
 			p = &e.Import.Policy
 		}
 		for _, r := range p.Rules {
-			if len(r.SuggestChecks) > 0 {
-				return fmt.Errorf("check suggestions require journal version 14 or later")
+			if err := r.checkVersion(e.Version); err != nil {
+				return err
 			}
 		}
 		for _, reviewer := range p.Reviewers {
@@ -694,6 +695,14 @@ func (s *State) Check(e Event) error {
 	if !e.ReadStartedAt.IsZero() && (e.Version < 2 || !e.Snapshot || e.ReadStartedAt.After(e.At)) {
 		return fmt.Errorf("read start requires a snapshot recorded at or after that time")
 	}
+	if ack := e.Ack; ack != nil {
+		cmd := s.commands[ack.Handoff]
+		retry, due := s.RetryForCheck(cmd.Request, e.ReadStartedAt)
+		if e.Version < 17 || !e.Snapshot || !due || retry.Handoff != ack.Handoff || retry.Target != e.Pull.Target ||
+			ack.CommentID != 0 && ack.CommentID != cmd.Outcome.CommentID && ack.CommentID != s.commands[cmd.RetryOf].Outcome.CommentID {
+			return fmt.Errorf("expected a reaction check of the current outstanding retry")
+		}
+	}
 	if e.RequestID != "" {
 		if !nameRE.MatchString(e.RequestID) || e.Request == nil {
 			return fmt.Errorf("request_id needs a handoff and a valid identifier")
@@ -706,7 +715,7 @@ func (s *State) Check(e Event) error {
 	case e.Import != nil:
 		return s.checkImport(e.Import, e.At)
 	case e.Reserve != nil:
-		next := s.NextCommand(e.Reserve.Reviewer, e.At)
+		next := s.nextCommand(e.Reserve.Reviewer, e.At, 0, e.Version >= 17)
 		if next == nil || next.Request != *e.Reserve {
 			return fmt.Errorf("command is no longer eligible or another PR is ahead")
 		}
@@ -736,13 +745,15 @@ func (s *State) Check(e Event) error {
 			return s.checkV2Reconciliation(j, h)
 		}
 	case e.RuleEdit != nil:
-		if e.Version < 14 && e.RuleEdit.Set != nil && len(e.RuleEdit.Set.SuggestChecks) > 0 {
-			return fmt.Errorf("check suggestions require journal version 14 or later")
+		if e.RuleEdit.Set != nil {
+			if err := e.RuleEdit.Set.checkVersion(e.Version); err != nil {
+				return err
+			}
 		}
 		if e.Version < 9 {
 			return fmt.Errorf("individual rule edits require journal version 9 or later")
 		}
-		return s.checkRuleEdit(*e.RuleEdit, e.At)
+		return s.checkRuleEdit(*e.RuleEdit, e.At, e.Version)
 	case e.Policy != nil:
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			return fmt.Errorf("the active baseline is bound to the transfer, use rule set or rule remove")
@@ -933,6 +944,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		s.PolicyRevision = s.Seq
 		for _, j := range s.Jobs {
+			// checkRuleEdit only admits an added deadline while a manual
+			// claim is open on a transferred writer. Keep its receipt valid.
+			if e.RuleEdit != nil && s.Imported != nil && s.Imported.FenceID != "" &&
+				j.Work != nil && !j.Work.Acknowledged && j.Work.Runner == "manual" {
+				j.Work.PolicyRevision = s.PolicyRevision
+			}
 			s.activate(j)
 		}
 	case e.Invalidate != nil:
@@ -943,6 +960,11 @@ func (s *State) Accept(e Event) uint64 {
 		}
 	case e.Pull != nil:
 		p := *e.Pull
+		if e.Ack != nil {
+			c := s.commands[e.Ack.Handoff]
+			c.Ack = e.Ack
+			s.commands[c.Handoff] = c
+		}
 		j := s.Jobs[p.Key()]
 		if j == nil {
 			j = &Job{
@@ -1107,23 +1129,7 @@ func (s *State) Accept(e Event) uint64 {
 				delete(s.inFlight, request)
 			}
 		}
-		var until time.Time
-		// Finite handoffs keep their lease; exemptions follow known expirations.
-		for at, future := e.At, effective; ; {
-			until = time.Time{}
-			if future.deadline > 0 {
-				until = s.reviewDeadline(round, req.Reviewer, future)
-				if until.Before(at) {
-					until = at
-				}
-			}
-			if effective.deadline > 0 || future.expires == nil || !until.IsZero() && until.Before(*future.expires) {
-				break
-			}
-			at = *future.expires
-			future = s.Policy.resolve(j.Pull, at)
-		}
-		s.inFlight[*req] = until
+		s.inFlight[*req] = s.reviewLease(j, req.Reviewer, effective)
 		s.pending[s.Seq] = *req
 		s.Last[req.Reviewer] = e.At
 		s.noteImportedFire(*req)
@@ -1143,6 +1149,27 @@ func (s *State) Accept(e Event) uint64 {
 		s.confirm(j)
 	}
 	return s.Seq
+}
+
+// Finite handoffs keep their lease. A temporary exemption only reserves
+// capacity until the first applicable deadline after the exemption ends.
+func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
+	round := j.Rounds[j.Pull.Head]
+	finite := e.windowFor(name).duration > 0
+	for at := s.Now; ; {
+		var until time.Time
+		if w := e.windowFor(name); w.duration > 0 {
+			until = s.reviewDeadline(round, name, w.duration)
+			if until.Before(at) {
+				until = at
+			}
+		}
+		if finite || e.expires == nil || !until.IsZero() && until.Before(*e.expires) {
+			return until
+		}
+		at = *e.expires
+		e = s.Policy.resolve(j.Pull, at)
+	}
 }
 
 // Settling the last finding without a push buys at most one confirmation.

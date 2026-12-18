@@ -75,6 +75,33 @@ Use `crq requests --window 1h` on the shared gateway to measure traffic.
 Shadow reads appear under `crq-v3-shadow@host`. Active writer and
 ownership requests appear under `crq-v3@host`.
 
+### Verify a day of gateway traffic
+
+`crq requests | jq .day` reports up to 1,440 completed minutes for the
+current gateway process, independent of `--window`. The interval includes
+`start` and excludes `end`. Neither the partial startup minute nor the
+current minute counts. After a restart the interval starts over. An older
+gateway omits this field.
+
+`all` includes `v3_shadow` and `v3_active`. Each group has a `total` and,
+once an hour is available, a `peak_hour`. Each peak is the largest count
+for that counter in any consecutive 60 minutes. Peaks can occur at
+different times. Use the combined peak directly. Adding the group peaks
+or adding overlapping hourly samples can overstate usage.
+
+`rest` and `graphql` count charged requests using the same classification
+as the detailed rows. GraphQL points vary by query. The lowest observed
+remaining allowances come from GitHub headers across all callers.
+Missing observations leave the corresponding minimum absent. Check
+`refused` and `failed` separately. A complete interval includes idle
+minutes, so compare it with the shadow scans and active writer uptime
+before drawing conclusions about a rollout.
+
+```sh
+crq requests | jq -e '.day | select(.complete) |
+  {start, end, all, v3_shadow, v3_active, lowest_core_remaining, lowest_graphql_remaining}'
+```
+
 ## Transfer a pilot
 
 Use the exact lowercase repository list for this writer. Start with a
@@ -117,7 +144,34 @@ writes a journal or changes v2. It requires the same open PR count on
 every page and that many distinct PRs. It stops on an incomplete read,
 a PR closing during observation, more than 120 open PRs or a two-minute
 observation timeout. Retry the check or use a smaller scope.
-`take` rejects `--observe` and repeats the ownership checks independently.
+`take` rejects `--observe` and `--fixer-report` and repeats the ownership
+checks independently.
+
+### Compare finding locations with the proposed worker
+
+`observation.fix_checks` lists the PRs that reached `fix` in the simulation.
+`automatic_blocked` covers the queue and managed-branch checks. A
+`codex_problem` describes missing or unsuitable evidence for the proposal
+runner. Neither field contains the review body or its file path.
+
+For file coverage, save the [host check](v3-fixer-fleet.md#before-transferring-a-repository)
+on the intended worker. Pass that private JSON report to the observing host.
+
+```sh
+crq-v3 fixer --fleet "$config" --check-host > "$private/host.json"
+crq-v3 --dir "$pilot" cutover check --observe --fixer-report "$private/host.json" \
+  --repos "$repos" "$baseline" | jq '.observation.fix_checks'
+```
+
+A failed host check can still supply a report. Each matching entry shows
+the configured `runner`, any `host_problems` count, `excluded_pr` if the
+PR is outside the worker's list, and the validator digest when configured.
+Only profiles with explicit `allowed_paths` give an `in_scope` count out of
+`findings`. Zero matches and missing coverage are distinct. A matching file
+can still have stale evidence. Refresh the report after any change.
+This comparison reads no checkout and grants no launch or publication rights.
+
+### Transfer and activate the writer
 
 ```sh
 repos=example/app
@@ -158,6 +212,9 @@ releases the reservation without charging it. A GitHub throttle pauses
 all new comments until the recorded retry time. Missing or edited receipts
 stay reserved. Inspect `commands` and `pending_reviews` in `status`.
 Never send the command by hand to clear a wait.
+After upgrading, an already confirmed, silent Codex request can qualify
+for [one automatic retry](v3.md#unanswered-codex-requests) on the same commit.
+Both receipts remain visible in `commands` and share one outstanding review.
 The metered slot lasts at most the v2 in-flight timeout from the original
 post. An unanswered receipt still blocks rollback and fixes for that head.
 

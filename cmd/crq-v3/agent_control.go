@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -42,6 +43,7 @@ type agentIntent struct {
 	LocalHead      string    `json:"local_head"`
 	Dirty          bool      `json:"dirty,omitempty"`
 	Release        bool      `json:"release,omitempty"`
+	Renew          bool      `json:"renew,omitempty"`
 	Verified       uint64    `json:"verified,omitempty"`
 	ValidUntil     time.Time `json:"valid_until,omitzero"`
 	Proof          string    `json:"proof,omitempty"`
@@ -252,6 +254,9 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 	if a.Dismiss != nil && (a.Release || len(a.Dismiss) == 0 || a.Receipt == 0) {
 		return errors.New("dismiss needs an active manual receipt and finding IDs")
 	}
+	if a.Renew && (a.Release || a.Dismiss != nil || a.Receipt == 0) {
+		return errors.New("renewal requires the original manual receipt and a fresh verification")
+	}
 
 	// Finishing and acknowledging are separate durable transitions. Repeat
 	// the ownership checks before the second write, including after restart.
@@ -315,6 +320,13 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 			return nil
 		}
 		switch action {
+		case "heartbeat":
+			if a.Renew {
+				// Expiry hid the underlying decision. Evaluate normal next
+				// at this revision so a new fix starts at the saved commit.
+				a.Renew = false
+				continue
+			}
 		case "claim":
 			a.Receipt = seq
 			if a.LocalHead != a.Head {
@@ -351,6 +363,22 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 		return e, errors.New("receipt no longer belongs to this checkout")
 	}
 	e.Target = w.Target
+	if a.Renew {
+		if !w.Expired || w.Pushed || w.CancelRequested || w.Phase != "claimed" && w.Phase != "running" ||
+			d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || d.Hold != "" ||
+			d.Pull.ObservationOnly || !d.Pull.ManagedHead || d.Pull.HeadRepo != d.Pull.Repo ||
+			w.Target != d.Pull.Target || w.BaseHead != a.BaseHead || w.BaseBranch != a.BaseBranch ||
+			w.Stack != a.Stack || w.PolicyRevision != a.PolicyRevision {
+			return e, errors.New("renewal needs the expired manual receipt on the original verified PR and base")
+		}
+		if a.Dirty || w.Dirty || a.LocalHead != cmp.Or(w.Commit, w.Head) {
+			return e, errors.New("renewal needs the original clean checkout at its last saved commit")
+		}
+		// Refresh only the lease. Existing evidence must still cover the
+		// current findings before next can authorize a push.
+		e.Action = "heartbeat"
+		return e, nil
+	}
 	if a.Release {
 		published := w.Pushed && w.Commit == d.Pull.Head && !d.Unverified
 		retained := a.Dirty || w.Dirty || !published && (w.Target != d.Pull.Target || w.Branch != d.Pull.Branch || w.Commit != "" || a.LocalHead != w.Head) ||

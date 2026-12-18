@@ -98,7 +98,7 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 		}
 	}
 	if d.Deadline != nil {
-		fmt.Fprintf(&b, "\n\nRound deadline · %s", d.Deadline.UTC().Format(time.RFC3339))
+		fmt.Fprintf(&b, "\n\nDefault review deadline · %s", d.Deadline.UTC().Format(time.RFC3339))
 	}
 	if !d.ConfirmationAfter.IsZero() {
 		fmt.Fprintf(&b, "\n\nConfirmation requires fresh answers after %s.", d.ConfirmationAfter.UTC().Format(time.RFC3339))
@@ -107,8 +107,15 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 		b.WriteString("\n\nReviewer | Stage | Policy | Status | Rule\n--- | --- | --- | --- | ---\n")
 		for _, r := range d.Reviewers {
 			mode, status := r.Mode, r.Status
-			if r.MustAnswer {
+			if r.NoDeadline {
+				mode += " (no deadline)"
+			} else if r.OnTimeout != "" && (r.Mode == "required" || r.Status == "skipped") {
+				mode = "required (" + string(r.OnTimeout) + " on timeout)"
+			} else if r.MustAnswer {
 				mode += " (must answer)"
+			}
+			if r.Deadline != nil {
+				mode += " · " + r.Deadline.UTC().Format(time.RFC3339)
 			}
 			if !publish && r.Reason != "" {
 				status += " · " + r.Reason
@@ -137,7 +144,14 @@ func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, 
 		if publish && authors[f] == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "- **%s** · %s%s\n", inline(authors[f]), inline(f.Title), source(p.Target, f.URL))
+		fmt.Fprintf(&b, "- **%s** · %s", inline(authors[f]), inline(f.Title))
+		if f.Path != "" {
+			fmt.Fprintf(&b, " · %s", inline(f.Path))
+			if f.Line > 0 {
+				fmt.Fprintf(&b, ":%d", f.Line)
+			}
+		}
+		fmt.Fprintln(&b, source(p.Target, f.URL))
 		if b.Len() > bodyLimit {
 			break
 		}

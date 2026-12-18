@@ -31,7 +31,9 @@ func parseRule(args []string) (v3.Rule, error) {
 	fs.StringVar(&r.Scope.Label, "label", "", "label name")
 	fs.StringVar(&r.Scope.Author, "author", "", "GitHub login")
 	fs.StringVar(&r.Scope.Branch, "branch", "", "head branch glob")
-	deadline := fs.Duration("deadline", 0, "round deadline, e.g. 10m or 0s to clear")
+	deadline := fs.String("deadline", "", "review window, e.g. 10m or none")
+	fs.StringVar(&r.DeadlineFor, "deadline-for", "", "apply the deadline to one reviewer")
+	onTimeout := fs.String("on-timeout", "", "skip or halt when a required answer is missing")
 	expires := fs.String("expires", "", "expiration timestamp (RFC3339)")
 	cap := fs.Int64("budget-cents", 0, "total estimated cost allowed for this rule")
 	rounds := fs.Int("max-review-rounds", 0, "distinct reviewed heads per PR, zero disables the limit")
@@ -60,9 +62,6 @@ func parseRule(args []string) (v3.Rule, error) {
 			if *stage < 0 || *require == "" && *must == "" && *optional == "" {
 				invalid = errors.New("--stage needs a non-negative stage and an enabled reviewer")
 			}
-		case "deadline":
-			d := v3.Duration(*deadline)
-			r.Deadline = &d
 		case "budget-cents":
 			r.BudgetCents = cap
 		case "max-review-rounds":
@@ -73,6 +72,24 @@ func parseRule(args []string) (v3.Rule, error) {
 	})
 	if invalid != nil {
 		return r, invalid
+	}
+	if *deadline != "" {
+		var d v3.Duration
+		if *deadline != "none" {
+			window, err := time.ParseDuration(*deadline)
+			if err != nil || window < 0 {
+				return r, errors.New("--deadline needs a non-negative duration or none")
+			}
+			d = v3.Duration(window)
+		}
+		r.Deadline = &d
+	}
+	r.OnTimeout = v3.TimeoutAction(*onTimeout)
+	if r.DeadlineFor != "" && r.Deadline == nil {
+		return r, errors.New("--deadline-for needs --deadline")
+	}
+	if r.OnTimeout != "" && (r.Deadline == nil || *r.Deadline == 0 || r.OnTimeout != v3.TimeoutSkip && r.OnTimeout != v3.TimeoutHalt) {
+		return r, errors.New("--on-timeout needs skip or halt and a positive --deadline")
 	}
 	if *check != "" || *paths != "" {
 		app, name, ok := strings.Cut(*check, ":")

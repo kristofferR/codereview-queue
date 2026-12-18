@@ -54,6 +54,17 @@ func TestGoldenV3Comments(t *testing.T) {
 	}
 }
 
+func TestV3CompetingRequest(t *testing.T) {
+	for _, body := range []string{"@codex security review", "@codex review\n\nFocus on tests."} {
+		if !V3CompetingRequest(CodexBotLogin, body) || V3CompetingRequest(GreptileLogin, body) {
+			t.Fatalf("wrong reviewer for %q", body)
+		}
+	}
+	if V3CompetingRequest(CodexBotLogin, "Thanks for the @codex review") {
+		t.Fatal("prose mistaken for a competing request")
+	}
+}
+
 func TestV3CheckRejectsNonZeroCount(t *testing.T) {
 	summary := "AI review completed with 1 review. 10 issues found across 1 file (changes from recent commits)."
 	if V3Check(CubicLogin, "", "AI review completed", summary, "completed", "success") == CheckDoneClean {

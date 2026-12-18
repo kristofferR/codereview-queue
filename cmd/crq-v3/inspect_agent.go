@@ -162,11 +162,12 @@ func (v *agentInspection) clearClosedGates() {
 	v.Deadline, v.RecheckAt = nil, nil
 	for i := range v.Reviewers {
 		r := &v.Reviewers[i]
+		r.Deadline, r.DeadlineRule, r.NoDeadline, r.OnTimeout = nil, "", false, ""
 		if r.AnsweredHead != "" || slices.Contains(v.PendingReviews, v3.Request{Target: v.Target, Reviewer: r.Name}) {
 			continue
 		}
 		r.Status, r.Reason, r.Window = "closed", "", ""
-		r.RetryAfter, r.Deadline, r.InFlight = time.Time{}, nil, false
+		r.RetryAfter, r.InFlight = time.Time{}, false
 	}
 }
 

@@ -118,12 +118,21 @@ type CheckRef struct {
 	Name    string `json:"name"`
 }
 
+type TimeoutAction string
+
+const (
+	TimeoutHalt TimeoutAction = "halt"
+	TimeoutSkip TimeoutAction = "skip"
+)
+
 type Rule struct {
 	ID              string               `json:"id"`
 	Scope           Scope                `json:"scope"`
 	Expires         *time.Time           `json:"expires,omitempty"`
 	Reviewers       map[string]Selection `json:"reviewers,omitempty"`
 	Deadline        *Duration            `json:"deadline,omitempty"`
+	DeadlineFor     string               `json:"deadline_for,omitempty"`
+	OnTimeout       TimeoutAction        `json:"on_timeout,omitempty"`
 	BudgetCents     *int64               `json:"budget_cents,omitempty"`
 	MaxReviewRounds *int                 `json:"max_review_rounds,omitempty"`
 	OnePass         *bool                `json:"one_pass,omitempty"`
@@ -152,7 +161,16 @@ func (r *Rule) UnmarshalJSON(data []byte) error {
 		}
 	}
 	type wire Rule
-	return Decode(data, (*wire)(r))
+	if err := Decode(data, (*wire)(r)); err != nil {
+		return err
+	}
+	for _, name := range seen {
+		if strings.EqualFold(name, "deadline_for") && r.DeadlineFor == "" ||
+			strings.EqualFold(name, "on_timeout") && r.OnTimeout == "" {
+			return fmt.Errorf("empty rule field %q", name)
+		}
+	}
+	return nil
 }
 
 type Policy struct {
@@ -233,6 +251,16 @@ func (p Policy) Validate() error {
 	return nil
 }
 
+func (r Rule) checkVersion(version uint8) error {
+	if version < 14 && len(r.SuggestChecks) > 0 {
+		return fmt.Errorf("check suggestions require journal version 14 or later")
+	}
+	if version < 16 && (r.OnTimeout != "" || r.DeadlineFor != "") {
+		return fmt.Errorf("timeout actions and reviewer deadlines require journal version 16 or later")
+	}
+	return nil
+}
+
 func (r Rule) validate(known map[string]Reviewer) error {
 	s := r.Scope
 	if s.PRs != nil && len(s.PRs) == 0 {
@@ -248,6 +276,14 @@ func (r Rule) validate(known map[string]Reviewer) error {
 		if n < 1 {
 			return fmt.Errorf("invalid PR %d", n)
 		}
+	}
+	if r.DeadlineFor != "" {
+		if _, ok := known[r.DeadlineFor]; !ok || r.Deadline == nil {
+			return fmt.Errorf("deadline_for needs a known reviewer and an explicit deadline")
+		}
+	}
+	if r.OnTimeout != "" && (r.Deadline == nil || *r.Deadline <= 0 || r.OnTimeout != TimeoutHalt && r.OnTimeout != TimeoutSkip) {
+		return fmt.Errorf("on_timeout needs skip or halt and a positive deadline")
 	}
 	for _, check := range r.RetryChecks {
 		if s.Repo == "" || !nameRE.MatchString(check.AppSlug) || strings.TrimSpace(check.Name) == "" {
@@ -300,24 +336,52 @@ func (r Rule) Matches(p Pull, now time.Time) bool {
 	return true
 }
 
+type reviewWindow struct {
+	duration Duration
+	action   TimeoutAction
+	rule     string
+}
+
+func (w reviewWindow) mustAnswer(sel Selection) bool {
+	if w.action == "" {
+		return sel.MustAnswer
+	}
+	return sel.Mode == "required" && w.action == TimeoutHalt
+}
+
 type effective struct {
-	matched         []string
-	expires         *time.Time
-	deadline        Duration
-	deadlineRule    string
-	onePass         bool
-	maxReviewRounds *int
-	reviewers       map[string]Selection
-	source          map[string]string
-	budgets         []Rule
-	retries         map[CheckRef]string
+	matched           []string
+	expires           *time.Time
+	window            reviewWindow
+	windows           map[string]reviewWindow
+	onePass           bool
+	maxReviewRounds   *int
+	reviewers         map[string]Selection
+	firstReviewerRule string
+	reviewerOverrides map[string]string
+	budgets           []Rule
+	retries           map[CheckRef]string
+}
+
+func (e *effective) windowFor(name string) reviewWindow {
+	if w, ok := e.windows[name]; ok {
+		return w
+	}
+	return e.window
+}
+
+func (e *effective) reviewerRule(name string) string {
+	if rule, ok := e.reviewerOverrides[name]; ok {
+		return rule
+	}
+	return e.firstReviewerRule
 }
 
 // Order is part of the policy, so contradictory rules are inspectable.
 // Later rules replace an individual selection or deadline. Budget caps
 // accumulate across scopes and cannot be waived by a more specific rule.
 func (p Policy) resolve(pr Pull, now time.Time) effective {
-	e := effective{deadline: Duration(30 * time.Minute), matched: []string{}, reviewers: map[string]Selection{}, source: map[string]string{}}
+	e := effective{window: reviewWindow{duration: Duration(30 * time.Minute)}, matched: []string{}}
 	for _, rule := range p.Rules {
 		if !rule.Matches(pr, now) {
 			continue
@@ -327,8 +391,15 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 			e.expires = rule.Expires
 		}
 		if rule.Deadline != nil {
-			e.deadline = *rule.Deadline
-			e.deadlineRule = rule.ID
+			w := reviewWindow{duration: *rule.Deadline, action: rule.OnTimeout, rule: rule.ID}
+			if rule.DeadlineFor == "" {
+				e.window, e.windows = w, nil
+			} else {
+				if e.windows == nil {
+					e.windows = make(map[string]reviewWindow)
+				}
+				e.windows[rule.DeadlineFor] = w
+			}
 		}
 		if rule.OnePass != nil {
 			e.onePass = *rule.OnePass
@@ -345,8 +416,21 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 			}
 			e.retries[check] = rule.ID
 		}
+		if len(rule.Reviewers) == 0 {
+			continue
+		}
+		// A transferred repository usually has one matching reviewer rule.
+		// Borrow its immutable selections until a second rule needs a merge.
+		if e.reviewers == nil {
+			e.reviewers, e.firstReviewerRule = rule.Reviewers, rule.ID
+			continue
+		}
+		if e.reviewerOverrides == nil {
+			e.reviewers = maps.Clone(e.reviewers)
+			e.reviewerOverrides = map[string]string{}
+		}
 		for name, sel := range rule.Reviewers {
-			e.reviewers[name], e.source[name] = sel, rule.ID
+			e.reviewers[name], e.reviewerOverrides[name] = sel, rule.ID
 		}
 	}
 	return e

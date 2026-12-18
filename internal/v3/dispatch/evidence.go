@@ -33,7 +33,7 @@ func (t trigger) reconcile(j Job, comments []github.DispatchComment) Result {
 		if !c.Owner || !strings.Contains(c.Body, t.marker) {
 			continue
 		}
-		if c.Body != t.body || c.UpdatedAt.After(c.CreatedAt) || exact.Status != "" || !j.fresh(c.CreatedAt) || j.Spent != nil && j.Spent(c.ID) {
+		if c.Body != t.body || c.Edited || exact.Status != "" || !j.fresh(c.CreatedAt) || j.Spent != nil && j.Spent(c.ID) {
 			return Result{Status: Uncertain, Reason: "conflicting, edited or stale receipt marker"}
 		}
 		exact = receipt(Adopted, c.IssueComment)
@@ -41,14 +41,40 @@ func (t trigger) reconcile(j Job, comments []github.DispatchComment) Result {
 	return exact
 }
 
+// Only the writer's intact, head-specific comment can be retried. A
+// free-form command adopted on the original pass has no such marker.
+func (j Job) originalVerified(v github.DispatchView, now time.Time) bool {
+	c := j.RetryOf
+	window := dialect.V3AckWindow(j.ReviewerConfig.Login)
+	if window == 0 || c.Request != j.Request || c.Handoff >= j.Handoff || c.RetryOf != 0 ||
+		c.Unconfirmed() || c.Outcome.Status == Blocked || !c.Outcome.CreatedAt.Equal(j.After) ||
+		!c.ConfirmationAfter.Equal(j.ConfirmationAfter) || now.Before(j.After.Add(window)) {
+		return false
+	}
+	original := Job{Receipt: c.Receipt, ReservedAt: c.ReservedAt, After: c.After, ConfirmationAfter: c.ConfirmationAfter}
+	t, ok := original.trigger()
+	if !ok || t.source.Login != j.ReviewerConfig.Login {
+		return false
+	}
+	match := t.reconcile(original, v.Comments)
+	return match.Status == Adopted && match.CommentID == c.Outcome.CommentID &&
+		match.CreatedAt.Equal(j.After) && strings.EqualFold(match.Actor, c.Outcome.Actor)
+}
+
 func (t trigger) prior(j Job, v github.DispatchView) Result {
 	var candidate Result
+	if j.RetryOf != nil {
+		j.After = j.RetryOf.After // check the entire original pass for competing requests
+	}
 	for _, c := range v.Comments {
 		command, suffix, tagged := strings.Cut(strings.TrimSpace(c.Body), "\n\n")
-		if !j.fresh(c.CreatedAt) {
+		if !j.fresh(c.CreatedAt) || j.RetryOf != nil && c.ID == j.RetryOf.Outcome.CommentID {
 			continue
 		}
-		if !slices.Contains(t.aliases, command) {
+		if j.RetryOf != nil && !c.Bot && dialect.V3CompetingRequest(t.source.Login, c.Body) {
+			// An instructions paragraph is part of an unmarked request.
+			tagged = tagged && marker.MatchString(suffix)
+		} else if !slices.Contains(t.aliases, command) {
 			if c.Owner && strings.Contains(c.Body, "<!-- crq:v3-review "+j.Head+" "+t.source.Name+" ") {
 				return blocked("a prior command was edited")
 			}
@@ -77,10 +103,13 @@ func (t trigger) prior(j Job, v github.DispatchView) Result {
 			}
 			return blocked("an existing command has no verified owner")
 		}
+		if j.RetryOf != nil {
+			return blocked("another command already requested this review")
+		}
 		if j.Spent != nil && j.Spent(c.ID) {
 			return blocked("an earlier request already owns this command")
 		}
-		if c.UpdatedAt.After(c.CreatedAt) || !tagged && (j.StartedAt.IsZero() || c.CreatedAt.Before(j.StartedAt)) {
+		if c.Edited || !tagged && (j.StartedAt.IsZero() || c.CreatedAt.Before(j.StartedAt)) {
 			return blocked("an earlier command cannot be bound to this head")
 		}
 		if candidate.Status == "" || c.CreatedAt.After(candidate.CreatedAt) {
@@ -125,7 +154,7 @@ func (j Job) countsSummary(c v3.ReviewSummary) bool {
 
 func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time) Result {
 	switch {
-	case v.Running:
+	case v.Running || j.RetryOf != nil && !v.AnsweredAt.Before(j.After):
 		return blocked("reviewer already active or answered on this head")
 	case j.Once && j.ConfirmationAfter.IsZero():
 		if v.Prior[j.Reviewer].Head != "" || slices.ContainsFunc(v.PriorSummaries, func(c v3.ReviewSummary) bool {
@@ -142,6 +171,9 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	answered := v.AnsweredAt
 	var running, previous time.Time
 	for _, r := range v.Reviews {
+		if j.RetryOf != nil && !r.Unbound && !r.Observed.Before(j.RetryOf.Outcome.CreatedAt) {
+			return blocked("reviewer already active or answered on this head")
+		}
 		// An account cooldown can belong to another head. Its window
 		// is checked separately and cannot retire activity on this one.
 		if r.Unbound && r.Result == "retry" {
@@ -173,6 +205,9 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 		case !r.Unbound && r.Observed.After(answered):
 			answered = r.Observed
 		case r.Result == "notice" && j.fresh(r.Observed) && !r.Observed.Before(v.CommittedAt):
+			if j.RetryOf != nil && dialect.IsCodexReviewError(r.Body) && !dialect.IsCodexUsageLimit(r.Body) {
+				continue // only the original silence timer can authorize the retry
+			}
 			return blocked("reviewer has responded, refresh the queue before requesting another review")
 		}
 	}

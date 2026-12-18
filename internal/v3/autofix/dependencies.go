@@ -17,15 +17,24 @@ import (
 	"strings"
 )
 
-// The profile pins one operator-built archive. Bind only its packages,
-// never a developer's home directory, package cache or virtual environment.
+type dependencyPin struct {
+	archive, digest, lockDigest string
+}
+
+func validDigest(digest string) bool {
+	h, err := hex.DecodeString(digest)
+	return err == nil && len(h) == sha256.Size && digest == strings.ToLower(digest)
+}
+
+// Only the pinned packages vary by lock. All branches use the same commands,
+// path policy and list of executable helpers.
 type testDependencies struct {
-	archive     string
-	digest      string
+	pins        []dependencyPin
 	manifest    string
 	lock        string
 	lockSource  string
 	folder      string
+	inputs      []string
 	executables map[string]bool
 }
 
@@ -36,16 +45,42 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 	}
 	d.lockSource = "project"
 	var helpers []string
+	var single dependencyPin
+	var archives []json.RawMessage
 	if err := strictFields(raw, map[string]any{
-		"archive": &d.archive, "sha256": &d.digest, "lock_source": &d.lockSource, "executables": &helpers,
+		"archive": &single.archive, "sha256": &single.digest, "archives": &archives,
+		"lock_source": &d.lockSource, "executables": &helpers, "inputs": &d.inputs,
 	}); err != nil {
 		return d, err
 	}
 	if d.lockSource != "project" && d.lockSource != "operator" {
 		return d, errors.New("dependency lock_source must be project or operator")
 	}
-	if hash, err := hex.DecodeString(d.digest); !filepath.IsAbs(d.archive) || err != nil || len(hash) != sha256.Size || d.digest != strings.ToLower(d.digest) {
-		return d, errors.New("dependencies require an absolute archive path and lowercase SHA-256")
+	if archives == nil {
+		d.pins = []dependencyPin{single}
+	} else {
+		if single != (dependencyPin{}) || d.lockSource != "project" || len(archives) < 2 || len(archives) > 4 {
+			return d, errors.New("use archives instead of archive and sha256 for 2 to 4 distinct project locks")
+		}
+		seen := make(map[string]bool)
+		for _, entry := range archives {
+			var pin dependencyPin
+			if err := strictFields(entry, map[string]any{
+				"archive": &pin.archive, "sha256": &pin.digest, "lock_sha256": &pin.lockDigest,
+			}); err != nil {
+				return d, fmt.Errorf("dependency archive: %w", err)
+			}
+			if !validDigest(pin.lockDigest) || seen[pin.lockDigest] {
+				return d, errors.New("dependency archives need distinct lowercase lock_sha256 values")
+			}
+			seen[pin.lockDigest] = true
+			d.pins = append(d.pins, pin)
+		}
+	}
+	for _, pin := range d.pins {
+		if !filepath.IsAbs(pin.archive) || !validDigest(pin.digest) {
+			return d, errors.New("dependencies require an absolute archive path and lowercase SHA-256")
+		}
 	}
 	for _, cmd := range commands {
 		switch {
@@ -55,6 +90,13 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 			d.manifest, d.lock, d.folder = "package.json", "bun.lock", "node_modules"
 		default:
 			return d, errors.New("one dependency archive supports Python or JavaScript tests only")
+		}
+	}
+	slices.Sort(d.inputs)
+	for i, name := range d.inputs {
+		if !validCoveragePath(name) || strings.ContainsAny(name, "*?[]") || i > 0 && d.inputs[i-1] == name ||
+			name == d.manifest || name == d.lock || slices.Contains(strings.Split(name, "/"), d.folder) {
+			return d, fmt.Errorf("inputs must name distinct extra dependency files outside %s", d.folder)
 		}
 	}
 	d.executables = make(map[string]bool, len(helpers))
@@ -69,18 +111,38 @@ func parseDependencies(raw json.RawMessage, commands [][]string) (testDependenci
 
 const maxDependencyBytes = 512 << 20
 
-// Exercise the same extraction before claiming work and before publication.
-// Only the latter has a candidate to compare with the packaged inputs.
+// ErrDependencyInputs is a property of the commit and the pinned bundle.
+// The fixer can skip the same head without retrying a network fetch.
+var ErrDependencyInputs = errors.New("dependency inputs differ from the profile")
+
+// Host checks exercise extraction. Claim and publication also compare the
+// project's inputs against the bundle, each on its own verified commit.
 func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp string) error {
 	d := p.dependencies
-	if d.archive == "" {
+	if len(d.pins) == 0 {
 		return nil
 	}
-	st, err := os.Lstat(d.archive)
+	pin := d.pins[0]
+	if len(d.pins) > 1 {
+		if candidate == "" {
+			return errors.New("selecting a dependency archive requires a candidate tree")
+		}
+		lock, err := dependencyInput(candidate, d.lock)
+		if err != nil {
+			return err
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256(lock))
+		i := slices.IndexFunc(d.pins, func(p dependencyPin) bool { return p.lockDigest == digest })
+		if i < 0 {
+			return fmt.Errorf("%w: no approved archive for %s", ErrDependencyInputs, d.lock)
+		}
+		pin = d.pins[i]
+	}
+	st, err := os.Lstat(pin.archive)
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > maxDependencyBytes {
 		return errors.New("expected a regular dependency archive up to 512 MiB writable only by its owner")
 	}
-	f, err := os.Open(d.archive)
+	f, err := os.Open(pin.archive)
 	if err != nil {
 		return err
 	}
@@ -89,8 +151,8 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 		return errors.New("dependency archive changed while opening")
 	}
 	if candidate != "" {
-		if _, err := os.Lstat(filepath.Join(candidate, d.folder)); !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("candidate must not provide %s alongside pinned dependencies", d.folder)
+		if err := noLocalPackages(candidate, d.folder); err != nil {
+			return err
 		}
 	}
 	dest := filepath.Join(temp, "packages")
@@ -112,8 +174,14 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 	if _, err := io.Copy(io.Discard, reader); err != nil {
 		return err
 	}
-	if source.N == 0 || hex.EncodeToString(h.Sum(nil)) != d.digest {
+	if source.N == 0 || hex.EncodeToString(h.Sum(nil)) != pin.digest {
 		return errors.New("dependency archive SHA-256 does not match the profile")
+	}
+	if pin.lockDigest != "" {
+		lock, err := os.ReadFile(filepath.Join(dest, d.lock))
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(lock)) != pin.lockDigest {
+			return errors.New("dependency archive lock does not match lock_sha256")
+		}
 	}
 	if d.folder == "node_modules" {
 		if err := d.checkWorkspaces(output, members, candidate); err != nil {
@@ -144,19 +212,30 @@ func (p *validationProfile) preparePackages(ctx context.Context, candidate, temp
 }
 
 func (d testDependencies) checkInputs(candidate, dest string) error {
-	match := func(name string) error {
-		if !sameInput(filepath.Join(candidate, name), filepath.Join(dest, name)) {
-			return fmt.Errorf("candidate %s does not match the validated dependency archive", name)
-		}
-		return nil
-	}
-	if err := match(d.manifest); err != nil {
+	if err := matchInput(candidate, dest, d.manifest); err != nil {
 		return err
 	}
+	for _, name := range d.inputs {
+		if err := matchInput(candidate, dest, name); err != nil {
+			return err
+		}
+	}
 	if d.lockSource != "operator" {
-		return match(d.lock)
+		return matchInput(candidate, dest, d.lock)
 	}
 	return checkNoLock(candidate, d.folder)
+}
+
+func noLocalPackages(candidate, folder string) error {
+	_, err := os.Lstat(filepath.Join(candidate, folder))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	default:
+		return fmt.Errorf("%w: candidate must not provide %s alongside pinned dependencies", ErrDependencyInputs, folder)
+	}
 }
 
 // Stop even on a dangling symlink or a switch to another package manager.
@@ -173,7 +252,7 @@ func checkNoLock(candidate, folder string) error {
 		name := entry.Name()
 		namedLock := folder == "site-packages" && strings.HasPrefix(name, "pylock.") && strings.HasSuffix(name, ".toml")
 		if namedLock || slices.Contains(names, name) {
-			return fmt.Errorf("unexpected candidate lockfile %s", name)
+			return fmt.Errorf("%w: unexpected candidate lockfile %s", ErrDependencyInputs, name)
 		}
 	}
 	return nil
@@ -242,20 +321,21 @@ func (d testDependencies) checkWorkspaces(bundle *os.Root, members map[string]bo
 			if candidate == "" {
 				continue
 			}
-			// Never follow candidate directory links during host-side checks.
 			parent = filepath.Join(parent, part)
-			if info, err := os.Lstat(parent); err != nil || !info.IsDir() {
-				return fmt.Errorf("missing or linked workspace directory in %s", dir)
+			if err := checkInputDirectory(parent, "workspace"); err != nil {
+				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
-			if _, err := os.Lstat(filepath.Join(parent, d.folder)); !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("candidate must not supply local node_modules for workspace %s", dir)
+			if err := noLocalPackages(parent, d.folder); err != nil {
+				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
 			if err := checkNoLock(parent, d.folder); err != nil {
 				return fmt.Errorf("workspace %s: %w", dir, err)
 			}
 		}
-		if candidate != "" && !sameInput(filepath.Join(candidate, manifest), filepath.Join(bundle.Name(), manifest)) {
-			return fmt.Errorf("candidate %s does not match the validated dependency archive", manifest)
+		if candidate != "" {
+			if err := matchInput(candidate, bundle.Name(), manifest); err != nil {
+				return err
+			}
 		}
 	}
 	if len(members) != 0 {
@@ -285,8 +365,9 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 			name = strings.TrimSuffix(name, "/")
 		}
 		inPackages := strings.HasPrefix(name, d.folder+"/")
-		allowed := inPackages || name == d.folder && isDir || !isDir && (name == d.lock || name == d.manifest)
-		if !inPackages && !isDir && d.folder == "node_modules" && strings.HasSuffix(name, "/package.json") {
+		_, input := slices.BinarySearch(d.inputs, name)
+		allowed := inPackages || name == d.folder && isDir || !isDir && (name == d.lock || name == d.manifest || input)
+		if !input && !inPackages && !isDir && d.folder == "node_modules" && strings.HasSuffix(name, "/package.json") {
 			members[name] = true
 			allowed = true
 		}
@@ -334,6 +415,11 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	if !seen[d.manifest] || !seen[d.lock] || !installed && !linksOnly {
 		return fmt.Errorf("archive needs %s, %s and %s", d.manifest, d.lock, d.folder)
 	}
+	for _, name := range d.inputs {
+		if !seen[name] {
+			return fmt.Errorf("dependency archive is missing input %q", name)
+		}
+	}
 	for name := range d.executables {
 		if !seen[name] {
 			return fmt.Errorf("dependency archive is missing executable %q", name)
@@ -342,16 +428,44 @@ func (d testDependencies) unpack(ctx context.Context, tr *tar.Reader, output *os
 	return nil
 }
 
-func sameInput(a, b string) bool {
-	for _, path := range []string{a, b} {
-		if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() || st.Size() > 8<<20 {
-			return false
+// Never follow candidate directory links during host-side checks.
+func checkInputDirectory(path, kind string) error {
+	if info, err := os.Lstat(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if err != nil || !info.IsDir() {
+		return fmt.Errorf("%w: missing or linked %s directory", ErrDependencyInputs, kind)
+	}
+	return nil
+}
+
+func dependencyInput(candidate, name string) ([]byte, error) {
+	for i := range name {
+		if name[i] == '/' {
+			if err := checkInputDirectory(filepath.Join(candidate, name[:i]), "input"); err != nil {
+				return nil, fmt.Errorf("%s: %w", name, err)
+			}
 		}
 	}
-	want, err := os.ReadFile(a)
-	if err != nil {
-		return false
+	path := filepath.Join(candidate, name)
+	st, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
-	got, err := os.ReadFile(b)
-	return err == nil && bytes.Equal(want, got)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 8<<20 {
+		return nil, fmt.Errorf("%w: expected a regular candidate %s up to 8 MiB", ErrDependencyInputs, name)
+	}
+	return os.ReadFile(path)
+}
+
+func matchInput(candidate, dest, name string) error {
+	want, err := dependencyInput(candidate, name)
+	if err != nil {
+		return err
+	}
+	// unpack has already bounded the size and rejected non-regular files.
+	got, err := os.ReadFile(filepath.Join(dest, name))
+	if err == nil && !bytes.Equal(want, got) {
+		return fmt.Errorf("%w: candidate %s does not match the validated dependency archive", ErrDependencyInputs, name)
+	}
+	return err
 }

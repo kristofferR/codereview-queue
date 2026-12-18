@@ -10,6 +10,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/engine"
 	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
+	crqstate "github.com/kristofferR/codereview-queue/internal/state"
 )
 
 // ReviewerView is how one repository's reviewers read after its override is
@@ -35,6 +36,14 @@ type ReviewerView struct {
 	UpdatedAt         string           `json:"updated_at,omitempty"`
 	By                string           `json:"by,omitempty"`
 	Reviewers         []ReviewerDetail `json:"reviewers"`
+	// V3Writer says a crq-v3 writer reviews this repository. It follows this
+	// record: its own rules add deadlines and budgets, never requirements.
+	V3Writer bool `json:"v3_writer,omitempty"`
+	// Accounts are the out accounts of this repository's reviewers.
+	Accounts []AccountView `json:"accounts,omitempty"`
+	// LaggingAccounts names hosts that still wait for, and trigger, a
+	// reviewer whose account is out.
+	LaggingAccounts []string `json:"lagging_accounts,omitempty"`
 }
 
 // ReviewerDetail is one reviewer as it will actually be used.
@@ -47,6 +56,11 @@ type ReviewerDetail struct {
 	Trigger  string `json:"trigger,omitempty"`
 	// Once says it reviews each pull request once rather than every push.
 	Once bool `json:"once,omitempty"`
+	// IfOut is what this repository does while the reviewer's account is out:
+	// continue without it, or block until it is back.
+	IfOut string `json:"if_out,omitempty"`
+	// Waived says this repository is continuing without it right now.
+	Waived bool `json:"waived,omitempty"`
 }
 
 // Reviewers reports the reviewers that will run on repo.
@@ -63,7 +77,7 @@ func (s *Service) Reviewers(ctx context.Context, repo string) (ReviewerView, err
 		return ReviewerView{}, err
 	}
 	cfg := s.cfgFor(st, repo)
-	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot}
+	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot, V3Writer: v3Fenced(&st, repo)}
 	view.Lagging = st.LaggingWriters(CapsRepoOverrides, s.clock().UTC())
 	if ov, ok := st.RepoOverride(repo); ok {
 		view.Overridden = true
@@ -76,14 +90,29 @@ func (s *Service) Reviewers(ctx context.Context, repo string) (ReviewerView, err
 			view.UpdatedAt = ov.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
 		}
 	}
+	waived := cfg.Waived()
 	for _, r := range cfg.Reviewers {
-		view.Reviewers = append(view.Reviewers, ReviewerDetail{
+		detail := ReviewerDetail{
 			Login:    r.Login,
 			Budget:   string(r.Budget),
 			Required: r.Required,
 			Trigger:  string(r.Trigger),
 			Once:     containsBot(cfg.OnceBots, r.Login),
-		})
+			Waived:   containsBot(waived, r.Login),
+		}
+		if !r.Metered() {
+			detail.IfOut = "continue"
+			if containsBot(cfg.BlockWhenOut, r.Login) {
+				detail.IfOut = "block"
+			}
+		}
+		view.Reviewers = append(view.Reviewers, detail)
+		if note, ok := cfg.AccountsOut[dialect.NormalizeBotName(r.Login)]; ok {
+			view.Accounts = append(view.Accounts, newAccountView(r.Login, repoOwner(repo), note))
+		}
+	}
+	if len(view.Accounts) > 0 {
+		view.LaggingAccounts = st.LaggingWriters(crqstate.CapsAccountOut, s.clock().UTC())
 	}
 	return view, nil
 }

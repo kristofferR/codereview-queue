@@ -68,6 +68,8 @@ type Snapshot struct {
 	Bots     []BotCard    `json:"bots"`
 	Setup    SetupView    `json:"setup"`
 	Settings SettingsView `json:"settings"`
+	// Accounts are the reviewer accounts the fleet record says are out.
+	Accounts []AccountOut `json:"accounts"`
 	// Events is live-only, since this server started. See events.go.
 	Events []Event `json:"events"`
 	// Stale says this snapshot is the last one that loaded and the state ref has
@@ -103,12 +105,16 @@ type RepoRow struct {
 	// not the raw override. PrimaryOff is called out separately because it is
 	// the one absence a reader would otherwise misread as a fleet without a
 	// metered reviewer at all.
-	Reviewers  []string   `json:"reviewers"`
-	Required   []string   `json:"required"`
-	PrimaryOff bool       `json:"primary_off,omitempty"`
-	Override   bool       `json:"override"`
-	OverrideBy string     `json:"override_by,omitempty"`
-	OverrideAt *time.Time `json:"override_at,omitempty"`
+	Reviewers []string `json:"reviewers"`
+	Required  []string `json:"required"`
+	// Waived are required reviewers this repository continues without while
+	// their account is out; BlockWhenOut are the ones it waits for instead.
+	Waived       []string   `json:"waived"`
+	BlockWhenOut []string   `json:"block_when_out"`
+	PrimaryOff   bool       `json:"primary_off,omitempty"`
+	Override     bool       `json:"override"`
+	OverrideBy   string     `json:"override_by,omitempty"`
+	OverrideAt   *time.Time `json:"override_at,omitempty"`
 
 	Autofix       string     `json:"autofix"` // default|on|off
 	AutofixReason string     `json:"autofix_reason,omitempty"`
@@ -123,6 +129,62 @@ type RepoRow struct {
 	QueuedRounds int `json:"queued_rounds"`
 	HeldPRs      int `json:"held_prs"`
 	Fixing       int `json:"fixing"`
+}
+
+// AccountOut is one reviewer account that cannot review at all (out of
+// credits, usage limit, billing), from the fleet record. Every repository
+// under Account continues without the reviewer, except BlockedOn.
+type AccountOut struct {
+	Login    string    `json:"login"`
+	Name     string    `json:"name"`
+	Account  string    `json:"account"`
+	Since    time.Time `json:"since"`
+	Manual   bool      `json:"manual,omitempty"`
+	Reason   string    `json:"reason,omitempty"`   // what the notice means, or a person's reason
+	Evidence string    `json:"evidence,omitempty"` // the pull request whose notice said so
+	// WaivedOn are the repositories continuing without it right now.
+	// BlockedOn wait for it instead, by their own choice or because it is
+	// their last required reviewer.
+	WaivedOn  []string `json:"waived_on"`
+	BlockedOn []string `json:"blocked_on"`
+}
+
+func accountsOut(st state.State, rows []RepoRow, botsFor BotsFor) []AccountOut {
+	out := []AccountOut{}
+	for login, notes := range st.CoUnable {
+		for owner, note := range notes {
+			if !note.Unable() {
+				continue
+			}
+			a := AccountOut{Login: login, Name: login, Account: owner, Since: note.At, Manual: note.Manual,
+				Evidence: note.Evidence(), WaivedOn: []string{}, BlockedOn: []string{}}
+			if co, ok := dialect.CoReviewerByName(login); ok {
+				a.Login, a.Name, a.Reason = co.Login, co.Name, co.UnableMeans
+			}
+			if note.Manual {
+				a.Reason = note.Reason
+			}
+			for _, row := range rows {
+				if !row.Reviewed || !strings.HasPrefix(strings.ToLower(row.Repo), owner+"/") {
+					continue
+				}
+				for _, b := range botsFor(row.Repo) {
+					switch {
+					case dialect.NormalizeBotName(b.Login) != login:
+					case b.Waived:
+						a.WaivedOn = append(a.WaivedOn, row.Repo)
+					case b.Required:
+						a.BlockedOn = append(a.BlockedOn, row.Repo)
+					}
+				}
+			}
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name+"/"+out[i].Account < out[j].Name+"/"+out[j].Account
+	})
+	return out
 }
 
 // RepoSolver mirrors crq.SolverView on the wire.
@@ -376,12 +438,14 @@ type KV struct {
 
 // BuildFleet reduces everything the non-overview pages read.
 func BuildFleet(st state.State, cfg FleetConfig, ov Overview, tools []Tool, toolsHost string, now time.Time, botsFor BotsFor, enrollFor EnrollFor, fleet *FleetSettings, solverFor SolverFor, env []EnvSetting) Snapshot {
+	repos := repoRows(st, cfg, now, botsFor, enrollFor, solverFor)
 	return Snapshot{
 		Overview: ov,
-		Repos:    repoRows(st, cfg, now, botsFor, enrollFor, solverFor),
+		Repos:    repos,
 		Bots:     botCards(st, cfg, botsFor, now),
 		Setup:    setupView(st, cfg, ov, tools, toolsHost),
 		Settings: SettingsView{Config: cfg, Quota: ov.Quota, Plumbing: plumbing(st, cfg), Fleet: fleet, Env: env},
+		Accounts: accountsOut(st, repos, botsFor),
 	}
 }
 
@@ -461,10 +525,17 @@ func repoRows(st state.State, cfg FleetConfig, now time.Time, botsFor BotsFor, e
 	// the resolver for every row is the only way the list means one thing.
 	for _, row := range rows {
 		row.Reviewers, row.Required = nil, nil
+		row.Waived, row.BlockWhenOut = []string{}, []string{}
 		for _, b := range botsFor(row.Repo) {
 			row.Reviewers = append(row.Reviewers, b.Name)
 			if b.Required {
 				row.Required = append(row.Required, b.Name)
+			}
+			if b.Waived {
+				row.Waived = append(row.Waived, b.Name)
+			}
+			if b.BlockWhenOut {
+				row.BlockWhenOut = append(row.BlockWhenOut, b.Name)
 			}
 		}
 		if enrollFor != nil {

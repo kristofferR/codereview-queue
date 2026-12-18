@@ -260,6 +260,10 @@ type BotName struct {
 	Command  string
 	Trigger  string
 	Grace    Dur
+	// Waived says this repository continues without this required reviewer
+	// right now, because its account is out. BlockWhenOut says it would wait.
+	Waived       bool
+	BlockWhenOut bool
 }
 
 // BotsFor answers "which reviewers actually run on this repository". The

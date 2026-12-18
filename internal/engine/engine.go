@@ -33,6 +33,9 @@ type CoReviewerPolicy struct {
 	// Once means the bot reviews each pull request once rather than every
 	// push: after its first review crq neither asks it again nor waits for it.
 	Once bool
+	// Out means the bot's account cannot review at all (state.CoUnable): crq
+	// does not ask it, and waits for it only while RequiredBots still names it.
+	Out bool
 }
 
 func (cp CoReviewerPolicy) selfHealGrace() time.Duration {
@@ -59,6 +62,10 @@ type Policy struct {
 
 	// CoReviewers are the enabled co-reviewer bots with their trigger stances.
 	CoReviewers []CoReviewerPolicy
+	// Waived are the required co-reviewers left out of RequiredBots because
+	// their account is out. They cannot stand in for a primary that will not
+	// review, so a head with no other required co-reviewer is unreviewable.
+	Waived []string
 
 	MinInterval       time.Duration // global pacing between fires
 	InflightTimeout   time.Duration // fired round with no bot response at all

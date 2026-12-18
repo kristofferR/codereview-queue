@@ -52,7 +52,10 @@ type NextReport struct {
 	RecheckAfter *time.Time `json:"recheck_after,omitempty"`
 
 	// Pending lists the required reviewers with no evidence for this head.
-	Pending  []string          `json:"pending,omitempty"`
+	Pending []string `json:"pending,omitempty"`
+	// Waived lists the required reviewers this repository continues without
+	// because their account is out, each with the command that restores it.
+	Waived   []WaivedReviewer  `json:"waived,omitempty"`
 	Findings []dialect.Finding `json:"findings"`
 	// Dismissed counts the findings this head's round has accounted for through
 	// `crq dismiss`. They are withheld from Findings, so the count is how a
@@ -378,6 +381,18 @@ func (s *Service) nextFromState(ctx context.Context, repo string, pr int) (NextR
 	report.Action = string(action.Kind)
 	report.Reason = action.Reason
 	report.Pending = action.Pending
+	report.Waived = waivedReviewers(feedback.config, report.Repo)
+	// A required reviewer whose account is out is never asked, so waiting
+	// for it cannot end. It is still required only where the repository
+	// blocks while it is out, or where it is the last one required.
+	if action.Kind == engine.ActionWait || action.Kind == engine.ActionHold {
+		if why := outPending(feedback.config, report.Repo, action.Pending); why != "" {
+			action.Kind, action.Reason, action.At = engine.ActionBlocked, why, time.Time{}
+			report.Action, report.Reason, report.RecheckAfter = string(action.Kind), why, nil
+			report.dispatchReady = false
+			return report, action, feedback, nil
+		}
+	}
 	if len(action.Findings) > 0 {
 		report.Findings = action.Findings
 	}

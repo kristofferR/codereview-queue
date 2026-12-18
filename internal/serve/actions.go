@@ -55,6 +55,11 @@ type Actor interface {
 		preview bool,
 	) (lagging []string, impact FleetImpact, err error)
 	ClearReviewers(ctx context.Context, repo string, expectedRev *int64, preview bool) (FleetImpact, error)
+	// SetAccountOut marks a reviewer's account under owner out of credits, or
+	// back, for every repository under it. SetBlockWhenOut chooses which
+	// reviewers one repository waits for while their account is out.
+	SetAccountOut(ctx context.Context, reviewer, owner string, out bool, reason string) (lagging []string, err error)
+	SetBlockWhenOut(ctx context.Context, repo string, reviewers []string) error
 
 	// The three ways a finding stops blocking. They are distinct on purpose:
 	// resolving says it was handled, declining says it was considered and
@@ -97,6 +102,13 @@ type actionRequest struct {
 	// KeepOpen declines a finding without resolving its thread, for when the
 	// disagreement is worth leaving visible.
 	KeepOpen bool `json:"keep_open"`
+
+	// Reviewer, Account and Out address a reviewer account; Reviewers are the
+	// ones a repository waits for while their account is out.
+	Reviewer  string   `json:"reviewer"`
+	Account   string   `json:"account"`
+	Out       *bool    `json:"out"`
+	Reviewers []string `json:"reviewers"`
 }
 
 // handleAction runs one action and returns the refreshed snapshot, so the UI
@@ -139,7 +151,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "this action has no preview"})
 		return
 	}
-	fleetWide := action == "fleet" || action == "env" || (action == "solver" && req.Repo == "")
+	fleetWide := action == "fleet" || action == "env" || action == "account" || (action == "solver" && req.Repo == "")
 	if !fleetWide && (req.Repo == "" || !strings.Contains(req.Repo, "/")) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "repo must be owner/name"})
 		return
@@ -218,6 +230,24 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 				strings.Join(hostsOf(lagging), ", "))
 			return
 		}
+	case "account":
+		if req.Out == nil || strings.TrimSpace(req.Reviewer) == "" || strings.TrimSpace(req.Account) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reviewer, account and out are required"})
+			return
+		}
+		var lagging []string
+		lagging, err = s.actor.SetAccountOut(ctx, req.Reviewer, req.Account, *req.Out, req.Reason)
+		if err == nil && len(lagging) > 0 {
+			s.writeActionSnapshot(w, ctx, "saved, but these hosts run an older binary and still wait for it: "+
+				strings.Join(hostsOf(lagging), ", "))
+			return
+		}
+	case "block-when-out":
+		if req.Reviewers == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reviewers must be a list"})
+			return
+		}
+		err = s.actor.SetBlockWhenOut(ctx, req.Repo, req.Reviewers)
 	case "enroll":
 		if req.Clear {
 			err = s.actor.ClearEnrollment(ctx, req.Repo, req.ExpectedRev)

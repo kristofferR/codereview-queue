@@ -872,6 +872,7 @@ func (s *Service) Pump(ctx context.Context) (PumpResult, error) {
 	}
 	st = fresh
 	next = current
+	cfg = cfg.withAccounts(st, next.Repo)
 	if onePass, handled, err := s.dedupeConsumedOnePassReview(ctx, st, cfg, *next, obs, now); err != nil {
 		return PumpResult{}, err
 	} else if handled {
@@ -2176,6 +2177,9 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 			if c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				continue
 			}
+			if _, out := st.AccountOut(login, round.Repo); out {
+				continue // another worker just recorded that its account is out
+			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
@@ -2705,6 +2709,9 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 			if c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				continue
 			}
+			if _, out := st.AccountOut(login, round.Repo); out {
+				continue // another worker just recorded that its account is out
+			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
@@ -2789,6 +2796,9 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 			}
 			if c := r.Co(login); c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				return ErrNoChange
+			}
+			if _, out := st.AccountOut(login, round.Repo); out {
+				return ErrNoChange // another worker just recorded that its account is out
 			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)

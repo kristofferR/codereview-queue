@@ -537,7 +537,7 @@ func DecideCoPost(r state.Round, obs Observation, cp CoReviewerPolicy, commandPr
 	if cp.Once && obs.ReviewedPR[dialect.NormalizeBotName(cp.Login)] {
 		return false
 	}
-	if strings.TrimSpace(cp.Command) == "" {
+	if strings.TrimSpace(cp.Command) == "" || cp.Out {
 		return false
 	}
 	if commandPresent {
@@ -606,7 +606,7 @@ const (
 // failure (a person already asked again) is left to be answered.
 func DecideCoRetry(r state.Round, obs Observation, cp CoReviewerPolicy, now time.Time) bool {
 	commandedAt := roundCoCommandedAt(r, cp.Login)
-	if cp.Trigger == TriggerNever || strings.TrimSpace(cp.Command) == "" ||
+	if cp.Trigger == TriggerNever || strings.TrimSpace(cp.Command) == "" || cp.Out ||
 		roundCoCommandID(r, cp.Login) == 0 || commandedAt == nil {
 		return false
 	}

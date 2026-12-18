@@ -79,6 +79,12 @@ type Config struct {
 	// every push (CRQ_REVIEW_ONCE, or a repository's own list): after a first
 	// review crq neither asks them again nor waits for them on later heads.
 	OnceBots []string
+	// BlockWhenOut are the logins a repository keeps waiting for while their
+	// account is out. AccountsOut, keyed by normalized login, are this
+	// repository's non-metered reviewers whose account is out right now.
+	// Both are filled per repository; see Waived.
+	BlockWhenOut []string
+	AccountsOut  map[string]CoUnableNote
 	// PrimaryOff is set by ForRepo when a repository turned the metered primary
 	// off. It is never a fleet setting: CRQ_BOT always names one, and "the fleet
 	// has no primary" is expressed by requiring nobody, not by this.

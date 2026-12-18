@@ -631,12 +631,14 @@ type State struct {
 	// observations of one review for new work. An explicitly empty entry is a
 	// reset cycle; Normalize must not reconstruct it from the archive.
 	ReviewedHeads map[string][]string `json:"reviewed_heads,omitempty"`
-	// CoUnable keeps, per reviewer and repository owner, the newest notice crq
-	// observed in which the reviewer said it cannot review at all — out of
-	// credits, usage limit, billing — and the newest answer it has given there
-	// since. Keyed by owner because those are account facts and an account is
-	// the closest thing GitHub shows. Display-only: decisions read the notice
-	// itself from the pull request.
+	// CoUnable is the fleet's record of reviewer accounts that cannot review
+	// at all: out of credits, usage limit, billing. It is keyed per reviewer
+	// and repository owner, because those are account facts and an account is
+	// the closest thing GitHub shows. A notice or a person marks an account
+	// out, and an answer anywhere under it or a person marks it back. While
+	// it is out, every repository using that reviewer continues without it
+	// unless the repository says to block (RepoReviewers.BlockWhenOut). Both
+	// engines read it, and v3 writers feed it the notices and answers they see.
 	CoUnable map[string]map[string]CoUnableNote `json:"co_unable,omitempty"`
 
 	// Autofix records the watcher's dispatch health. It is separate from Warn
@@ -731,7 +733,12 @@ const SchemaVersion = 7
 
 // WriterCaps is what THIS binary understands. Bump it when a state field starts
 // changing decisions, so a fleet running two versions can tell.
-const WriterCaps = 22
+const WriterCaps = 23
+
+// CapsAccountOut waives a reviewer whose account is out (CoUnable) instead of
+// waiting for it, and honours RepoReviewers.BlockWhenOut. An older host keeps
+// gating on such a reviewer and keeps triggering it.
+const CapsAccountOut = 23
 
 // CapsPrimaryAdoption records already charged IDs across v2 requests.
 const CapsPrimaryAdoption = 22
@@ -932,11 +939,14 @@ type RepoReviewers struct {
 	Once []string `json:"once,omitempty"`
 	// SetCoBots/SetRequired/SetOnce record whether each list was set at all, so
 	// "explicitly none" survives a JSON round trip that drops empty slices.
-	SetCoBots   bool       `json:"set_cobots,omitempty"`
-	SetRequired bool       `json:"set_required,omitempty"`
-	SetOnce     bool       `json:"set_once,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
-	By          string     `json:"by,omitempty"`
+	SetCoBots   bool `json:"set_cobots,omitempty"`
+	SetRequired bool `json:"set_required,omitempty"`
+	SetOnce     bool `json:"set_once,omitempty"`
+	// BlockWhenOut are the logins this repository keeps waiting for while
+	// their account is out (CoUnable). Every other reviewer is waived there.
+	BlockWhenOut []string   `json:"block_when_out,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	By           string     `json:"by,omitempty"`
 
 	// unknown carries JSON members this binary has no field for. State
 	// recognises "repos" and hands each value to an ordinary decoder, so the
@@ -1532,20 +1542,36 @@ func (s *State) CoReviewerAnswered(repo string, pr int, login string) bool {
 
 // CoUnableNote is a reviewer's newest cannot-review notice under one owner,
 // where crq saw it, and the newest answer the reviewer has given under that
-// owner. Both times are GitHub's, so they compare.
+// owner. Both times are GitHub's, so they compare. A person can also mark the
+// account out (Manual, with At their own clock) or back (RestoredAt).
 type CoUnableNote struct {
 	At         time.Time `json:"at"`
 	Repo       string    `json:"repo"`
 	PR         int       `json:"pr"`
 	AnsweredAt time.Time `json:"answered_at,omitempty"`
+	// Manual says a person marked the account out, for Reason, rather than a
+	// notice on Repo#PR.
+	Manual     bool      `json:"manual,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	RestoredAt time.Time `json:"restored_at,omitempty"`
+	RestoredBy string    `json:"restored_by,omitempty"`
 
 	// unknown carries members a newer binary added inside a note; "co_unable"
 	// is a member this binary recognises, so the State carrier cannot.
 	unknown unknownFields
 }
 
-// Unable reports whether the notice still stands: no answer since.
-func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) }
+// Unable reports whether the account is out: nothing has brought it back since.
+func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) }
+
+// Evidence names the notice that marked the account out, or "" when a
+// person did.
+func (n CoUnableNote) Evidence() string {
+	if n.Manual || n.Repo == "" {
+		return ""
+	}
+	return Key(n.Repo, n.PR)
+}
 
 func repoOwner(repo string) string {
 	owner, _, _ := strings.Cut(strings.ToLower(repo), "/")
@@ -1567,8 +1593,52 @@ func (s *State) NoteCoUnable(login, repo string, pr int, at time.Time) bool {
 		s.CoUnable[login] = map[string]CoUnableNote{}
 	}
 	cur.At, cur.Repo, cur.PR = at.UTC(), strings.ToLower(repo), pr
+	cur.Manual, cur.Reason = false, ""
 	s.CoUnable[login][owner] = cur
 	return true
+}
+
+// MarkAccountOut records a person's word that login's account under owner
+// cannot review, from now until something brings it back. It reports false
+// when the account is already out.
+func (s *State) MarkAccountOut(login, owner, reason string, now time.Time) bool {
+	login, owner = coBotKey(login), strings.ToLower(owner)
+	cur, ok := s.CoUnable[login][owner]
+	if ok && cur.Unable() || !now.After(cur.At) {
+		return false
+	}
+	if s.CoUnable == nil {
+		s.CoUnable = map[string]map[string]CoUnableNote{}
+	}
+	if s.CoUnable[login] == nil {
+		s.CoUnable[login] = map[string]CoUnableNote{}
+	}
+	cur.At, cur.Repo, cur.PR = now.UTC(), "", 0
+	cur.Manual, cur.Reason = true, strings.TrimSpace(reason)
+	s.CoUnable[login][owner] = cur
+	return true
+}
+
+// RestoreAccount records a person's word that login's account under owner can
+// review again. A notice older than now no longer counts against it, so a
+// sweep that rereads the original notice cannot mark it out again. It reports
+// false when the account is not out.
+func (s *State) RestoreAccount(login, owner, by string, now time.Time) bool {
+	login, owner = coBotKey(login), strings.ToLower(owner)
+	cur, ok := s.CoUnable[login][owner]
+	if !ok || !cur.Unable() || !now.After(cur.At) {
+		return false
+	}
+	cur.RestoredAt, cur.RestoredBy = now.UTC(), by
+	s.CoUnable[login][owner] = cur
+	return true
+}
+
+// AccountOut returns the standing record for login's account under the
+// owner of repo, if that account is out.
+func (s *State) AccountOut(login, repo string) (CoUnableNote, bool) {
+	note, ok := s.CoUnable[coBotKey(login)][repoOwner(repo)]
+	return note, ok && note.Unable()
 }
 
 // NoteCoAnswerSeen records that login answered on repo at at, which clears an

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -249,6 +250,8 @@ func TestDecideCoRetry(t *testing.T) {
 		{name: "never mode does not retry", cp: CoReviewerPolicy{Login: codex, Command: dialect.CodexReviewCommand, Trigger: TriggerNever},
 			obs: obsWith(command(commandedAt), failed(answered)), want: false},
 		{name: "a blank command never retries", cp: CoReviewerPolicy{Login: codex, Command: " ", Trigger: TriggerAlways},
+			obs: obsWith(command(commandedAt), failed(answered)), want: false},
+		{name: "an account that is out is never asked again", cp: CoReviewerPolicy{Login: codex, Command: dialect.CodexReviewCommand, Trigger: TriggerAlways, Out: true},
 			obs: obsWith(command(commandedAt), failed(answered)), want: false},
 		{name: "an uncommanded round is DecideCoPost's", round: state.Round{Head: head, EnqueuedAt: enqueued, FiredAt: &commandedAt},
 			obs: obsWith(failed(answered)), want: false},
@@ -1022,5 +1025,36 @@ func TestOncePrimaryLaterHeadStillDispatchesCoReviewers(t *testing.T) {
 		CoReviewers: []CoReviewerPolicy{{Login: dialect.GreptileLogin, Trigger: TriggerNever}}}
 	if d := DecideFire(Global{SlotFree: true}, queued, obs, now, required); d.Verdict != FireCoReviewWait {
 		t.Fatalf("a silent required co-reviewer must hold the round, not dedupe it: %+v", d)
+	}
+}
+
+// A summary-only primary needs a co-reviewer to stand in. One whose account
+// is out never answers, and once a waiver dropped a required co-reviewer,
+// silent optional ones must not converge the head on nobody's review.
+func TestOutAccountCannotStandIn(t *testing.T) {
+	codex, greptile := dialect.CodexBotLogin, "greptile-apps[bot]"
+	summaryOnly := Observation{Head: "abcdef123", Open: true,
+		Events: []dialect.BotEvent{{Kind: dialect.EvOther, Bot: "coderabbitai[bot]", SummaryOnly: true, CommentID: 9}}}
+	round := state.Round{Head: "abcdef123", Phase: state.PhaseReviewing}
+	for _, tc := range []struct {
+		name string
+		p    Policy
+	}{
+		{"its only co-reviewer is out", Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]"},
+			CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}}}},
+		{"the waived gate left only an optional co-reviewer", Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]"},
+			Waived: []string{greptile}, CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}, {Login: codex}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Completion(round, summaryOnly, tc.p)
+			if c.Done || !strings.Contains(c.Unreviewable, "account is out") {
+				t.Fatalf("converged on nobody's review: %+v", c)
+			}
+		})
+	}
+	ok := Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]", codex},
+		Waived: []string{greptile}, CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}, {Login: codex}}}
+	if c := Completion(round, summaryOnly, ok); c.Unreviewable != "" {
+		t.Fatalf("a required co-reviewer can still stand in: %+v", c)
 	}
 }

@@ -547,11 +547,6 @@ crq reviewers set REPO --once ""                      # every reviewer reviews e
 crq reviewers clear REPO                              # fleet default again
 ```
 
-`v3_owner: true` in the output means crq-v3 reviews that repository from its own rules. The list is
-then v2's own configuration, which has to keep matching the writer's baseline or the writer stops
-sending review requests. `set`/`clear` are refused: change the writer's rules with
-`crq-v3 rule set` (docs/v3.md).
-
 WHICH bot is primary is fleet-wide (its markers are compiled into the classifiers), but whether it
 runs on a project is not. `--no-primary` means crq never posts its review command there, never
 spends the account quota or the fire slot on it, and never waits for its review — the co-reviewers

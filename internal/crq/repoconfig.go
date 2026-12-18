@@ -19,10 +19,6 @@ type ReviewerView struct {
 	// Overridden says whether this repository has its own configuration or is
 	// simply following the fleet default.
 	Overridden bool `json:"overridden"`
-	// V3Owner says crq-v3 reviews this repository from its own rules. The
-	// rest is v2's own configuration, which has to keep matching the
-	// writer's baseline. The writer's deadline and skip rules are not shown.
-	V3Owner bool `json:"v3_owner,omitempty"`
 	// Lagging names hosts that are driving this queue without understanding
 	// per-repo overrides — an older binary loads the field, writes it back
 	// untouched, and keeps deciding from its own fleet-wide configuration. The
@@ -67,7 +63,7 @@ func (s *Service) Reviewers(ctx context.Context, repo string) (ReviewerView, err
 		return ReviewerView{}, err
 	}
 	cfg := s.cfgFor(st, repo)
-	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot, V3Owner: v3Fenced(&st, repo)}
+	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot}
 	view.Lagging = st.LaggingWriters(CapsRepoOverrides, s.clock().UTC())
 	if ov, ok := st.RepoOverride(repo); ok {
 		view.Overridden = true
@@ -103,9 +99,6 @@ func (s *Service) SetReviewOnce(ctx context.Context, repo string, once []string)
 	}
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
-		if err := requireV2Reviewers(st, repo); err != nil {
-			return err
-		}
 		resolved, err := resolveOnceLogins(once, s.cfgFor(*st, repo).Bot, "--once")
 		if err != nil {
 			return err
@@ -158,9 +151,6 @@ func (s *Service) PreviewReviewers(ctx context.Context, repo string, coBots, req
 	if err != nil {
 		return FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&st, repo); err != nil {
-		return FleetImpact{}, err
-	}
 	_, before, after, changed, err := s.applyReviewerEdit(st, repo, coBots, setCoBots, required, primary)
 	if err != nil {
 		return FleetImpact{}, err
@@ -200,9 +190,6 @@ func (s *Service) SetReviewersAt(
 	if err := checkFleetPreviewRevision(loaded, expectedRev); err != nil {
 		return ReviewerView{}, FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&loaded, repo); err != nil {
-		return ReviewerView{}, FleetImpact{}, err
-	}
 	_, before, after, changed, err := s.applyReviewerEdit(loaded, repo, coBots, setCoBots, required, primary)
 	if err != nil {
 		return ReviewerView{}, FleetImpact{}, err
@@ -218,10 +205,6 @@ func (s *Service) SetReviewersAt(
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
 		if err := checkFleetPreviewRevision(*st, expectedRev); err != nil {
-			return err
-		}
-		// A cutover can land between the preview above and this write.
-		if err := requireV2Reviewers(st, repo); err != nil {
 			return err
 		}
 		ov, was, is, changed, err := s.applyReviewerEdit(*st, repo, coBots, setCoBots, required, primary)
@@ -328,9 +311,6 @@ func (s *Service) PreviewClearReviewers(ctx context.Context, repo string) (Fleet
 	if err != nil {
 		return FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&st, repo); err != nil {
-		return FleetImpact{}, err
-	}
 	impact, _, err := s.analyzeClearReviewers(ctx, st, repo)
 	return impact, err
 }
@@ -351,9 +331,6 @@ func (s *Service) ClearReviewersAt(ctx context.Context, repo string, expectedRev
 	if err := checkFleetPreviewRevision(loaded, expectedRev); err != nil {
 		return ReviewerView{}, FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&loaded, repo); err != nil {
-		return ReviewerView{}, FleetImpact{}, err
-	}
 	impact, open, err := s.analyzeClearReviewers(ctx, loaded, repo)
 	if err != nil {
 		return ReviewerView{}, FleetImpact{}, err
@@ -361,9 +338,6 @@ func (s *Service) ClearReviewersAt(ctx context.Context, repo string, expectedRev
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
 		if err := checkFleetPreviewRevision(*st, expectedRev); err != nil {
-			return err
-		}
-		if err := requireV2Reviewers(st, repo); err != nil {
 			return err
 		}
 		// Clearing returns the repository to the FLEET default, so that is what

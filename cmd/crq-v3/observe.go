@@ -214,5 +214,8 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	if err != nil && !errors.Is(err, errUnchanged) {
 		return failed(err)
 	}
+	if c.active != nil && c.active.fleet != nil {
+		c.noteAccounts(ctx, policy, pull, reviews)
+	}
 	return nil
 }

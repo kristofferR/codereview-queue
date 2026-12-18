@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -28,6 +29,8 @@ type ReviewerStatus struct {
 	AnsweredHead  string        `json:"answered_head,omitempty"`
 	Handoff       uint64        `json:"handoff,omitempty"`
 	InFlight      bool          `json:"in_flight,omitempty"`
+	// Account is set while this reviewer's account is out (Outage).
+	Account *AccountStatus `json:"account,omitempty"`
 }
 
 // Due returns this reviewer's effective deadline, including a permanent
@@ -295,6 +298,9 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 
 	var required, pending, ready, expired, hard, denied, skipped bool
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
+	waive, outBlocked := s.waivers(j, d.Reviewers, summaryOnly)
+	var waived []string
+	answeredGate := false
 	pendingStage := -1
 	for i := range d.Reviewers {
 		status := &d.Reviewers[i]
@@ -328,6 +334,28 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			if prior := s.priorAnswer(j, status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
 				status.AnsweredHead, status.ObservedAt = prior.Head, prior.Observed
+				answeredGate = answeredGate || needs
+				continue
+			}
+		}
+		// An account that is out is never asked. A real answer still counts,
+		// and the writer restores the account from it.
+		if o := s.outage(status.Name, p.Repo); o != nil && !reviewEvidence(review) {
+			status.Account = o.status()
+			switch {
+			case waive[status.Name]:
+				status.Mode, status.MustAnswer = "optional", false
+				status.Status, status.Reason = "waived", o.reason()+", continuing without it"
+				if needs {
+					waived = append(waived, status.Name)
+				}
+				continue
+			case needs:
+				status.Status, status.Reason = "unavailable", o.reason()+outBlocked
+				denied, pending = true, true
+				if pendingStage < 0 {
+					pendingStage = status.Stage
+				}
 				continue
 			}
 		}
@@ -335,6 +363,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		case !review.answered.IsZero() && (deadline == nil || review.answered.Before(*deadline) || w.action == TimeoutSkip):
 			status.Status = review.result
 			status.AnsweredHead = p.Head
+			answeredGate = answeredGate || needs
 			continue
 		case needs && w.action == TimeoutSkip && deadline != nil && !now.Before(*deadline):
 			// Retain any handoff and its charge. Only this round's gate is waived.
@@ -413,6 +442,8 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		d.Action, d.Reason = "blocked", "no required reviewer selected"
 	case hard:
 		d.Action, d.Reason = "blocked", "a mandatory reviewer missed the deadline"
+	case outBlocked != "" && denied:
+		d.Action, d.Reason = "blocked", "a required reviewer's account is out"+outBlocked
 	case expired:
 		d.Action, d.Reason = "advance", "deadline elapsed with missing reviews"
 	case denied:
@@ -421,10 +452,17 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		d.Action, d.Reason = "review", "reviewer ready for handoff"
 	case pending:
 		d.Action, d.Reason = "wait", "awaiting required reviews"
+	case len(waived) > 0 && !answeredGate:
+		// The other gates were skipped at their deadline. A waiver must not
+		// add up to a head nobody reviewed.
+		d.Action, d.Reason = "blocked", "no required reviewer answered, and "+strings.Join(waived, ", ")+" is waived while its account is out"
 	case p.Merge == "ready":
 		d.Action, d.Reason = "done", "required reviews complete and merge gate passed"
 		if skipped {
 			d.Reason = "merge gate passed with reviews skipped at the deadline"
+		}
+		if len(waived) > 0 {
+			d.Reason = "merge gate passed without " + strings.Join(waived, ", ") + " while its account is out"
 		}
 	case p.Merge == "blocked" || p.Merge == "fix":
 		d.Action, d.Reason = p.Merge, cmp.Or(p.Reason, "merge gate needs attention")
@@ -432,6 +470,60 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		d.Action, d.Reason = "wait", cmp.Or(p.Reason, "waiting for merge readiness")
 	}
 	return d
+}
+
+// reviewEvidence says the reviewer is visibly working on this head, which
+// outweighs the fleet record's word that its account is out.
+func reviewEvidence(v verdict) bool {
+	return !v.answered.IsZero() || v.result == "running"
+}
+
+// waivers decides which reviewers with an out account the round continues
+// without. A repository can keep waiting for one (if_out: block), and the
+// last required reviewer is never waived, so a round never converges on
+// nobody's review. The suffix explains a required reviewer left blocking.
+func (s *State) waivers(j *Job, reviewers []ReviewerStatus, summaryOnly string) (map[string]bool, string) {
+	if len(s.outages) == 0 {
+		return nil, ""
+	}
+	r := j.Rounds[j.Pull.Head]
+	waive := map[string]bool{}
+	gates, out, block := 0, 0, false
+	for _, status := range reviewers {
+		if status.Name == summaryOnly {
+			continue
+		}
+		required := status.Mode == "required"
+		if required {
+			gates++
+		}
+		a := r.attempts[status.Name]
+		o := s.outage(status.Name, j.Pull.Repo)
+		if o == nil || reviewEvidence(a.current) ||
+			status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && s.priorAnswer(j, status.Name).Head != "" {
+			continue
+		}
+		if status.IfOut == "block" && required {
+			block = true
+			continue
+		}
+		waive[status.Name] = true
+		if required {
+			out++
+		}
+	}
+	if gates > 0 && out == gates {
+		for _, status := range reviewers {
+			if status.Mode == "required" {
+				delete(waive, status.Name)
+			}
+		}
+		return waive, ", and no other required reviewer can review"
+	}
+	if block {
+		return waive, ", and this repository waits for it"
+	}
+	return waive, ""
 }
 
 // Preserve v2's plan exception only when a mandatory current-head review
@@ -458,7 +550,11 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	// A later rule can require an extra answer, but cannot turn it into
 	// permission to waive the original review.
 	round := j.Rounds[j.Pull.Head]
-	for other, sel := range m.Policy.resolve(j.Pull, now).reviewers {
+	standIns := m.Policy.resolve(j.Pull, now).reviewers
+	if id := FleetRuleID(j.Pull.Repo); s.fleetRules[id] {
+		standIns = s.Policy.Rules[s.Policy.ruleIndex(id)].Reviewers // the fleet record owns requirements now
+	}
+	for other, sel := range standIns {
 		if other == name || !sel.requiresCurrentAnswer() {
 			continue
 		}

@@ -40,8 +40,11 @@ func statusLine(data []byte, single bool, out io.Writer) error {
 			if r.Notice != nil {
 				parts = append(parts, r.Name+" "+r.Notice.Message)
 			}
-			if r.Status == "requested" || r.Status == "cooldown" {
+			switch {
+			case r.Status == "requested" || r.Status == "cooldown":
 				parts = append(parts, r.Name+" "+r.Reason)
+			case r.Account != nil || r.Status == "not_asked":
+				parts = append(parts, r.Name+" "+r.Status+": "+r.Reason)
 			}
 		}
 		if d.RecheckAt != nil {

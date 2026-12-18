@@ -102,10 +102,15 @@ func TestExtendDeadlineDuringManualFix(t *testing.T) {
 	scoped.Scope.PRs = []int{p.PR, queued.PR}
 	preUnlimited := edit(cleared)
 	preUnlimited.Version = 15
-	for _, e := range []Event{old, edit(tight), edit(mixed), preUnlimited} {
+	preFleet := edit(mixed)
+	preFleet.Version = 18
+	for _, e := range []Event{old, edit(tight), preFleet, preUnlimited} {
 		if err := s.Check(e); err == nil || !strings.Contains(err.Error(), "settle work receipt") {
 			t.Fatalf("expected active receipt to prevent edit, got %v", err)
 		}
+	}
+	if err := s.Check(edit(mixed)); err == nil || !strings.Contains(err.Error(), "fleet record") {
+		t.Fatalf("expected the fleet record to own requirements, got %v", err)
 	}
 	if err := s.Check(edit(cleared)); err != nil {
 		t.Fatal("disabling the deadline shortened an active owner's window", err)
@@ -193,7 +198,10 @@ func TestTransferredRuleCostAndExpiry(t *testing.T) {
 	}
 }
 
+// Journals before version 19 kept the transfer as a floor that a live rule
+// could raise but not lower. Replay must still enforce it.
 func TestTransferredRulePermissions(t *testing.T) {
+	const JournalVersion = 18
 	m, p := dispatchFixture()
 	m.Policy.Reviewers["second"] = Reviewer{Login: "second[bot]", Command: "other"}
 	m.Policy.Reviewers["disabled"] = Reviewer{Login: "third[bot]", Command: "third"}
@@ -246,6 +254,7 @@ func TestTransferredRulePermissions(t *testing.T) {
 }
 
 func TestTransferredRuleCannotCreateSummaryWaiver(t *testing.T) {
+	const JournalVersion = 18
 	m, p := dispatchFixture()
 	m.Policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: true}
 	m.Policy.Reviewers["passive"] = Reviewer{Login: "observer[bot]"}

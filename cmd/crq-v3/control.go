@@ -30,6 +30,37 @@ type control struct {
 	reporting  sync.Map // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
+	// refused holds each reviewer's standing dispatch refusal. It is the
+	// writer's own knowledge, so it is shown on decisions, never journaled.
+	refusedMu sync.Mutex
+	refused   map[string]refusal
+}
+
+type refusal struct {
+	since time.Time
+	err   string
+}
+
+// refusalPatience is how long a refusal must last before a round stops
+// waiting for the reviewer. A throttled request usually goes through by then.
+const refusalPatience = 5 * time.Minute
+
+func (c *control) noteDispatch(name string, err error, now time.Time) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	if err == nil {
+		delete(c.refused, name)
+		return
+	}
+	if c.refused == nil {
+		c.refused = map[string]refusal{}
+	}
+	r, ok := c.refused[name]
+	if !ok {
+		r.since = now
+	}
+	r.err = err.Error()
+	c.refused[name] = r
 }
 
 func newControl(store *journal.Store) *control {
@@ -66,6 +97,19 @@ func (c *control) runner(repo string) string {
 
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
+	c.refusedMu.Lock()
+	for i := range d.Reviewers {
+		r := &d.Reviewers[i]
+		refused, ok := c.refused[r.Name]
+		if !ok || r.Status != "ready" {
+			continue
+		}
+		r.Status, r.Reason = "not_asked", "not asked: "+refused.err
+		if r.Mode == "required" && time.Since(refused.since) >= refusalPatience && (d.Action == "review" || d.Action == "wait") {
+			d.Action, d.Reason = "blocked", r.Name+" cannot be asked: "+refused.err
+		}
+	}
+	c.refusedMu.Unlock()
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
 	d.AutofixRunner = c.runner(d.Pull.Repo)
 	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
@@ -132,6 +176,9 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 }
 
 func (c *control) rule(id string, rule *v3.Rule) error {
+	if v3.IsFleetRule(id) {
+		return errors.New("fleet rules follow the fleet record, change reviewers with crq reviewers set")
+	}
 	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {
 		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
 	})
@@ -331,7 +378,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
-			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil ||
+			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return

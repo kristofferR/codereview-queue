@@ -218,6 +218,9 @@ func (v agentView) pendingAction() (string, string) {
 		case "budget":
 			return "blocked", "review budget prevents a request to " + reviewer.Name
 		case "unavailable":
+			if a := reviewer.Account; a != nil {
+				return "blocked", reviewer.Name + " " + reviewer.Reason + ", restore it with " + a.Restore
+			}
 			return "blocked", "required reviewer " + reviewer.Name + " is unavailable"
 		}
 	}

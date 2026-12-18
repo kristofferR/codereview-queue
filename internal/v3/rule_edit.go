@@ -48,18 +48,35 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 	}
 	m := s.Imported
 	if m == nil || m.FenceID == "" {
+		if version >= 19 && IsFleetRule(edit.ID) {
+			return errors.New("fleet rules belong to a transferred writer")
+		}
 		return nil
 	}
 	if m.Policy.ruleIndex(edit.ID) >= 0 {
 		return fmt.Errorf("imported rule %q is fixed for this transfer, choose a new id", edit.ID)
 	}
+	fleet := version >= 19 && IsFleetRule(edit.ID)
 	if r != nil {
 		if i >= 0 && s.Policy.Rules[i].Scope.Repo != r.Scope.Repo {
 			return errors.New("a live rule cannot move between repositories")
 		}
-		if err := m.checkRule(*r); err != nil {
+		var err error
+		switch {
+		case fleet:
+			err = m.checkFleetRule(*r)
+		case version >= 19 && len(r.Reviewers) != 0:
+			// The fleet record owns requirements. A second place to set
+			// them is how a writer and crq reviewers came to disagree.
+			err = errors.New("reviewer requirements come from the fleet record, change them with crq reviewers set")
+		default:
+			err = m.checkRule(*r)
+		}
+		if err != nil {
 			return err
 		}
+	} else if fleet {
+		return errors.New("a fleet rule follows the fleet record and cannot be removed")
 	}
 	// The revision is writer-wide. Never orphan an existing grant, even
 	// when the proposed rule names another PR.

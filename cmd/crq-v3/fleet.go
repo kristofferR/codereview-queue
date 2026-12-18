@@ -143,8 +143,11 @@ func botLogin(login string) string {
 	return dialect.NormalizeBotName(strings.ToLower(login)) + "[bot]"
 }
 
-// Verify the effective result, including host-only settings absent from
-// the export. A valid JSON policy can still omit a required reviewer.
+// Verify what the writer cannot follow from the fleet record: that it knows
+// every reviewer v2 enables, asks the transferred ones with v2's command,
+// and holds the metered primary's grant and pacing. Who is required is the
+// fleet record's to say, and followFleet journals it, so a requirement
+// change never stops a writer from asking anyone.
 func checkReviewers(cfg crq.Config, m *v3.Import, repo string) error {
 	selected := map[string]v3.Selection{}
 	for _, rule := range m.Policy.Rules {
@@ -161,13 +164,14 @@ func checkReviewers(cfg crq.Config, m *v3.Import, repo string) error {
 				break
 			}
 		}
-		selection := selected[name]
-		once := slices.ContainsFunc(cfg.OnceBots, func(bot string) bool { return botLogin(bot) == login })
-		if (selection.Mode == "required") != r.Required || r.Required && (selection.Once != once || !selection.MustAnswer) {
-			return fmt.Errorf("%s needs a baseline matching v2 requirements for %s", repo, login)
+		if name == "" {
+			return fmt.Errorf("%s needs a catalog reviewer for %s", repo, login)
+		}
+		if name == m.Primary && !m.Grants(repo, name) {
+			continue // the fleet rule keeps it off here
 		}
 		bot := m.Policy.Reviewers[name]
-		if selection.Mode == "required" || selection.Mode == "optional" {
+		if mode := selected[name].Mode; mode == "required" || mode == "optional" {
 			triggered := r.Trigger == engine.TriggerAlways || r.Trigger == engine.TriggerSelfHeal
 			if r.Metered() != (name == m.Primary) || (triggered || bot.Command != "") && (bot.Command != r.Command || !dispatch.SupportsCommand(bot)) {
 				return fmt.Errorf("%s needs a supported reviewer command matching v2 for %s", repo, login)
@@ -177,12 +181,6 @@ func checkReviewers(cfg crq.Config, m *v3.Import, repo string) error {
 			if name != m.Primary || bot.Slots != 1 || time.Duration(bot.Interval) < cfg.MinInterval || m.PrimaryEpoch == 0 && !m.SharedPrimary {
 				return fmt.Errorf("%s needs a metered grant and v2 pacing", repo)
 			}
-		}
-		delete(selected, name)
-	}
-	for name, r := range selected {
-		if r.Mode != "" && r.Mode != "off" {
-			return fmt.Errorf("%s baseline enables unconfigured reviewer %s", repo, name)
 		}
 	}
 	return nil
@@ -220,7 +218,7 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 		}
 		return st, check(st, t)
 	}
-	a := &authority{scope: m, client: f.client, skip: baseline.ReviewExclusion}
+	a := &authority{scope: m, client: f.client, skip: baseline.ReviewExclusion, fleet: f}
 	if m.SharedPrimary {
 		// Watch through the next revision in case the previous process's
 		// final reservation is still reaching the remote ref.
@@ -259,6 +257,10 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 				if until := st.Account.BlockedUntil; until != nil && time.Now().Before(*until) {
 					return crq.Reviewer{}, errors.New("v2 observed a newer account cooldown")
 				}
+			} else if _, out := st.AccountOut(r.Login, cmd.Repo); out {
+				// The journal follows the fleet record every pass. Its
+				// latest word wins in between.
+				return crq.Reviewer{}, errors.New("the reviewer's account is out")
 			}
 			return r, nil
 		}

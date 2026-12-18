@@ -26,6 +26,9 @@ func (c *control) sendCommands(ctx context.Context) {
 		if syncErr != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "crq-v3: shared reviewer settlement: %v\n", syncErr)
 		}
+		if err := c.followFleet(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "crq-v3: following the fleet record: %v\n", err)
+		}
 		now := time.Now().UTC()
 		var due []v3.Command
 		c.store.Read(func(s *v3.State) {
@@ -63,7 +66,12 @@ func (c *control) sendCommands(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if err := c.dispatchOne(ctx, name); err != nil && ctx.Err() == nil {
+			err := c.dispatchOne(ctx, name)
+			if ctx.Err() != nil {
+				return
+			}
+			c.noteDispatch(name, err, time.Now())
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "crq-v3: %s dispatch: %v\n", name, err)
 			}
 		}

@@ -139,6 +139,14 @@ func V3Notice(login, body string) string {
 	return ""
 }
 
+// V3AccountOut reports a co-reviewer's notice that its account cannot review
+// at all: out of credits, usage limit, billing. Unlike a cooldown with a
+// known end, it stands until the reviewer answers again.
+func V3AccountOut(login, body string) bool {
+	co, ok := CoReviewerByName(login)
+	return ok && login == co.Login && co.ClassifyComment != nil && co.ClassifyComment(body).Kind == EvCoUnable
+}
+
 // V3ReviewedCommit returns the single commit named in a clean summary.
 // A copied footer, a mixed activity log or a failure is not an answer.
 func V3ReviewedCommit(login, body string) string {

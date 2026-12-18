@@ -573,6 +573,8 @@ crq reviewers set <repo> [--bots <a,b>] [--required <a,b>] # choose them (either
 crq reviewers set <repo> --once <a,b>                      # these review each PR once, not every push
 crq reviewers set <repo> --no-primary | --primary           # CodeRabbit off/on for this project
 crq reviewers clear <repo>                                 # back to the fleet default
+crq reviewers set <repo> --block-when-out <a,b>            # wait for these while their account is out
+crq reviewers lift|restore <reviewer> [--account <owner>]  # mark an account out of credits, or back
 
 crq dismiss <repo> <pr> <finding-id> [...] --reason "<why>"  # account for a finding with no thread
 crq autoreview            # ⭐ review ALL open PRs automatically, rate-coordinated
@@ -772,7 +774,18 @@ credit. Set it to every push and crq nudges it for each head it missed.
 A co-reviewer that joins a round on its own (an actionable comment, a review, a check run) gates that
 round dynamically: convergence waits for it even though it isn't required. An exhaustion notice — for
 Codex, its usage-limit message — releases that dynamic gate so a bot that cannot finish can't stall a
-round it volunteered for. An explicitly required bot is bounded only by the normal feedback deadline.
+round it volunteered for. An explicitly required bot is bounded only by the normal feedback deadline,
+unless its whole account is out.
+
+**Accounts that run out.** When a co-reviewer says its account cannot review at all — Greptile's
+"run out of review credits" (posted once, then it ignores triggers), Codex's usage limit,
+Macroscope's billing issue — crq marks that account out for every repository under the same owner.
+While it is out, crq posts no trigger to it, and a required reviewer is *waived* instead of
+blocking. The exceptions are a repository that chose `--block-when-out` and the last required
+reviewer, which still block. An answer anywhere under that owner, or `crq reviewers restore`,
+brings it back. crq never spends a credit to find out. `crq reviewers lift` marks an account out by
+hand for a vendor that goes quiet without saying why. The dashboard shows each out account with a
+"Credits are back" button.
 A failure notice is different: when Codex answers crq's command with "Something went wrong. Try again
 later", crq posts the command again two minutes later, at most twice per round.
 

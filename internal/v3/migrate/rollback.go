@@ -3,6 +3,7 @@ package migrate
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -31,7 +32,8 @@ func Rollback(s *v3.State, st *state.State, now time.Time) error {
 			return fmt.Errorf("%s has an outstanding review, including any superseded head", r.Key())
 		}
 	}
-	for name, cfg := range s.Policy.Reviewers {
+	for _, name := range slices.Sorted(maps.Keys(s.Policy.Reviewers)) {
+		cfg := s.Policy.Reviewers[name]
 		if name != m.Primary && (s.Until[name].After(now) || s.Last[name].Add(time.Duration(cfg.Interval)).After(now)) {
 			return fmt.Errorf("wait for the %s cooldown before restoring v2", name)
 		}

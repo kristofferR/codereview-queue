@@ -19,6 +19,134 @@ func dispatchFixture() (Import, Pull) {
 	return m, p
 }
 
+func TestThreadsResolvedBetweenObservationsNeedOneConfirmation(t *testing.T) {
+	m, p := dispatchFixture()
+	req := Request{p.Target, "bot"}
+	resolved := p
+	resolved.Threads = map[string]bool{"thread:one": true, "thread:two": true}
+	review := Review{Request: req, Result: "findings", Observed: base.Add(5 * time.Second),
+		Findings: []Finding{{ID: "thread:one", Title: "first"}, {ID: "thread:two", Title: "second"}}}
+	var prefix bytes.Buffer
+	for i, e := range []Event{
+		{Import: &m}, {Pull: &p, Snapshot: true}, {Reserve: &req},
+		{Delivery: &Delivery{Status: "posted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(3 * time.Second), Actor: "operator"}},
+		{Pull: &p, Snapshot: true, Reviews: []Review{{Request: req, Result: "running", Observed: base.Add(4 * time.Second)}}},
+	} {
+		e.At, e.Version = base.Add(time.Duration(i)*time.Second), 1
+		if err := json.NewEncoder(&prefix).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replay := func(version uint8) *State {
+		t.Helper()
+		last := Event{At: review.Observed, Version: version, Pull: &resolved, Snapshot: true, Reviews: []Review{review}}
+		trace := bytes.NewBuffer(bytes.Clone(prefix.Bytes()))
+		if err := json.NewEncoder(trace).Encode(last); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Replay(trace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	old := replay(1)
+	why(t, old, p.Target, old.Now, "done")
+	s := replay(JournalVersion)
+	d := why(t, s, p.Target, s.Now, "review")
+	next := s.NextCommand("bot", s.Now)
+	if !d.ConfirmationAfter.Equal(s.Now) || len(s.PendingReviews()) != 0 || next == nil || !next.ConfirmationAfter.Equal(s.Now) {
+		t.Fatalf("expected one fresh confirmation after settling the original receipt: %+v", d)
+	}
+	// A repeated snapshot must not use the same threads as a second dismissal.
+	apply(t, s, Event{Version: JournalVersion, Pull: &resolved, Snapshot: true, Reviews: []Review{review}})
+	why(t, s, p.Target, s.Now, "review")
+	answer := Review{Request: req, Result: "clean", Observed: s.Now.Add(time.Second)}
+	apply(t, s, Event{Version: JournalVersion, Pull: &resolved, Snapshot: true, Reviews: []Review{review, answer}})
+	why(t, s, p.Target, s.Now, "done")
+}
+
+func TestAdoptingCommandAfterThreadResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		summary, check, adoptFirst bool
+	}{
+		{name: "own thread"},
+		{name: "summary before adoption", summary: true},
+		{name: "summary after adoption", summary: true, adoptFirst: true},
+		{name: "check before adoption", check: true},
+		{name: "check after adoption", check: true, adoptFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p := dispatchFixture()
+			m.Policy.Reviewers["other"] = Reviewer{Login: "other[bot]"}
+			s := New()
+			req := Request{p.Target, "bot"}
+			apply(t, s, Event{Version: JournalVersion, At: base, Import: &m})
+			apply(t, s, Event{Version: JournalVersion, Pull: &p, Snapshot: true})
+			id := apply(t, s, Event{Version: JournalVersion, Reserve: &req})
+			posted := s.Now
+			apply(t, s, Event{Version: JournalVersion, Delivery: &Delivery{Handoff: id, Status: "uncertain", Reason: "lost reply"}})
+			p.Threads = map[string]bool{"thread:1": true}
+			thread := Review{Request: req, Result: "findings", Observed: s.Now, Findings: []Finding{{ID: "thread:1", Title: "boundary"}}}
+			snapshot := Event{Version: JournalVersion, Pull: &p, Snapshot: true, Reviews: []Review{thread}}
+			check := Review{Request: req, Result: "running", Observed: s.Now}
+			if tc.summary || tc.check {
+				snapshot.Reviews[0].Reviewer = "other"
+				snapshot.Reviews = append(snapshot.Reviews, check)
+				if tc.summary {
+					snapshot.Reviews = append(snapshot.Reviews, Review{Request: req, Result: "running", CommentID: 31, Observed: s.Now})
+				}
+			}
+			apply(t, s, snapshot)
+			cutoff := s.Now
+			finish := func() {
+				answer := Review{Request: req, Result: "clean", Observed: s.Now.Add(time.Second)}
+				if tc.summary {
+					answer.CommentID, answer.CommentCreatedAt = 31, thread.Observed
+					snapshot.Reviews = []Review{snapshot.Reviews[0], check, answer}
+				} else {
+					answer.CheckStartedAt = check.Observed
+					snapshot.Reviews = []Review{snapshot.Reviews[0], answer}
+				}
+				if tc.adoptFirst {
+					for _, start := range []time.Time{cutoff.Add(time.Second), cutoff.Add(-time.Millisecond)} {
+						newer := check
+						newer.Observed = start
+						withNewRun := snapshot
+						withNewRun.Reviews = append(snapshot.Reviews, newer)
+						apply(t, s, withNewRun)
+						if s.pending[id] != req || s.NextCommand("bot", s.Now) != nil {
+							t.Fatalf("a late completion erased a newer run at %v", start)
+						}
+					}
+				}
+				apply(t, s, snapshot)
+			}
+			if (tc.summary || tc.check) && !tc.adoptFirst {
+				finish()
+			}
+			if s.pending[id] != req || s.NextCommand("bot", s.Now) != nil {
+				t.Fatal("unconfirmed delivery lost its reservation")
+			}
+			apply(t, s, Event{Version: JournalVersion, Delivery: &Delivery{Handoff: id, Status: "adopted", CommentID: 17, CreatedAt: posted, Actor: "operator"}})
+			if tc.adoptFirst {
+				if len(s.PendingReviews()) != 1 || s.NextCommand("bot", s.Now) != nil {
+					t.Fatal("a running review must keep its reservation")
+				}
+				finish()
+			}
+			for range 2 {
+				next := s.NextCommand("bot", s.Now)
+				if len(s.PendingReviews()) != 0 || next == nil || !next.ConfirmationAfter.Equal(cutoff) || s.Usage["gate"] != 12 {
+					t.Fatal("the old answer must settle only the recovered command and preserve the confirmation")
+				}
+				apply(t, s, snapshot)
+			}
+		})
+	}
+}
+
 func TestCommandAmbiguityRestartAndRecovery(t *testing.T) {
 	m, p := dispatchFixture()
 	s := New()

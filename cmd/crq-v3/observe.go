@@ -16,7 +16,7 @@ import (
 
 // All modes observe through the existing gateway. Ordinary shadow observation
 // needs no access to the v2 state repository.
-func (c *control) startIntake(opts intake.Config) error {
+func (c *control) startIntake(opts intake.Config, active bool) error {
 	cfg, err := crq.LoadGatewayConfig()
 	if err != nil {
 		return err
@@ -26,7 +26,11 @@ func (c *control) startIntake(opts intake.Config) error {
 	if err != nil {
 		return err
 	}
-	client.EnableRequestLog("crq-v3")
+	caller := "crq-v3-shadow"
+	if active {
+		caller = "crq-v3"
+	}
+	client.EnableRequestLog(caller + "@" + cfg.Host)
 	client.LimitThrottleWait(5 * time.Second)
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
@@ -148,7 +152,8 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	if c.active != nil {
 		skip = c.active.skip
 	}
-	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, time.Now().UTC(), skip)
+	started := time.Now().UTC()
+	pull, reviews, err := github.ObserveWithFilter(ctx, client, policy, repo, pr, started, skip)
 	if err != nil {
 		return failed(err)
 	}
@@ -166,6 +171,9 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		event, changed := s.Observation(pull, reviews)
 		if !changed {
 			return v3.Event{}, errUnchanged
+		}
+		if event.Snapshot {
+			event.ReadStartedAt = started
 		}
 		return event, nil
 	})

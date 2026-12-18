@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,9 +45,7 @@ func definiteWrite(err error) bool {
 }
 
 func (s *Service) finishWrite(ctx context.Context, id string) {
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workClaimReleaseLimit)
-	defer cancel()
-	_, err := s.store.Update(releaseCtx, func(st *State) error {
+	release := func(st *State) error {
 		w, ok := st.V2PendingWrites[id]
 		if !ok {
 			return ErrNoChange
@@ -54,9 +53,73 @@ func (s *Service) finishWrite(ctx context.Context, id string) {
 		delete(st.V2PendingWrites, id)
 		st.ReleaseWorkClaim(w.Repo, w.PR, id, false)
 		return nil
-	})
+	}
+	// A timed-out state update may have committed. Retry only the release
+	// of this unique receipt, never the operation that produced it.
+	var err error
+	for range 2 {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), workClaimReleaseLimit)
+		_, err = s.store.Update(releaseCtx, release)
+		expired := errors.Is(releaseCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil || (!expired && !errors.Is(err, context.DeadlineExceeded)) {
+			break
+		}
+	}
 	if err != nil && s.log != nil {
 		s.log.Printf("warning: releasing v2 write %s: %v", id, err)
+	}
+}
+
+// A merged PR cannot reopen. If retirement won the race with a successful
+// POST, settle only the sender's confirmed receipts and the account charge.
+// Keep the round retired and let the caller report the lost race.
+func (s *Service) finishMergedFire(st *State, round Round, token string, commandID int64, posts []coPost, firedAt time.Time, before []time.Time) error {
+	owns := func(id, action, bot string) bool {
+		w := st.V2PendingWrites[id]
+		return w.Writer == s.cfg.WriterID() && w.Action == action && w.Bot == bot &&
+			w.Repo == round.Repo && w.PR == round.PR && w.Head == round.Head
+	}
+	receipt := st.V2PendingWrites[token]
+	if commandID <= 0 || !receipt.Merged || !owns(token, "primary", "") {
+		return ErrNoChange
+	}
+	changed := false
+	for _, p := range posts {
+		if id := coWriteID(token, p.login); p.id > 0 && owns(id, "co-review", p.login) {
+			delete(st.V2PendingWrites, id)
+			changed = true
+		}
+	}
+	// Even a one-shot client with a skewed clock might have adopted this
+	// comment. Compare against the log from our reservation, independently
+	// of writer timestamps. A full log may have evicted an older entry.
+	if !slices.Contains(st.V2PrimaryCharges, commandID) &&
+		(len(before) >= state.FireLogMax || !slices.EqualFunc(before, st.Account.Fires, time.Time.Equal)) &&
+		st.MayHaveLegacyCharge(receipt.At, s.clock()) {
+		if changed {
+			return nil
+		}
+		return ErrNoChange
+	}
+	delete(st.V2PendingWrites, token)
+	if st.RecordPrimaryCharge(commandID) {
+		noteLateFire(st, firedAt)
+	}
+	return nil
+}
+
+// A newer fire or a temporary compatibility hold may already be pacing
+// the account. Preserve both the hold and the anchor it will restore.
+func noteLateFire(st *State, at time.Time) {
+	st.NoteFire(at)
+	anchor := &st.LastFired
+	if st.FireSlotHoldUntil != nil && st.LastFired != nil &&
+		st.LastFired.Equal(*st.FireSlotHoldUntil) && !at.After(*st.LastFired) {
+		anchor = &st.FireSlotHoldLastFired
+	}
+	if *anchor == nil || (*anchor).Before(at) {
+		*anchor = &at
 	}
 }
 

@@ -32,6 +32,7 @@ type Job struct {
 	BaseHead, Actor, Mode string
 	ReservedAt            time.Time
 	Spent                 func(commentID int64) bool
+	SummaryAllowed        func(v3.ReviewSummary, time.Time) bool
 	// A reissued request may only reuse evidence after its latest
 	// retry/confirmation cutoff. StartedAt anchors self-healing.
 	After, ConfirmationAfter, StartedAt time.Time
@@ -183,7 +184,7 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	j.ReviewerConfig.Login = t.source.Login
 	offer := j.Offer
 	offer.ReviewerConfig.AppSlug, offer.ReviewerConfig.CheckName = t.source.AppSlug, t.source.CheckName
-	view, err := github.ReadDispatch(ctx, client, offer, j.filter(defaults))
+	view, err := github.ReadDispatch(ctx, client, offer, j.ConfirmationAfter, j.filter(defaults))
 	if err != nil {
 		return failure("could not verify GitHub evidence", errors.New("incomplete dispatch observation"))
 	}

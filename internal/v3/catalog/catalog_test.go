@@ -21,6 +21,35 @@ func corpus(t *testing.T, file string) []byte {
 	return b
 }
 
+func TestCodexCompletionUsesTheDatedResultAcrossEdits(t *testing.T) {
+	policy := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Repo: "org/app", PR: 1, Head: "4d9e8bca82123456789012345678901234567890"}
+	when := time.Date(2026, 12, 14, 19, 49, 4, 458235000, time.UTC)
+	c := gh.IssueComment{ID: 41, Body: string(corpus(t, "codex/review-summary-completed.md")), CreatedAt: when.Add(-time.Minute)}
+	c.User.Login = policy.Reviewers["codex"].Login
+	for _, updated := range []time.Time{when.Truncate(time.Second), when.Add(time.Hour)} {
+		c.UpdatedAt = updated
+		r, ok := Comment(policy, target, c)
+		if !ok || r.Result != "clean" || !r.Observed.Equal(when) || !r.CommentCreatedAt.Equal(c.CreatedAt) {
+			t.Fatalf("lost the run or used a cosmetic edit as its completion: %v, %v", r.Result, r.Observed)
+		}
+	}
+	c.UpdatedAt = when.Add(-time.Second)
+	if _, ok := Comment(policy, target, c); ok {
+		t.Fatal("accepted a completion newer than the published summary")
+	}
+	c.Body = string(corpus(t, "codex/review-summary-running-v1.md"))
+	c.CreatedAt = when.Add(-time.Hour)
+	r, ok := Comment(policy, target, c)
+	if !ok || r.Result != "running" || !r.Observed.Equal(time.Date(2026, 12, 14, 19, 14, 54, 500432000, time.UTC)) {
+		t.Fatal("a cosmetic edit changed the start of the run")
+	}
+	target.Head = target.Head[:39] + "1"
+	if _, ok := Comment(policy, target, c); ok {
+		t.Fatal("a shared short prefix attributed a run to the wrong commit")
+	}
+}
+
 func TestChecksMatchAppNameAndCommit(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	p.Reviewers["extra"] = v3.Reviewer{Login: "extra[bot]", AppSlug: "ci-extra", CheckName: "Quality"}
@@ -94,8 +123,8 @@ func TestFailedChecksSeparateRetryableRunsFromRefusals(t *testing.T) {
 	} {
 		run.Conclusion = tc.conclusion
 		r, ok := Check(p, target, run)
-		if !ok || r.Result != tc.result || r.Unbound || r.RetryAt != nil || !r.Observed.Equal(run.CompletedAt) {
-			t.Fatalf("conclusion %q got %q", tc.conclusion, r.Result)
+		if !ok || r.Result != tc.result || r.Unbound || r.RetryAt != nil || !r.Observed.Equal(run.CompletedAt) || !r.CheckStartedAt.Equal(run.StartedAt) {
+			t.Fatalf("conclusion %q got %q from %v to %v", tc.conclusion, r.Result, r.CheckStartedAt, r.Observed)
 		}
 	}
 	run.Conclusion = "failure"

@@ -41,9 +41,11 @@ func Plan(data []byte, baseline v3.Policy, primary string, now time.Time, repos 
 	if err != nil {
 		return v3.Import{}, err
 	}
+	// V2's weekly threshold is a forecast. Keep it in the preview only.
+	// Import.WeeklyLimit is a binding cap on replay of older journals.
 	seed := v3.Import{
 		SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), Revision: old.Rev,
-		Repos: repos, Primary: report.Primary, PrimaryEpoch: epoch, WeeklyLimit: report.WeeklyLimit,
+		Repos: repos, Primary: report.Primary, PrimaryEpoch: epoch,
 		Policy: v3.Policy{Reviewers: report.Policy.Reviewers}, Jobs: map[string]v3.ImportedJob{},
 	}
 	metered := false

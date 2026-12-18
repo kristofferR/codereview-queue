@@ -74,11 +74,29 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 	}
 	r.Result, r.RetryAt = dialect.V3Comment(login, c.Body, target.Head, at)
 	switch r.Result {
+	case "running":
+		if login == dialect.CodexBotLogin {
+			if head, started := dialect.CodexReviewStart(c.Body); head != "" {
+				if head != target.Head || started.Truncate(time.Second).After(at) {
+					return v3.Review{}, false
+				}
+				r.Observed, r.DatedSummary = started, true
+			}
+		}
 	case "clean", "unavailable":
 		if c.ID <= 0 || c.CreatedAt.IsZero() {
 			return v3.Review{}, false
 		}
 		r.CommentCreatedAt = c.CreatedAt
+		if login == dialect.CodexBotLogin && dialect.IsCodexReviewSummary(c.Body) {
+			// The code-review row dates the answer. GitHub truncates the
+			// containing comment's edit timestamp to whole seconds.
+			head, completed := dialect.CodexReviewCompletion(c.Body)
+			if head != target.Head || completed.Before(c.CreatedAt) || completed.Truncate(time.Second).After(at) {
+				return v3.Review{}, false
+			}
+			r.Observed, r.DatedSummary = completed, true
+		}
 	case "retry":
 		// An account-wide notice can delay other handoffs but cannot
 		// establish which (if any) specific request was rejected.
@@ -155,6 +173,9 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		r.Result = "unavailable"
 	default:
 		return v3.Review{}, false
+	}
+	if r.Result != "running" {
+		r.CheckStartedAt = run.StartedAt
 	}
 	return r, !r.Observed.IsZero()
 }

@@ -114,7 +114,7 @@ func dispatchComments(rows []message, viewer string, now time.Time) ([]DispatchC
 // ReadDispatch uses the same fully paged observation as intake. A reviewer
 // can have engaged with this head even without a classifiable clean answer.
 // This suppresses another trigger, but never makes the PR ready.
-func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, skip func(author, body string, labels []string) string) (DispatchView, error) {
+func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirmationAfter time.Time, skip func(author, body string, labels []string) string) (DispatchView, error) {
 	s, err := read(ctx, client, offer.Repo, offer.PR, false)
 	if err != nil {
 		return DispatchView{}, err
@@ -180,8 +180,17 @@ func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, skip fun
 		}
 		v.Active = true
 		verdict := dialect.V3Check(cfg.Login, run.Name, run.Output.Title, run.Output.Summary, run.Status, run.Conclusion)
+		previous := owned && !c.StartedAt.IsZero() && !c.StartedAt.After(confirmationAfter)
 		switch {
 		case verdict == dialect.CheckAuxiliary:
+			continue
+		case verdict == dialect.CheckInProgress:
+			// Known earlier checks remain in Reviews. Compare each with
+			// the start of the previous pass's terminal evidence there.
+			if !previous {
+				v.Running = true
+			}
+		case previous && run.Status == "completed":
 			continue
 		case owned && verdict == dialect.CheckFailed && catalog.FailedCheck(run):
 			if run.CompletedAt.After(now) {
@@ -190,8 +199,6 @@ func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, skip fun
 			if run.CompletedAt.After(v.FailedAt) {
 				v.FailedAt = run.CompletedAt
 			}
-		case verdict == dialect.CheckInProgress:
-			v.Running = true
 		default:
 			if run.CompletedAt.IsZero() || run.CompletedAt.Before(run.StartedAt) || run.CompletedAt.After(now) {
 				return DispatchView{}, errors.New("unverifiable reviewer check completion")

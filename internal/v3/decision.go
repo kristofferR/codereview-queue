@@ -269,7 +269,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 		needs := status.Mode == "required"
 		required = required || needs
 		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
-			if prior := j.priorAnswer(status.Name); prior.Head != "" {
+			if prior := s.priorAnswer(j, status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
 				status.AnsweredHead, status.ObservedAt = prior.Head, prior.Observed
 				continue
@@ -357,10 +357,43 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	return d
 }
 
+// SummaryAllowed applies the original round's evidence requirements even
+// after a push or when the final dispatch read discovers the completion.
+func (s *State) SummaryAllowed(key string, c ReviewSummary, after time.Time) bool {
+	j := s.Jobs[key]
+	if j == nil {
+		return false
+	}
+	u := j.datedUpdate(c)
+	r := j.Rounds[c.Head]
+	if r == nil {
+		// First discovery after import may already see a newer commit.
+		// Apply the old command and confirmation without creating a round.
+		r = s.newRound(j, c.Head)
+	}
+	if !u.after(r.ConfirmationAfter) || !u.after(r.attempts[c.Reviewer].requested) {
+		return false
+	}
+	if c.Head != j.Pull.Head {
+		t := j.Pull.Target
+		t.Head = c.Head
+		if _, pending := s.pending[s.latestCommand[Request{t, c.Reviewer}]]; pending {
+			return false
+		}
+	}
+	return u.after(after)
+}
+
 // Use a still-published GitHub submission or a worker's own completed
 // receipt. Never promote reactions, commands, or an unavailable reviewer.
-func (j *Job) priorAnswer(name string) Witness {
+func (s *State) priorAnswer(j *Job, name string) Witness {
 	best := j.Pull.Prior[name]
+	for _, c := range j.Pull.PriorSummaries {
+		if c.Reviewer == name && (c.Completed.After(best.Observed) || c.Completed.Equal(best.Observed) && c.Head < best.Head) &&
+			s.SummaryAllowed(j.Pull.Key(), c, time.Time{}) {
+			best = Witness{Head: c.Head, Observed: c.Completed}
+		}
+	}
 	for head, r := range j.Rounds {
 		a := r.attempts[name]
 		if head == j.Pull.Head || a.handoff == 0 || a.current.answered.IsZero() {
@@ -384,9 +417,11 @@ type RetryCheck struct {
 }
 
 // StackParents returns direct parent first and whether the chain is stale.
-// A parent change invalidates every descendant before its own next poll.
+// An unverified or mismatched head invalidates descendants. Keep the chain in
+// that case so a verifier can refresh the known PRs before checking again.
 func (s *State) StackParents(p Pull) ([]Target, bool) {
 	var parents []Target
+	var stale bool
 	for p.Stack != "" {
 		if s.legacy && p.DefaultBranch == "" {
 			break
@@ -400,11 +435,12 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 			if q.Repo != p.Repo || q.Stack != p.Stack || q.Branch != p.BaseBranch {
 				continue
 			}
-			if parent != nil || j.Unverified || j.Hold != "" || q.Closed || q.Draft || q.Behind || q.Head != p.BaseHead ||
+			if parent != nil || j.Hold != "" || q.Closed || q.Draft || q.Behind ||
 				p.StackBase != "" && p.StackBase != q.StackBase ||
 				q.PR == p.PR || slices.Contains(parents, q.Target) {
 				return nil, true
 			}
+			stale = stale || j.Unverified || q.Head != p.BaseHead
 			parent = j
 		}
 		if parent == nil {
@@ -418,7 +454,7 @@ func (s *State) StackParents(p Pull) ([]Target, bool) {
 		p = parent.Pull
 		parents = append(parents, p.Target)
 	}
-	return parents, false
+	return parents, stale
 }
 
 func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time.Time, u occupancy) {

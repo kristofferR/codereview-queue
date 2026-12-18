@@ -560,6 +560,9 @@ type State struct {
 	// Requests whose outcome the sender has not yet confirmed. Unlike a
 	// lease, an unanswered remote write cannot expire into a safe transfer.
 	V2PendingWrites map[string]V2PendingWrite `json:"v2_pending_writes,omitempty"`
+	// Recent GitHub issue comment IDs, bounded separately from the timestamp
+	// log because multiple real commands can share the same second.
+	V2PrimaryCharges []int64 `json:"v2_primary_charges,omitempty"`
 
 	// LeaderCapabilities is outside Leader so old binaries' tolerant state
 	// writer carries it across lease renewals and unrelated state mutations.
@@ -718,7 +721,10 @@ const SchemaVersion = 7
 
 // WriterCaps is what THIS binary understands. Bump it when a state field starts
 // changing decisions, so a fleet running two versions can tell.
-const WriterCaps = 21
+const WriterCaps = 22
+
+// CapsPrimaryAdoption records already charged IDs across v2 requests.
+const CapsPrimaryAdoption = 22
 
 // CapsV3Fence protects a repository handed to v3 from v2 manual work,
 // confirmation rounds and re-enrollment while the handoff is in force.
@@ -798,6 +804,8 @@ const CapsDispatchClarification = 7
 // writerTTL is how long a host counts as still active for capability purposes.
 const writerTTL = 30 * time.Minute
 
+const writerHistory = 24 * time.Hour
+
 // WriterSeen is one host's last write.
 type WriterSeen struct {
 	Caps int       `json:"caps"`
@@ -819,7 +827,7 @@ func (s *State) NoteWriter(host string, caps int, now time.Time) {
 	// Bounded: a host that has not written in a day is not part of the fleet's
 	// current behaviour, and the state ref is not an audit log.
 	for name, seen := range s.Writers {
-		if now.Sub(seen.At) > 24*time.Hour {
+		if now.Sub(seen.At) > writerHistory {
 			delete(s.Writers, name)
 		}
 	}
@@ -1400,6 +1408,20 @@ func (s *State) RetireMerged(repo string, pr int) bool {
 	_, tidied := s.TidiedCommands[key]
 	_, cursor := s.TidyReactionCursors[key]
 	changed := ledger || activity || answers || written || tidied || cursor
+	for id, w := range s.V2PendingWrites {
+		if w.Action == "primary" && !w.Merged && Key(w.Repo, w.PR) == key {
+			// Older adopters only recorded the charge on the round.
+			for i := range s.Archive {
+				r := &s.Archive[i]
+				if r.Repo == w.Repo && r.PR == w.PR && r.CommandID > 0 && r.FiredAt != nil && !r.CoOnly {
+					s.RecordPrimaryCharge(r.CommandID)
+				}
+			}
+			w.Merged = true
+			s.V2PendingWrites[id] = w
+			changed = true
+		}
+	}
 	for i := range s.Archive {
 		round := &s.Archive[i]
 		if Key(round.Repo, round.PR) == key && !round.Merged() {

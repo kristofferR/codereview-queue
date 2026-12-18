@@ -2,7 +2,12 @@
 
 Keep the v2 gateway running throughout the transfer. Upgrade every v2
 `serve`, `autoreview` and `autofix` process to a build with writer capability
-21 before taking ownership. Verify the actual processes on both hosts.
+21 or later before taking ownership. Before relying on automatic accounting
+for reviews that race a merge, upgrade every v2 command, watcher and worker
+that can post, adopt or retire a review to capability 22 or later. During a
+rolling upgrade an earlier adopter may have charged a command without tagging
+the pending request. A merge alone cannot settle it. Verify the actual
+processes on both hosts.
 Wait for their capability reports and any active reviews, claims, merges
 or cleanup to settle. A missing report alone cannot prove an old process
 has stopped. Do not delete leases or force an enrollment through.
@@ -59,6 +64,10 @@ unverified PRs. A historical completion may prevent another post without
 proving the current head is clean. The shadow cannot spend a review on
 its own. Keep all agent routes on v2 during this observation.
 
+Use `crq requests --window 1h` on the shared gateway to measure traffic.
+Shadow reads appear under `crq-v3-shadow@host`. Active writer and
+ownership requests appear under `crq-v3@host`.
+
 ## Transfer a pilot
 
 Use the exact lowercase repository list for this writer. Start with a
@@ -90,6 +99,12 @@ exclusions change, restart the v3 writer to refresh the affected observations.
 A failed or interrupted takeover may have fenced the repositories. Inspect
 the saved handover and current enrollment before proceeding. Keep the
 directory for recovery.
+
+The migration preview and rollback rehearsal retain v2's seven-day usage
+count and fair-use forecast. New transfers enforce the account cooldown,
+slot, pacing and configured spending budgets. Exceeding the forecast alone
+does not delay a review. Existing journals with a recorded weekly cap keep
+enforcing that cap on replay and restart.
 
 The sender reserves a command in the journal, verifies current GitHub evidence
 and v2 ownership again and sends through the single-attempt gateway. GitHub
@@ -161,6 +176,20 @@ crq-v3 rehearse "$pilot/frozen-v2.json" "$baseline" "$pilot/events.jsonl"
 crq-v3 --dir "$pilot" cutover rollback-check
 crq-v3 --dir "$pilot" cutover rollback
 ```
+
+For a fenced journal, `rehearse` keeps full fleet history under
+`frozen_v2`. Read `rollback.repos` for the transfer scope. The rehearsal
+tries the PR and receipt transfer on a private copy of the export. When
+`rollback.holds_projected` is true, `rollback.held` includes any PR that
+would be parked on return. If the transfer fails, the list includes only
+holds recorded in the export and journal. Inspect `rollback.blockers` for
+the reason.
+
+Rehearsal always uses the last journal timestamp. For a cooldown, wait
+until the relevant time in `rollback.recheck_after`, then run the live
+`cutover rollback-check` with the v3 writer stopped. Replaying the same
+files cannot advance the clock. A primary-off pilot leaves the metered
+account and work on other repositories with v2. Keep that gateway running.
 
 The live check requires the exclusive journal lock. Rollback restores
 enrollments and transfers spend, holds and command history in one v2

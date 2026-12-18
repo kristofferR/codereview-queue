@@ -63,6 +63,38 @@ func TestPlanLegacyDrainAndScopedOverrides(t *testing.T) {
 	}
 }
 
+func TestPlanPreservesAccountCooldownWithoutEnforcingWeeklyForecast(t *testing.T) {
+	now := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	reset := now.Add(time.Hour)
+	old := state.New()
+	old.Fleet.WeeklyLimit = new(1)
+	old.Account.Fires = []time.Time{now.Add(-time.Hour), now.Add(-time.Minute)}
+	old.Account.BlockedUntil = &reset
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := baseline()
+	policy.Reviewers["metered"] = v3.Reviewer{Login: dialect.CodeRabbitLogin, Command: "review"}
+	report, err := Preview(data, policy, "", now)
+	if err != nil || report.WeeklyFires != 2 || report.WeeklyLimit == nil || *report.WeeklyLimit != 1 {
+		t.Fatalf("lost the v2 weekly forecast: %+v, %v", report, err)
+	}
+	m, err := Plan(data, policy, "", now, []string{"o/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: now, Import: &m}); err != nil {
+		t.Fatal(err)
+	}
+	p := pilotPull(1)
+	record(t, s, v3.Event{Snapshot: true, Pull: &p})
+	if s.Next("metered", reset.Add(-time.Second)) != nil || s.Next("metered", reset) == nil {
+		t.Fatal("only the actual account cooldown should delay this request")
+	}
+}
+
 func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	const private = "private-metadata"
 	now := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
@@ -106,7 +138,7 @@ func TestPlanPreservesFrozenLedgerAndRejectsAmbiguousOwnership(t *testing.T) {
 	}
 	j := m.Jobs["o/app#7"]
 	if len(m.Jobs) != 1 || m.Revision != s.Rev || !m.Until.Equal(reset.Add(time.Minute)) || !m.Last.Equal(fired) ||
-		len(m.Fires) != 2 || !m.Fires[0].Equal(queued) || m.WeeklyLimit == nil || *m.WeeklyLimit != weekly {
+		len(m.Fires) != 2 || !m.Fires[0].Equal(queued) || m.WeeklyLimit != nil {
 		t.Fatalf("wrong pacing, spend or scope: %+v", m)
 	}
 	if !j.Hold || !j.Queued || j.Sequence != -5 || !j.RetryAt.Equal(reset) || !j.ConfirmationAfter.Equal(queued) ||
@@ -239,6 +271,25 @@ func TestPlanDiscountsOnlyTheVerifiedPrimaryReservation(t *testing.T) {
 	m, err := plan(s)
 	if err != nil || m.PrimaryEpoch != 9 || !m.Until.Equal(until) || m.FenceID != "" || m.WriterHost != "" {
 		t.Fatalf("missing epoch, lost quota or invented authority: %+v, %v", m, err)
+	}
+	export, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.FenceID, m.WriterHost = "pilot", "worker"
+	drill := func() (Rehearsal, error) {
+		trace, err := json.Marshal(v3.Event{At: now, Version: v3.JournalVersion, Import: &m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Rehearse(export, baseline(), "", bytes.NewReader(trace))
+	}
+	if r, err := drill(); err != nil || !r.Rollback.Metered || !r.Rollback.Windows["v2/metered"].Equal(until) {
+		t.Fatalf("frozen account cooldown missing from rehearsal: %v", err)
+	}
+	m.PrimaryEpoch++
+	if _, err := drill(); err == nil {
+		t.Fatal("rehearsed a different account grant")
 	}
 	for _, mutate := range []func(*state.State){
 		func(old *state.State) { old.V3PrimaryRepos = []string{"o/r", "o/web"} },

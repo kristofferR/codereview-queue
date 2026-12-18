@@ -1,6 +1,7 @@
 package migrate
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -10,7 +11,82 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/state"
+	"github.com/kristofferR/codereview-queue/internal/v3"
 )
+
+func TestFencedRehearsalProjectsOnlyThePilot(t *testing.T) {
+	s, st, _ := rollbackPilot(t)
+	at := s.Now
+	until := at.Add(time.Hour)
+	st.Account.BlockedUntil = &until
+	st.Hold("o/other", 1, "outside the pilot", "operator", at)
+	st.SetWorkClaim("o/other", 2, state.WorkClaim{Owner: "worker", ExpiresAt: until})
+	export, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := baseline()
+	base.Reviewers["assistant"] = s.Policy.Reviewers["assistant"]
+	m, err := Plan(export, base, "", at, []string{"o/r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.FenceID, m.WriterHost = s.Imported.FenceID, s.Imported.WriterHost
+	var trace bytes.Buffer
+	record := func(e v3.Event) {
+		t.Helper()
+		at = at.Add(time.Second)
+		e.At, e.Version = at, v3.JournalVersion
+		if err := json.NewEncoder(&trace).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rehearse := func() Rehearsal {
+		t.Helper()
+		r, err := Rehearse(export, base, "", bytes.NewReader(trace.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	record(v3.Event{Import: &m})
+	r := rehearse()
+	if len(r.Frozen.Claimed) != 1 || len(r.Frozen.Held) != 3 || r.Frozen.BlockedUntil == nil {
+		t.Fatal("lost frozen fleet context")
+	}
+	g := r.Rollback
+	if !slices.Equal(g.Repos, m.Repos) || g.Metered || len(g.Claimed) != 0 ||
+		!slices.Equal(g.Held, []string{"o/r#3", "o/r#4"}) || len(g.Windows) != 0 ||
+		strings.Contains(strings.Join(g.Blockers, " "), "both writers") {
+		t.Fatalf("unrelated fleet work blocks the pilot: %+v", g)
+	}
+	p := pilotPull(2)
+	req := v3.Request{Target: p.Target, Reviewer: "assistant"}
+	record(v3.Event{Pull: &p, Snapshot: true})
+	record(v3.Event{Reserve: &req})
+	g = rehearse().Rollback
+	if len(g.Pending) != 1 || !strings.Contains(strings.Join(g.Blockers, " "), "outstanding review") {
+		t.Fatal("lost the live handoff")
+	}
+	if g.HoldsProjected || strings.Contains(strings.Join(g.Blockers, " "), "inspect the projected holds") ||
+		!slices.Equal(g.Held, []string{"o/r#3", "o/r#4"}) {
+		t.Fatalf("failed rehearsal should only report existing holds: %+v", g)
+	}
+	reserved := trace.Len()
+	record(v3.Event{Delivery: &v3.Delivery{Status: "blocked", Handoff: 3, Reason: "try later", RetryAt: &until}})
+	if g := rehearse().Rollback; len(g.Pending) != 0 || !g.Windows["v3/assistant"].Equal(until) {
+		t.Fatal("a refused command still needs its retry window")
+	}
+	trace.Truncate(reserved)
+	record(v3.Event{Delivery: &v3.Delivery{Status: "posted", Handoff: 3, CommentID: 42, Actor: "operator", CreatedAt: at}})
+	record(v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: req, Result: "clean", Observed: at}}})
+	r = rehearse()
+	if !r.Rollback.HoldsProjected || len(r.Rollback.Pending) != 0 ||
+		!slices.Equal(r.Rollback.Held, []string{"o/r#2", "o/r#3", "o/r#4"}) ||
+		slices.Contains(r.Frozen.Held, "o/r#2") {
+		t.Fatal("failed to project the new command hold independently of the frozen snapshot")
+	}
+}
 
 func TestRehearsalCarriesBothWritersObligations(t *testing.T) {
 	at := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)

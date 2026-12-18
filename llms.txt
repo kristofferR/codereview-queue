@@ -8,6 +8,10 @@ what its `.action` says (see Agent Loop below); everything else is reference mat
 For a repository routed to v3, run `crq next` from the checked-out PR branch.
 A v3 response includes `policy_revision`, `pull` and `enabled`. Use
 `crq next --wait` for a wait or hold and preserve any work receipt.
+During `fix`, verify the feedback, test and commit the fix locally, then
+rerun `next` with the same receipt. Wait for `push` before publishing.
+Use `crq dismiss REPO PR ID... --reason "why"` only for assigned threadless
+findings that need no change. V3 records this ruling privately.
 Do not fall back to a v2 loop if the writer is unavailable. See
 [interactive agents](docs/v3-agent.md) and [rollout](docs/v3-rollout.md).
 

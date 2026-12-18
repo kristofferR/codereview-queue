@@ -25,6 +25,7 @@ type agentFixture struct {
 	p              v3.Pull
 	reads          atomic.Int32
 	live           atomic.Pointer[v3.Event]
+	liveParent     atomic.Pointer[v3.Event]
 	editDuringRead atomic.Bool
 }
 
@@ -64,12 +65,15 @@ func newAgentFixture(t *testing.T, active bool) *agentFixture {
 		}
 		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
-			func(context.Context, string, int) error {
+			func(_ context.Context, _ string, pr int) error {
 				f.reads.Add(1)
 				if f.editDuringRead.Swap(false) {
 					if err := os.WriteFile("local-edit", []byte("preserve"), 0600); err != nil {
 						return err
 					}
+				}
+				if e := f.liveParent.Load(); e != nil && e.Pull.PR == pr {
+					return c.write(func(*v3.State, time.Time) (v3.Event, error) { return *e, nil })
 				}
 				if e := f.live.Load(); e != nil {
 					return c.write(func(*v3.State, time.Time) (v3.Event, error) { return *e, nil })
@@ -135,6 +139,52 @@ func TestAgentParentMoved(t *testing.T) {
 	}
 	if r := f.report("", "feedback"); r.Work.Commit != "" || !r.Unverified {
 		t.Fatal("stale parent allowed a checkpoint")
+	}
+}
+
+func TestAgentPublishedStackMove(t *testing.T) {
+	for _, order := range []string{"unpublished", "together", "child first", "parent hint", "still stale"} {
+		f := newAgentFixture(t, true)
+		parent := f.p
+		parent.PR, parent.Branch, parent.Stack = 2, "parent", "7"
+		parent.Head, parent.BaseHead = f.p.BaseHead, strings.Repeat("b", 40)
+		f.p.BaseBranch, f.p.Stack, f.p.Merge = parent.Branch, parent.Stack, "fix"
+		f.seed(v3.Event{Pull: &parent, Snapshot: true})
+		f.seed(f.snapshot("clean"))
+		f.report("fix", "next")
+		commit := agentCommit(t)
+		f.report("push", "next")
+		if order == "parent hint" {
+			f.seed(v3.Event{Invalidate: []v3.Target{parent.Target}})
+		}
+		parent.Head = strings.Repeat("c", 40)
+		f.p.BaseHead = parent.Head
+		if order != "unpublished" {
+			f.p.Head, f.p.Merge = commit, "ready"
+		}
+		child := f.snapshot("")
+		if order == "child first" || order == "parent hint" || order == "still stale" {
+			f.seed(child)
+		}
+		if order == "still stale" {
+			parent.Head = strings.Repeat("d", 40)
+		}
+		f.liveParent.Store(&v3.Event{Pull: &parent, Snapshot: true})
+		f.live.Store(&child)
+		if order == "parent hint" {
+			for _, autofix := range []bool{false, true} {
+				if _, err := f.c.verifyStack(t.Context(), f.p.Target, autofix, nil); err == nil {
+					t.Fatal("unverified parent accepted for automated work")
+				}
+			}
+		}
+		if order == "unpublished" || order == "still stale" {
+			f.reject("stack, verification or policy changed", "next")
+			continue
+		}
+		if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
+			t.Fatal("verified child push stayed reserved after a consistent parent update")
+		}
 	}
 }
 
@@ -232,19 +282,114 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.report("push", "next")
 }
 
+func TestAgentCanFinishLongEditAfterRestart(t *testing.T) {
+	f := newAgentFixture(t, true)
+	snapshot := f.findings("Review", "one")
+	f.seed(snapshot)
+	r := f.report("fix", "next")
+	f.stop()
+	f.c, f.stop = start(t, f.dir)
+	// The server invalidates saved observations before accepting requests.
+	var waiting v3.Decision
+	if err := json.Unmarshal([]byte(cli(t, f.dir, "status", "o/r", "1")), &waiting); err != nil ||
+		!waiting.Unverified || waiting.Work == nil || waiting.Work.Receipt != r.Receipt {
+		t.Fatal("restart should require a fresh read with the receipt intact", err)
+	}
+	f.seed(snapshot)
+	f.c.store.Read(func(s *v3.State) {
+		now := r.Work.Updated.Add(30 * time.Minute)
+		d, err := s.ManualDecision("o/r", 1, now, r.Work.Host, r.Receipt)
+		if err != nil || d.Action != "fix" || !d.Work.Assigned || !d.Work.LeaseUntil.Equal(r.Work.Updated.Add(2*time.Hour)) {
+			t.Fatalf("ordinary edit lost its receipt after replay: %q (%v)", d.Action, err)
+		}
+		d, err = s.ManualDecision("o/r", 1, d.Work.LeaseUntil, r.Work.Host, r.Receipt)
+		if err != nil || d.Action != "blocked" || !d.Work.Expired || d.Work.Acknowledged {
+			t.Fatal("expiry must require recovery and retain ownership")
+		}
+	})
+}
+
 func TestAgentUnchangedDismissal(t *testing.T) {
 	f := newAgentFixture(t, true)
-	f.seed(f.findings("Feedback", "one"))
-	f.report("fix", "next")
-	resolve := v3.Event{Resolve: &v3.Resolution{Target: f.p.Target, ID: "one", Reason: "intentional behavior"}}
-	f.seed(resolve)
+	f.seed(f.findings("Feedback", "one", "two"))
+	dismiss := []string{"dismiss", "o/r", "1", "one", "two", "--reason", "intentional behavior"}
+	f.reject("receipt", dismiss...)
+	claim := f.report("fix", "next")
+	f.reject("open finding", "dismiss", "o/r", "1", "one", "missing", "--reason", "reviewed")
+	if r := f.report("", "feedback"); len(r.Findings) != 2 || len(r.Resolutions) != 0 {
+		t.Fatal("invalid selection partially dismissed feedback")
+	}
+	r := f.report("", dismiss...)
+	if r.Receipt != claim.Receipt || len(r.Dismissed) != 2 || len(r.Findings) != 0 || len(r.Resolutions) != 2 || r.Resolutions[1].Reason != "intentional behavior" {
+		t.Fatal("dismissal lost its receipt, findings or justification")
+	}
+	if retry := f.report("", dismiss...); retry.Sequence != r.Sequence || len(retry.Already) != 2 || len(retry.Dismissed) != 0 {
+		t.Fatal("replaying a dismissal changed the round")
+	}
 	if r := f.report("wait", "next"); r.ConfirmationAfter.IsZero() {
 		t.Fatal("missing confirmation")
 	}
 	f.seed(f.findings("Feedback", "one"))
+	f.reject("assignment", "dismiss", "o/r", "1", "one", "--reason", "old request")
 	f.report("fix", "next")
-	f.seed(resolve)
+	f.report("", "dismiss", "o/r", "1", "one", "--reason=still intentional")
 	f.report("blocked", "next")
+}
+
+func TestAgentCannotDismissALiveThread(t *testing.T) {
+	f := newAgentFixture(t, true)
+	e := f.findings("Review", "one", "thread:PRRT_open")
+	e.Pull.Threads = map[string]bool{"thread:PRRT_open": false}
+	e.Reviews[0].Findings[1].Head = ""
+	f.seed(e)
+	f.report("fix", "next")
+	f.reject("resolve the review thread", "dismiss", "o/r", "1", "one", "thread:PRRT_open", "--reason", "reviewed")
+	if r := f.report("", "feedback"); len(r.Findings) != 2 || len(r.Resolutions) != 0 {
+		t.Fatal("an invalid thread selection changed the round")
+	}
+	// A rebuttal after GitHub resolution still needs an operator ruling.
+	e = f.findings("Rebuttal", "thread-reply:PRRT_open")
+	e.Pull.Threads = map[string]bool{"thread:PRRT_open": true}
+	e.Reviews[0].Unbound = true
+	e.Reviews[0].Findings[0].Head = ""
+	f.seed(e)
+	f.report("fix", "next")
+	f.reject("thread reply", "dismiss", "o/r", "1", "thread-reply:PRRT_open", "--reason", "reviewed")
+}
+
+func TestAgentDismissalCannotClearReopenedFinding(t *testing.T) {
+	f := newAgentFixture(t, true)
+	e := f.findings("Same guidance", "one", "two")
+	e.Reviews[0].CommentID = 123
+	f.seed(e)
+	f.report("fix", "next")
+	args := []string{"dismiss", "o/r", "1", "one", "--reason", "already handled"}
+	f.report("", args...)
+	// The second finding kept the round open. A newer observation can
+	// reopen the first without changing its ID, body or comment.
+	e = f.findings("Same guidance", "one", "two")
+	e.Reviews[0].CommentID = 123
+	f.seed(e)
+	f.reject("assignment", args...)
+	if r := f.report("fix", "next"); len(r.Findings) != 2 || len(r.Resolutions) != 1 {
+		t.Fatal("lost a reopened finding to an earlier dismissal")
+	}
+}
+
+func TestAgentDismissalRechecksEvidenceAndOwner(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("Original text", "one"))
+	claim := f.report("fix", "next")
+	args := []string{"dismiss", "o/r", "1", "one", "--reason", "not applicable", "--receipt", strconv.FormatUint(claim.Receipt, 10)}
+	t.Setenv("CRQ_V3_AGENT_ID", "other")
+	f.reject("different checkout", args...)
+	t.Setenv("CRQ_V3_AGENT_ID", "first")
+	edited := f.findings("Different finding with the same ID", "one")
+	f.live.Store(&edited)
+	f.reject("assignment", args...)
+	if r := f.report("", "feedback"); len(r.Findings) != 1 || r.Findings[0].Body != edited.Reviews[0].Body || len(r.Resolutions) != 0 {
+		t.Fatal("dismissed an edit that the agent had never seen")
+	}
 }
 
 func (f *agentFixture) seed(e v3.Event) {
@@ -302,6 +447,7 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 		t.Fatalf("bad checkpoint: %+v", r)
 	}
 	f.p.Merge, f.p.Head, f.p.Checks = "ready", commit, nil
+	f.p.BaseHead = strings.Repeat("b", 40) // main also advanced during the push
 	fresh := f.snapshot("")
 	f.live.Store(&fresh)
 	r = f.report("wait", "next")
@@ -311,6 +457,51 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 	f.live.Store(nil)
 	f.seed(f.snapshot("clean"))
 	f.report("done", "next", "o/r", "1", "--json")
+}
+
+func TestAgentFollowUpReceipt(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.findings("First review", "one"))
+	first := f.report("fix", "next")
+	commit := agentCommit(t)
+	f.report("push", "next")
+
+	// The next review arrived before the owner acknowledged the push.
+	f.p.Head = commit
+	f.seed(f.findings("New review", "two"))
+	reads := f.reads.Load()
+	id := strconv.FormatUint(first.Receipt, 10)
+	next := f.report("fix", "next", "o/r", "1", "--receipt", id)
+	if next.Receipt <= first.Receipt || next.Work == nil || next.Work.Receipt != next.Receipt ||
+		next.Work.Head != f.p.Head || next.Work.Commit != "" || next.LocalWork || next.Work.Acknowledged ||
+		len(next.Findings) != 1 || next.Findings[0].ID != "two" || f.reads.Load()-reads != 2 {
+		t.Fatal("new review did not get an independent verified claim")
+	}
+	f.reject("stale manual receipt", "next", "o/r", "1", "--receipt", id)
+}
+
+func TestAgentPublishedAfterBaseMove(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge = "fix"
+	f.seed(f.snapshot("clean"))
+	claim := f.report("fix", "next")
+	commit := agentCommit(t)
+	f.report("push", "next")
+	f.p.BaseHead = strings.Repeat("b", 40)
+	f.seed(f.snapshot("clean"))
+	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
+		t.Fatal("base change released unpublished work")
+	}
+	f.p.Head, f.p.Merge, f.p.BaseBranch = commit, "ready", "release"
+	f.seed(f.snapshot(""))
+	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
+		t.Fatal("retargeted pull released the previous assignment")
+	}
+	f.p.BaseBranch = "main"
+	f.seed(f.snapshot(""))
+	if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
+		t.Fatal("verified push stayed reserved after the base moved")
+	}
 }
 
 func TestAgentReadOnlyAndStaleCheckouts(t *testing.T) {

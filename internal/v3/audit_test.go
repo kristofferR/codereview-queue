@@ -264,6 +264,44 @@ func TestConfirmationCannotReusePriorReceiptOrSnapshot(t *testing.T) {
 	}
 }
 
+func TestResolvedThreadsNeedEvidenceOfANewSameHeadReview(t *testing.T) {
+	started, saved := base.Add(1500*time.Millisecond), base.Add(10*time.Second)
+	fresh := saved.Add(time.Second)
+	for _, tc := range []struct {
+		name, previousHead string
+		submitted          time.Time
+		onePass            bool
+		want               string
+	}{
+		{"new submission", "current", fresh, false, "review"},
+		{"same second", "current", started.Truncate(time.Second), false, "review"},
+		{"during slow read", "current", base.Add(3 * time.Second), false, "review"},
+		{"initial scan", "", fresh, false, "done"},
+		{"new head", "previous", fresh, false, "done"},
+		{"older submission", "current", base, false, "done"},
+		{"one pass", "current", fresh, true, "done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			policy := fixPolicy()
+			policy.Rules[0].OnePass = &tc.onePass
+			apply(t, s, Event{At: base, Policy: policy})
+			p := Pull{Target: Target{"example/app", 1, tc.previousHead}, Merge: "ready"}
+			if tc.previousHead != "" {
+				e, _ := s.Observation(p, nil)
+				e.ReadStartedAt, e.At = started, saved
+				apply(t, s, e)
+			}
+			p.Head, p.Threads = "current", map[string]bool{"thread:new": true}
+			e, _ := s.Observation(p, []Review{{Request: Request{p.Target, "bot"}, Result: "findings",
+				Observed: tc.submitted, Findings: []Finding{{ID: "thread:new", Title: "boundary"}}}})
+			e.At = fresh
+			apply(t, s, e)
+			why(t, s, p.Target, s.Now, tc.want)
+		})
+	}
+}
+
 func TestConfirmedOnlyAfterFinalDismissalAndOnePassOptOut(t *testing.T) {
 	for _, once := range []bool{true, false} {
 		s := New()

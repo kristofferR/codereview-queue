@@ -600,8 +600,12 @@ func (g *GitHub) decorate(req *http.Request) {
 	if g.gatewayURL != "" {
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("X-CRQ-Client", "1")
-		if Caller != "" {
-			req.Header.Set("X-CRQ-Caller", Caller)
+		caller := Caller
+		if caller == "" && g.requests != nil {
+			caller = g.requests.self
+		}
+		if caller != "" {
+			req.Header.Set("X-CRQ-Caller", caller)
 		}
 		if g.gatewayToken != "" {
 			req.Header.Set("Authorization", "Bearer "+g.gatewayToken)

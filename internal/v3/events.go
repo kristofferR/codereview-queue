@@ -53,9 +53,15 @@ type Pull struct {
 	Checks          []Check  `json:"checks,omitempty"`
 	// Explicit thread states only. A missing thread never proves resolution.
 	Threads map[string]bool `json:"threads,omitempty"`
+	// Resolved thread ID to reviewer, only for authenticated submissions
+	// from another head. Closing these must not spend a same-head pass.
+	PriorResolutions map[string]string `json:"prior_resolutions,omitempty"`
 	// Current witnesses for explicit once-per-PR rules. A dismissed
 	// submission disappears on the next complete GitHub read.
 	Prior map[string]Witness `json:"prior,omitempty"`
+	// Dated summaries can satisfy a once rule, but must never settle a
+	// command through an unguarded comment creation or completion time.
+	PriorSummaries []ReviewSummary `json:"prior_summaries,omitempty"`
 }
 
 type Witness struct {
@@ -64,6 +70,19 @@ type Witness struct {
 	// Only the latest submission supplies the once-per-PR answer. Earlier
 	// submissions still settle outstanding commands on their own commits.
 	OtherHeads map[string]time.Time `json:"other_heads,omitempty"`
+}
+
+type ReviewSummary struct {
+	Reviewer  string    `json:"reviewer"`
+	Head      string    `json:"head"`
+	CommentID int64     `json:"comment_id"`
+	CreatedAt time.Time `json:"created_at"`
+	Completed time.Time `json:"completed"`
+}
+
+func (r Review) Summary() ReviewSummary {
+	return ReviewSummary{Reviewer: r.Reviewer, Head: r.Head, CommentID: r.CommentID,
+		CreatedAt: r.CommentCreatedAt, Completed: r.Observed}
 }
 
 // Legacy commit statuses have no app identity or check-run ID.
@@ -97,17 +116,20 @@ type Review struct {
 	Request
 	// Unbound signals can surface work, diagnostics or a shared cooldown.
 	// They never answer a request or release its slot.
-	Unbound          bool       `json:"unbound,omitempty"`
-	Handoff          uint64     `json:"handoff,omitempty"`
-	CommentID        int64      `json:"comment_id,omitempty"`
-	CommentCreatedAt time.Time  `json:"comment_created_at,omitzero"`
-	Result           string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
-	Notice           string     `json:"notice,omitempty"`
-	Observed         time.Time  `json:"observed,omitzero"`
-	RetryAt          *time.Time `json:"retry_at,omitempty"`
-	Findings         []Finding  `json:"findings,omitempty"`
-	Body             string     `json:"body,omitempty"`
-	URL              string     `json:"url,omitempty"`
+	Unbound          bool      `json:"unbound,omitempty"`
+	Handoff          uint64    `json:"handoff,omitempty"`
+	CommentID        int64     `json:"comment_id,omitempty"`
+	CommentCreatedAt time.Time `json:"comment_created_at,omitzero"`
+	// Observed comes from an exact, commit-bound run, not an edit time.
+	DatedSummary   bool       `json:"dated_summary,omitempty"`
+	CheckStartedAt time.Time  `json:"check_started_at,omitzero"`
+	Result         string     `json:"result"` // running, clean, findings, retry, failed, unavailable or notice
+	Notice         string     `json:"notice,omitempty"`
+	Observed       time.Time  `json:"observed,omitzero"`
+	RetryAt        *time.Time `json:"retry_at,omitempty"`
+	Findings       []Finding  `json:"findings,omitempty"`
+	Body           string     `json:"body,omitempty"`
+	URL            string     `json:"url,omitempty"`
 }
 
 type Resolution struct {
@@ -129,6 +151,8 @@ type Event struct {
 	// Snapshot replaces all GitHub verdicts on this head. Omitting it
 	// appends individual results, as when a worker reports back.
 	Snapshot bool `json:"snapshot,omitempty"`
+	// GitHub may accept a review between reading the PR and recording it.
+	ReadStartedAt time.Time `json:"read_started_at,omitzero"`
 	// A failed live refresh or writer restart suspends admission and
 	// positive verdicts until the next complete observation.
 	Invalidate []Target    `json:"invalidate,omitempty"`
@@ -164,6 +188,8 @@ type Round struct {
 	Priority          uint64
 	ConfirmationAfter time.Time
 	confirmationSeq   uint64
+	legacyPass        *carriedPass
+	confirmPending    bool
 	repeatedDismissal bool
 	reviewed          bool
 	attempts          map[string]attempt
@@ -183,12 +209,17 @@ type reviewUpdate struct {
 	at     time.Time
 	result string
 	github bool
-	// For an editable summary the comment or a witnessed new run must
-	// also postdate the request, even on the first read after restart.
-	since time.Time
+	// Checks and editable summaries must also start after the request.
+	since        time.Time
+	datedSummary bool
 }
 
 func (u reviewUpdate) after(cutoff time.Time) bool {
+	if u.datedSummary && !cutoff.IsZero() {
+		// GitHub publishes command times in whole seconds. A summary
+		// can be created after the run began, so require its actual start.
+		return u.since.Truncate(time.Second).After(cutoff) && u.at.Truncate(time.Second).After(cutoff)
+	}
 	return u.at.After(cutoff) && (u.since.IsZero() || u.since.After(cutoff))
 }
 
@@ -223,19 +254,26 @@ func (s *State) reduce(req Request, a *attempt) {
 		return strings.Compare(x.result, y.result)
 	})
 	var v verdict
-	var workerRunning bool
+	var workerRunning, previousCompletion bool
 	after := s.Jobs[req.Key()].Rounds[req.Head].ConfirmationAfter
 	for _, u := range a.updates {
-		if u.github && !u.at.After(after) {
-			// The previous pass can still be live. A later completion in
-			// that pass ends the activity without certifying this one.
+		// Overlapping runs may finish out of order. An older one
+		// cannot settle a newer check that is still running.
+		if s.version >= 2 && v.result == "running" && !u.since.IsZero() && v.observed.After(u.since) {
+			continue
+		}
+		if u.github && !u.after(after) {
+			// A check or summary can span the confirmation cutoff.
+			// It settles the old pass without erasing newer activity. Older
+			// journals ignored such edits entirely.
+			if u.at.After(after) && (s.version < 2 || v.observed.After(after)) {
+				continue
+			}
+			previousCompletion = u.result != "running" && u.after(a.requested)
 			v = verdict{}
 			if u.result == "running" {
 				v.result, v.observed = u.result, u.at
 			}
-			continue
-		}
-		if !u.since.IsZero() && !u.since.After(after) {
 			continue
 		}
 		if !u.github {
@@ -256,10 +294,21 @@ func (s *State) reduce(req Request, a *attempt) {
 		v.result, v.observed = u.result, u.at
 	}
 	a.current = v
-	if !workerRunning && v.result != "" && v.result != "running" && !a.requested.IsZero() {
-		delete(s.inFlight, req)
-		delete(s.pending, a.handoff)
+	if workerRunning || v.result == "running" || a.requested.IsZero() {
+		return
 	}
+	if v.result == "" {
+		// The acknowledgement can arrive after confirmation began. A
+		// response newer than the recovered comment can settle that
+		// receipt without answering or suppressing the new review.
+		c, ok := s.commands[a.handoff]
+		if s.version < 2 || !previousCompletion || !ok || c.Unconfirmed() || !c.ConfirmationAfter.Before(after) {
+			return
+		}
+		a.requested = time.Time{}
+	}
+	delete(s.inFlight, req)
+	delete(s.pending, a.handoff)
 }
 
 type evidenceKey struct {
@@ -276,6 +325,8 @@ type Job struct {
 	Hold          string
 	Work          *Work
 	observedHead  string
+	readStartedAt time.Time
+	readTimed     bool
 	ReviewedHeads int
 	Updated       time.Time
 	Revision      uint64
@@ -330,15 +381,57 @@ func (j *Job) recorded(r Review) bool {
 // snapshots. Other journals can omit unchanged evidence on metadata updates.
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
-	e := Event{Pull: &p}
-	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) && reflect.DeepEqual(reviews, j.observed)
-	if sameEvidence && reflect.DeepEqual(p, j.Pull) {
+	e := Event{Pull: &p, Version: JournalVersion}
+	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
+		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
+	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
-	if !sameEvidence || s.Imported != nil && s.Imported.FenceID != "" {
+	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
 		e.Reviews, e.Snapshot = reviews, true
 	}
 	return e, true
+}
+
+// A thread can be submitted and resolved between two complete reads. Only
+// count a new, head-bound submission. A first scan can contain years of
+// resolved threads, and a refresh can repeat the same review indefinitely.
+func (j *Job) resolvedBetweenReads(e Event) (settled, ambiguous bool) {
+	if !e.Snapshot || j.observedHead != e.Pull.Head || j.Pull.Closed || e.Pull.Closed {
+		return false, false
+	}
+	round := j.Rounds[e.Pull.Head]
+	repair := e.Version >= 4 && round.carriedOnly(*e.Pull)
+	// GitHub truncates submission timestamps to seconds. A thread absent
+	// from the previous complete read may have appeared in that second.
+	start := j.readStartedAt.Truncate(time.Second)
+	for _, r := range e.Reviews {
+		if r.Unbound || j.readTimed && r.Observed.Before(start) {
+			continue
+		}
+		for _, f := range r.Findings {
+			if _, seen := j.threads[f.ID]; !seen && e.Pull.Threads[f.ID] {
+				after := r.Observed.After(round.ConfirmationAfter)
+				if e.Version >= 2 && !r.Observed.Before(start) && (after || repair) {
+					return true, false
+				}
+				// With no read start, a submission in the cutoff second
+				// can still be newer. Only repair uses this wider window.
+				if round.legacyPass != nil && round.confirmationSeq != 0 &&
+					!r.Observed.Before(round.ConfirmationAfter.Truncate(time.Second)) {
+					round.legacyPass.dismissed = true
+					continue
+				}
+				// An old writer could miss a dismissal before the
+				// cutoff, especially when only the save time is known.
+				ambiguous = true
+			}
+		}
+	}
+	if repair && round.legacyPass.dismissed {
+		return true, false
+	}
+	return false, ambiguous
 }
 
 // State is a projection. Only accepted events change it. The journal is the
@@ -361,7 +454,8 @@ type State struct {
 	latestCommand  map[Request]uint64
 	commentRetryAt time.Time // shared GitHub throttle, separate from vendor allowance
 
-	legacy bool // only on the historical scheduler used by replay
+	version uint8 // format of the record being applied
+	legacy  bool  // only on the historical scheduler used by replay
 }
 
 func New() *State {
@@ -402,7 +496,15 @@ func (s *State) validatePolicy(p Policy) error {
 	return nil
 }
 
-func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool) error {
+func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if r.DatedSummary && (version < 3 || !snapshot || r.CommentID <= 0 ||
+		r.Result != "running" && (r.Result != "clean" || r.CommentCreatedAt.IsZero())) {
+		return fmt.Errorf("invalid dated review summary")
+	}
+	if !r.CheckStartedAt.IsZero() && (!snapshot || r.CommentID != 0 || r.CheckStartedAt.After(r.Observed) ||
+		(r.Result != "clean" && r.Result != "unavailable" && r.Result != "failed")) {
+		return fmt.Errorf("invalid start time for completed review check")
+	}
 	if !r.CommentCreatedAt.IsZero() && (!snapshot || r.CommentID <= 0 ||
 		(r.Result != "clean" && r.Result != "unavailable") || r.CommentCreatedAt.After(r.Observed)) {
 		return fmt.Errorf("invalid creation time for review summary")
@@ -504,6 +606,9 @@ func (s *State) Check(e Event) error {
 	if n != 1 || (e.Reviews != nil || e.Snapshot) && e.Pull == nil {
 		return fmt.Errorf("expected exactly one event operation")
 	}
+	if !e.ReadStartedAt.IsZero() && (e.Version < 2 || !e.Snapshot || e.ReadStartedAt.After(e.At)) {
+		return fmt.Errorf("read start requires a snapshot recorded at or after that time")
+	}
 	if e.RequestID != "" {
 		if !nameRE.MatchString(e.RequestID) || e.Request == nil {
 			return fmt.Errorf("request_id needs a handoff and a valid identifier")
@@ -582,14 +687,26 @@ func (s *State) Check(e Event) error {
 				}
 			}
 		}
+		for _, c := range p.PriorSummaries {
+			if _, known := s.Policy.Reviewers[c.Reviewer]; !known || !nameRE.MatchString(c.Head) || c.Head == p.Head ||
+				e.Version < 3 || !e.Snapshot || c.CommentID < 1 || c.CreatedAt.IsZero() ||
+				c.Completed.Before(c.CreatedAt) || c.Completed.After(e.At) {
+				return fmt.Errorf("invalid prior summary for %s", c.Reviewer)
+			}
+		}
 		for _, r := range e.Reviews {
-			if err := s.validateReview(r, e.At, p, e.Snapshot); err != nil {
+			if err := s.validateReview(r, e.At, p, e.Snapshot, e.Version); err != nil {
 				return err
 			}
 		}
 		for key := range p.Threads {
 			if !strings.HasPrefix(key, "thread:") || key == "thread:" {
 				return fmt.Errorf("invalid GitHub thread key")
+			}
+		}
+		for id, reviewer := range p.PriorResolutions {
+			if e.Version < 3 || !e.Snapshot || !p.Threads[id] || p.Prior[reviewer].Head == "" {
+				return fmt.Errorf("prior thread resolution requires a resolved thread and earlier review")
 			}
 		}
 	case e.Prioritize != nil:
@@ -610,7 +727,7 @@ func (s *State) Check(e Event) error {
 		if s.Imported != nil && s.Imported.FenceID != "" {
 			return fmt.Errorf("live reviews require an authenticated GitHub observation")
 		}
-		return s.validateReview(*e.Review, e.At, nil, false)
+		return s.validateReview(*e.Review, e.At, nil, false, e.Version)
 	case e.Resolve != nil:
 		r := e.Resolve
 		j := s.Jobs[r.Key()]
@@ -664,7 +781,7 @@ func (s *State) activate(j *Job) {
 // owned by this state and must not be modified afterwards.
 // The accepted sequence is the handoff receipt for a request event.
 func (s *State) Accept(e Event) uint64 {
-	s.Now, s.Seq = e.At, s.Seq+1
+	s.Now, s.Seq, s.version = e.At, s.Seq+1, e.Version
 	switch {
 	case e.Import != nil:
 		s.acceptImport(e.Import)
@@ -703,6 +820,20 @@ func (s *State) Accept(e Event) uint64 {
 			s.importJob(j, p)
 		}
 		sameHead := p.Head == j.Pull.Head
+		var settledThread, ambiguous bool
+		if sameHead {
+			settledThread, ambiguous = j.resolvedBetweenReads(e)
+		}
+		if ambiguous {
+			j.Rounds[p.Head].legacyPass = nil
+		} else if e.Version >= 4 && e.Snapshot {
+			j.restoreCarried(p)
+		}
+		var legacyPass *carriedPass
+		if e.Version < 3 && sameHead && e.Snapshot && !settledThread && !ambiguous {
+			legacyPass = j.carriedPass(p)
+		}
+		var settledPrior bool
 		if !sameHead {
 			if old := j.Rounds[j.Pull.Head]; old != nil && old.Started.After(s.Now) {
 				old.Started = time.Time{}
@@ -716,29 +847,37 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		if e.Snapshot {
 			j.observedHead = p.Head
+			j.readStartedAt = e.ReadStartedAt
+			j.readTimed = !e.ReadStartedAt.IsZero()
+			if !j.readTimed {
+				j.readStartedAt = s.Now
+			}
 			if w := j.Work; w != nil && w.Commit == p.Head {
 				// Publication is historical. Cleanup separately requires a
 				// new observation with this commit still at the tip.
 				w.Pushed = true
 			}
 		}
-		var settledThread bool
 		for id, resolved := range p.Threads {
 			// Omitting a known thread never relinquishes GitHub ownership.
 			j.threads[id] = resolved
+			k := findingKey{id: id}
+			_, open := j.open[k]
 			if e.Snapshot {
 				// The current reply, if still disputed, is restored from the
 				// same complete observation before considering confirmation.
 				reply := findingKey{id: "thread-reply:" + strings.TrimPrefix(id, "thread:")}
-				if _, open := j.open[reply]; open {
-					settledThread = settledThread || resolved
-					delete(j.open, reply)
-				}
+				_, disputed := j.open[reply]
+				open = open || disputed
+				delete(j.open, reply)
 			}
-			k := findingKey{id: id}
 			if resolved {
-				if _, open := j.open[k]; open {
-					settledThread = true
+				if open {
+					if p.PriorResolutions[id] != "" {
+						settledPrior = true
+					} else {
+						settledThread = true
+					}
 				}
 				delete(j.open, k)
 				j.settled[k] = s.Now
@@ -747,13 +886,10 @@ func (s *State) Accept(e Event) uint64 {
 			}
 		}
 		if j.Rounds[p.Head] == nil {
-			j.Rounds[p.Head] = &Round{
-				Sequence: s.Seq, attempts: map[string]attempt{},
-			}
-			s.importRound(j, p)
+			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
-		s.activate(j)
 		round := j.Rounds[p.Head]
+		s.activate(j)
 		if e.Snapshot {
 			j.observed = e.Reviews
 			s.settlePrior(j)
@@ -773,7 +909,10 @@ func (s *State) Accept(e Event) uint64 {
 				round.attempts[name] = a
 			}
 		}
-		if sameHead && settledThread {
+		if sameHead && (settledThread || settledPrior && round.confirmPending) {
+			if settledThread {
+				round.legacyPass = legacyPass
+			}
 			s.confirm(j)
 		}
 	case e.Prioritize != nil:
@@ -825,6 +964,7 @@ func (s *State) Accept(e Event) uint64 {
 		delete(j.open, k)
 		j.settled[k] = s.Now
 		j.Resolutions = append(j.Resolutions, *e.Resolve)
+		j.Rounds[e.Resolve.Head].legacyPass = nil
 		s.confirm(j)
 	}
 	return s.Seq
@@ -837,18 +977,26 @@ func (s *State) confirm(j *Job) {
 	if s.legacy {
 		return
 	}
+	r := j.Rounds[j.Pull.Head]
+	// A current-head dismissal still needs confirmation if the last
+	// remaining item turns out to be a thread carried across a push.
+	r.confirmPending = false
 	for k := range j.open {
 		if k.head == "" || k.head == j.Pull.Head {
+			r.confirmPending = true
 			return
 		}
 	}
 	if s.Policy.resolve(j.Pull, s.Now).onePass {
+		r.legacyPass = nil
 		return
 	}
-	r := j.Rounds[j.Pull.Head]
 	if r.confirmationSeq != 0 {
 		r.repeatedDismissal = true
 		return
+	}
+	if r.legacyPass != nil {
+		r.legacyPass.save(r)
 	}
 	r.ConfirmationAfter, r.confirmationSeq = s.Now, s.Seq
 	r.Started = time.Time{}
@@ -867,25 +1015,44 @@ func (s *State) confirm(j *Job) {
 	}
 }
 
+// An edit is not a new answer. A bot can reuse its status comment if we
+// saw another run on that exact comment and commit.
+func (j *Job) summaryTimes(r Review) (since, observed time.Time) {
+	observed = r.Observed
+	// A verified run can precede publication of the comment. Earlier
+	// writers recorded edits, so never treat those as dated starts.
+	if !r.DatedSummary {
+		since = r.CommentCreatedAt
+	}
+	seen := j.seen[r.evidenceKey()]
+	for _, i := range seen {
+		prev := j.History[i]
+		if prev.Result == "running" && (!r.DatedSummary || prev.DatedSummary) && prev.Observed.After(since) && !prev.Observed.After(observed) {
+			since = prev.Observed
+		}
+	}
+	for _, i := range seen {
+		prev := j.History[i]
+		if prev.Result == r.Result && !prev.Observed.Before(since) && prev.Observed.Before(observed) {
+			observed = prev.Observed
+		}
+	}
+	return since, observed
+}
+
+func (j *Job) datedUpdate(c ReviewSummary) reviewUpdate {
+	target := j.Pull.Target
+	target.Head = c.Head
+	since, at := j.summaryTimes(Review{Request: Request{target, c.Reviewer}, Result: "clean", DatedSummary: true,
+		CommentID: c.CommentID, CommentCreatedAt: c.CreatedAt, Observed: c.Completed})
+	return reviewUpdate{at: at, since: since, datedSummary: true}
+}
+
 func (s *State) acceptReview(r Review, external bool) {
 	j := s.Jobs[r.Key()]
-	since := r.CommentCreatedAt
+	since := cmp.Or(r.CheckStartedAt, r.CommentCreatedAt)
 	if external && r.CommentID != 0 && (r.Result == "clean" || r.Result == "unavailable") {
-		// An edit (including new text) is not a new answer. A bot can
-		// reuse its status comment if we actually saw another run.
-		seen := j.seen[r.evidenceKey()]
-		for _, i := range seen {
-			prev := j.History[i]
-			if prev.Result == "running" && prev.Observed.After(since) && !prev.Observed.After(r.Observed) {
-				since = prev.Observed
-			}
-		}
-		for _, i := range seen {
-			prev := j.History[i]
-			if prev.Result == r.Result && !prev.Observed.Before(since) && prev.Observed.Before(r.Observed) {
-				r.Observed = prev.Observed
-			}
-		}
+		since, r.Observed = j.summaryTimes(r)
 	}
 	duplicate := j.recorded(r)
 	if r.Handoff != 0 && duplicate {
@@ -933,6 +1100,15 @@ func (s *State) acceptReview(r Review, external bool) {
 	}
 	a := round.attempts[r.Reviewer]
 	if r.Handoff != 0 && (r.Handoff != a.handoff || r.Handoff <= round.confirmationSeq) {
+		// Keep late worker results with their original request, in
+		// case a later read disproves this legacy confirmation.
+		if pass := round.legacyPass; pass != nil && r.Handoff == a.handoff {
+			old := pass.attempts[r.Reviewer]
+			if !r.Observed.Before(old.requested) {
+				old.updates = append(old.updates, reviewUpdate{at: r.Observed, result: r.Result})
+				pass.attempts[r.Reviewer] = old
+			}
+		}
 		if r.Result != "running" {
 			delete(s.pending, r.Handoff)
 			if a.handoff == r.Handoff {
@@ -946,11 +1122,12 @@ func (s *State) acceptReview(r Review, external bool) {
 	}
 	// A same-second GitHub response may predate a live comment. It can
 	// surface findings but cannot certify or settle this command.
-	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since}
+	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since,
+		datedSummary: r.DatedSummary && r.Result == "clean"}
 	if c, ok := s.commands[a.handoff]; external && ok && !c.Unconfirmed() && !u.after(c.Outcome.CreatedAt) {
 		return
 	}
-	if r.Observed.Before(a.requested) {
+	if r.Observed.Before(a.requested) || (u.datedSummary || s.version >= 4 && !u.since.IsZero()) && !u.after(a.requested) {
 		return
 	}
 	a.updates = append(a.updates, u)

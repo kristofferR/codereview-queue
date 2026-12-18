@@ -98,7 +98,11 @@ func V3ReviewedCommit(login, body string) string {
 	var matches [][]string
 	switch login {
 	case CodexBotLogin:
-		if IsCodexReviewSummary(body) || !IsCodexNoActionReviewCompletion(body) ||
+		if IsCodexReviewSummary(body) || strings.Contains(body, codexReviewStateMarker) {
+			head, _ := CodexReviewCompletion(body)
+			return head
+		}
+		if !IsCodexNoActionReviewCompletion(body) ||
 			IsCodexUsageLimit(body) || IsCodexReviewError(body) || codexBlobLinkRE.MatchString(body) {
 			return ""
 		}
@@ -175,6 +179,15 @@ func V3Comment(login, body, head string, at time.Time) (string, *time.Time) {
 		return "", nil
 	}
 	if login == CodexBotLogin && IsCodexReviewSummary(body) {
+		if strings.Contains(body, codexReviewStateMarker) {
+			if sha, _ := CodexReviewStart(body); sha != "" && sha == head {
+				return "running", nil
+			}
+			if sha, _ := CodexReviewCompletion(body); sha != "" && sha == head {
+				return "clean", nil
+			}
+			return "", nil
+		}
 		for _, run := range codexRunningRowRE.FindAllStringSubmatch(body, -1) {
 			if matches(strings.ToLower(run[1])) {
 				return "running", nil

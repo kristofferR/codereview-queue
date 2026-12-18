@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/agent"
 )
 
@@ -24,7 +23,7 @@ func agentInvocation(cmd string, args []string) bool {
 		return len(args) != 1 || strings.HasPrefix(args[0], "--")
 	case "wait":
 		return slices.Contains(args, "--agent")
-	case "feedback", "unclaim":
+	case "feedback", "unclaim", "dismiss":
 		return true
 	}
 	return false
@@ -98,6 +97,9 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	for {
 		p, w := v.Pull, v.Work
 		reportBlocked := func(reason string) error {
+			if cmd == "dismiss" {
+				return errors.New(reason)
+			}
 			r := v.feedback()
 			r.Action, r.Status, r.Reason, r.Converged = "blocked", "blocked", reason, false
 			return printJSON(out, r)
@@ -125,12 +127,15 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 		update := v.Action == "fix" || v.Action == "done"
 		if v.Receipt != 0 && w != nil && !w.Expired && !w.CancelRequested {
 			update = update || w.Pushed || local.head != w.Head && (local.head != w.Commit || w.Dirty != local.dirty) ||
-				v.Now.Sub(w.Updated) >= v3.WorkLease/2
+				!w.LeaseUntil.IsZero() && !v.Now.Before(agentHeartbeat(w))
 		}
-		if release || update && v.Enabled {
+		if cmd == "dismiss" && (!v.Enabled || v.Receipt == 0) {
+			return errors.New("dismiss needs an active manual receipt from next")
+		}
+		if release || cmd == "dismiss" || update && v.Enabled {
 			intent := agentIntent{Target: p.Target, Branch: local.branch, BaseHead: p.BaseHead, BaseBranch: p.BaseBranch,
 				Stack: p.Stack, PolicyRevision: v.PolicyRevision, Host: local.host, Receipt: v.Receipt,
-				LocalHead: local.head, Dirty: local.dirty, Release: release, Reason: o.Reason}
+				LocalHead: local.head, Dirty: local.dirty, Release: release, Reason: o.Reason, Dismiss: o.Dismiss}
 			if !release {
 				intent, err = agentRequest[agentIntent](ctx, link, "/api/agent/verify", &intent)
 				if err != nil {
@@ -144,7 +149,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			if err != nil {
 				return err
 			}
-			if release {
+			if release || cmd == "dismiss" {
 				return printJSON(out, v.feedback())
 			}
 			if again, err := agentLocal(ctx); err != nil || again != local {
@@ -153,11 +158,19 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			// The GitHub refresh may have taken a while. Only release after
 			// inspecting the checkout again, against the same journal revision.
 			if v.canRelease(local) {
-				intent.Target, intent.Receipt = v.Pull.Target, v.Receipt
+				intent.Target, intent.Receipt, intent.BaseHead = v.Pull.Target, v.Receipt, v.Pull.BaseHead
 				intent.Release, intent.Verified = true, v.Sequence
 				v, err = agentRequest[agentView](ctx, link, "/api/agent", &intent)
 				if err != nil {
 					return err
+				}
+				// A new review may have beaten the acknowledgement. Claim
+				// it through the normal verification path on the new head.
+				if v.Action == "fix" && v.Receipt == 0 && v.Work != nil && v.Work.Pushed && v.Work.Acknowledged {
+					if again, err := agentLocal(ctx); err != nil || again != local {
+						return reportBlocked("checkout changed after acknowledgement, rerun next without the old receipt")
+					}
+					continue
 				}
 			}
 		}
@@ -179,9 +192,10 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 func (v agentView) canRelease(local agentCheckout) bool {
 	w, p := v.Work, v.Pull
 	if v.Receipt == 0 || w == nil || w.CancelRequested || w.Expired || w.Dirty || local.dirty ||
-		local.head != p.Head || v.Unverified || w.Branch != p.Branch || w.BaseHead != p.BaseHead ||
+		local.head != p.Head || v.Unverified || w.Branch != p.Branch ||
 		w.BaseBranch != p.BaseBranch || w.Stack != p.Stack || w.PolicyRevision != v.PolicyRevision {
 		return false
 	}
-	return w.Pushed && w.Commit == p.Head || w.Target == p.Target && w.Commit == "" && v.Action == "done"
+	return observedManualPush(&w.Work, p, local.host, v.Receipt, local.head) ||
+		w.BaseHead == p.BaseHead && w.Target == p.Target && w.Commit == "" && v.Action == "done"
 }

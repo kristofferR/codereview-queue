@@ -21,6 +21,9 @@ type manualSource struct {
 	handoff   uint64
 	comment   int64
 	url, body string
+	// A finding reopened after a ruling needs a new assignment even
+	// when its source and wording are identical.
+	settled time.Time
 }
 
 func (j *Job) manualInputs() (*manualAssignment, []Review) {
@@ -32,9 +35,9 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 			current.failures[c] = true
 		}
 	}
-	for _, f := range j.open {
+	for key, f := range j.open {
 		if f.Head == "" || f.Head == p.Head {
-			current.findings[f] = manualSource{}
+			current.findings[f] = manualSource{settled: j.settled[key]}
 		}
 	}
 	// History deduplicates redeliveries. An edit back to an earlier body
@@ -47,7 +50,9 @@ func (j *Job) manualInputs() (*manualAssignment, []Review) {
 			r.Findings = nil
 			for _, f := range rows[i].Findings {
 				if seen, ok := current.findings[f]; ok && seen.Reviewer == "" {
-					current.findings[f] = manualSource{r.Request, r.Handoff, r.CommentID, r.URL, r.Body}
+					seen.Request, seen.handoff, seen.comment = r.Request, r.Handoff, r.CommentID
+					seen.url, seen.body = r.URL, r.Body
+					current.findings[f] = seen
 					r.Findings = append(r.Findings, f)
 					remaining--
 				}

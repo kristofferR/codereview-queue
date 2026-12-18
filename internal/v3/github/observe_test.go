@@ -527,11 +527,12 @@ func refresh(t *testing.T, s *v3.State, page fields) v3.Decision {
 	return d
 }
 
-func TestFencedRefreshRetiresOnlyAuthenticatedRepliesAfterClose(t *testing.T) {
+func fencedCodex(t *testing.T, once bool) (*v3.State, func(v3.Event) uint64) {
+	t.Helper()
 	s := v3.New()
 	apply := func(e v3.Event) uint64 {
 		t.Helper()
-		e.At = at
+		e.At, e.Version = at, v3.JournalVersion
 		if _, err := s.Apply(e); err != nil {
 			t.Fatal(err)
 		}
@@ -539,10 +540,16 @@ func TestFencedRefreshRetiresOnlyAuthenticatedRepliesAfterClose(t *testing.T) {
 	}
 	cfg := queueFor(t, "codex").Policy
 	cfg.Rules[0].Scope.Repo = "org/app"
+	cfg.Rules[0].Reviewers["codex"] = v3.Selection{Mode: "required", Once: once}
 	apply(v3.Event{Import: &v3.Import{
 		Policy: cfg, Repos: []string{"org/app"}, Primary: "coderabbit", FenceID: "pilot", WriterHost: "host",
 		SHA256: strings.Repeat("ab", 32),
 	}})
+	return s, apply
+}
+
+func TestFencedRefreshRetiresOnlyAuthenticatedRepliesAfterClose(t *testing.T) {
+	s, apply := fencedCodex(t, false)
 	heads := []string{strings.Repeat("c", 40), strings.Repeat("d", 40), head}
 	p := pullPage()
 	actor := fields{"__typename": "User", "login": "chatgpt-codex-connector"}
@@ -588,6 +595,150 @@ func TestFencedRefreshRetiresOnlyAuthenticatedRepliesAfterClose(t *testing.T) {
 	refresh(t, s, p)
 	if d.Pull.Title != "Edited" || s.Seq != seq || len(s.Jobs[d.Pull.Key()].History) != 1 {
 		t.Fatal("metadata refresh lost or duplicated the answer")
+	}
+}
+
+func TestDatedSummarySettlesOnlyItsWitnessedCommand(t *testing.T) {
+	fixture := func(status string) string {
+		t.Helper()
+		body, err := os.ReadFile("../../dialect/testdata/codex/review-summary-" + status + ".md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	run := func(since time.Duration) string {
+		return strings.ReplaceAll(fixture("running-v1"), "2026-12-14T19:14:54.500432Z", at.Add(since).Format(time.RFC3339Nano))
+	}
+	done := strings.ReplaceAll(fixture("completed"), "2026-12-14T19:49:04.458235Z", at.Add(-20*time.Second).Format(time.RFC3339))
+	t.Run("unsolicited once-per-PR answer", func(t *testing.T) {
+		s := queueFor(t, "codex")
+		s.Policy.Rules[0].Reviewers["codex"] = v3.Selection{Mode: "required", Once: true}
+		p := pullPage()
+		p["comments"] = connectionOf(fields{
+			"author": fields{"login": "chatgpt-codex-connector", "__typename": "Bot"}, "fullDatabaseId": 17,
+			"createdAt": at.Add(-time.Minute), "updatedAt": at, "body": done,
+		})
+		if d := refresh(t, s, p); d.Action != "done" {
+			t.Fatal("a clean unsolicited answer needs no command")
+		}
+		next := strings.Repeat("a", 40)
+		p["headRefOid"] = next
+		p["commits"] = connectionOf(fields{"commit": fields{"oid": next, "committedDate": at}})
+		if d := refresh(t, s, p); d.Action != "done" || d.Reviewers[0].Status != "answered_once" || d.Reviewers[0].AnsweredHead != head {
+			t.Fatal("missing full-commit once-per-PR answer", d.Reviewers)
+		}
+	})
+	for _, tc := range []struct {
+		name             string
+		start            string
+		created, updated time.Duration
+		adopt, valid     bool
+	}{
+		{"rerun", run(-40 * time.Second), -time.Hour, -39 * time.Second, false, true},
+		{"recovered rerun", run(-40 * time.Second), -time.Hour, -39 * time.Second, true, true},
+		{"late publication", run(-62 * time.Second), -59 * time.Second, -59 * time.Second, false, false},
+		{"conflicting full commit", strings.Replace(run(-40*time.Second), head, "1"+head[1:], 1), -time.Hour, -39 * time.Second, false, false},
+		{"legacy edit time", strings.ReplaceAll(fixture("running"), "15d9ec9", head[:7]), -time.Hour, -39 * time.Second, false, false},
+		{"same second", run(-time.Minute + 250*time.Millisecond), -time.Hour, -59 * time.Second, false, false},
+		{"recovered same second", run(-time.Minute + 250*time.Millisecond), -time.Hour, -59 * time.Second, true, false},
+		{"no start", "", -59 * time.Second, 0, false, false},
+		{"recovered no start", "", -59 * time.Second, 0, true, false},
+	} {
+		for _, pushed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pushed=%t", tc.name, pushed), func(t *testing.T) {
+				s, apply := fencedCodex(t, !tc.valid)
+				p := pullPage()
+				req := v3.Request{Target: refresh(t, s, p).Pull.Target, Reviewer: "codex"}
+				id := apply(v3.Event{Reserve: &req})
+				post := v3.Delivery{Handoff: id, Status: "posted", CommentID: 82, CreatedAt: at.Add(-time.Minute), Actor: "owner"}
+				if tc.adopt {
+					apply(v3.Event{Delivery: &v3.Delivery{Handoff: id, Status: "uncertain", Reason: "lost response"}})
+				} else {
+					apply(v3.Event{Delivery: &post})
+				}
+				comment := fields{
+					"author": fields{"login": "chatgpt-codex-connector", "__typename": "Bot"}, "fullDatabaseId": 17,
+					"createdAt": at.Add(tc.created), "updatedAt": at.Add(tc.updated), "body": tc.start,
+				}
+				p["comments"] = connectionOf(comment)
+				if tc.start != "" {
+					refresh(t, s, p)
+				}
+				if pushed {
+					next := strings.Repeat("a", 40)
+					p["headRefOid"] = next
+					p["commits"] = connectionOf(fields{"commit": fields{"oid": next, "committedDate": at.Add(-30 * time.Second)}})
+				}
+				comment["body"], comment["updatedAt"] = done, at
+				if tc.valid && !tc.adopt {
+					comment["fullDatabaseId"] = 18
+					refresh(t, s, p)
+					if len(s.PendingReviews()) != 1 {
+						t.Fatal("an unrelated summary retired the command")
+					}
+					comment["fullDatabaseId"] = 17
+				}
+				d := refresh(t, s, p)
+				if tc.adopt {
+					post.Status = "adopted"
+					apply(v3.Event{Delivery: &post})
+					d = refresh(t, s, p)
+				}
+				if !tc.valid {
+					if pending := s.PendingReviews(); len(pending) != 1 || pending[0].Handoff != id || d.Action == "done" {
+						t.Fatal("a late or unverified run settled the command")
+					}
+					return
+				}
+				if len(s.PendingReviews()) != 0 || (s.NextCommand("codex", at) != nil) != pushed || (d.Action == "done") == pushed {
+					t.Fatalf("completion did not settle just its original head (pushed=%t): %+v", pushed, d.Reviewers)
+				}
+			})
+		}
+	}
+}
+
+func TestResolvingCarriedThreadPreservesFreshReviewRound(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		s := queueFor(t, "greptile")
+		s.Policy.Rules[0].Reviewers["greptile"] = v3.Selection{Mode: "required", Once: true}
+		p := pullPage()
+		author := fields{"__typename": "Bot", "login": "greptile-apps"}
+		review := func(id int, sha string) fields {
+			return fields{"fullDatabaseId": id, "author": author, "state": "COMMENTED", "submittedAt": at, "commit": fields{"oid": sha}}
+		}
+		thread := func(id string, parent fields) fields {
+			return fields{"id": id, "comments": connectionOf(fields{
+				"body": "Check this boundary", "author": author, "createdAt": at, "originalCommit": parent["commit"],
+				"pullRequestReview": fields{"fullDatabaseId": parent["fullDatabaseId"], "commit": parent["commit"]},
+			})}
+		}
+		old := review(1, strings.Repeat("a", 40))
+		before := thread("before", old)
+		p["reviews"], p["reviewThreads"] = connectionOf(old), connectionOf(before)
+		if d := refresh(t, s, p); d.Action != "fix" {
+			t.Fatalf("unfinished work from the previous head disappeared: %+v", d)
+		}
+		if mixed {
+			fresh := review(2, head)
+			current := thread("current", fresh)
+			p["reviews"], p["reviewThreads"] = connectionOf(old, fresh), connectionOf(before, current)
+			refresh(t, s, p)
+			current["isResolved"] = true
+			if d := refresh(t, s, p); d.Action != "fix" || !d.ConfirmationAfter.IsZero() {
+				t.Fatalf("confirmation began while an older finding was open: %+v", d)
+			}
+		}
+		before["isResolved"] = true
+		d := refresh(t, s, p)
+		if mixed {
+			if d.ConfirmationAfter.IsZero() || s.Next("greptile", at) == nil {
+				t.Fatalf("lost the outstanding same-head confirmation: %+v", d)
+			}
+		} else if d.Action != "done" || !d.ConfirmationAfter.IsZero() || s.Next("greptile", at) != nil {
+			t.Fatalf("closing an earlier thread spent another once-per-PR review: %+v", d)
+		}
 	}
 }
 
@@ -731,6 +882,33 @@ func TestObserveRequiresCompleteEvidence(t *testing.T) {
 				t.Fatalf("got merge=%q, err=%v", pull.Merge, err)
 			}
 		})
+	}
+}
+
+func TestPriorResolutionAlsoCoversACarriedRebuttal(t *testing.T) {
+	body, err := os.ReadFile("../../dialect/testdata/coderabbit/reply-retained.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, p := queueFor(t, "coderabbit"), pullPage()
+	bot := fields{"login": "coderabbitai", "__typename": "Bot"}
+	review := fields{"fullDatabaseId": 9, "commit": fields{"oid": head}, "author": bot, "state": "COMMENTED", "submittedAt": at}
+	thread := fields{"id": "abc", "isResolved": true,
+		"comments": connectionOf(fields{"author": bot, "body": "Incorrect default", "createdAt": at, "pullRequestReview": review}),
+		"latest":   connectionOf(fields{"viewerDidAuthor": true}, fields{"author": bot, "body": string(body), "createdAt": at}),
+	}
+	p["reviews"], p["reviewThreads"] = connectionOf(review), connectionOf(thread)
+	if d := refresh(t, s, p); len(d.Findings) != 1 || d.Findings[0].ID != "thread-reply:abc" {
+		t.Fatalf("missing rebuttal: %+v", d.Findings)
+	}
+	// The thread disappears on the first read after a push, then returns.
+	next := strings.Repeat("a", 40)
+	p["headRefOid"], p["reviewThreads"] = next, connectionOf()
+	p["commits"] = connectionOf(fields{"commit": fields{"oid": next, "committedDate": at}})
+	refresh(t, s, p)
+	p["reviewThreads"] = connectionOf(thread)
+	if d := refresh(t, s, p); !d.ConfirmationAfter.IsZero() || len(d.Findings) != 0 {
+		t.Fatal("retiring an old reply spent the confirmation pass")
 	}
 }
 

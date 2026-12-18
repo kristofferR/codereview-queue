@@ -25,22 +25,20 @@ func (c *control) agentEnabled(repo string) bool {
 	return c.active != nil && c.active.scope.Contains(repo) && c.intake != nil && c.intake.Watches(repo)
 }
 
-// Refresh each witnessed ancestor first. A changed chain invalidates the
-// request even if the replacement also looks eligible. Callers check the
-// target head itself, which may legitimately be a just-pushed fix.
-func (c *control) refreshStackRevision(ctx context.Context, t v3.Target) (uint64, error) {
-	return c.verifyStack(ctx, t, false)
-}
-
+// Refresh each witnessed ancestor first, then the target itself.
 // A caller committing a dependent action must still see the returned revision
 // under the journal lock. That binds the action to the chain we verified.
-func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool) (uint64, error) {
+func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent) (uint64, error) {
 	if c.intake == nil || !c.intake.Watches(t.Repo) {
 		return 0, errors.New("verification needs a watched repository")
 	}
 	var parents []v3.Target
 	var revision uint64
 	var stale bool
+	published := func(j *v3.Job) bool {
+		return manual != nil && !manual.Dirty && manual.Dismiss == nil &&
+			observedManualPush(j.Work, j.Pull, manual.Host, manual.Receipt, manual.LocalHead)
+	}
 	c.store.Read(func(s *v3.State) {
 		j := s.Jobs[t.Key()]
 		if j == nil {
@@ -48,6 +46,11 @@ func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool) (u
 			return
 		}
 		parents, stale = s.StackParents(j.Pull)
+		if stale && len(parents) != 0 && published(j) {
+			// The child snapshot may have arrived before its parent.
+			// Refresh this chain, then require the heads to agree.
+			stale = false
+		}
 		revision = s.PolicyRevision
 	})
 	if stale {
@@ -72,7 +75,14 @@ func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool) (u
 	c.store.Read(func(s *v3.State) {
 		j := s.Jobs[t.Key()]
 		current, changed := s.StackParents(j.Pull)
-		stale = changed || j.Unverified || !slices.Equal(current, parents) || revision != s.PolicyRevision
+		stale = changed || j.Unverified || revision != s.PolicyRevision
+		if !stale && !slices.Equal(current, parents) {
+			// Only an already published fix can tolerate new commits on
+			// the same chain of freshly verified parent PRs.
+			stale = !published(j) || !slices.EqualFunc(current, parents, func(a, b v3.Target) bool {
+				return a.Repo == b.Repo && a.PR == b.PR
+			})
+		}
 		revision = s.Seq
 	})
 	if stale {

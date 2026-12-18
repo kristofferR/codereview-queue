@@ -33,6 +33,12 @@ func TestV3AgentRouteSelection(t *testing.T) {
 	if _, routed := routeV3Agent(t.Context(), []string{"wait", "o/other", "5"}, false); routed {
 		t.Fatal("unmapped repo should remain on v2")
 	}
+	if _, routed := routeV3Agent(t.Context(), []string{"dismiss", "o/other", "5", "one", "two", "--reason=expected"}, false); routed {
+		t.Fatal("unmapped dismissals should remain on v2")
+	}
+	if code, routed := routeV3Agent(t.Context(), []string{"dismiss", "o/R", "5", "one", "--reason=expected"}, true); !routed || code == 0 {
+		t.Fatal("--direct bypassed dismissal routing")
+	}
 	if code, routed := routeV3Agent(t.Context(), []string{"next", "o/R", "5"}, true); !routed || code == 0 {
 		t.Fatal("--direct bypassed the v3 route")
 	}
@@ -78,7 +84,8 @@ func TestV3AgentRouteOriginAndFork(t *testing.T) {
 	}
 	git("remote", "rename", "upstream", "origin")
 	git("remote", "set-url", "origin", "git@github.com:O/R.git")
-	for _, args := range [][]string{{"next", "--wait"}, {"wait"}, {"feedback", "o/R", "10"}, {"unclaim", "--receipt", "7", "--reason", "work saved"}} {
+	for _, args := range [][]string{{"next", "--wait"}, {"wait"}, {"feedback", "o/R", "10"}, {"unclaim", "--receipt", "7", "--reason", "work saved"},
+		{"dismiss", "O/R.git", "10", "comment:1", "--receipt", "7", "--reason", "intended"}} {
 		if got, err := v3AgentTarget(t.Context(), routes, args); err != nil || got != "o/r" {
 			t.Errorf("%q: %q (%v)", args, got, err)
 		}

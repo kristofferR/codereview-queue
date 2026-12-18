@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -17,7 +18,10 @@ var (
 	codexReviewedCommitRE = regexp.MustCompile("(?i)reviewed commit[:*\\s]*`([0-9a-fA-F]{7,40})`")
 )
 
-const codexReviewSummaryMarker = "<!-- codex-pull-request-review-summary -->"
+const (
+	codexReviewSummaryMarker = "<!-- codex-pull-request-review-summary -->"
+	codexReviewStateMarker   = "codex-review-state:"
+)
 
 // CodexBotLogin is the canonical Codex GitHub app login. It is the one place
 // this literal may appear; engine/state/crq consume this constant rather than
@@ -99,6 +103,59 @@ func CodexReviewInProgressSHA(text string) string {
 		return strings.ToLower(match[1])
 	}
 	return ""
+}
+
+// Match the app's complete v1 record. In particular, accepting JSON defaults
+// or last-key-wins decoding could turn missing or conflicting flags into clean.
+var (
+	codexCompletedSummaryRE = codexDatedSummaryRE("completed", "false", "✅ Completed", "✅ **Completed**")
+	codexStartedSummaryRE   = codexDatedSummaryRE("running", "null", "🔄 Running", "🔄 **Running** since")
+)
+
+func codexDatedSummaryRE(status, flag, title, row string) *regexp.Regexp {
+	return regexp.MustCompile("^" + codexReviewSummaryMarker + "\n<!-- " + codexReviewStateMarker +
+		`v1 \{"code_review":\{"commit_sha":"([0-9a-f]{40})",` +
+		regexp.QuoteMeta(`"has_any_findings":`+flag+`,"has_unresolved_findings":`+flag+`,"status":"`+status+`"},`+
+			`"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->`+
+			`
+
+<details>
+<summary><strong>Codex Review Summary</strong>: `+title+`</summary>
+
+This comment shows the latest Codex review activity on this pull request.
+
+| Review | Status | Commit | Review trigger |
+| --- | --- | --- | --- |
+| 📝 **Code Review** | `+row+` <relative-time datetime="`) +
+		`(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z)">([^<\n]+)</relative-time> ` +
+		`\| \x60([0-9a-f]{7,40})\x60 \| (?:PR opened|New commits|Manual request) \|` +
+		// Explanatory text varies by installation. It cannot contain more rows or state.
+		`\n{2,}<details> <summary>[^<|\n]+</summary>\n(?:<br/>\n)?[^<|]*\n</details>\n+</details>\n?$`)
+}
+
+// CodexReviewStart distinguishes the run's own start from later edits.
+func CodexReviewStart(body string) (head string, started time.Time) {
+	return codexDatedSummary(body, codexStartedSummaryRE)
+}
+
+// CodexReviewCompletion reads a clean code review from an editable activity
+// summary. The Code Review row dates the result, even after later edits.
+func CodexReviewCompletion(body string) (head string, completed time.Time) {
+	return codexDatedSummary(body, codexCompletedSummaryRE)
+}
+
+func codexDatedSummary(body string, shape *regexp.Regexp) (string, time.Time) {
+	match := shape.FindStringSubmatch(strings.ReplaceAll(body, "\r\n", "\n"))
+	if match == nil || match[2] != match[3] || !strings.HasPrefix(match[1], match[4]) ||
+		codexReviewedCommitRE.MatchString(body) || codexBlobLinkRE.MatchString(body) ||
+		IsCodexUsageLimit(body) || IsCodexReviewError(body) {
+		return "", time.Time{}
+	}
+	at, err := time.Parse(time.RFC3339Nano, match[2])
+	if err != nil || at.IsZero() {
+		return "", time.Time{}
+	}
+	return match[1], at
 }
 
 // CodexReviewedCommitSHA extracts the commit hash Codex says it reviewed,

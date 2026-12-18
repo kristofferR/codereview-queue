@@ -62,7 +62,7 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	verified, err := c.refreshStackRevision(ctx, candidate.Target)
+	verified, err := c.verifyStack(ctx, candidate.Target, false, nil)
 	if err != nil {
 		return err
 	}
@@ -107,6 +107,11 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 		After: cmd.After, ConfirmationAfter: cmd.ConfirmationAfter, StartedAt: cmd.StartedAt,
 		SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
 		Spent: func(id int64) bool { return spent[id] || a.scope.Jobs[cmd.Key()].HasCommand(id) },
+		SummaryAllowed: func(summary v3.ReviewSummary, after time.Time) bool {
+			var allowed bool
+			c.store.Read(func(s *v3.State) { allowed = s.SummaryAllowed(cmd.Key(), summary, after) })
+			return allowed
+		},
 	}
 	var result dispatch.Result
 	var err error

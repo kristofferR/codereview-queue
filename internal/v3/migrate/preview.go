@@ -383,10 +383,13 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	r.WeeklyFires, r.WeeklyLimit = s.WeeklyFires(now), s.Fleet.WeeklyLimit
 	if raw, ok := s.Fleet.Env["CRQ_WEEKLY_LIMIT"]; ok && r.WeeklyLimit == nil {
 		limit, err := strconv.Atoi(strings.TrimSpace(raw))
-		if err != nil || limit < 0 {
-			return errors.New("invalid v2 weekly review allowance")
+		if err != nil {
+			return errors.New("invalid v2 weekly forecast")
 		}
 		r.WeeklyLimit = &limit
+	}
+	if r.WeeklyLimit != nil && *r.WeeklyLimit < 0 {
+		return errors.New("invalid v2 weekly forecast")
 	}
 	for key, heads := range s.ReviewedHeads {
 		r.ReviewedHeads[key] = len(heads)
@@ -467,7 +470,6 @@ func (r *Report) inspect(s state.State, primary string, now time.Time) error {
 	add(len(s.Enrolled)+len(s.MissingRepos)+len(s.RepoAliases) > 0, "review repository enrollment, exclusions and renames separately")
 	add(len(s.RepoSolver)+len(s.RepoAutofix)+len(s.OnePass)+len(s.OnePassEvidence) > 0 ||
 		!s.Fleet.Solver.Empty() || s.Fleet.AutofixDefault != nil, "autofix, solver and campaign settings require manual review")
-	add(r.WeeklyLimit != nil && *r.WeeklyLimit > 0, "the v2 weekly forecast becomes a rolling limit on imported primary handoffs")
 	_, recordedPrimary := s.Fleet.Env["CRQ_BOT"]
 	add(len(s.Fleet.Env) > 1 || len(s.Fleet.Env) == 1 && !recordedPrimary,
 		"additional fleet environment settings require manual review")

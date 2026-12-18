@@ -61,6 +61,68 @@ func TestV3CheckRejectsNonZeroCount(t *testing.T) {
 	}
 }
 
+func TestV3CodexReviewCompletion(t *testing.T) {
+	const head = "4d9e8bca82123456789012345678901234567890"
+	const stamp = "2026-12-14T19:49:04.458235Z"
+	at := time.Date(2026, 12, 14, 19, 49, 4, 458235000, time.UTC)
+	clean := readGolden(t, "codex/review-summary-completed.md")
+	for _, body := range []string{
+		clean,
+		strings.ReplaceAll(strings.Replace(clean, "PR opened", "New commits", 1), "\n", "\r\n"),
+		strings.Replace(clean, "PR opened", "Manual request", 1),
+		strings.Replace(clean, "Your team has set up Codex", "You have set up Codex", 1),
+	} {
+		sha, completed := CodexReviewCompletion(body)
+		if sha != head || !completed.Equal(at) || V3ReviewedCommit(CodexBotLogin, body) != head {
+			t.Fatalf("got %q completed %v, want %q at %v", sha, completed, head, at)
+		}
+		if result, _ := V3Comment(CodexBotLogin, body, head, at.Add(time.Hour)); result != "clean" {
+			t.Errorf("completed review classified %q", result)
+		}
+	}
+	for _, other := range []string{head[:7], head[:39] + "1", head + "a"} {
+		if result, _ := V3Comment(CodexBotLogin, clean, other, at); result != "" {
+			t.Errorf("accepted %q as %q", other, head)
+		}
+	}
+
+	lines := strings.Split(clean, "\n")
+	state, row := lines[1], lines[10]
+	for name, body := range map[string]string{
+		"quoted":             "> " + clean,
+		"partial":            strings.Join(lines[:11], "\n"),
+		"state only":         codexReviewSummaryMarker + "\n" + state,
+		"duplicate state":    strings.Replace(clean, state, state+"\n"+state, 1),
+		"duplicate status":   strings.Replace(clean, `"status":"completed"`, `"status":"running","status":"completed"`, 1),
+		"unknown version":    strings.Replace(clean, "state:v1", "state:v2", 1),
+		"security only":      strings.NewReplacer("code_review", "security_review", "security_review", "code_review").Replace(clean),
+		"security running":   strings.Replace(clean, `"status":null`, `"status":"running"`, 1),
+		"running":            strings.Replace(clean, `"completed"`, `"running"`, 1),
+		"findings":           strings.Replace(clean, `"has_any_findings":false`, `"has_any_findings":true`, 1),
+		"unresolved":         strings.Replace(clean, `"has_unresolved_findings":false`, `"has_unresolved_findings":true`, 1),
+		"missing flag":       strings.Replace(clean, `"has_any_findings":false,`, "", 1),
+		"null flag":          strings.Replace(clean, `"has_unresolved_findings":false`, `"has_unresolved_findings":null`, 1),
+		"abbreviated":        strings.Replace(clean, head, head[:7], 1),
+		"non-hex":            strings.Replace(clean, head, head[:39]+"z", 1),
+		"mismatched commit":  strings.Replace(clean, "`4d9e8bc`", "`4d9e8bd`", 1),
+		"wrong row":          strings.Replace(clean, "**Code Review**", "**Security Review**", 1),
+		"duplicate row":      strings.Replace(clean, row, row+"\n"+row, 1),
+		"inconsistent times": strings.Replace(clean, stamp, "2026-12-15T00:00:00Z", 1),
+		"malformed time":     strings.ReplaceAll(clean, stamp, "2026-12-32T00:00:00Z"),
+		"mixed activity":     clean + readGolden(t, "codex/review-summary-running.md"),
+		"mixed formats":      readGolden(t, "codex/clean-summary-tada.md") + strings.TrimPrefix(clean, codexReviewSummaryMarker),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if sha, when := CodexReviewCompletion(body); sha != "" || !when.IsZero() {
+				t.Fatalf("accepted %q at %v", sha, when)
+			}
+			if result, _ := V3Comment(CodexBotLogin, body, head, at); result == "clean" || V3ReviewedCommit(CodexBotLogin, body) != "" {
+				t.Fatal("ambiguous review counted as clean")
+			}
+		})
+	}
+}
+
 func TestV3ConflictingCommitMarkersCannotAnswer(t *testing.T) {
 	codex := readGolden(t, "codex/clean-summary-tada.md")
 	greptile := readGolden(t, "greptile/summary-clean.md")

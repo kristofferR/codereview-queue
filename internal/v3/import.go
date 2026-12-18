@@ -236,19 +236,19 @@ receipts:
 	return false
 }
 
-func (s *State) importRound(j *Job, p Pull) {
+func (s *State) newRound(j *Job, head string) *Round {
+	r := &Round{Sequence: s.Seq, attempts: map[string]attempt{}}
 	if s.Imported == nil {
-		return
+		return r
 	}
-	old := s.Imported.Jobs[p.Key()]
-	r := j.Rounds[p.Head]
-	r.reviewed = old.reviewed(p.Head, j.Rounds)
-	current := sameImportedHead(old.Head, p.Head)
+	old := s.Imported.Jobs[j.Pull.Key()]
+	r.reviewed = old.reviewed(head, j.Rounds)
+	current := sameImportedHead(old.Head, head)
 	if current && !old.ConfirmationAfter.IsZero() {
 		r.ConfirmationAfter, r.confirmationSeq = old.ConfirmationAfter, s.Seq
 	}
 	for _, c := range old.Commands {
-		if !sameImportedHead(c.Head, p.Head) || current && c.Reviewer == s.Imported.Primary && !old.RetryAt.IsZero() {
+		if !sameImportedHead(c.Head, head) || current && c.Reviewer == s.Imported.Primary && !old.RetryAt.IsZero() {
 			continue
 		}
 		at := c.At
@@ -259,6 +259,7 @@ func (s *State) importRound(j *Job, p Pull) {
 			r.attempts[c.Reviewer] = attempt{requested: at}
 		}
 	}
+	return r
 }
 
 // A new explicit priority overrides old queue order. Otherwise the old

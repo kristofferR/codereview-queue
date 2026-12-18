@@ -164,6 +164,44 @@ func TestImportPendingConfirmationAndCountedHeads(t *testing.T) {
 	why(t, s, p.Target, s.Now, "blocked")
 }
 
+func TestImportedCutoffsApplyToFirstDatedSummary(t *testing.T) {
+	const old = "123456789"
+	previous := old + strings.Repeat("b", 31)
+	cutoff := base.Add(-time.Minute)
+	summary := ReviewSummary{Reviewer: "bot", Head: previous, CommentID: 5, CreatedAt: cutoff.Add(time.Second), Completed: base}
+	for _, tc := range []struct {
+		name    string
+		job     ImportedJob
+		allowed bool
+	}{
+		{"command", ImportedJob{Head: old, Commands: []ImportedCommand{{Reviewer: "bot", Head: old, ID: 4, At: cutoff}}}, false},
+		{"confirmation", ImportedJob{Head: old, ConfirmationAfter: cutoff}, false},
+		{"different head", ImportedJob{Head: "7654321", ConfirmationAfter: cutoff}, true},
+		{"unsolicited", ImportedJob{}, true},
+	} {
+		for _, head := range []string{previous, strings.Repeat("a", 40)} {
+			m, p := dispatchFixture()
+			m.Policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", Once: true}
+			p.Head = head
+			m.Jobs[p.Key()] = tc.job
+			s := New()
+			apply(t, s, Event{At: base, Version: JournalVersion, Import: &m})
+			e := Event{Version: JournalVersion, Pull: &p, Snapshot: true}
+			if head == previous {
+				e.Reviews = []Review{{Request: Request{p.Target, "bot"}, CommentID: summary.CommentID, CommentCreatedAt: summary.CreatedAt,
+					DatedSummary: true, Result: "clean", Observed: summary.Completed}}
+			} else {
+				p.PriorSummaries = []ReviewSummary{summary}
+			}
+			apply(t, s, e)
+			d, err := s.Why(p.Repo, p.PR, s.Now)
+			if err != nil || (d.Action == "done") != tc.allowed || s.SummaryAllowed(p.Key(), summary, time.Time{}) != tc.allowed {
+				t.Errorf("%s on current=%t: %s, %v", tc.name, head == previous, d.Action, err)
+			}
+		}
+	}
+}
+
 func TestImportOnlyExplicitRetryCanReplaceAnOutstandingCommand(t *testing.T) {
 	m := pilotSeed()
 	at := base.Add(time.Hour)

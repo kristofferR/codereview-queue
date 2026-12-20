@@ -2227,6 +2227,11 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 				break
 			}
 		}
+		if blockWhenOut != nil {
+			if err = crq.CheckBlockWhenOut(splitList(blockWhenOut)); err != nil {
+				break
+			}
+		}
 		if bots != nil || required != nil || primary != nil {
 			view, err = service.SetReviewers(ctx, repo, splitList(bots), splitList(required), primary)
 		}

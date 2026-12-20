@@ -54,11 +54,16 @@ func TestOutAccountIsWaivedExceptWhereItMustGate(t *testing.T) {
 	}
 
 	// A person restores it; rereading the original notice does not undo that.
+	decided := accountsConfig(t, &st, repo, RepoReviewers{})
 	if !st.RestoreAccount("greptile-apps", "kristofferr", "omarchy", notice.Add(time.Hour)) ||
 		st.NoteCoUnable("greptile-apps[bot]", repo, 1890, notice) {
 		t.Fatal("restore did not stick")
 	}
-	if cfg := accountsConfig(t, &st, repo, RepoReviewers{}); len(cfg.Waived()) != 0 {
+	if cfg := accountsConfig(t, &st, repo, RepoReviewers{}); len(cfg.Waived()) != 0 || reviewersChanged(&st, repo, cfg) {
 		t.Fatal("a restored account is still waived")
+	}
+	// A write decided while it was waived must not commit after the restore.
+	if !reviewersChanged(&st, repo, decided) {
+		t.Fatal("a decision made under the waiver survived the restore")
 	}
 }

@@ -102,7 +102,8 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	verified, err := c.verifyStack(ctx, candidate.Target, false, nil)
 	if err != nil {
-		return err
+		// The refusal is shown on every PR waiting for this reviewer.
+		return fmt.Errorf("%s: %w", candidate.Target.Key(), err)
 	}
 	var cmd v3.Command
 	seq, err := c.commit(func(s *v3.State, now time.Time) (v3.Event, error) {

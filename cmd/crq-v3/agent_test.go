@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -818,6 +819,17 @@ func TestAgentWaitWakesOnObservation(t *testing.T) {
 		t.Fatalf("lost wake after journal change: %+v %v", v, err)
 	}
 	f.report("push", "next", "--wait")
+}
+
+// crq next and crq wait read the agent decision, not why. A reviewer the
+// writer keeps failing to ask must block there too.
+func TestAgentSeesStandingRefusal(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.seed(f.snapshot(""))
+	f.c.noteDispatch("codex", errors.New("still refused"), time.Now().Add(-refusalPatience))
+	if r := f.report("blocked", "next"); !strings.Contains(r.Reason, "codex cannot be asked: still refused") {
+		t.Fatalf("the agent kept waiting past a standing refusal: %+v", r)
+	}
 }
 
 func TestAgentBranchResolutionAndReviewQueue(t *testing.T) {

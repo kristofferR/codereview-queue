@@ -551,8 +551,8 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	// permission to waive the original review.
 	round := j.Rounds[j.Pull.Head]
 	standIns := m.Policy.resolve(j.Pull, now).reviewers
-	if id := FleetRuleID(j.Pull.Repo); s.fleetRules[id] {
-		standIns = s.Policy.Rules[s.Policy.ruleIndex(id)].Reviewers // the fleet record owns requirements now
+	if i := s.fleetRule(j.Pull.Repo); i >= 0 {
+		standIns = s.Policy.Rules[i].Reviewers // the fleet record owns requirements now
 	}
 	for other, sel := range standIns {
 		if other == name || !sel.requiresCurrentAnswer() {

@@ -498,10 +498,28 @@ func (c Config) WithFleet(fd FleetDefaults) Config {
 // primary, the co-reviewers and the required set for every repository that has
 // no override of its own, so asking only about the override let a fleet change
 // that had already reported success be overtaken by the decision it replaced.
+// The account record counts too: it decides which required reviewers are
+// waived and which may be asked at all.
 func reviewersChanged(st *State, repo string, cfg Config) bool {
 	ov, _ := st.RepoOverride(repo)
 	return stampChanged(ov.UpdatedAt, cfg.OverrideAt) ||
-		stampChanged(st.Fleet.UpdatedAt, cfg.FleetAt)
+		stampChanged(st.Fleet.UpdatedAt, cfg.FleetAt) ||
+		!sameAccountsOut(cfg.AccountsOut, cfg.withAccounts(*st, repo).AccountsOut)
+}
+
+// sameAccountsOut compares which reviewers are out, not the notes: an
+// account going out or coming back changes who is waived, so a write
+// decided under the old set must not commit.
+func sameAccountsOut(a, b map[string]CoUnableNote) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for login := range a {
+		if _, ok := b[login]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // stampChanged compares a record's write time with the one a configuration was

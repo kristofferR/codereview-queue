@@ -658,8 +658,8 @@ function ReviewerEditor({
           </tbody>
         </table>
         <p className="mt-2 text-[12px] text-faint">
-          Required stays on. While the account is out it is waived, never removed. Pick <b>Block</b>{" "}
-          to keep waiting for it on this repo.
+          Required stays on. While the account is out it is waived, never removed, unless it is this
+          repo&apos;s only required reviewer. Pick <b>Block</b> to keep waiting for it on this repo.
         </p>
 
         {warning && (

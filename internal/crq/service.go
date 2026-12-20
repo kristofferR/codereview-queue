@@ -973,6 +973,7 @@ func (s *Service) sweepQuotaFree(ctx context.Context, st State, now time.Time, s
 			continue
 		}
 		round = *current
+		cfg = cfg.withAccounts(fresh, round.Repo)
 		d = engine.DecideFire(s.global(fresh, now), round, obs.eng, now, cfg.policy())
 		if !quotaFreeVerdict(d.Verdict) {
 			continue
@@ -1040,6 +1041,7 @@ func (s *Service) advanceQuotaFree(ctx context.Context, repo string, pr int) (Pu
 		return PumpResult{}, false, nil
 	}
 	round = current
+	cfg = cfg.withAccounts(fresh, round.Repo)
 	d = engine.DecideFire(s.global(fresh, now), *round, obs.eng, now, cfg.policy())
 	if !quotaFreeVerdict(d.Verdict) {
 		return PumpResult{}, false, nil
@@ -1348,6 +1350,7 @@ func (s *Service) progressSlotRound(ctx context.Context, slot Round) (PumpResult
 	}
 	slot = *current
 	st = fresh
+	cfg = cfg.withAccounts(st, slot.Repo)
 	tr := engine.Progress(slot, st.Account, obs.eng, now, cfg.policy())
 	if tr.Outcome == engine.KeepWaiting {
 		return PumpResult{Action: "waiting", Repo: slot.Repo, PR: slot.PR, Reason: tr.Reason}, nil
@@ -1628,6 +1631,7 @@ func (s *Service) sweepReviewing(ctx context.Context, st State, now time.Time) (
 	}
 	target = current
 	st = fresh
+	cfg = cfg.withAccounts(st, target.Repo)
 	tr := engine.Progress(*target, st.Account, obs.eng, now, cfg.policy())
 	if tr.Outcome == engine.KeepWaiting {
 		return st, nil
@@ -2177,9 +2181,6 @@ func (s *Service) fireCoOnly(ctx context.Context, cfg Config, round Round, login
 			if c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				continue
 			}
-			if _, out := st.AccountOut(login, round.Repo); out {
-				continue // another worker just recorded that its account is out
-			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
@@ -2709,9 +2710,6 @@ func (s *Service) fireCoDeferred(ctx context.Context, cfg Config, round Round, d
 			if c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				continue
 			}
-			if _, out := st.AccountOut(login, round.Repo); out {
-				continue // another worker just recorded that its account is out
-			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)
 			claimed = append(claimed, login)
@@ -2796,9 +2794,6 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 			}
 			if c := r.Co(login); c.ClaimedAt != nil && now.Sub(c.ClaimedAt.UTC()) < triggerClaimTTL {
 				return ErrNoChange
-			}
-			if _, out := st.AccountOut(login, round.Repo); out {
-				return ErrNoChange // another worker just recorded that its account is out
 			}
 			r.ClaimCo(login, now)
 			s.rememberCoWrite(st, round, token, login)

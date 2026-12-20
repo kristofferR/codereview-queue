@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 )
@@ -107,12 +108,19 @@ func (s *State) acceptOutage(o Outage) {
 
 // FleetRuleID names the rule a transferred writer derives from the fleet
 // record's reviewer requirements for repo. Nothing else may use the prefix.
+// A rule a person gave that name before version 19 keeps it, and the fleet
+// rule takes the ID with the next free "-N" suffix instead.
 func FleetRuleID(repo string) string {
 	id := "fleet-" + strings.ReplaceAll(repo, "/", ".")
-	if !nameRE.MatchString(id) {
+	if len(id) > 72 || !nameRE.MatchString(id) { // leave room for a suffix
 		id = fmt.Sprintf("fleet-%x", sha256.Sum256([]byte(repo)))[:38]
 	}
 	return id
+}
+
+// fleetRule is the index of repo's accepted fleet rule, or -1.
+func (s *State) fleetRule(repo string) int {
+	return slices.IndexFunc(s.Policy.Rules, func(r Rule) bool { return s.fleetRules[r.ID] && r.Scope.Repo == repo })
 }
 
 // FleetRule returns the rule that gives repo the selections want, or nil when
@@ -120,10 +128,9 @@ func FleetRuleID(repo string) string {
 // reviewer any other rule selects on repo that want omits, so replacing it
 // can never bring back an imported requirement.
 func (s *State) FleetRule(repo string, want map[string]Selection) *Rule {
-	id := FleetRuleID(repo)
 	sels := maps.Clone(want)
 	for _, rule := range s.Policy.Rules {
-		if rule.Scope.Repo != repo || rule.ID == id {
+		if rule.Scope.Repo != repo || s.fleetRules[rule.ID] {
 			continue
 		}
 		for name, sel := range rule.Reviewers {
@@ -132,12 +139,18 @@ func (s *State) FleetRule(repo string, want map[string]Selection) *Rule {
 			}
 		}
 	}
-	if i := s.Policy.ruleIndex(id); s.fleetRules[id] {
+	if i := s.fleetRule(repo); i >= 0 {
 		if maps.Equal(s.Policy.Rules[i].Reviewers, sels) {
 			return nil
 		}
-	} else if i < 0 && !s.writerSelections(repo) && s.selects(repo, sels) {
+		return &Rule{ID: s.Policy.Rules[i].ID, Scope: Scope{Repo: repo}, Reviewers: sels}
+	}
+	if !s.writerSelections(repo) && s.selects(repo, sels) {
 		return nil // the transfer already says this; no rule needed yet
+	}
+	id := FleetRuleID(repo)
+	for n := 2; s.Policy.ruleIndex(id) >= 0; n++ {
+		id = fmt.Sprintf("%s-%d", FleetRuleID(repo), n)
 	}
 	return &Rule{ID: id, Scope: Scope{Repo: repo}, Reviewers: sels}
 }
@@ -179,7 +192,8 @@ func IsFleetRule(id string) bool { return strings.HasPrefix(id, "fleet-") }
 // the metered primary where the transfer did not grant it.
 func (m *Import) checkFleetRule(r Rule) error {
 	repo := r.Scope.Repo
-	if !m.Contains(repo) || r.ID != FleetRuleID(repo) || r.Scope.PRs != nil || r.Scope.Stack != "" ||
+	base := FleetRuleID(repo)
+	if !m.Contains(repo) || r.ID != base && !strings.HasPrefix(r.ID, base+"-") || r.Scope.PRs != nil || r.Scope.Stack != "" ||
 		r.Scope.Label != "" || r.Scope.Branch != "" || r.Scope.Author != "" {
 		return errors.New("a fleet rule covers exactly one transferred repository under its own id")
 	}

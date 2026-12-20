@@ -97,19 +97,7 @@ func (c *control) runner(repo string) string {
 
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
-	c.refusedMu.Lock()
-	for i := range d.Reviewers {
-		r := &d.Reviewers[i]
-		refused, ok := c.refused[r.Name]
-		if !ok || r.Status != "ready" {
-			continue
-		}
-		r.Status, r.Reason = "not_asked", "not asked: "+refused.err
-		if r.Mode == "required" && time.Since(refused.since) >= refusalPatience && (d.Action == "review" || d.Action == "wait") {
-			d.Action, d.Reason = "blocked", r.Name+" cannot be asked: "+refused.err
-		}
-	}
-	c.refusedMu.Unlock()
+	c.showRefusals(d)
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
 	d.AutofixRunner = c.runner(d.Pull.Repo)
 	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
@@ -117,6 +105,31 @@ func (c *control) dispatchStatus(d *v3.Decision) {
 	}
 	if w := d.Work; w != nil && (w.Host != d.AutofixHost || w.Runner != d.AutofixRunner) {
 		w.MayStart = false
+	}
+}
+
+// showRefusals marks reviewers this writer could not ask, and blocks a
+// round whose required reviewer has been refused for refusalPatience.
+func (c *control) showRefusals(d *v3.Decision) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	for i := range d.Reviewers {
+		r := &d.Reviewers[i]
+		refused, ok := c.refused[r.Name]
+		if !ok || r.Status != "ready" {
+			continue
+		}
+		r.Status, r.Reason = "not_asked", "not asked: "+refused.err
+		if r.Mode != "required" || d.Action != "review" && d.Action != "wait" {
+			continue
+		}
+		if end := refused.since.Add(refusalPatience); time.Now().Before(end) {
+			if d.RecheckAt == nil || end.Before(*d.RecheckAt) {
+				d.RecheckAt = &end // wake a waiting agent when the patience runs out
+			}
+			continue
+		}
+		d.Action, d.Reason = "blocked", r.Name+" cannot be asked: "+refused.err
 	}
 }
 
@@ -176,7 +189,7 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 }
 
 func (c *control) rule(id string, rule *v3.Rule) error {
-	if v3.IsFleetRule(id) {
+	if v3.IsFleetRule(id) && rule != nil {
 		return errors.New("fleet rules follow the fleet record, change reviewers with crq reviewers set")
 	}
 	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {

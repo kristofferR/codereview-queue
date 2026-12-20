@@ -160,6 +160,9 @@ func TestStandingRefusalStopsTheRound(t *testing.T) {
 	if d.Action != "review" || d.Reviewers[0].Status != "not_asked" || !strings.Contains(d.Reviewers[0].Reason, "not enabled") {
 		t.Fatalf("a fresh refusal must show, not block: %+v", d)
 	}
+	if d.RecheckAt == nil || time.Until(*d.RecheckAt) > refusalPatience {
+		t.Fatalf("a waiting agent is not woken when the refusal starts to block: %+v", d.RecheckAt)
+	}
 	c.noteDispatch("greptile", errors.New("still refused"), time.Now())
 	c.refused["greptile"] = refusal{since: time.Now().Add(-refusalPatience), err: "still refused"}
 	d = decision()

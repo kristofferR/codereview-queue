@@ -48,7 +48,7 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 	}
 	m := s.Imported
 	if m == nil || m.FenceID == "" {
-		if version >= 19 && IsFleetRule(edit.ID) {
+		if version >= 19 && IsFleetRule(edit.ID) && r != nil {
 			return errors.New("fleet rules belong to a transferred writer")
 		}
 		return nil
@@ -63,6 +63,8 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 		}
 		var err error
 		switch {
+		case fleet && i >= 0 && !s.fleetRules[edit.ID]:
+			err = fmt.Errorf("rule %q was added before version 19 and is not a fleet rule", edit.ID)
 		case fleet:
 			err = m.checkFleetRule(*r)
 		case version >= 19 && len(r.Reviewers) != 0:
@@ -75,7 +77,7 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 		if err != nil {
 			return err
 		}
-	} else if fleet {
+	} else if fleet && s.fleetRules[edit.ID] {
 		return errors.New("a fleet rule follows the fleet record and cannot be removed")
 	}
 	// The revision is writer-wide. Never orphan an existing grant, even

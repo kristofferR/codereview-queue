@@ -169,7 +169,7 @@ func (s *Service) accountOwners(st State) []string {
 			seen[owner] = true
 		}
 	}
-	for repo := range s.cfg.AllowRepos {
+	for repo := range s.cfg.WithFleet(st.Fleet).AllowRepos {
 		add(repo)
 	}
 	for repo := range st.Enrolled {
@@ -184,18 +184,19 @@ func (s *Service) accountOwners(st State) []string {
 	return mapKeys(seen)
 }
 
-// accountRepos are the known repositories under owner where login runs.
+// accountRepos are the reviewed repositories under owner where login runs,
+// including those a v3 writer reviews.
 func (s *Service) accountRepos(st State, login, owner string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, repo := range append(mapKeys(st.Enrolled), mapKeys(st.Repos)...) {
+	allow := s.cfg.WithFleet(st.Fleet).AllowRepos
+	for _, repo := range slices.Concat(mapKeys(allow), mapKeys(st.Enrolled), mapKeys(st.Repos)) {
 		repo = NormalizeRepo(repo)
 		if seen[repo] || repoOwner(repo) != owner {
 			continue
 		}
 		seen[repo] = true
-		enrolled, ok := st.Enrollment(repo)
-		if ok && !enrolled.Enabled && !v3Fenced(&st, repo) {
+		if !s.enrollmentOf(st, repo).Enabled && !v3Fenced(&st, repo) {
 			continue
 		}
 		for _, r := range s.cfgFor(st, repo).Reviewers {
@@ -290,6 +291,17 @@ func (s *Service) updateAccount(ctx context.Context, reviewer, owner string, res
 	result.Repositories = s.accountRepos(st, co.Login, owner)
 	result.Lagging = st.LaggingWriters(crqstate.CapsAccountOut, s.clock().UTC())
 	return result, nil
+}
+
+// CheckBlockWhenOut validates block-when-out names before any write, so a
+// combined `crq reviewers set` cannot apply half of its flags.
+func CheckBlockWhenOut(reviewers []string) error {
+	for _, name := range reviewers {
+		if _, err := accountReviewer(name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SetBlockWhenOut records which reviewers repo keeps waiting for while their

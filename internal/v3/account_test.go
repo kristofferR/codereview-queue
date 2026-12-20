@@ -220,7 +220,7 @@ func TestAccountSettingsNeedVersion19(t *testing.T) {
 }
 
 // Before version 19 a person could name a rule anything, fleet- included.
-// Only a rule accepted as a fleet rule decides the summary-only stand-in.
+// That rule keeps its name and settings; the fleet rule takes another ID.
 func TestOnlyAcceptedFleetRulesCount(t *testing.T) {
 	m, p := accountFixture(gate, gate)
 	s := New()
@@ -235,12 +235,21 @@ func TestOnlyAcceptedFleetRulesCount(t *testing.T) {
 	if s.fleetRules[old.ID] {
 		t.Fatal("a version 18 rule became a fleet rule by its name")
 	}
-	rule := s.FleetRule(p.Repo, map[string]Selection{"codex": gate, "greptile": gate})
-	if rule == nil {
-		t.Fatal("an ordinary rule under the reserved name stood in for the fleet rule")
+	want := map[string]Selection{"codex": gate, "greptile": {Mode: "optional"}}
+	rule := s.FleetRule(p.Repo, want)
+	if rule == nil || rule.ID == old.ID {
+		t.Fatalf("the fleet rule took the name of a version 18 rule: %+v", rule)
+	}
+	takeover := *rule
+	takeover.ID = old.ID
+	if err := s.Check(at(Event{RuleEdit: &RuleEdit{ID: old.ID, Set: &takeover}}, JournalVersion)); err == nil {
+		t.Fatal("a fleet rule replaced a version 18 rule")
 	}
 	apply(t, s, at(Event{RuleEdit: &RuleEdit{ID: rule.ID, Set: rule}}, JournalVersion))
-	if !s.fleetRules[rule.ID] || s.FleetRule(p.Repo, map[string]Selection{"codex": gate, "greptile": gate}) != nil {
+	if !s.fleetRules[rule.ID] || s.FleetRule(p.Repo, want) != nil {
 		t.Fatal("the accepted fleet rule is not recognised")
+	}
+	if kept := s.Policy.Rules[s.Policy.ruleIndex(old.ID)]; kept.Deadline == nil || *kept.Deadline != d {
+		t.Fatalf("the version 18 rule lost its deadline: %+v", kept)
 	}
 }

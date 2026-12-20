@@ -177,6 +177,7 @@ func (c *control) agentView(s *v3.State, now time.Time, repo string, pr int, hos
 		return agentView{}, errors.New("stale manual receipt")
 	}
 	d, err := s.ManualDecision(repo, pr, now, host, receipt)
+	c.showRefusals(&d)
 	v := agentView{Decision: d, Enabled: c.agentEnabled(repo), Receipt: receipt, Now: now, Logins: make(map[string]string)}
 	for _, reviewer := range d.Reviewers {
 		if login := s.Policy.Reviewers[reviewer.Name].Login; login != "" {

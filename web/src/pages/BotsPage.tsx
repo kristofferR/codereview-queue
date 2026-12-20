@@ -142,7 +142,7 @@ export function BotsPage({
                 {out.length > 0 ? (
                   <span
                     className="ml-auto shrink-0"
-                    title={`crq continues without it under ${out.map((a) => a.account).join(", ")}`}
+                    title={`Out under ${out.map((a) => a.account).join(", ")}. crq continues without it, except where a repository blocks or has no other required reviewer.`}
                   >
                     <Pill tone="bad">Out of credits</Pill>
                   </span>
@@ -366,14 +366,18 @@ function MarkOut({
   onConfirm: (account: string, reason: string) => void;
   onCancel: () => void;
 }) {
-  const [account, setAccount] = useState(owners.length === 1 ? (owners[0] ?? "") : "");
+  const [picked, setAccount] = useState("");
+  // The list can change while the dialog is open: keep a pick only while
+  // it is still eligible, and take the only owner left.
+  const account = owners.includes(picked) ? picked : owners.length === 1 ? (owners[0] ?? "") : "";
   return (
     <Confirm
       title={`Mark ${bot.name} out of credits?`}
       body={
         <>
-          crq stops asking {displayName(bot.name)} and continues without it on every repository
-          under <b>{account || "the account you pick"}</b> until it answers again or you restore it.
+          crq stops asking {displayName(bot.name)} under <b>{account || "the account you pick"}</b>{" "}
+          and continues without it until it answers again or you restore it. A repository that
+          blocks while it is out, or has no other required reviewer, waits for it instead.
         </>
       }
       fields={

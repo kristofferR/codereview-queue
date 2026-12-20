@@ -84,6 +84,11 @@ describe("reviewer accounts", () => {
       "This repository waits for it (If out of credits: Block). Waived on chatpane, selfhq and ha-adjustable-bed.",
     );
 
+    // Block chosen for a reviewer that is only optional here waits for nothing.
+    expect(repoImpact({ ...greptile, waived_on: [] }, blocks)).toBe(
+      "It is not required here, so nothing waits for it.",
+    );
+
     const last = repo("kristofferR/solo", { required: ["greptile"] });
     expect(repoImpact({ ...greptile, waived_on: [], blocked_on: ["kristofferR/solo"] }, last)).toBe(
       "This repository waits for it: it is the last required reviewer here.",

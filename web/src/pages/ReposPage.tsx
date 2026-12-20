@@ -473,12 +473,10 @@ function ReviewerEditor({
       onFinally: () => setBlockDraft(null),
     });
   };
-  // The action takes the whole list, so a change is the saved list plus or
-  // minus one name.
+  // One reviewer at a time: the server keeps every other saved choice.
   const setBlock = (name: string, block: boolean) => {
     setBlockDraft({ name, block });
-    const rest = repo.block_when_out.filter((n) => n !== name);
-    applyNow("block-when-out", { repo: repo.repo, reviewers: block ? [...rest, name] : rest });
+    applyNow("block-when-out", { repo: repo.repo, reviewer: name, block });
   };
   const blocks = (name: string) =>
     blockDraft?.name === name ? blockDraft.block : repo.block_when_out.includes(name);

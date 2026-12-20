@@ -3140,8 +3140,8 @@ func (a prActor) SetAccountOut(ctx context.Context, reviewer, owner string, out 
 	return update.Lagging, err
 }
 
-func (a prActor) SetBlockWhenOut(ctx context.Context, repo string, reviewers []string) error {
-	_, err := a.svc.SetBlockWhenOut(ctx, repo, reviewers)
+func (a prActor) SetBlockWhenOut(ctx context.Context, repo, reviewer string, block bool) error {
+	_, err := a.svc.BlockWhenOut(ctx, repo, reviewer, block)
 	return err
 }
 

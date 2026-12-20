@@ -110,13 +110,13 @@ export function repoImpact(a: AccountOut, repo: RepoRow): string {
     return `${where} ${andList(gates)} still ${gates.length === 1 ? "gates" : "gate"} this repo.`;
   }
   const elsewhere = others.length > 0 ? ` Waived on ${andList(others)}.` : "";
+  if (!a.blocked_on.some((r) => r.toLowerCase() === here)) {
+    return `It is not required here, so nothing waits for it.${elsewhere}`;
+  }
   if (repo.block_when_out.some((n) => sameName(n, a.name))) {
     return `This repository waits for it (If out of credits: Block).${elsewhere}`;
   }
-  if (a.blocked_on.some((r) => r.toLowerCase() === here)) {
-    return `This repository waits for it: it is the last required reviewer here.${elsewhere}`;
-  }
-  return `It is not required here, so nothing waits for it.${elsewhere}`;
+  return `This repository waits for it: it is the last required reviewer here.${elsewhere}`;
 }
 
 /**

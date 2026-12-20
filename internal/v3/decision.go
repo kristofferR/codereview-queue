@@ -341,7 +341,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		// An account that is out is never asked. A real answer still counts,
 		// and the writer restores the account from it.
 		if o := s.outage(status.Name, p.Repo); o != nil && !reviewEvidence(review) {
-			status.Account = o.status()
+			status.Account = o.status(s.Policy.Reviewers[status.Name].Login)
 			switch {
 			case waive[status.Name]:
 				status.Mode, status.MustAnswer = "optional", false

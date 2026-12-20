@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/dialect"
 )
 
 // Outage mirrors the fleet record's word that a reviewer's account cannot
@@ -42,14 +44,20 @@ type AccountStatus struct {
 	Restore  string    `json:"restore"`
 }
 
-func (o Outage) status() *AccountStatus {
+// status describes the outage. login is the reviewer's GitHub login: the
+// restore command names it as the fleet does, not by this writer's alias.
+func (o Outage) status(login string) *AccountStatus {
 	source := "notice"
 	if o.Manual {
 		source = "manual"
 	}
+	name := o.Reviewer
+	if co, ok := dialect.CoReviewerByName(login); ok {
+		name = co.Name
+	}
 	return &AccountStatus{
 		Key: o.Key(), State: "out", Since: o.Since, Source: source, Evidence: o.Evidence, Means: o.Means,
-		Restore: "crq reviewers restore " + o.Reviewer + " --account " + o.Owner,
+		Restore: "crq reviewers restore " + name + " --account " + o.Owner,
 	}
 }
 

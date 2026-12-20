@@ -55,8 +55,8 @@ export type ActionBody = {
   reviewer?: string;
   account?: string;
   out?: boolean;
-  /** Every reviewer a repository keeps waiting for while its account is out. */
-  reviewers?: string[];
+  /** Whether a repository keeps waiting for `reviewer` while its account is out. */
+  block?: boolean;
   /** Ask what a change would do without making it. */
   preview?: boolean;
   /** One setting, addressed by its environment-variable name. */

@@ -448,22 +448,29 @@ func TestInProgressSummaryIsParticipationOnly(t *testing.T) {
 	}
 }
 
-// A waived reviewer's running summary promises nothing, so it cannot hold
-// the gate that lets a clean primary summary complete the round.
+// A waived reviewer's round comment about another head promises nothing, so
+// it cannot hold the gate that lets a clean primary summary complete the
+// round. A review of this head that is already running still can.
 func TestWaivedReviewerCommentDoesNotGate(t *testing.T) {
 	fired := time.Date(2026, 8, 29, 13, 0, 0, 0, time.UTC)
 	head := "15d9ec9ab"
 	round := state.Round{Head: head, FiredAt: &fired}
-	running := dialect.BotEvent{Kind: dialect.EvCoInProgress, Bot: dialect.CodexBotLogin,
-		SHA: "15d9ec9", CommentID: 10, CreatedAt: fired.Add(time.Minute), UpdatedAt: fired.Add(2 * time.Minute)}
-	obs := Observation{Head: head, Open: true, Events: []dialect.BotEvent{running}}
+	earlier := dialect.BotEvent{Kind: dialect.EvCoInProgress, Bot: dialect.CodexBotLogin,
+		SHA: "0a1b2c3", CommentID: 10, CreatedAt: fired.Add(time.Minute), UpdatedAt: fired.Add(2 * time.Minute)}
+	obs := Observation{Head: head, Open: true, Events: []dialect.BotEvent{earlier}}
 	p := Policy{Bot: "coderabbitai[bot]", CoReviewers: []CoReviewerPolicy{{Login: dialect.CodexBotLogin}}}
 	if coReviewersSatisfied(round, obs, p, fired, map[string]bool{}) {
-		t.Fatal("a running summary from an available reviewer must hold the gate")
+		t.Fatal("round participation from an available reviewer must hold the gate")
 	}
 	p.CoReviewers[0].Out = true
 	if !coReviewersSatisfied(round, obs, p, fired, map[string]bool{}) {
 		t.Fatal("a waived reviewer held the clean-summary gate")
+	}
+	running := earlier
+	running.SHA = "15d9ec9"
+	obs.Events = []dialect.BotEvent{running}
+	if coReviewersSatisfied(round, obs, p, fired, map[string]bool{}) {
+		t.Fatal("a review of this head already running was dropped with its account")
 	}
 }
 
@@ -1075,5 +1082,33 @@ func TestOutAccountCannotStandIn(t *testing.T) {
 		Waived: []string{greptile}, CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}, {Login: codex}}}
 	if c := Completion(round, summaryOnly, ok); c.Unreviewable != "" {
 		t.Fatalf("a required co-reviewer can still stand in: %+v", c)
+	}
+	// A review it delivered before its account went out still stands in.
+	reviewed := summaryOnly
+	reviewed.Reviews = []ReviewSeen{{Bot: greptile, Commit: "abcdef1230000", SubmittedAt: time.Now()}}
+	only := Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]"},
+		CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}}}
+	if c := Completion(round, reviewed, only); c.Unreviewable != "" {
+		t.Fatalf("a head review from an account now out could not stand in: %+v", c)
+	}
+}
+
+// A reviewer the repository still requires while its account is out keeps
+// its round open, so it is asked once the account is back instead of the
+// head being marked reviewed without it.
+func TestRequiredOutReviewerKeepsTheRoundOpen(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	head := "abcdef123"
+	queued := state.Round{Repo: "o/r", PR: 1, Head: head, Phase: state.PhaseQueued, EnqueuedAt: now.Add(-time.Minute)}
+	obs := Observation{Head: head, Open: true,
+		Reviews: []ReviewSeen{{Bot: "coderabbitai[bot]", Commit: head + "0000", SubmittedAt: now.Add(-time.Minute)}}}
+	p := Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]", dialect.CodexBotLogin},
+		CoReviewers: []CoReviewerPolicy{{Login: dialect.CodexBotLogin, Command: "@codex review", Trigger: TriggerAlways, Out: true}}}
+	if d := DecideFire(Global{SlotFree: true}, queued, obs, now, p); d.Verdict != FireCoReviewWait {
+		t.Fatalf("a required reviewer whose account is out was deduped away: %+v", d)
+	}
+	p.RequiredBots, p.Waived = []string{"coderabbitai[bot]"}, []string{dialect.CodexBotLogin}
+	if d := DecideFire(Global{SlotFree: true}, queued, obs, now, p); d.Verdict != FireDedupe {
+		t.Fatalf("a waived reviewer held the round: %+v", d)
 	}
 }

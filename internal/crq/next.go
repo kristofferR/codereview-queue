@@ -382,6 +382,9 @@ func (s *Service) nextFromState(ctx context.Context, repo string, pr int) (NextR
 	report.Reason = action.Reason
 	report.Pending = action.Pending
 	report.Waived = waivedReviewers(feedback.config, report.Repo)
+	if len(action.Findings) > 0 {
+		report.Findings = action.Findings
+	}
 	// A required reviewer whose account is out is never asked, so waiting
 	// for it cannot end. It is still required only where the repository
 	// blocks while it is out, or where it is the last one required.
@@ -392,9 +395,6 @@ func (s *Service) nextFromState(ctx context.Context, repo string, pr int) (NextR
 			report.dispatchReady = false
 			return report, action, feedback, nil
 		}
-	}
-	if len(action.Findings) > 0 {
-		report.Findings = action.Findings
 	}
 	if !action.At.IsZero() {
 		at := action.At.UTC()

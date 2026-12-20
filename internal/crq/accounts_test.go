@@ -108,3 +108,31 @@ func TestAnswerBeforeOlderNotice(t *testing.T) {
 		t.Fatal("an override that only blocks while an account is out counts as empty")
 	}
 }
+
+// The dashboard changes one reviewer's choice at a time, so it can never
+// drop a choice it was not shown.
+func TestBlockWhenOutChangesOneReviewer(t *testing.T) {
+	const repo = "kristofferr/selfhq"
+	cfg, err := BuildConfig(map[string]string{"CRQ_REPOS": repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(cfg, nil, NewMemoryStore(cfg), nil)
+	ctx := t.Context()
+	if _, err := s.SetBlockWhenOut(ctx, repo, []string{"greptile"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockWhenOut(ctx, repo, "macroscope", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockWhenOut(ctx, repo, "greptile", false); err != nil {
+		t.Fatal(err)
+	}
+	st, _, err := s.store.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov, _ := st.RepoOverride(repo); len(ov.BlockWhenOut) != 1 || !sameBot(ov.BlockWhenOut[0], "macroscopeapp[bot]") {
+		t.Fatalf("block when out = %v, want macroscope alone", ov.BlockWhenOut)
+	}
+}

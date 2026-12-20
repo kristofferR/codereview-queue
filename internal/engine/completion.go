@@ -90,8 +90,9 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	if roundActivated || carriedReviewer {
 		for _, cp := range p.coReviewers() {
 			// An account that is out answers nowhere, so participation on an
-			// earlier head is no reason to wait for it here.
-			if requiredBot(p, cp.Login) || p.doneForPR(obs, cp.Login) || cp.Out {
+			// earlier head is no reason to wait for it here. A review already
+			// running on this head may still deliver, so it keeps the gate.
+			if requiredBot(p, cp.Login) || p.doneForPR(obs, cp.Login) || cp.Out && !coRunningOnHead(obs, cp.Login) {
 				continue
 			}
 			co := obs.co(cp.Login)
@@ -202,7 +203,7 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	// With no co-reviewer enabled at all, "every co-reviewer is satisfied" is
 	// vacuously true and would converge a head nobody reviewed; step 5 reports
 	// that instead.
-	noStandIn := !p.canStandIn()
+	noStandIn := !p.canStandIn(obs)
 	if primaryUnavailable && !noStandIn && needsBotReview(reviewedBy, p.Bot) &&
 		coReviewersSatisfied(r, obs, p, cutoff, reviewedBy) {
 		markReviewed(reviewedBy, p.Bot)
@@ -230,16 +231,16 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 }
 
 // canStandIn reports whether a co-reviewer can review a head the primary
-// will not. One whose account is out never answers. Once a waiver has
-// dropped a required co-reviewer, another required one has to remain:
-// optional co-reviewers that stay silent would otherwise converge the head
-// on nobody's review.
-func (p Policy) canStandIn() bool {
-	if len(p.Waived) == 0 {
-		return slices.ContainsFunc(p.coReviewers(), func(cp CoReviewerPolicy) bool { return !cp.Out })
-	}
+// will not. One whose account is out never answers, unless it already
+// reviewed this head. Once a waiver has dropped a required co-reviewer,
+// another required one has to remain: optional co-reviewers that stay
+// silent would otherwise converge the head on nobody's review.
+func (p Policy) canStandIn(obs Observation) bool {
 	return slices.ContainsFunc(p.coReviewers(), func(cp CoReviewerPolicy) bool {
-		return !cp.Out && requiredBot(p, cp.Login)
+		if coReviewedHead(obs, cp.Login) {
+			return true
+		}
+		return !cp.Out && (len(p.Waived) == 0 || requiredBot(p, cp.Login))
 	})
 }
 
@@ -254,8 +255,8 @@ func coReviewersSatisfied(r state.Round, obs Observation, p Policy, cutoff time.
 		if reviewedByBot(reviewedBy, cp.Login) || coReviewedRound(r, obs, cp.Login, cutoff) || p.doneForPR(obs, cp.Login) {
 			continue
 		}
-		if cp.Out && !requiredBot(p, cp.Login) {
-			continue // waived: its account is out, so its comment promises nothing
+		if cp.Out && !requiredBot(p, cp.Login) && !coRunningOnHead(obs, cp.Login) {
+			continue // waived: with its account out, an older comment promises nothing
 		}
 		// The bot either gates by configuration, or participates via a
 		// round-window comment/clean summary; its notices (unable, acks,

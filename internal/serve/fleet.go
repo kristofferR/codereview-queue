@@ -165,7 +165,9 @@ func accountsOut(st state.State, rows []RepoRow, botsFor BotsFor) []AccountOut {
 				a.Reason = note.Reason
 			}
 			for _, row := range rows {
-				if !row.Reviewed || !strings.HasPrefix(strings.ToLower(row.Repo), owner+"/") {
+				rec, ok := st.Enrollment(row.Repo)
+				v3 := ok && !rec.Enabled && strings.HasPrefix(rec.Reason, state.V3FencePrefix)
+				if !row.Reviewed && !v3 || !strings.HasPrefix(strings.ToLower(row.Repo), owner+"/") {
 					continue
 				}
 				for _, b := range botsFor(row.Repo) {

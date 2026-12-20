@@ -59,7 +59,7 @@ type Actor interface {
 	// back, for every repository under it. SetBlockWhenOut chooses which
 	// reviewers one repository waits for while their account is out.
 	SetAccountOut(ctx context.Context, reviewer, owner string, out bool, reason string) (lagging []string, err error)
-	SetBlockWhenOut(ctx context.Context, repo string, reviewers []string) error
+	SetBlockWhenOut(ctx context.Context, repo, reviewer string, block bool) error
 
 	// The three ways a finding stops blocking. They are distinct on purpose:
 	// resolving says it was handled, declining says it was considered and
@@ -103,12 +103,13 @@ type actionRequest struct {
 	// disagreement is worth leaving visible.
 	KeepOpen bool `json:"keep_open"`
 
-	// Reviewer, Account and Out address a reviewer account; Reviewers are the
-	// ones a repository waits for while their account is out.
-	Reviewer  string   `json:"reviewer"`
-	Account   string   `json:"account"`
-	Out       *bool    `json:"out"`
-	Reviewers []string `json:"reviewers"`
+	// Reviewer, Account and Out address a reviewer account. Block says
+	// whether one repository waits for Reviewer while its account is out:
+	// one reviewer at a time, so a change never replaces the others.
+	Reviewer string `json:"reviewer"`
+	Account  string `json:"account"`
+	Out      *bool  `json:"out"`
+	Block    *bool  `json:"block"`
 }
 
 // handleAction runs one action and returns the refreshed snapshot, so the UI
@@ -243,11 +244,11 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "block-when-out":
-		if req.Reviewers == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "reviewers must be a list"})
+		if req.Reviewer == "" || req.Block == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "block-when-out needs a reviewer and block true or false"})
 			return
 		}
-		err = s.actor.SetBlockWhenOut(ctx, req.Repo, req.Reviewers)
+		err = s.actor.SetBlockWhenOut(ctx, req.Repo, req.Reviewer, *req.Block)
 	case "enroll":
 		if req.Clear {
 			err = s.actor.ClearEnrollment(ctx, req.Repo, req.ExpectedRev)

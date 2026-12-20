@@ -322,9 +322,34 @@ func (s *Service) SetBlockWhenOut(ctx context.Context, repo string, reviewers []
 			logins = append(logins, co.Login)
 		}
 	}
+	return s.updateBlockWhenOut(ctx, repo, func([]string) []string { return logins })
+}
+
+// BlockWhenOut sets whether repo waits for one reviewer while its account
+// is out, leaving the choices for every other reviewer as they are.
+func (s *Service) BlockWhenOut(ctx context.Context, repo, reviewer string, block bool) (ReviewerView, error) {
+	repo = NormalizeRepo(repo)
+	if err := checkRepoShape(repo); err != nil {
+		return ReviewerView{}, err
+	}
+	co, err := accountReviewer(reviewer)
+	if err != nil {
+		return ReviewerView{}, err
+	}
+	return s.updateBlockWhenOut(ctx, repo, func(cur []string) []string {
+		out := slices.DeleteFunc(slices.Clone(cur), func(login string) bool { return sameBot(login, co.Login) })
+		if block {
+			out = append(out, co.Login)
+		}
+		return out
+	})
+}
+
+func (s *Service) updateBlockWhenOut(ctx context.Context, repo string, next func([]string) []string) (ReviewerView, error) {
 	now := s.clock().UTC()
 	_, err := s.store.Update(ctx, func(st *State) error {
 		ov, _ := st.RepoOverride(repo)
+		logins := next(ov.BlockWhenOut)
 		if sameLogins(ov.BlockWhenOut, logins) {
 			return ErrNoChange
 		}

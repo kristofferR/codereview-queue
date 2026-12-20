@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -247,6 +248,16 @@ func coReviewInProgressOnHead(obs Observation, login string) bool {
 		}
 	}
 	return false
+}
+
+// coRunningOnHead reports a review of the observed head that has started and
+// not finished: an in-progress summary or a running review check. It still
+// counts when the account is out, since the review may yet deliver.
+func coRunningOnHead(obs Observation, login string) bool {
+	if coReviewInProgressOnHead(obs, login) {
+		return true
+	}
+	return slices.ContainsFunc(coChecks(obs, login), func(c CheckSeen) bool { return c.Verdict == dialect.CheckInProgress })
 }
 
 // CoActiveThisRound reports whether login shows activity bound to this round —

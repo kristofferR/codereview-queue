@@ -418,7 +418,11 @@ func coAwareDedupe(r state.Round, obs Observation, p Policy, now time.Time, prim
 		// running on this head. Without it the round dedupes to completed while
 		// the co-review is still in flight, discarding the findings it is about
 		// to publish.
-		unable := cp.Out || coUnableSince(obs, cp.Login, coSelfHealCutoff(r, cp.Login)) || coCheckUnable(obs, cp.Login)
+		// A waived reviewer is let go unless a review of this head is already
+		// running. One the repository still requires while its account is
+		// out keeps the round open, so it is asked once the account is back.
+		waived := cp.Out && !requiredBot(p, cp.Login) && !coRunningOnHead(obs, cp.Login)
+		unable := waived || coUnableSince(obs, cp.Login, coSelfHealCutoff(r, cp.Login)) || coCheckUnable(obs, cp.Login)
 		if !unable && (co.AutoActive || co.ActiveThisRound || carried || checksUnknown || len(co.Commands) > 0 || roundCoCommandID(r, cp.Login) != 0) {
 			wait = true
 			continue
@@ -428,7 +432,7 @@ func coAwareDedupe(r state.Round, obs Observation, p Policy, now time.Time, prim
 		// it reports the bot, and so the primary, unfinished — leaving Loop to
 		// time out and requeue into the same cycle. A bounded wait is the
 		// honest state: the bot has not spoken, and the deadline ends it.
-		if (primaryUnavailable || primaryDone) && requiredBot(p, cp.Login) {
+		if (primaryUnavailable || primaryDone || cp.Out) && requiredBot(p, cp.Login) {
 			wait = true
 		}
 	}

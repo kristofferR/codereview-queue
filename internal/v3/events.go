@@ -141,6 +141,10 @@ type Review struct {
 	Findings       []Finding  `json:"findings,omitempty"`
 	Body           string     `json:"body,omitempty"`
 	URL            string     `json:"url,omitempty"`
+	// AccountOut marks a check run saying the reviewer's account cannot
+	// review at all, such as a billing failure. Only the writer's account
+	// record reads it, so it is never journaled.
+	AccountOut bool `json:"-"`
 }
 
 type Resolution struct {

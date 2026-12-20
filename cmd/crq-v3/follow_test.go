@@ -177,3 +177,23 @@ func TestStandingRefusalStopsTheRound(t *testing.T) {
 		t.Fatalf("a delivered request still reads refused: %+v", d)
 	}
 }
+
+// Requirements the journal cannot take yet must not let a PR report done.
+func TestUnappliedFleetRequirementsHoldDone(t *testing.T) {
+	c := newControl(nil)
+	done := func() v3.Decision {
+		return v3.Decision{Pull: v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1}}, Action: "done"}
+	}
+	c.noteFollowed("o/r", errors.New("settle work receipt 3 on o/r#2 before changing policy"))
+	d := done()
+	c.showRefusals(&d)
+	if d.Action != "wait" || d.RecheckAt == nil || !strings.Contains(d.Reason, "settle work receipt 3") {
+		t.Fatalf("done under requirements the journal does not have yet: %+v", d)
+	}
+	c.noteFollowed("o/r", nil)
+	d = done()
+	c.showRefusals(&d)
+	if d.Action != "done" {
+		t.Fatalf("applied requirements still hold the PR: %+v", d)
+	}
+}

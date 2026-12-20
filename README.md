@@ -783,7 +783,8 @@ Macroscope's billing issue — crq marks that account out for every repository u
 While it is out, crq posts no trigger to it, and a required reviewer is *waived* instead of
 blocking. The exceptions are a repository that chose `--block-when-out` and the last required
 reviewer, which still block. An answer anywhere under that owner, or `crq reviewers restore`,
-brings it back. crq never spends a credit to find out. `crq reviewers lift` marks an account out by
+brings it back, and an open pull request that finished without it is queued to ask it once more.
+crq never spends a credit to find out. `crq reviewers lift` marks an account out by
 hand for a vendor that goes quiet without saying why. The dashboard shows each out account with a
 "Credits are back" button.
 A failure notice is different: when Codex answers crq's command with "Something went wrong. Try again

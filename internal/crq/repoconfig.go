@@ -320,7 +320,7 @@ func (s *Service) applyReviewerEdit(
 }
 
 func repoOverrideEmpty(ov RepoReviewers) bool {
-	return !ov.SetCoBots && !ov.SetRequired && !ov.PrimaryOff && !ov.SetOnce
+	return !ov.SetCoBots && !ov.SetRequired && !ov.PrimaryOff && !ov.SetOnce && len(ov.BlockWhenOut) == 0
 }
 
 // ClearReviewers returns repo to the fleet default.
@@ -696,12 +696,24 @@ func containsCoBot(bots []CoBotConfig, login string) bool {
 // the other half of reopenForChangedReviewers: the enqueue paths call it when
 // the PR turns out to be alive after all, which is the moment the round stops
 // being a harmless dead marker and starts being the thing that strands the PR.
+// A round that completed without a reviewer whose account is now back is
+// reopened the same way, and that reviewer is asked once on this head.
 func requeueIfReviewersChanged(st *State, r *Round) bool {
-	if r == nil || r.Phase != PhaseCompleted || !r.ReviewersChanged {
+	if r == nil || r.Phase != PhaseCompleted {
+		return false
+	}
+	back := st.WaiverLifted(*r)
+	if !r.ReviewersChanged && len(back) == 0 {
 		return false
 	}
 	if err := r.Reopen(); err != nil {
 		return false
+	}
+	for _, login := range back {
+		if !containsBot(r.ForceCoReviewers, login) {
+			r.ForceCoReviewers = append(r.ForceCoReviewers, login)
+		}
+		r.Note = "a reviewer this round was waived for has its account back"
 	}
 	st.PutRound(*r)
 	return true

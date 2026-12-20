@@ -254,6 +254,9 @@ func coReviewersSatisfied(r state.Round, obs Observation, p Policy, cutoff time.
 		if reviewedByBot(reviewedBy, cp.Login) || coReviewedRound(r, obs, cp.Login, cutoff) || p.doneForPR(obs, cp.Login) {
 			continue
 		}
+		if cp.Out && !requiredBot(p, cp.Login) {
+			continue // waived: its account is out, so its comment promises nothing
+		}
 		// The bot either gates by configuration, or participates via a
 		// round-window comment/clean summary; its notices (unable, acks,
 		// verdicts) do not count.

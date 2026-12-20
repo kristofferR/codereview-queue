@@ -98,7 +98,11 @@ func (c *control) followFleet(ctx context.Context) error {
 			}
 			return v3.Event{RuleEdit: &v3.RuleEdit{ID: rule.ID, Set: rule}}, nil
 		})
-		if err != nil && !errors.Is(err, errUnchanged) {
+		if errors.Is(err, errUnchanged) {
+			err = nil
+		}
+		c.noteFollowed(repo, err)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s requirements: %w", repo, err))
 		}
 	}
@@ -151,7 +155,7 @@ func (c *control) noteAccounts(ctx context.Context, policy v3.Policy, pull v3.Pu
 		login := strings.ToLower(policy.Reviewers[r.Reviewer].Login)
 		switch {
 		case login == "" || r.Observed.IsZero():
-		case r.Result == "notice" && dialect.V3AccountOut(login, r.Body):
+		case r.AccountOut || r.Result == "notice" && dialect.V3AccountOut(login, r.Body):
 			notes = append(notes, note{login, r.Observed, true})
 		case !r.Unbound && (r.Result == "clean" || r.Result == "findings"):
 			notes = append(notes, note{login, r.Observed, false})

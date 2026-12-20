@@ -34,6 +34,10 @@ type control struct {
 	// writer's own knowledge, so it is shown on decisions, never journaled.
 	refusedMu sync.Mutex
 	refused   map[string]refusal
+	// unfollowed holds, per repository, why the fleet record's current
+	// requirements are not in the journal yet. Until they are, no PR there
+	// may report done under the old ones.
+	unfollowed map[string]string
 }
 
 type refusal struct {
@@ -44,6 +48,19 @@ type refusal struct {
 // refusalPatience is how long a refusal must last before a round stops
 // waiting for the reviewer. A throttled request usually goes through by then.
 const refusalPatience = 5 * time.Minute
+
+func (c *control) noteFollowed(repo string, err error) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	if err == nil {
+		delete(c.unfollowed, repo)
+		return
+	}
+	if c.unfollowed == nil {
+		c.unfollowed = map[string]string{}
+	}
+	c.unfollowed[repo] = err.Error()
+}
 
 func (c *control) noteDispatch(name string, err error, now time.Time) {
 	c.refusedMu.Lock()
@@ -109,10 +126,15 @@ func (c *control) dispatchStatus(d *v3.Decision) {
 }
 
 // showRefusals marks reviewers this writer could not ask, and blocks a
-// round whose required reviewer has been refused for refusalPatience.
+// round whose required reviewer has been refused for refusalPatience. A
+// PR whose repository has requirements the journal cannot take yet waits.
 func (c *control) showRefusals(d *v3.Decision) {
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
+	if why, ok := c.unfollowed[d.Pull.Repo]; ok && d.Action == "done" {
+		next := time.Now().Add(30 * time.Second) // the next follow pass
+		d.Action, d.Reason, d.RecheckAt = "wait", "the fleet's reviewer requirements are not applied yet: "+why, &next
+	}
 	for i := range d.Reviewers {
 		r := &d.Reviewers[i]
 		refused, ok := c.refused[r.Name]

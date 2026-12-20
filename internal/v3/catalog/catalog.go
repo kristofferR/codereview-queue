@@ -176,7 +176,7 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 			r.Result = "failed"
 		}
 	case dialect.CheckUnable:
-		r.Result = "unavailable"
+		r.Result, r.AccountOut = "unavailable", true
 	default:
 		return v3.Review{}, false
 	}

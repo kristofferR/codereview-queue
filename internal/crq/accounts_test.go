@@ -67,3 +67,44 @@ func TestOutAccountIsWaivedExceptWhereItMustGate(t *testing.T) {
 		t.Fatal("a decision made under the waiver survived the restore")
 	}
 }
+
+// A round that completed without a reviewer whose account was out goes back
+// in the queue once the account is back, and asks that reviewer once.
+func TestRestoredAccountReopensWaivedRound(t *testing.T) {
+	const repo = "kristofferr/selfhq"
+	notice := time.Date(2026, 12, 16, 15, 0, 22, 0, time.UTC)
+	st := State{}
+	st.NoteCoUnable("greptile-apps[bot]", repo, 1890, notice)
+	cfg := accountsConfig(t, &st, repo, RepoReviewers{})
+	done := Round{Repo: repo, PR: 1892, Head: "abc1234", Phase: PhaseCompleted, Waived: cfg.Waived()}
+	st.PutRound(done)
+	if r := st.Round(repo, 1892); requeueIfReviewersChanged(&st, r) {
+		t.Fatal("a round reopened while its waived reviewer is still out")
+	}
+	st.RestoreAccount("greptile-apps", "kristofferr", "omarchy", notice.Add(time.Hour))
+	r := st.Round(repo, 1892)
+	if !requeueIfReviewersChanged(&st, r) {
+		t.Fatal("a round completed under a lifted waiver was not reopened")
+	}
+	if r = st.Round(repo, 1892); r.Phase != PhaseQueued || len(r.Waived) != 0 || !containsBot(r.ForceCoReviewers, "greptile-apps[bot]") {
+		t.Fatalf("reopened round = %+v", r)
+	}
+}
+
+// Accounts follow the newest answer whatever order the PRs are read in, and
+// a block-only override is a real override.
+func TestAnswerBeforeOlderNotice(t *testing.T) {
+	const repo = "kristofferr/selfhq"
+	notice := time.Date(2026, 12, 16, 15, 0, 22, 0, time.UTC)
+	st := State{}
+	if !st.NoteCoAnswerSeen("greptile-apps[bot]", repo, notice.Add(time.Hour)) {
+		t.Fatal("an answer with no notice on record was dropped")
+	}
+	st.NoteCoUnable("greptile-apps[bot]", "kristofferr/other", 7, notice)
+	if _, out := st.AccountOut("greptile-apps[bot]", repo); out {
+		t.Fatal("an older notice read later marked a working account out")
+	}
+	if repoOverrideEmpty(RepoReviewers{BlockWhenOut: []string{"greptile-apps[bot]"}}) {
+		t.Fatal("an override that only blocks while an account is out counts as empty")
+	}
+}

@@ -448,6 +448,25 @@ func TestInProgressSummaryIsParticipationOnly(t *testing.T) {
 	}
 }
 
+// A waived reviewer's running summary promises nothing, so it cannot hold
+// the gate that lets a clean primary summary complete the round.
+func TestWaivedReviewerCommentDoesNotGate(t *testing.T) {
+	fired := time.Date(2026, 8, 29, 13, 0, 0, 0, time.UTC)
+	head := "15d9ec9ab"
+	round := state.Round{Head: head, FiredAt: &fired}
+	running := dialect.BotEvent{Kind: dialect.EvCoInProgress, Bot: dialect.CodexBotLogin,
+		SHA: "15d9ec9", CommentID: 10, CreatedAt: fired.Add(time.Minute), UpdatedAt: fired.Add(2 * time.Minute)}
+	obs := Observation{Head: head, Open: true, Events: []dialect.BotEvent{running}}
+	p := Policy{Bot: "coderabbitai[bot]", CoReviewers: []CoReviewerPolicy{{Login: dialect.CodexBotLogin}}}
+	if coReviewersSatisfied(round, obs, p, fired, map[string]bool{}) {
+		t.Fatal("a running summary from an available reviewer must hold the gate")
+	}
+	p.CoReviewers[0].Out = true
+	if !coReviewersSatisfied(round, obs, p, fired, map[string]bool{}) {
+		t.Fatal("a waived reviewer held the clean-summary gate")
+	}
+}
+
 // TestDecideFireMultiBotPostCo: multiple always-mode co-reviewers post in one
 // fire step, ride the same dedupe resolution, and the deferred degrade carries
 // all of them without touching the fire slot.

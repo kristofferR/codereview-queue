@@ -560,6 +560,8 @@ instead of blocking:
 - A real answer still counts, its findings still gate, and it marks the account back.
 - A repository can wait for it instead (`--block-when-out`), and the last required reviewer is
   never waived. Either way the PR blocks until someone restores the account.
+- Once the account is back, an open PR whose round finished without it is queued again and that
+  reviewer is asked once.
 
 Silence alone never marks an account out: use `lift` for a reviewer that went quiet without a
 notice. Never post a trigger just to test whether credits are back. `crq reviewers REPO` shows

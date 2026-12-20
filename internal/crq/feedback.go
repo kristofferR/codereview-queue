@@ -1231,6 +1231,7 @@ func (s *Service) completeWaitRound(ctx context.Context, repo string, pr int, he
 		if err := r.Complete(); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, repo).Waived()
 		releaseSlot(st, QueueKey(repo, pr), ownerToken)
 		st.PutRound(*r)
 		changed = true

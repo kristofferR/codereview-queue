@@ -185,6 +185,10 @@ type Round struct {
 	// need one immediate trigger on an existing round. Once their command is
 	// recorded, normal per-bot dedupe makes the force harmless.
 	ForceCoReviewers []string `json:"force_co_reviewers,omitempty"`
+	// Waived names required reviewers this round completed without because
+	// their account was out. Once one is back the round answers for
+	// requirements that no longer hold, so enqueue reopens it.
+	Waived []string `json:"waived,omitempty"`
 
 	// ConfirmationAfter starts the single allowed same-head confirmation pass.
 	// Evidence predating it cannot confirm a fixer's dismissal. A replacement
@@ -1085,6 +1089,7 @@ func (r *Round) Reopen() error {
 	r.WaitDeadline = nil
 	r.RetryAt = nil
 	r.ReviewersChanged = false
+	r.Waived = nil
 	r.Note = "reviewer configuration changed"
 	return nil
 }
@@ -1641,13 +1646,32 @@ func (s *State) AccountOut(login, repo string) (CoUnableNote, bool) {
 	return note, ok && note.Unable()
 }
 
-// NoteCoAnswerSeen records that login answered on repo at at, which clears an
-// earlier notice under that owner. It writes only where a notice exists.
+// WaiverLifted names the reviewers r completed without whose account is back.
+func (s *State) WaiverLifted(r Round) []string {
+	var back []string
+	for _, login := range r.Waived {
+		if _, out := s.AccountOut(login, r.Repo); !out {
+			back = append(back, login)
+		}
+	}
+	return back
+}
+
+// NoteCoAnswerSeen records login's newest answer under repo's owner, which
+// clears an earlier notice there. It is kept with no notice on record too:
+// observation order across pull requests is arbitrary, and an older notice
+// read after a newer answer must not mark a working account out.
 func (s *State) NoteCoAnswerSeen(login, repo string, at time.Time) bool {
 	login, owner := coBotKey(login), repoOwner(repo)
-	cur, ok := s.CoUnable[login][owner]
-	if !ok || !at.After(cur.AnsweredAt) {
+	cur := s.CoUnable[login][owner]
+	if owner == "" || !at.After(cur.AnsweredAt) {
 		return false
+	}
+	if s.CoUnable == nil {
+		s.CoUnable = map[string]map[string]CoUnableNote{}
+	}
+	if s.CoUnable[login] == nil {
+		s.CoUnable[login] = map[string]CoUnableNote{}
 	}
 	cur.AnsweredAt = at.UTC()
 	s.CoUnable[login][owner] = cur

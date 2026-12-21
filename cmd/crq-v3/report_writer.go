@@ -22,6 +22,7 @@ type reportPlan struct {
 	revision          uint64
 	previous          uint64
 	rerunsUnavailable bool
+	adjust            report.Adjust
 }
 
 // Intake continues for unrelated repositories and PRs during GitHub reads.
@@ -35,7 +36,7 @@ func (p reportPlan) current(s *v3.State, now time.Time, receipt uint64) error {
 	if !p.verified(s) || s.LastReport(p.live.Key()) != receipt {
 		return errStaleReport
 	}
-	next, err := report.PlanAs(s, p.live, now, p.model)
+	next, err := report.PlanAs(s, p.live, now, p.model, p.adjust)
 	if err != nil || !reflect.DeepEqual(next, p.proposal) {
 		return errStaleReport
 	}
@@ -51,7 +52,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 	if err != nil {
 		return reportPlan{}, nil, errors.New("could not verify the current PR, repository admin and complete issue comments")
 	}
-	p := reportPlan{live: live, model: model, revision: seq}
+	p := reportPlan{live: live, model: model, revision: seq, adjust: c.holdDone}
 	c.store.Read(func(s *v3.State) {
 		if !p.verified(s) || s.LastReport(target.Key()) > seq {
 			err = errStaleReport
@@ -59,7 +60,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 		}
 		p.previous = s.LastReport(target.Key())
 		p.live.SummaryID = s.ReportSummaryID(target.Key())
-		p.proposal, err = report.PlanAs(s, p.live, time.Now().UTC(), model)
+		p.proposal, err = report.PlanAs(s, p.live, time.Now().UTC(), model, p.adjust)
 	})
 	if err != nil {
 		return reportPlan{}, nil, err

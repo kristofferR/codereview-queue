@@ -706,10 +706,18 @@ func requeueIfReviewersChanged(st *State, r *Round) bool {
 	if len(back) == 0 && (!r.ReviewersChanged || r.Phase == PhaseExpired) {
 		return false
 	}
+	// Only the returned reviewer is asked. A primary this round already asked
+	// had its chance, unless a reviewer change wants it asked again.
+	settled := !r.ReviewersChanged && !r.CoOnly
 	if err := r.Reopen(); err != nil {
 		return false
 	}
+	if len(back) > 0 {
+		r.PrimarySettled = r.PrimarySettled || settled
+	}
 	for _, login := range back {
+		note, _ := st.AccountOut(login, r.Repo)
+		r.AskAgain(login, note.Back())
 		if !containsBot(r.ForceCoReviewers, login) {
 			r.ForceCoReviewers = append(r.ForceCoReviewers, login)
 		}

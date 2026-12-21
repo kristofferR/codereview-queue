@@ -321,3 +321,58 @@ func TestGreptileCreditPauseIsRecordedForTheDashboard(t *testing.T) {
 		t.Fatalf("CoUnable = %+v, want the credit pause on %s#%d", st.CoUnable, repo, pr)
 	}
 }
+
+// Greptile stops answering when its credits run out, so its last trigger can
+// stay unanswered. Restoring the account asks it once more on that head,
+// whether the round went on without it or expired waiting, and never asks
+// the primary again.
+func TestGreptileReplayRestoredAccountIsAskedAgainOnce(t *testing.T) {
+	for name, waits := range map[string]bool{"waived": false, "expired": true} {
+		t.Run(name, func(t *testing.T) {
+			base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+			f := newCoReplayFixture(t, base, func(cfg *Config) {
+				greptileOnly(t, true, "CRQ_COBOT_GREPTILE_TRIGGER", "always")(cfg)
+				cfg.Reviewers = buildReviewers(cfg.Bot, cfg.ReviewCommand, cfg.RequiredBots, cfg.CoBots, false)
+			})
+			repo, pr, sha := "o/r", 48, "3ee8653629153f67c8d1a3abf8de7d7a1c914635"
+			f.openPull(repo, pr, sha)
+			f.setCommitDate(sha, base.Add(-time.Hour))
+			if waits {
+				if _, err := f.svc.BlockWhenOut(f.ctx, repo, "greptile", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.enqueue(repo, pr)
+			f.pump()
+			f.clk.advance(time.Minute)
+			f.greptileComment(repo, pr, 600, corpusMessage(t, "greptile/credits-exhausted.md"), f.clk.now())
+			f.botReview(repo, pr, 700, sha, f.clk.now())
+			for range 4 {
+				f.clk.advance(20 * time.Minute)
+				f.pump()
+			}
+			want := PhaseCompleted
+			if waits {
+				want = PhaseExpired
+			}
+			if r := f.round(repo, pr); r.Phase != want {
+				t.Fatalf("round while the account is out = %+v, want %s", r, want)
+			}
+			if _, err := f.svc.RestoreAccount(f.ctx, "greptile", "o"); err != nil {
+				t.Fatal(err)
+			}
+			f.clk.advance(time.Minute)
+			f.enqueue(repo, pr)
+			for range 3 {
+				f.pump()
+				f.clk.advance(3 * time.Minute)
+			}
+			if got := f.coPostedBody(repo, pr, "@greptile"); got != 2 {
+				t.Fatalf("Greptile was asked %d times in all, want once before and once after the restore", got)
+			}
+			if got := f.coPostedBody(repo, pr, f.cfg.ReviewCommand); got != 1 {
+				t.Fatalf("the primary was asked %d times on this head, want once", got)
+			}
+		})
+	}
+}

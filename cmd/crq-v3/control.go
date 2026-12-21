@@ -114,9 +114,7 @@ func (c *control) runner(repo string) string {
 
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
-	if why, next := c.unapplied(*d); why != "" {
-		d.Action, d.Reason, d.RecheckAt = "wait", why, next
-	}
+	c.holdDone(d)
 	c.showRefusals(d)
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
 	d.AutofixRunner = c.runner(d.Pull.Repo)
@@ -139,6 +137,13 @@ func (c *control) unapplied(d v3.Decision) (why string, next *time.Time) {
 	}
 	at := time.Now().Add(30 * time.Second) // the next follow pass
 	return "the fleet's reviewer requirements are not applied yet: " + refused, &at
+}
+
+// holdDone turns done into wait while d's repository has such requirements.
+func (c *control) holdDone(d *v3.Decision) {
+	if why, next := c.unapplied(*d); why != "" {
+		d.Action, d.Reason, d.RecheckAt = "wait", why, next
+	}
 }
 
 // showRefusals marks reviewers this writer could not ask, and blocks a
@@ -325,7 +330,7 @@ func (c *control) reads(mux *http.ServeMux) {
 		repo, pr := target(r)
 		var summary string
 		var err error
-		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC()) })
+		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC(), c.holdDone) })
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -392,7 +397,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &live) {
 			return
 		}
-		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now) })
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now, c.holdDone) })
 	})
 	mux.HandleFunc("PUT /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		var p v3.Policy

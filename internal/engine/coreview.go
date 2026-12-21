@@ -76,12 +76,16 @@ func coCutoff(r state.Round, login string) time.Time {
 // when crq first saw this head, so unlike the commit timestamp it cannot point
 // at an earlier head after a force-push or reset. A co-reviewer can report that
 // it is unable to finish while the round waits for the primary fire slot; that
-// answer must still suppress a later nudge.
+// answer must still suppress a later nudge. It stops counting once the
+// reviewer's account is back and crq is to ask it again.
 func coSelfHealCutoff(r state.Round, login string) time.Time {
 	cut := coCutoff(r, login)
 	enqueued := r.EnqueuedAt.UTC()
 	if !enqueued.IsZero() && (cut.IsZero() || enqueued.Before(cut)) {
 		cut = enqueued
+	}
+	if again := r.Co(login).AskAgainAfter; again != nil && again.After(cut) {
+		cut = again.UTC()
 	}
 	return cut
 }

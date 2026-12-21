@@ -244,6 +244,10 @@ type CoBotRound struct {
 	// an account for reads as working — crq asks, records that it asked, and
 	// nothing ever answers. Only this field is about the bot.
 	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+	// AskAgainAfter is when this reviewer's account came back while it still
+	// owed this head an answer. Commands and cannot-review notices from
+	// before then no longer keep crq from asking it.
+	AskAgainAfter *time.Time `json:"ask_again_after,omitempty"`
 
 	// unknown carries members a newer binary wrote inside this record. Round's
 	// carrier cannot: it sees "cobots" as a member it knows and hands the map
@@ -254,7 +258,7 @@ type CoBotRound struct {
 
 func (c CoBotRound) empty() bool {
 	return c.CommandID == 0 && c.CommandedAt == nil && c.ClaimedAt == nil &&
-		c.SeenActiveAt == nil && !c.ActivityCarried && c.AnsweredAt == nil &&
+		c.SeenActiveAt == nil && !c.ActivityCarried && c.AnsweredAt == nil && c.AskAgainAfter == nil &&
 		len(c.unknown) == 0
 }
 
@@ -305,6 +309,19 @@ func (r *Round) SetCoCommand(login string, commandID int64, at time.Time) {
 	t := at.UTC()
 	c.CommandedAt = &t
 	c.ClaimedAt = nil
+	r.setCo(login, c)
+}
+
+// AskAgain lets crq ask login once more on this head, unless it already
+// answered. back is when its account returned. The command it never answered
+// is forgotten, and older ones on the pull request stop counting.
+func (r *Round) AskAgain(login string, back time.Time) {
+	c := r.Co(login)
+	if c.AnsweredAt != nil {
+		return
+	}
+	t := back.UTC()
+	c.CommandID, c.CommandedAt, c.AskAgainAfter = 0, nil, &t
 	r.setCo(login, c)
 }
 
@@ -1576,6 +1593,14 @@ type CoUnableNote struct {
 
 // Unable reports whether the account is out: nothing has brought it back since.
 func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) }
+
+// Back is when an answer or a person last brought the account back.
+func (n CoUnableNote) Back() time.Time {
+	if n.RestoredAt.After(n.AnsweredAt) {
+		return n.RestoredAt
+	}
+	return n.AnsweredAt
+}
 
 // Evidence names the notice that marked the account out, or "" when a
 // person did.

@@ -21,10 +21,25 @@ const (
 	bodyLimit = 60_000
 )
 
+// Adjust changes a decision before it is rendered, for what only the writer
+// knows and the journal does not hold.
+type Adjust func(*v3.Decision)
+
+func decide(s *v3.State, repo string, pr int, now time.Time, adjust []Adjust) (v3.Decision, error) {
+	d, err := s.Why(repo, pr, now)
+	if err != nil {
+		return d, err
+	}
+	for _, f := range adjust {
+		f(&d)
+	}
+	return d, nil
+}
+
 // Summary renders an advisory comment. Its text is stable while the decision
 // and evidence stay the same, even as the clock advances.
-func Summary(s *v3.State, repo string, pr int, now time.Time) (string, error) {
-	d, err := s.Why(repo, pr, now)
+func Summary(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (string, error) {
+	d, err := decide(s, repo, pr, now, adjust)
 	if err != nil {
 		return "", err
 	}

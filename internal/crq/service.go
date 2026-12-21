@@ -2766,11 +2766,15 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 		selfHealAt = round.EnqueuedAt.UTC()
 	}
 	for _, cp := range cfg.policy().CoReviewerPolicies() {
+		commandsFrom := selfHealAt
+		if again := round.Co(cp.Login).AskAgainAfter; again != nil && again.After(commandsFrom) {
+			commandsFrom = *again
+		}
 		if round.Co(cp.Login).CommandID != 0 || (dialect.IsCodexBot(cp.Login) && round.CodexCommandID != 0) {
 			if !engine.DecideCoRetry(round, obs, cp, now) {
 				continue
 			}
-		} else if !engine.DecideCoPost(round, obs, cp, engine.CoCommandSince(obs, cp.Login, selfHealAt), selfHealAt, now) {
+		} else if !engine.DecideCoPost(round, obs, cp, engine.CoCommandSince(obs, cp.Login, commandsFrom), selfHealAt, now) {
 			continue
 		}
 		// Claim the post under CAS BEFORE the network call: this sweep path is

@@ -82,7 +82,10 @@ func TestRestoredAccountReopensWaivedRound(t *testing.T) {
 	st := State{}
 	st.NoteCoUnable("greptile-apps[bot]", repo, 1890, notice)
 	cfg := accountsConfig(t, &st, repo, RepoReviewers{})
-	done := Round{Repo: repo, PR: 1892, Head: "abc1234", Phase: PhaseCompleted, Waived: cfg.Waived()}
+	fired := notice.Add(-time.Minute)
+	done := Round{Repo: repo, PR: 1892, Head: "abc1234", Phase: PhaseCompleted, Waived: cfg.Waived(), FiredAt: &fired}
+	done.SetCoCommand("greptile-apps[bot]", 41, fired)
+	done.SetCoCommand("chatgpt-codex-connector[bot]", 42, fired)
 	st.PutRound(done)
 	if r := st.Round(repo, 1892); requeueIfReviewersChanged(&st, r) {
 		t.Fatal("a round reopened while its waived reviewer is still out")
@@ -94,6 +97,10 @@ func TestRestoredAccountReopensWaivedRound(t *testing.T) {
 	}
 	if r = st.Round(repo, 1892); r.Phase != PhaseQueued || len(r.Waived) != 0 || !containsBot(r.ForceCoReviewers, "greptile-apps[bot]") {
 		t.Fatalf("reopened round = %+v", r)
+	}
+	// Greptile alone is asked: not the primary, nor Codex a second time.
+	if !r.PrimarySettled || r.Co("greptile-apps[bot]").CommandID != 0 || r.Co("chatgpt-codex-connector[bot]").CommandID != 42 {
+		t.Fatalf("the restore asks more than the returned reviewer: %+v", r)
 	}
 }
 

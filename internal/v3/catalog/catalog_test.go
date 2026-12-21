@@ -125,6 +125,9 @@ func TestChecksMatchAppNameAndCommit(t *testing.T) {
 			if !ReviewerCheck(p, run) || ok != (tc.result != "") || ok && (got.Reviewer != tc.reviewer || got.Result != tc.result) {
 				t.Fatalf("%s: got %q %q, want %q %q", tc.file, got.Reviewer, got.Result, tc.reviewer, tc.result)
 			}
+			if billing := strings.Contains(tc.file, "billing"); got.AccountOut != billing {
+				t.Fatalf("%s: account out = %v, want %v", tc.file, got.AccountOut, billing)
+			}
 			for i := range 3 {
 				other := run
 				switch i {

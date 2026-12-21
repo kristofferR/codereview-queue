@@ -9,6 +9,7 @@ export function ReposRoute() {
     <ReposPage
       repos={snapshot.repos}
       bots={snapshot.bots}
+      accounts={snapshot.accounts}
       held={snapshot.overview.held}
       onSnapshot={setSnapshot}
     />

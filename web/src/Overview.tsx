@@ -1,7 +1,9 @@
+import { Link } from "@tanstack/react-router";
 import { Pause, Settings2, XCircle } from "lucide-react";
 import { useState } from "react";
+import { byHand, displayName, isAccountOf, outLine, reach } from "./accounts";
 import { act } from "./actions";
-import type { BotCard, Event as EventItem, Overview, RepoRow, Snapshot } from "./api";
+import type { AccountOut, BotCard, Event as EventItem, Overview, RepoRow, Snapshot } from "./api";
 import { Confirm } from "./Confirm";
 import { HOLD_ACTIONS_ENABLED } from "./features";
 import { QuickSettings } from "./QuickSettings";
@@ -49,12 +51,14 @@ export function OverviewPage({
   events,
   repos,
   bots,
+  accounts,
   onSnapshot,
 }: {
   ov: Overview;
   events: EventItem[];
   repos: RepoRow[];
   bots: BotCard[];
+  accounts: AccountOut[];
   onSnapshot?: (s: Snapshot) => void;
 }) {
   const now = useNow();
@@ -67,6 +71,7 @@ export function OverviewPage({
   const [warning, setWarning] = useState<string | null>(null);
   const [prioritizingKey, setPrioritizingKey] = useState<string | null>(null);
   const { run: runPrioritize, running: prioritizing, error: prioritizeError } = useOperation();
+  const { run: runRestore, running: restoring, error: restoreError } = useOperation();
 
   const run = (reason: string) => {
     if (!pending) return;
@@ -76,6 +81,15 @@ export function OverviewPage({
         onSnapshot?.(snapshot);
         setWarning(nextWarning ?? null);
         setPending(null);
+      },
+    });
+  };
+  const restore = (a: AccountOut) => {
+    setWarning(null);
+    runRestore(act("account", { reviewer: a.name, account: a.account, out: false }), {
+      onSuccess: ({ snapshot, warning: nextWarning }) => {
+        onSnapshot?.(snapshot);
+        setWarning(nextWarning ?? null);
       },
     });
   };
@@ -121,6 +135,46 @@ export function OverviewPage({
   return (
     <main className="mx-auto max-w-[1400px] px-6 pt-4.5 pb-16">
       <Banner ov={ov} now={now} />
+      {accounts.map((a) => {
+        const manual = byHand(a);
+        return (
+          <div
+            key={`account-${a.name}-${a.account}`}
+            className="mb-3.5 flex flex-wrap items-center gap-3 rounded-[10px] border border-l-4 border-bad-edge border-l-bad bg-bad-bg px-4 py-2.5 text-[13.5px]"
+          >
+            <Pill tone="bad">Out of credits</Pill>
+            <span className="min-w-0">
+              <b className="font-semibold">{displayName(a.name)}</b> is {outLine(a)}
+              {manual && `, ${manual}`}
+              <span className="ml-2 text-mut">
+                {reach(a, bots.find((b) => isAccountOf(a, b))?.command)}
+              </span>
+            </span>
+            <span className="ml-auto flex shrink-0 items-center gap-3 text-[12.5px] font-semibold">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => restore(a)}
+                title={`${displayName(a.name)} is required again on every repository under ${a.account}`}
+                className="text-acc hover:underline disabled:opacity-45"
+              >
+                Credits are back
+              </button>
+              <Link to="/bots" className="text-acc hover:underline">
+                Bots →
+              </Link>
+            </span>
+          </div>
+        );
+      })}
+      {restoreError && (
+        <div
+          role="alert"
+          className="mb-3.5 rounded-[10px] border border-bad-edge bg-bad-bg px-4 py-2.5 text-[13px] text-bad"
+        >
+          Could not restore the account: {restoreError}
+        </div>
+      )}
       {ov.attention.map((a) => (
         <div
           key={`${a.kind}-${a.subject ?? ""}-${a.text}`}

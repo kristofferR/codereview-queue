@@ -212,6 +212,7 @@ func (c Config) ForRepo(ov RepoReviewers) Config {
 	if ov.SetOnce {
 		c.OnceBots = append([]string(nil), ov.Once...)
 	}
+	c.BlockWhenOut = append([]string(nil), ov.BlockWhenOut...)
 	if !ov.SetCoBots && !ov.SetRequired && !ov.PrimaryOff {
 		return c
 	}
@@ -366,14 +367,70 @@ func containsBot(logins []string, login string) bool {
 // per-host file that predates any of this; the fleet record is one answer every
 // host shares; the repository override is the most specific and wins outright.
 func (s *Service) cfgFor(st State, repo string) Config {
-	base := s.cfg.WithFleet(st.Fleet).withSolver(st.EffectiveSolver(repo))
-	ov, ok := st.RepoOverride(repo)
-	if !ok {
-		return base
+	out := s.cfg.WithFleet(st.Fleet).withSolver(st.EffectiveSolver(repo))
+	if ov, ok := st.RepoOverride(repo); ok {
+		out = out.ForRepo(ov)
+		out.OverrideAt = ov.UpdatedAt
 	}
-	out := base.ForRepo(ov)
-	out.OverrideAt = ov.UpdatedAt
+	return out.withAccounts(st, repo)
+}
+
+// withAccounts reads which of repo's free reviewers have an account that is
+// out from st, so a caller that has just recorded a notice or an answer
+// decides from what it recorded.
+func (c Config) withAccounts(st State, repo string) Config {
+	c.AccountsOut = nil
+	if repo == "" {
+		return c
+	}
+	for _, r := range c.Reviewers {
+		if note, ok := st.AccountOut(r.Login, repo); ok && !r.Metered() {
+			if c.AccountsOut == nil {
+				c.AccountsOut = map[string]CoUnableNote{}
+			}
+			c.AccountsOut[dialect.NormalizeBotName(r.Login)] = note
+		}
+	}
+	return c
+}
+
+func (c Config) accountOut(login string) bool {
+	_, out := c.AccountsOut[dialect.NormalizeBotName(login)]
 	return out
+}
+
+// requiredOut returns the required reviewers whose account is out, whether
+// this repository continues without them or waits.
+func (c Config) requiredOut() []string {
+	var out []string
+	for _, r := range c.Reviewers {
+		if r.Required && c.accountOut(r.Login) {
+			out = append(out, r.Login)
+		}
+	}
+	return out
+}
+
+// Waived returns the reviewers this repository continues without because
+// their account is out, in configuration order. The last required reviewer is
+// never waived, so a repository whose every gate is out waits rather than
+// converging on nobody's review.
+func (c Config) Waived() []string {
+	var waived []string
+	gates := 0
+	for _, r := range c.Reviewers {
+		if !r.Required {
+			continue
+		}
+		gates++
+		if c.accountOut(r.Login) && !containsBot(c.BlockWhenOut, r.Login) {
+			waived = append(waived, r.Login)
+		}
+	}
+	if len(waived) == gates {
+		return nil
+	}
+	return waived
 }
 
 // WithFleet applies the fleet's recorded defaults to this host's configuration.
@@ -453,10 +510,28 @@ func (c Config) WithFleet(fd FleetDefaults) Config {
 // primary, the co-reviewers and the required set for every repository that has
 // no override of its own, so asking only about the override let a fleet change
 // that had already reported success be overtaken by the decision it replaced.
+// The account record counts too: it decides which required reviewers are
+// waived and which may be asked at all.
 func reviewersChanged(st *State, repo string, cfg Config) bool {
 	ov, _ := st.RepoOverride(repo)
 	return stampChanged(ov.UpdatedAt, cfg.OverrideAt) ||
-		stampChanged(st.Fleet.UpdatedAt, cfg.FleetAt)
+		stampChanged(st.Fleet.UpdatedAt, cfg.FleetAt) ||
+		!sameAccountsOut(cfg.AccountsOut, cfg.withAccounts(*st, repo).AccountsOut)
+}
+
+// sameAccountsOut compares which reviewers are out, not the notes: an
+// account going out or coming back changes who is waived, so a write
+// decided under the old set must not commit.
+func sameAccountsOut(a, b map[string]CoUnableNote) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for login := range a {
+		if _, ok := b[login]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // stampChanged compares a record's write time with the one a configuration was

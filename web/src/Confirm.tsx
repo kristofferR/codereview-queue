@@ -13,7 +13,10 @@ export function Confirm({
   confirmLabel,
   danger,
   needsReason,
+  optionalReason,
   reasonLabel,
+  fields,
+  confirmDisabled,
   busy,
   error,
   onConfirm,
@@ -24,7 +27,12 @@ export function Confirm({
   confirmLabel: string;
   danger?: boolean;
   needsReason?: boolean;
+  /** Ask for a reason without requiring one. */
+  optionalReason?: boolean;
   reasonLabel?: string;
+  /** Inputs the confirmation needs besides a reason; the caller owns their state. */
+  fields?: ReactNode;
+  confirmDisabled?: boolean;
   busy?: boolean;
   error?: string | null;
   onConfirm: (reason: string) => void;
@@ -47,7 +55,9 @@ export function Confirm({
           <div className="mt-2 text-[13px] text-mut">{body}</div>
         </DialogDescription>
 
-        {needsReason && (
+        {fields}
+
+        {(needsReason || optionalReason) && (
           <label className="mt-3 block">
             <span className="text-[12.5px] font-medium">{reasonLabel ?? "Reason"}</span>
             <input
@@ -68,7 +78,7 @@ export function Confirm({
         <div className="mt-4 flex items-center gap-2.5">
           <button
             type="button"
-            disabled={busy || blocked}
+            disabled={busy || blocked || confirmDisabled}
             onClick={() => onConfirm(reason.trim())}
             className={`rounded-lg px-4 py-1.5 text-[13px] font-semibold text-white disabled:opacity-45 ${
               danger ? "bg-bad hover:brightness-110" : "bg-ink hover:bg-[#2E3C4E]"

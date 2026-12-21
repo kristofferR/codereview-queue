@@ -10,6 +10,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/engine"
 	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
+	crqstate "github.com/kristofferR/codereview-queue/internal/state"
 )
 
 // ReviewerView is how one repository's reviewers read after its override is
@@ -19,10 +20,6 @@ type ReviewerView struct {
 	// Overridden says whether this repository has its own configuration or is
 	// simply following the fleet default.
 	Overridden bool `json:"overridden"`
-	// V3Owner says crq-v3 reviews this repository from its own rules. The
-	// rest is v2's own configuration, which has to keep matching the
-	// writer's baseline. The writer's deadline and skip rules are not shown.
-	V3Owner bool `json:"v3_owner,omitempty"`
 	// Lagging names hosts that are driving this queue without understanding
 	// per-repo overrides — an older binary loads the field, writes it back
 	// untouched, and keeps deciding from its own fleet-wide configuration. The
@@ -39,6 +36,14 @@ type ReviewerView struct {
 	UpdatedAt         string           `json:"updated_at,omitempty"`
 	By                string           `json:"by,omitempty"`
 	Reviewers         []ReviewerDetail `json:"reviewers"`
+	// V3Writer says a crq-v3 writer reviews this repository. It follows this
+	// record: its own rules add deadlines and budgets, never requirements.
+	V3Writer bool `json:"v3_writer,omitempty"`
+	// Accounts are the out accounts of this repository's reviewers.
+	Accounts []AccountView `json:"accounts,omitempty"`
+	// LaggingAccounts names hosts that still wait for, and trigger, a
+	// reviewer whose account is out.
+	LaggingAccounts []string `json:"lagging_accounts,omitempty"`
 }
 
 // ReviewerDetail is one reviewer as it will actually be used.
@@ -51,6 +56,11 @@ type ReviewerDetail struct {
 	Trigger  string `json:"trigger,omitempty"`
 	// Once says it reviews each pull request once rather than every push.
 	Once bool `json:"once,omitempty"`
+	// IfOut is what this repository does while the reviewer's account is out:
+	// continue without it, or block until it is back.
+	IfOut string `json:"if_out,omitempty"`
+	// Waived says this repository is continuing without it right now.
+	Waived bool `json:"waived,omitempty"`
 }
 
 // Reviewers reports the reviewers that will run on repo.
@@ -67,7 +77,7 @@ func (s *Service) Reviewers(ctx context.Context, repo string) (ReviewerView, err
 		return ReviewerView{}, err
 	}
 	cfg := s.cfgFor(st, repo)
-	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot, V3Owner: v3Fenced(&st, repo)}
+	view := ReviewerView{Repo: repo, Reviewers: []ReviewerDetail{}, Primary: cfg.Bot, V3Writer: v3Fenced(&st, repo)}
 	view.Lagging = st.LaggingWriters(CapsRepoOverrides, s.clock().UTC())
 	if ov, ok := st.RepoOverride(repo); ok {
 		view.Overridden = true
@@ -80,14 +90,29 @@ func (s *Service) Reviewers(ctx context.Context, repo string) (ReviewerView, err
 			view.UpdatedAt = ov.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
 		}
 	}
+	waived := cfg.Waived()
 	for _, r := range cfg.Reviewers {
-		view.Reviewers = append(view.Reviewers, ReviewerDetail{
+		detail := ReviewerDetail{
 			Login:    r.Login,
 			Budget:   string(r.Budget),
 			Required: r.Required,
 			Trigger:  string(r.Trigger),
 			Once:     containsBot(cfg.OnceBots, r.Login),
-		})
+			Waived:   containsBot(waived, r.Login),
+		}
+		if !r.Metered() {
+			detail.IfOut = "continue"
+			if containsBot(cfg.BlockWhenOut, r.Login) {
+				detail.IfOut = "block"
+			}
+		}
+		view.Reviewers = append(view.Reviewers, detail)
+		if note, ok := cfg.AccountsOut[dialect.NormalizeBotName(r.Login)]; ok {
+			view.Accounts = append(view.Accounts, newAccountView(r.Login, repoOwner(repo), note))
+		}
+	}
+	if len(view.Accounts) > 0 {
+		view.LaggingAccounts = st.LaggingWriters(crqstate.CapsAccountOut, s.clock().UTC())
 	}
 	return view, nil
 }
@@ -103,9 +128,6 @@ func (s *Service) SetReviewOnce(ctx context.Context, repo string, once []string)
 	}
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
-		if err := requireV2Reviewers(st, repo); err != nil {
-			return err
-		}
 		resolved, err := resolveOnceLogins(once, s.cfgFor(*st, repo).Bot, "--once")
 		if err != nil {
 			return err
@@ -158,9 +180,6 @@ func (s *Service) PreviewReviewers(ctx context.Context, repo string, coBots, req
 	if err != nil {
 		return FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&st, repo); err != nil {
-		return FleetImpact{}, err
-	}
 	_, before, after, changed, err := s.applyReviewerEdit(st, repo, coBots, setCoBots, required, primary)
 	if err != nil {
 		return FleetImpact{}, err
@@ -200,9 +219,6 @@ func (s *Service) SetReviewersAt(
 	if err := checkFleetPreviewRevision(loaded, expectedRev); err != nil {
 		return ReviewerView{}, FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&loaded, repo); err != nil {
-		return ReviewerView{}, FleetImpact{}, err
-	}
 	_, before, after, changed, err := s.applyReviewerEdit(loaded, repo, coBots, setCoBots, required, primary)
 	if err != nil {
 		return ReviewerView{}, FleetImpact{}, err
@@ -218,10 +234,6 @@ func (s *Service) SetReviewersAt(
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
 		if err := checkFleetPreviewRevision(*st, expectedRev); err != nil {
-			return err
-		}
-		// A cutover can land between the preview above and this write.
-		if err := requireV2Reviewers(st, repo); err != nil {
 			return err
 		}
 		ov, was, is, changed, err := s.applyReviewerEdit(*st, repo, coBots, setCoBots, required, primary)
@@ -308,7 +320,7 @@ func (s *Service) applyReviewerEdit(
 }
 
 func repoOverrideEmpty(ov RepoReviewers) bool {
-	return !ov.SetCoBots && !ov.SetRequired && !ov.PrimaryOff && !ov.SetOnce
+	return !ov.SetCoBots && !ov.SetRequired && !ov.PrimaryOff && !ov.SetOnce && len(ov.BlockWhenOut) == 0
 }
 
 // ClearReviewers returns repo to the fleet default.
@@ -326,9 +338,6 @@ func (s *Service) PreviewClearReviewers(ctx context.Context, repo string) (Fleet
 	}
 	st, _, err := s.store.Load(ctx)
 	if err != nil {
-		return FleetImpact{}, err
-	}
-	if err := requireV2Reviewers(&st, repo); err != nil {
 		return FleetImpact{}, err
 	}
 	impact, _, err := s.analyzeClearReviewers(ctx, st, repo)
@@ -351,9 +360,6 @@ func (s *Service) ClearReviewersAt(ctx context.Context, repo string, expectedRev
 	if err := checkFleetPreviewRevision(loaded, expectedRev); err != nil {
 		return ReviewerView{}, FleetImpact{}, err
 	}
-	if err := requireV2Reviewers(&loaded, repo); err != nil {
-		return ReviewerView{}, FleetImpact{}, err
-	}
 	impact, open, err := s.analyzeClearReviewers(ctx, loaded, repo)
 	if err != nil {
 		return ReviewerView{}, FleetImpact{}, err
@@ -361,9 +367,6 @@ func (s *Service) ClearReviewersAt(ctx context.Context, repo string, expectedRev
 	now := s.clock().UTC()
 	state, err := s.store.Update(ctx, func(st *State) error {
 		if err := checkFleetPreviewRevision(*st, expectedRev); err != nil {
-			return err
-		}
-		if err := requireV2Reviewers(st, repo); err != nil {
 			return err
 		}
 		// Clearing returns the repository to the FLEET default, so that is what
@@ -693,12 +696,30 @@ func containsCoBot(bots []CoBotConfig, login string) bool {
 // the other half of reopenForChangedReviewers: the enqueue paths call it when
 // the PR turns out to be alive after all, which is the moment the round stops
 // being a harmless dead marker and starts being the thing that strands the PR.
+// A round that completed or expired without a reviewer whose account is now
+// back is reopened the same way, and that reviewer is asked once on this head.
 func requeueIfReviewersChanged(st *State, r *Round) bool {
-	if r == nil || r.Phase != PhaseCompleted || !r.ReviewersChanged {
+	if r == nil || r.Phase != PhaseCompleted && r.Phase != PhaseExpired {
 		return false
 	}
+	back := st.WaiverLifted(*r)
+	if len(back) == 0 && (!r.ReviewersChanged || r.Phase == PhaseExpired) {
+		return false
+	}
+	// Only the returned reviewer is asked. A primary this round already asked
+	// had its chance, unless a reviewer change wants it asked again.
+	settled := !r.ReviewersChanged && !r.CoOnly
 	if err := r.Reopen(); err != nil {
 		return false
+	}
+	if len(back) > 0 {
+		r.PrimarySettled = r.PrimarySettled || settled
+	}
+	for _, login := range back {
+		if !containsBot(r.ForceCoReviewers, login) {
+			r.ForceCoReviewers = append(r.ForceCoReviewers, login)
+		}
+		r.Note = "a reviewer this round was waived for has its account back"
 	}
 	st.PutRound(*r)
 	return true

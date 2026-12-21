@@ -995,3 +995,20 @@ func TestNormalizeRecognizesLegacyMergedNote(t *testing.T) {
 		t.Fatal("Normalize kept answers for a legacy merged PR")
 	}
 }
+
+// Asking a reviewer again outlives the write that decides it. Codex is the
+// one whose record is rebuilt from its legacy fields on every load.
+func TestAskAgainSurvivesNormalize(t *testing.T) {
+	for _, login := range []string{"chatgpt-codex-connector[bot]", "greptile-apps[bot]"} {
+		r := Round{Repo: "o/r", PR: 1, Head: "abcdef123", Phase: PhaseQueued}
+		r.SetCoCommand(login, 7, t0)
+		r.AskAgain(login, t0.Add(time.Hour))
+		s := New()
+		s.PutRound(r)
+		s.Normalize(t0)
+		co := s.Round("o/r", 1).Co(login)
+		if co.CommandID != 0 || co.AskAgainAfter == nil || !co.AskAgainAfter.Equal(t0.Add(time.Hour)) {
+			t.Fatalf("%s after a save = %+v, want it asked again", login, co)
+		}
+	}
+}

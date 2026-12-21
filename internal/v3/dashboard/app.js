@@ -9,6 +9,7 @@ const colors = {
   review: "purple", wait: "blue", fix: "orange", blocked: "red", advance: "orange", done: "green",
   clean: "green", answered_once: "green", findings: "orange", running: "blue", requested: "blue", stalled: "red", timed_out: "red",
   unavailable: "red", budget: "red", cooldown: "orange", capacity: "purple", ready: "purple", skipped: "orange",
+  waived: "orange", not_asked: "red",
   pass: "green", fail: "red", pending: "blue",
 };
 const search = $("input");
@@ -194,6 +195,7 @@ function detail(job) {
     if (r.status === "requested" && r.retry_after) times.push(small(`Retry eligible after ${date(r.retry_after)}`));
     if (r.in_flight) times.push(small("Worker holds a slot"));
     if (r.observed_at) times.push(small(`Observed ${date(r.observed_at)}`));
+    if (r.account) times.push(small(`Account ${r.account.key} out since ${date(r.account.since)}${r.account.evidence ? ` (notice on ${r.account.evidence})` : ""} · ${r.account.restore}`));
     body.append(el("div", "reviewer",
       el("div", "", el("strong", "", r.name), small(`Stage ${r.stage ?? 0} · ${r.mode}`)),
       el("div", "", badge(r.status, statusLabel(job, r.status)), r.reason && small(r.reason)),

@@ -63,8 +63,13 @@ Stop at `done`. When blocked, inspect `reason`, `pending` and `work`.
 A `blocked` that names a review deadline means a required reviewer stayed
 silent. Report it instead of waiting. Only the writer operator can skip
 that reviewer, with `crq-v3 rule set ... --deadline-for NAME --deadline 30m
---on-timeout skip`. `crq reviewers` marks these repositories
-`v3_owner: true` and refuses `set` and `clear` on them.
+--on-timeout skip`. Requirements themselves come from `crq reviewers`,
+which the writer follows (`v3_writer: true`).
+A reviewer with `status: "waived"` has an account that is out of credits
+or at its usage limit: the round continues without it. Report its
+`account.restore` command and never post its trigger to test the account.
+If it shows `unavailable` with an `account`, the PR stays blocked until
+someone restores that account.
 New interactive claims last two hours between heartbeats. Check
 `work.lease_until` before long edits. Expiry still reserves ownership.
 After expiry, only the original owner in the same session and clean
@@ -382,6 +387,13 @@ round gating on nobody converges before anything runs); use `clear` to drop the 
 
 If the output lists `lagging_hosts`, those hosts are driving the queue with a binary that predates
 per-repo overrides — they will keep using the fleet default until upgraded.
+
+When a reviewer's account runs out (out of credits, usage limit, billing), crq marks the account
+out for every repository under that owner, stops triggering the reviewer and waives it as a gate.
+The exceptions are a repository set to `--block-when-out` and a reviewer that is the last one required.
+`crq reviewers "$REPO"` lists the out `accounts`. `crq reviewers lift NAME` marks an account out by
+hand. `crq reviewers restore NAME` says the credits are back. Both are a person's decision, so ask
+before running either.
 
 ## Findings With No Thread
 

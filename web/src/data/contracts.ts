@@ -221,6 +221,8 @@ export const RepoRowSchema = Schema.Struct({
   repo: Schema.String,
   enrollment: Schema.Literals(["state", "env", "excluded", "scope", "off"]),
   reviewed: Schema.Boolean,
+  /** A v3 writer reviews it, so v2 reports it as not reviewed. */
+  v3: Optional(Schema.Boolean),
   env_conflict: Optional(Schema.Boolean),
   clear_enables: Optional(Schema.Boolean),
   enroll_reason: Optional(Schema.String),
@@ -229,6 +231,10 @@ export const RepoRowSchema = Schema.Struct({
   env_host: Optional(Schema.String),
   reviewers: MutableArray(Schema.String),
   required: MutableArray(Schema.String),
+  /** Required reviewers this repository continues without while their account is out. */
+  waived: MutableArray(Schema.String),
+  /** Reviewers this repository keeps waiting for while their account is out. */
+  block_when_out: MutableArray(Schema.String),
   primary_off: Optional(Schema.Boolean),
   solver: Optional(RepoSolverSchema),
   override: Schema.Boolean,
@@ -276,6 +282,28 @@ export const BotCardSchema = Schema.Struct({
   because: Optional(Schema.String),
 });
 export type BotCard = Schema.Schema.Type<typeof BotCardSchema>;
+
+/**
+ * A reviewer account the fleet record says is out (credits, usage limit,
+ * billing). Every reviewed repository under `account` continues without the
+ * reviewer, except `blocked_on`: those wait for it, by their own choice or
+ * because it is their last required reviewer.
+ */
+export const AccountOutSchema = Schema.Struct({
+  login: Schema.String,
+  name: Schema.String,
+  /** The repository owner the account covers, lowercased. */
+  account: Schema.String,
+  since: Schema.String,
+  /** A person marked it out, for `reason`, rather than a notice on `evidence`. */
+  manual: Optional(Schema.Boolean),
+  reason: Optional(Schema.String),
+  /** "owner/repo#123", the pull request whose notice said so. */
+  evidence: Optional(Schema.String),
+  waived_on: MutableArray(Schema.String),
+  blocked_on: MutableArray(Schema.String),
+});
+export type AccountOut = Schema.Schema.Type<typeof AccountOutSchema>;
 
 export const CheckSchema = Schema.Struct({
   key: Schema.String,
@@ -548,6 +576,7 @@ export const SnapshotSchema = Schema.Struct({
   bots: MutableArray(BotCardSchema),
   setup: SetupViewSchema,
   settings: SettingsViewSchema,
+  accounts: MutableArray(AccountOutSchema),
   events: MutableArray(EventSchema),
   stale: Optional(
     Schema.Struct({

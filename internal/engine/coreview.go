@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -75,12 +76,16 @@ func coCutoff(r state.Round, login string) time.Time {
 // when crq first saw this head, so unlike the commit timestamp it cannot point
 // at an earlier head after a force-push or reset. A co-reviewer can report that
 // it is unable to finish while the round waits for the primary fire slot; that
-// answer must still suppress a later nudge.
+// answer must still suppress a later nudge. It stops counting once the
+// reviewer's account is back and crq is to ask it again.
 func coSelfHealCutoff(r state.Round, login string) time.Time {
 	cut := coCutoff(r, login)
 	enqueued := r.EnqueuedAt.UTC()
 	if !enqueued.IsZero() && (cut.IsZero() || enqueued.Before(cut)) {
 		cut = enqueued
+	}
+	if again := r.Co(login).AskAgainAfter; again != nil && again.After(cut) {
+		cut = again.UTC()
 	}
 	return cut
 }
@@ -247,6 +252,16 @@ func coReviewInProgressOnHead(obs Observation, login string) bool {
 		}
 	}
 	return false
+}
+
+// coRunningOnHead reports a review of the observed head that has started and
+// not finished: an in-progress summary or a running review check. It still
+// counts when the account is out, since the review may yet deliver.
+func coRunningOnHead(obs Observation, login string) bool {
+	if coReviewInProgressOnHead(obs, login) {
+		return true
+	}
+	return slices.ContainsFunc(coChecks(obs, login), func(c CheckSeen) bool { return c.Verdict == dialect.CheckInProgress })
 }
 
 // CoActiveThisRound reports whether login shows activity bound to this round —
@@ -537,7 +552,7 @@ func DecideCoPost(r state.Round, obs Observation, cp CoReviewerPolicy, commandPr
 	if cp.Once && obs.ReviewedPR[dialect.NormalizeBotName(cp.Login)] {
 		return false
 	}
-	if strings.TrimSpace(cp.Command) == "" {
+	if strings.TrimSpace(cp.Command) == "" || cp.Out {
 		return false
 	}
 	if commandPresent {
@@ -606,7 +621,7 @@ const (
 // failure (a person already asked again) is left to be answered.
 func DecideCoRetry(r state.Round, obs Observation, cp CoReviewerPolicy, now time.Time) bool {
 	commandedAt := roundCoCommandedAt(r, cp.Login)
-	if cp.Trigger == TriggerNever || strings.TrimSpace(cp.Command) == "" ||
+	if cp.Trigger == TriggerNever || strings.TrimSpace(cp.Command) == "" || cp.Out ||
 		roundCoCommandID(r, cp.Login) == 0 || commandedAt == nil {
 		return false
 	}

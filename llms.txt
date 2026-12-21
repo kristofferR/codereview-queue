@@ -545,12 +545,30 @@ crq reviewers set REPO --primary                      # ...and back on
 crq reviewers set REPO --once coderabbitai,greptile   # each reviews a PR once, not every push
 crq reviewers set REPO --once ""                      # every reviewer reviews every push here
 crq reviewers clear REPO                              # fleet default again
+crq reviewers set REPO --block-when-out greptile      # wait for Greptile here while its account is out
+crq reviewers lift greptile [--account OWNER]         # mark Greptile's account out of credits by hand
+crq reviewers restore greptile [--account OWNER]      # credits are back: required again everywhere
 ```
 
-`v3_owner: true` in the output means crq-v3 reviews that repository from its own rules. The list is
-then v2's own configuration, which has to keep matching the writer's baseline or the writer stops
-sending review requests. `set`/`clear` are refused: change the writer's rules with
-`crq-v3 rule set` (docs/v3.md).
+Out of credits. When a co-reviewer says its account cannot review at all, crq marks that
+account out for every repository under the same owner. The notice can be Greptile's "run out of
+review credits" (posted once, then it ignores triggers), Codex's usage limit or Macroscope's
+billing issue. crq stops posting that reviewer's trigger. Required reviewers there are waived
+instead of blocking:
+- `crq next` lists them under `waived` (v2), or with `status: "waived"` and an `account` object
+  (crq-v3), each with the restore command.
+- A real answer still counts, its findings still gate, and it marks the account back.
+- A repository can wait for it instead (`--block-when-out`), and the last required reviewer is
+  never waived. Either way the PR blocks until someone restores the account.
+- Once the account is back, an open PR whose round finished without it is queued again and that
+  reviewer is asked once.
+
+Silence alone never marks an account out: use `lift` for a reviewer that went quiet without a
+notice. Never post a trigger just to test whether credits are back. `crq reviewers REPO` shows
+`if_out` and `waived` per reviewer and the out `accounts`.
+
+A repository crq-v3 reviews (`v3_writer: true`) follows this same record: its writer journals the
+requirements and account outages it reads, and its own rules add only deadlines and budgets.
 
 WHICH bot is primary is fleet-wide (its markers are compiled into the classifiers), but whether it
 runs on a project is not. `--no-primary` means crq never posts its review command there, never

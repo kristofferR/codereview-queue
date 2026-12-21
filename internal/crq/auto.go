@@ -718,6 +718,10 @@ func (s *Service) reviewNeeded(ctx context.Context, state State, repo string, pr
 		// enqueueBatch reopens it. Deciding here rather than falling through to
 		// the live checks is also the only correct answer — those read Review
 		// objects, which a co-reviewer answering by comment never submits.
+		if back := state.WaiverLifted(*r); len(back) > 0 {
+			announce(repo, pr, head, "the account of "+strings.Join(back, ", ")+" is back")
+			return true, head, nil
+		}
 		if !r.ReviewersChanged {
 			return false, head, nil
 		}

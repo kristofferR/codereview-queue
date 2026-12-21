@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -828,6 +829,16 @@ func TestObservationStateKeyIncludesRoundState(t *testing.T) {
 	}
 }
 
+func TestObservationStateKeyFollowsTheOwnersAccounts(t *testing.T) {
+	before, elsewhere, out := state.New(), state.New(), state.New()
+	elsewhere.MarkAccountOut("greptile-apps", "other", "", time.Now())
+	out.MarkAccountOut("greptile-apps", "o", "", time.Now())
+	key := func(st state.State) string { return observationStateKey(st, "o/r", 1) }
+	if key(before) == key(out) || key(before) != key(elsewhere) {
+		t.Fatal("the PR observation cache does not follow this owner's reviewer accounts alone")
+	}
+}
+
 func TestPRObservationCacheSurvivesAnUnrelatedStateRevision(t *testing.T) {
 	now := time.Now().UTC()
 	observer := &sequenceObserver{observations: []Observation{{
@@ -1116,6 +1127,25 @@ func TestPRStateOnlyReadSkipsGitHubObservationAndPricing(t *testing.T) {
 	}
 }
 
+// Blocking while an account is out is an override of its own, and a
+// repository a v3 writer reviews is told apart from one turned off.
+func TestRepoRowsShowBlockOnlyOverridesAndV3(t *testing.T) {
+	st := state.New()
+	st.Repos = map[string]state.RepoReviewers{"o/waits": {BlockWhenOut: []string{dialect.GreptileLogin}}}
+	st.Enrolled = map[string]state.RepoEnrollment{
+		"o/routed": {Reason: state.V3FencePrefix + "abc"},
+		"o/off":    {Reason: "archived"},
+	}
+	got := map[string][2]bool{}
+	for _, row := range repoRows(st, FleetConfig{}, time.Now(), func(string) []BotName { return nil }, nil, nil) {
+		got[row.Repo] = [2]bool{row.Override, row.V3}
+	}
+	want := map[string][2]bool{"o/waits": {true, false}, "o/routed": {false, true}, "o/off": {false, false}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("override and v3 per repository = %v, want %v", got, want)
+	}
+}
+
 // A bot that said it cannot review at all — Greptile out of credits — is
 // marked for the owner it said so under, with what that means and where crq
 // saw it, until it answers there again. Both times are GitHub's.
@@ -1136,19 +1166,19 @@ func TestBotCardShowsUnableUntilTheBotAnswersAgain(t *testing.T) {
 	st := state.State{}
 	// The pause at 10:05 is observed together with a review from 10:00.
 	st.NoteCoUnable(greptile, "o/repo", 7, now.Add(-115*time.Minute))
-	st.NoteCoAnswerSeen(greptile, "o/repo", now.Add(-2*time.Hour))
+	st.NoteCoAnswerSeen(greptile, "o/repo", 7, now.Add(-2*time.Hour))
 	got := card(st)
 	if len(got.UnableOwners) != 1 || got.UnableOwners[0] != "o" ||
 		got.UnableReason != "out of review credits" || got.UnableOn != "o/repo#7" {
 		t.Fatalf("card = %+v, want unable under o: out of review credits on o/repo#7", got)
 	}
 	// An answer under another owner says nothing about this one's credits.
-	st.NoteCoAnswerSeen(greptile, "other/repo", now.Add(-time.Minute))
+	st.NoteCoAnswerSeen(greptile, "other/repo", 8, now.Add(-time.Minute))
 	if got := card(st); len(got.UnableOwners) != 1 {
 		t.Fatalf("an answer elsewhere must not clear the notice: %+v", got)
 	}
 	// A later answer under the same owner, even on the same head, clears it.
-	st.NoteCoAnswerSeen(greptile, "o/repo", now.Add(-time.Minute))
+	st.NoteCoAnswerSeen(greptile, "o/repo", 7, now.Add(-time.Minute))
 	if got := card(st); len(got.UnableOwners) != 0 || got.UnableAt != nil {
 		t.Fatalf("an answer after the notice must clear it: %+v", got)
 	}

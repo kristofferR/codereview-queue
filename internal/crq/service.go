@@ -872,6 +872,7 @@ func (s *Service) Pump(ctx context.Context) (PumpResult, error) {
 	}
 	st = fresh
 	next = current
+	cfg = cfg.withAccounts(st, next.Repo)
 	if onePass, handled, err := s.dedupeConsumedOnePassReview(ctx, st, cfg, *next, obs, now); err != nil {
 		return PumpResult{}, err
 	} else if handled {
@@ -972,6 +973,7 @@ func (s *Service) sweepQuotaFree(ctx context.Context, st State, now time.Time, s
 			continue
 		}
 		round = *current
+		cfg = cfg.withAccounts(fresh, round.Repo)
 		d = engine.DecideFire(s.global(fresh, now), round, obs.eng, now, cfg.policy())
 		if !quotaFreeVerdict(d.Verdict) {
 			continue
@@ -1039,6 +1041,7 @@ func (s *Service) advanceQuotaFree(ctx context.Context, repo string, pr int) (Pu
 		return PumpResult{}, false, nil
 	}
 	round = current
+	cfg = cfg.withAccounts(fresh, round.Repo)
 	d = engine.DecideFire(s.global(fresh, now), *round, obs.eng, now, cfg.policy())
 	if !quotaFreeVerdict(d.Verdict) {
 		return PumpResult{}, false, nil
@@ -1347,6 +1350,7 @@ func (s *Service) progressSlotRound(ctx context.Context, slot Round) (PumpResult
 	}
 	slot = *current
 	st = fresh
+	cfg = cfg.withAccounts(st, slot.Repo)
 	tr := engine.Progress(slot, st.Account, obs.eng, now, cfg.policy())
 	if tr.Outcome == engine.KeepWaiting {
 		return PumpResult{Action: "waiting", Repo: slot.Repo, PR: slot.PR, Reason: tr.Reason}, nil
@@ -1423,6 +1427,7 @@ func (s *Service) applyTransition(st *State, r *Round, tr engine.Transition, now
 		if err := r.Complete(); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, r.Repo).Waived()
 	case engine.OutExpire:
 		if reviewersChanged(st, r.Repo, cfg) {
 			return ErrNoChange
@@ -1433,6 +1438,7 @@ func (s *Service) applyTransition(st *State, r *Round, tr engine.Transition, now
 		if err := r.Expire(tr.Reason); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, r.Repo).requiredOut()
 	case engine.OutReviewing:
 		if err := r.Acknowledge(); err != nil {
 			return err
@@ -1627,6 +1633,7 @@ func (s *Service) sweepReviewing(ctx context.Context, st State, now time.Time) (
 	}
 	target = current
 	st = fresh
+	cfg = cfg.withAccounts(st, target.Repo)
 	tr := engine.Progress(*target, st.Account, obs.eng, now, cfg.policy())
 	if tr.Outcome == engine.KeepWaiting {
 		return st, nil
@@ -1892,6 +1899,7 @@ func (s *Service) dedupeRound(
 		if err := r.Dedupe(now); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, r.Repo).Waived()
 		st.PutRound(*r)
 		deduped = true
 		return nil
@@ -2758,11 +2766,15 @@ func (s *Service) selfHealCoReviewers(ctx context.Context, cfg Config, round Rou
 		selfHealAt = round.EnqueuedAt.UTC()
 	}
 	for _, cp := range cfg.policy().CoReviewerPolicies() {
+		commandsFrom := selfHealAt
+		if again := round.Co(cp.Login).AskAgainAfter; again != nil && again.After(commandsFrom) {
+			commandsFrom = *again
+		}
 		if round.Co(cp.Login).CommandID != 0 || (dialect.IsCodexBot(cp.Login) && round.CodexCommandID != 0) {
 			if !engine.DecideCoRetry(round, obs, cp, now) {
 				continue
 			}
-		} else if !engine.DecideCoPost(round, obs, cp, engine.CoCommandSince(obs, cp.Login, selfHealAt), selfHealAt, now) {
+		} else if !engine.DecideCoPost(round, obs, cp, engine.CoCommandSince(obs, cp.Login, commandsFrom), selfHealAt, now) {
 			continue
 		}
 		// Claim the post under CAS BEFORE the network call: this sweep path is
@@ -3755,7 +3767,7 @@ func (s *Service) noteCoAnswers(ctx context.Context, cfg Config, round Round, ob
 			}
 		}
 		for login, at := range answeredAt {
-			if st.NoteCoAnswerSeen(login, round.Repo, at) {
+			if st.NoteCoAnswerSeen(login, round.Repo, round.PR, at) {
 				indexChanged = true
 			}
 		}

@@ -1,6 +1,7 @@
 package crq
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -319,5 +320,115 @@ func TestGreptileCreditPauseIsRecordedForTheDashboard(t *testing.T) {
 	note, ok := st.CoUnable[dialect.NormalizeBotName(greptileLogin)]["o"]
 	if !ok || !note.Unable() || note.Repo != repo || note.PR != pr || !note.At.Equal(base.Add(-time.Minute)) {
 		t.Fatalf("CoUnable = %+v, want the credit pause on %s#%d", st.CoUnable, repo, pr)
+	}
+}
+
+// Greptile stops answering when its credits run out, so its last trigger can
+// stay unanswered. Restoring the account asks it once more on that head,
+// whether the round is still open, went on without it or expired waiting,
+// and never asks the primary again.
+func TestGreptileReplayRestoredAccountIsAskedAgainOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		waits  bool
+		passes int
+		want   Phase
+	}{
+		{"open", false, 0, PhaseFired},
+		{"waived", false, 4, PhaseCompleted},
+		{"expired", true, 4, PhaseExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+			f := newCoReplayFixture(t, base, func(cfg *Config) {
+				greptileOnly(t, true, "CRQ_COBOT_GREPTILE_TRIGGER", "always")(cfg)
+				cfg.Reviewers = buildReviewers(cfg.Bot, cfg.ReviewCommand, cfg.RequiredBots, cfg.CoBots, false)
+			})
+			repo, pr, sha := "o/r", 48, "3ee8653629153f67c8d1a3abf8de7d7a1c914635"
+			f.openPull(repo, pr, sha)
+			f.setCommitDate(sha, base.Add(-time.Hour))
+			if tc.waits {
+				if _, err := f.svc.BlockWhenOut(f.ctx, repo, "greptile", true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.enqueue(repo, pr)
+			f.pump()
+			f.clk.advance(time.Minute)
+			f.greptileComment(repo, pr, 600, corpusMessage(t, "greptile/credits-exhausted.md"), f.clk.now())
+			if tc.want != PhaseFired { // else the primary is still reviewing
+				f.botReview(repo, pr, 700, sha, f.clk.now())
+			}
+			f.pump()
+			for range tc.passes {
+				f.clk.advance(20 * time.Minute)
+				f.pump()
+			}
+			if r := f.round(repo, pr); r.Phase != tc.want {
+				t.Fatalf("round while the account is out = %+v, want %s", r, tc.want)
+			}
+			f.clk.advance(time.Minute)
+			if back, err := f.svc.RestoreAccount(f.ctx, "greptile", "o"); err != nil || !back.Changed {
+				t.Fatalf("restore = %+v, %v", back, err)
+			}
+			f.clk.advance(time.Minute)
+			f.enqueue(repo, pr)
+			for range 3 {
+				f.pump()
+				f.clk.advance(3 * time.Minute)
+			}
+			if got := f.coPostedBody(repo, pr, "@greptile"); got != 2 {
+				t.Fatalf("Greptile was asked %d times in all, want once before and once after the restore", got)
+			}
+			if got := f.coPostedBody(repo, pr, f.cfg.ReviewCommand); got != 1 {
+				t.Fatalf("the primary was asked %d times on this head, want once", got)
+			}
+		})
+	}
+}
+
+// Macroscope says it is out in a check run on the commit. Once the account
+// is back that check no longer keeps crq from asking it.
+func TestRestoredAccountIsAskedDespiteItsBillingCheck(t *testing.T) {
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	f := newCoReplayFixture(t, base, func(cfg *Config) {
+		co, err := parseCoBots(map[string]string{"CRQ_COBOTS": "macroscope",
+			"CRQ_COBOT_MACROSCOPE_REQUIRED": "1", "CRQ_COBOT_MACROSCOPE_TRIGGER": "always"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.CoBots, cfg.RequiredBots = co, append(cfg.RequiredBots, macroLogin)
+		cfg.FeedbackBots = cfg.RequiredBots
+		cfg.Reviewers = buildReviewers(cfg.Bot, cfg.ReviewCommand, cfg.RequiredBots, cfg.CoBots, false)
+	})
+	repo, pr, sha := "o/r", 49, "3ee8653629153f67c8d1a3abf8de7d7a1c914635"
+	f.openPull(repo, pr, sha)
+	f.setCommitDate(sha, base.Add(-time.Hour))
+	var billing ghapi.CheckRun
+	if err := json.Unmarshal([]byte(corpusMessage(t, "macroscope/check-correctness-skipped-billing.json")), &billing); err != nil {
+		t.Fatal(err)
+	}
+	billing.CompletedAt = base.Add(-time.Minute)
+	f.gh.setCheckRuns(sha, billing)
+	f.enqueue(repo, pr)
+	f.pump()
+	f.clk.advance(time.Minute)
+	f.botReview(repo, pr, 700, sha, f.clk.now())
+	f.pump()
+	asked := func() int { return f.coPostedBody(repo, pr, f.cfg.CoBots[0].Command) }
+	if r := f.round(repo, pr); r.Phase != PhaseCompleted || asked() != 0 {
+		t.Fatalf("round while the account is out = %+v after %d requests", r, asked())
+	}
+	if _, err := f.svc.RestoreAccount(f.ctx, "macroscope", "o"); err != nil {
+		t.Fatal(err)
+	}
+	f.clk.advance(time.Minute)
+	f.enqueue(repo, pr)
+	for range 3 {
+		f.pump()
+		f.clk.advance(3 * time.Minute)
+	}
+	if asked() != 1 {
+		t.Fatalf("Macroscope was asked %d times after the restore, want once", asked())
 	}
 }

@@ -20,6 +20,8 @@ type authority struct {
 	check    func(context.Context, v3.Target, bool) error
 	reviewer func(context.Context, v3.Command) (crq.Reviewer, error)
 	skip     func(string, string, []string) string
+	// fleet reads and writes the fleet record this writer follows.
+	fleet *fleet
 }
 
 func (c *control) agentEnabled(repo string) bool {

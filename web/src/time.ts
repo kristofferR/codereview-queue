@@ -51,12 +51,31 @@ export function elapsed(iso: string | undefined, now: number): string {
   return hms((now - new Date(iso).getTime()) / 1000);
 }
 
-/** Coarse "3m ago" for timestamps where precision would be noise. */
-export function ago(iso: string | undefined, now: number): string {
+/** Coarse "29h" since `iso`, for durations where precision would be noise. */
+export function span(iso: string | undefined, now: number): string {
   if (!iso) return "—";
   const s = Math.max(0, (now - new Date(iso).getTime()) / 1000);
-  if (s < 90) return `${Math.round(s)}s ago`;
-  if (s < 5400) return `${Math.round(s / 60)}m ago`;
-  if (s < 172800) return `${Math.round(s / 3600)}h ago`;
-  return `${Math.round(s / 86400)}d ago`;
+  if (s < 90) return `${Math.round(s)}s`;
+  if (s < 5400) return `${Math.round(s / 60)}m`;
+  if (s < 172800) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+/** Coarse "3m ago" for timestamps where precision would be noise. */
+export function ago(iso: string | undefined, now: number): string {
+  return iso ? `${span(iso, now)} ago` : "—";
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * A date and time in UTC, "16 Dec 15:00 UTC", for states that last days. The
+ * CLI says the same moment the same way, so the two can be compared at a glance.
+ */
+export function stamp(iso: string | undefined): string {
+  const d = new Date(iso ?? "");
+  if (Number.isNaN(d.getTime())) return "—";
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mm = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${hh}:${mm} UTC`;
 }

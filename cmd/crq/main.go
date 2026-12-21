@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -731,11 +732,14 @@ func run(ctx context.Context, args []string) int {
 					Grace: serve.Dur(primary.SelfHealGrace),
 				})
 			}
+			waived := rc.Waived()
 			for _, co := range rc.FreeRunning() {
 				out = append(out, serve.BotName{
 					Login: co.Login, Name: co.Name, Required: co.Required,
 					Command: co.Command, Trigger: string(co.Trigger),
-					Grace: serve.Dur(co.SelfHealGrace),
+					Grace:        serve.Dur(co.SelfHealGrace),
+					Waived:       slices.ContainsFunc(waived, func(l string) bool { return dialect.NormalizeBotName(l) == dialect.NormalizeBotName(co.Login) }),
+					BlockWhenOut: slices.ContainsFunc(rc.BlockWhenOut, func(l string) bool { return dialect.NormalizeBotName(l) == dialect.NormalizeBotName(co.Login) }),
 				})
 			}
 			return out
@@ -1176,6 +1180,8 @@ USAGE
   crq reviewers set <repo> [--bots <a,b>] [--required <a,b>] [--once <a,b>]
                                    choose this project's reviewers (any flag alone)
   crq reviewers clear <repo>       go back to the fleet default
+  crq reviewers lift|restore <reviewer> [--account <owner>]
+                                   mark a reviewer's account out of credits, or back
   crq threads <repo> <pr>          list every unresolved review thread, outdated ones included
   crq dismiss <repo> <pr> <finding-id> [...] --reason "<why>"
                                    account for a finding GitHub gives you no thread to close
@@ -1703,8 +1709,11 @@ Set CRQ_TIDY=1 to run it automatically as reviewers finish under crq autoreview.
 `)
 	case "reviewers":
 		fmt.Print(`crq reviewers <repo>
-crq reviewers set <repo> [--bots <login,...>] [--required <login,...>] [--once <login,...>] [--primary|--no-primary]
+crq reviewers set <repo> [--bots <login,...>] [--required <login,...>] [--once <login,...>]
+                         [--block-when-out <reviewer,...>] [--primary|--no-primary]
 crq reviewers clear <repo>
+crq reviewers lift <reviewer> [--account <owner>] [--reason "<why>"]
+crq reviewers restore <reviewer> [--account <owner>]
 
 Which bots review one project, and what each of them costs.
 
@@ -1725,7 +1734,22 @@ a round WAITS for a reviewer is --required, whatever the reviewer costs.
           though their open findings still count. An empty --once means every
           reviewer reviews every push here. Fleet-wide it is CRQ_REVIEW_ONCE
           (default: greptile).
+          --block-when-out names the reviewers this repository keeps waiting
+          for while their account is out; every other one is waived (below).
   clear   drops the override so the repository follows the fleet again.
+
+Out of credits. When a reviewer says its account cannot review at all (out of
+review credits, usage limit, billing), crq marks that account out for every
+repository under the same owner and stops asking it. Required reviewers there
+read "waived" instead of blocking: the round continues without them, unless the
+repository blocks while it is out, and never when it is the last required
+reviewer. Their findings still count if they do answer. The account comes back
+by itself the first time the reviewer answers anywhere under that owner. crq
+never posts a trigger just to find out.
+
+  lift    marks the account out by hand, for a reviewer that went quiet without
+          a notice. --account defaults to the only owner crq knows.
+  restore says the credits are back: the reviewer is required again everywhere.
 
 The configuration lives in the shared state ref, not in a file the repository
 carries: the daemon has no checkout of the repos it reviews, and a daemon and an
@@ -2118,12 +2142,15 @@ func hasReasonArg(args []string) bool {
 
 // runReviewers handles `crq reviewers [set|clear] <repo> [flags]`.
 func runReviewers(ctx context.Context, service *crq.Service, args []string) int {
+	if len(args) > 0 && (args[0] == "lift" || args[0] == "restore") {
+		return runAccount(ctx, service, args[0], args[1:])
+	}
 	action, rest := "show", args
 	if len(args) > 0 && (args[0] == "set" || args[0] == "clear") {
 		action, rest = args[0], args[1:]
 	}
 	var repo string
-	var bots, required, once *string
+	var bots, required, once, blockWhenOut *string
 	var primary *bool
 	setPrimary := func(on bool) { primary = &on }
 	for i := 0; i < len(rest); i++ {
@@ -2135,7 +2162,7 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 			setPrimary(false)
 		case arg == "--primary":
 			setPrimary(true)
-		case arg == "--bots", arg == "--required", arg == "--once":
+		case arg == "--bots", arg == "--required", arg == "--once", arg == "--block-when-out":
 			if i+1 >= len(rest) {
 				fatal(fmt.Errorf("%s needs a value", arg))
 				return 1
@@ -2147,9 +2174,14 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 				bots = &value
 			case "--required":
 				required = &value
+			case "--block-when-out":
+				blockWhenOut = &value
 			default:
 				once = &value
 			}
+		case strings.HasPrefix(arg, "--block-when-out="):
+			value := strings.TrimPrefix(arg, "--block-when-out=")
+			blockWhenOut = &value
 		case strings.HasPrefix(arg, "--bots="):
 			value := strings.TrimPrefix(arg, "--bots=")
 			bots = &value
@@ -2180,18 +2212,23 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 	case "clear":
 		// Ignoring a mutation flag here would turn a malformed automation call
 		// like `reviewers clear repo --bots codex` into a silent wipe.
-		if bots != nil || required != nil || once != nil || primary != nil {
-			fatal(errors.New("clear takes no --bots/--required/--once/--primary (it drops the whole override)"))
+		if bots != nil || required != nil || once != nil || primary != nil || blockWhenOut != nil {
+			fatal(errors.New("clear takes no --bots/--required/--once/--primary/--block-when-out (it drops the whole override)"))
 			return 1
 		}
 		view, err = service.ClearReviewers(ctx, repo)
 	case "set":
-		if bots == nil && required == nil && once == nil && primary == nil {
-			fatal(errors.New("set needs --bots, --required, --once or --primary/--no-primary (crq reviewers clear <repo> drops the override)"))
+		if bots == nil && required == nil && once == nil && primary == nil && blockWhenOut == nil {
+			fatal(errors.New("set needs --bots, --required, --once, --block-when-out or --primary/--no-primary (crq reviewers clear <repo> drops the override)"))
 			return 1
 		}
 		if once != nil {
 			if err = service.CheckReviewOnce(ctx, repo, splitList(once)); err != nil {
+				break
+			}
+		}
+		if blockWhenOut != nil {
+			if err = crq.CheckBlockWhenOut(splitList(blockWhenOut)); err != nil {
 				break
 			}
 		}
@@ -2201,12 +2238,15 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 		if err == nil && once != nil {
 			view, err = service.SetReviewOnce(ctx, repo, splitList(once))
 		}
+		if err == nil && blockWhenOut != nil {
+			view, err = service.SetBlockWhenOut(ctx, repo, splitList(blockWhenOut))
+		}
 	default:
 		// `crq reviewers owner/repo --bots codex` is a set command missing its
 		// verb. Showing the configuration and exiting 0 tells automation the
 		// mutation worked when nothing changed.
-		if bots != nil || required != nil || once != nil || primary != nil {
-			fatal(errors.New("did you mean `crq reviewers set`? --bots/--required/--once/--primary only apply to set"))
+		if bots != nil || required != nil || once != nil || primary != nil || blockWhenOut != nil {
+			fatal(errors.New("did you mean `crq reviewers set`? --bots/--required/--once/--block-when-out/--primary only apply to set"))
 			return 1
 		}
 		view, err = service.Reviewers(ctx, repo)
@@ -2216,6 +2256,60 @@ func runReviewers(ctx context.Context, service *crq.Service, args []string) int 
 		return 1
 	}
 	printJSON(view)
+	return 0
+}
+
+// runAccount handles `crq reviewers lift|restore <reviewer> [--account <owner>] [--reason <why>]`.
+func runAccount(ctx context.Context, service *crq.Service, action string, args []string) int {
+	var reviewer, account, reason string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--account" || arg == "--reason":
+			if i+1 >= len(args) {
+				fatal(fmt.Errorf("%s needs a value", arg))
+				return 1
+			}
+			if arg == "--account" {
+				account = args[i+1]
+			} else {
+				reason = args[i+1]
+			}
+			i++
+		case strings.HasPrefix(arg, "--account="):
+			account = strings.TrimPrefix(arg, "--account=")
+		case strings.HasPrefix(arg, "--reason="):
+			reason = strings.TrimPrefix(arg, "--reason=")
+		case strings.HasPrefix(arg, "-"):
+			fatal(fmt.Errorf("unknown flag %s (usage: crq reviewers %s <reviewer> [--account <owner>])", arg, action))
+			return 1
+		case reviewer == "":
+			reviewer = arg
+		default:
+			fatal(fmt.Errorf("unexpected argument %q", arg))
+			return 1
+		}
+	}
+	if reviewer == "" {
+		fatal(fmt.Errorf("usage: crq reviewers %s <reviewer> [--account <owner>]", action))
+		return 1
+	}
+	var update crq.AccountUpdate
+	var err error
+	if action == "lift" {
+		update, err = service.MarkAccountOut(ctx, reviewer, account, reason)
+	} else {
+		if reason != "" {
+			fatal(errors.New("restore takes no --reason"))
+			return 1
+		}
+		update, err = service.RestoreAccount(ctx, reviewer, account)
+	}
+	if err != nil {
+		fatal(err)
+		return 1
+	}
+	printJSON(update)
 	return 0
 }
 
@@ -3032,6 +3126,22 @@ func (a prActor) SetEnrollment(ctx context.Context, repo string, enabled bool, r
 
 func (a prActor) ClearEnrollment(ctx context.Context, repo string, expectedRev *int64) error {
 	_, err := a.svc.ClearEnrollmentAt(ctx, repo, expectedRev)
+	return err
+}
+
+func (a prActor) SetAccountOut(ctx context.Context, reviewer, owner string, out bool, reason string) ([]string, error) {
+	var update crq.AccountUpdate
+	var err error
+	if out {
+		update, err = a.svc.MarkAccountOut(ctx, reviewer, owner, reason)
+	} else {
+		update, err = a.svc.RestoreAccount(ctx, reviewer, owner)
+	}
+	return update.Lagging, err
+}
+
+func (a prActor) SetBlockWhenOut(ctx context.Context, repo, reviewer string, block bool) error {
+	_, err := a.svc.BlockWhenOut(ctx, repo, reviewer, block)
 	return err
 }
 

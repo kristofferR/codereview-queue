@@ -111,6 +111,9 @@ type Selection struct {
 	Stage      int    `json:"stage,omitempty"`
 	MustAnswer bool   `json:"must_answer,omitempty"`
 	Once       bool   `json:"once,omitempty"`
+	// IfOut "block" keeps waiting for this reviewer while its account is
+	// out. By default the round continues without it.
+	IfOut string `json:"if_out,omitempty"`
 }
 
 type CheckRef struct {
@@ -258,6 +261,11 @@ func (r Rule) checkVersion(version uint8) error {
 	if version < 16 && (r.OnTimeout != "" || r.DeadlineFor != "") {
 		return fmt.Errorf("timeout actions and reviewer deadlines require journal version 16 or later")
 	}
+	for _, sel := range r.Reviewers {
+		if version < 19 && sel.IfOut != "" {
+			return fmt.Errorf("account outage settings require journal version 19 or later")
+		}
+	}
 	return nil
 }
 
@@ -311,7 +319,8 @@ func (r Rule) validate(known map[string]Reviewer) error {
 			return fmt.Errorf("unknown reviewer %q", name)
 		}
 		if sel.Mode != "required" && sel.Mode != "optional" && sel.Mode != "off" ||
-			sel.Stage < 0 || sel.MustAnswer && sel.Mode != "required" || sel.Mode == "off" && (sel.Stage != 0 || sel.Once) {
+			sel.Stage < 0 || sel.MustAnswer && sel.Mode != "required" || sel.Mode == "off" && (sel.Stage != 0 || sel.Once || sel.IfOut != "") ||
+			sel.IfOut != "" && sel.IfOut != "block" {
 			return fmt.Errorf("invalid selection for %q", name)
 		}
 	}

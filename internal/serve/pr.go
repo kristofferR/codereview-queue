@@ -263,6 +263,13 @@ func observationStateKey(st state.State, repo string, pr int) string {
 	if configured, ok := st.RepoOverride(repo); ok {
 		reviewers = &configured
 	}
+	owner, _, _ := strings.Cut(repoKey, "/")
+	out := map[string]time.Time{}
+	for login, notes := range st.CoUnable {
+		if note, ok := notes[owner]; ok && note.Unable() {
+			out[login] = note.At
+		}
+	}
 	var onePass *state.OnePassEvidence
 	if evidence, ok := st.OnePassEvidence[repoKey]; ok {
 		onePass = &evidence
@@ -271,6 +278,7 @@ func observationStateKey(st state.State, repo string, pr int) string {
 		AccountBlockedUntil *time.Time             `json:"account_blocked_until,omitempty"`
 		Fleet               state.FleetDefaults    `json:"fleet"`
 		Reviewers           *state.RepoReviewers   `json:"reviewers,omitempty"`
+		AccountsOut         map[string]time.Time   `json:"accounts_out,omitempty"`
 		Solver              state.SolverSettings   `json:"solver"`
 		Round               *state.Round           `json:"round,omitempty"`
 		Archive             []state.Round          `json:"archive,omitempty"`
@@ -282,6 +290,7 @@ func observationStateKey(st state.State, repo string, pr int) string {
 		AccountBlockedUntil: st.Account.BlockedUntil,
 		Fleet:               st.Fleet,
 		Reviewers:           reviewers,
+		AccountsOut:         out,
 		Solver:              st.EffectiveSolver(repo),
 		Round:               round,
 		Archive:             archive,

@@ -765,7 +765,7 @@ func TestCoUnableNoteKeepsUnknownMembers(t *testing.T) {
 	if err := json.Unmarshal([]byte(foreign), &st); err != nil {
 		t.Fatal(err)
 	}
-	st.NoteCoAnswerSeen("greptile-apps[bot]", "o/r", time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC))
+	st.NoteCoAnswerSeen("greptile-apps[bot]", "o/r", 1, time.Date(2026, 11, 27, 11, 0, 0, 0, time.UTC))
 	out, err := json.Marshal(st)
 	if err != nil {
 		t.Fatal(err)

@@ -50,7 +50,7 @@ type agentReport struct {
 
 func (v agentView) feedback() agentReport {
 	r := agentReport{agentView: v, Target: v.Pull.Target, Status: v.Action, Reason: v.Reason,
-		Converged: v.Action == "done", CheckedAt: v.PullUpdatedAt, Findings: []agentFinding{}, ReviewedBy: make(map[string]bool)}
+		Converged: v.Action == "done" && v.Unapplied == "", CheckedAt: v.PullUpdatedAt, Findings: []agentFinding{}, ReviewedBy: make(map[string]bool)}
 	for _, reviewer := range v.Reviewers {
 		if reviewer.Mode != "required" {
 			continue
@@ -129,6 +129,8 @@ func (v agentView) feedback() agentReport {
 		r.Status = "waiting"
 	case len(r.Findings) > 0:
 		r.Status = "feedback"
+	case v.Unapplied != "":
+		r.Status, r.Reason = "waiting", v.Unapplied
 	case v.Action == "wait" || v.Action == "review":
 		r.Status = "waiting"
 	default:
@@ -157,6 +159,8 @@ func (v agentView) plan(local agentCheckout) agentReport {
 		r.Action, r.Reason = "blocked", "a manual receipt is required to fix this head"
 	case v.Action == "fix" && (v.Work == nil || !v.Work.CoversFindings || !r.LocalWork):
 		r.Action = "fix"
+	case v.Action == "done" && !r.LocalWork && v.Unapplied != "":
+		r.Action, r.Status, r.Reason = "wait", "wait", v.Unapplied
 	case v.Action == "done" && !r.LocalWork:
 		r.Action = "done"
 	case v.Action == "fix" || v.Action == "done":
@@ -218,6 +222,9 @@ func (v agentView) pendingAction() (string, string) {
 		case "budget":
 			return "blocked", "review budget prevents a request to " + reviewer.Name
 		case "unavailable":
+			if a := reviewer.Account; a != nil {
+				return "blocked", reviewer.Name + " " + reviewer.Reason + ", restore it with " + a.Restore
+			}
 			return "blocked", "required reviewer " + reviewer.Name + " is unavailable"
 		}
 	}

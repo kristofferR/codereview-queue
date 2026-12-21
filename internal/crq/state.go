@@ -28,6 +28,7 @@ type (
 	FleetDefaults  = crqstate.FleetDefaults
 	SolverSettings = crqstate.SolverSettings
 	CoBotRound     = crqstate.CoBotRound
+	CoUnableNote   = crqstate.CoUnableNote
 	HostReport     = crqstate.HostReport
 	ToolReport     = crqstate.ToolReport
 	Revision       = crqstate.Revision
@@ -181,11 +182,22 @@ func issueBody(st State, cfg Config) (string, error) {
 
 // policy assembles the engine Policy from config.
 func (c Config) policy() engine.Policy {
+	waived := c.Waived()
+	required := c.RequiredBots
+	if len(waived) > 0 {
+		required = nil
+		for _, bot := range c.RequiredBots {
+			if !containsBot(waived, bot) {
+				required = append(required, bot)
+			}
+		}
+	}
 	p := engine.Policy{
 		Bot:                c.Bot,
-		RequiredBots:       c.RequiredBots,
+		RequiredBots:       required,
 		PrimaryOff:         c.PrimaryOff,
 		PrimaryOnce:        containsBot(c.OnceBots, c.Bot),
+		Waived:             waived,
 		MinInterval:        c.MinInterval,
 		InflightTimeout:    c.InflightTimeout,
 		RateLimitFallback:  c.RateLimitFallback,
@@ -204,6 +216,7 @@ func (c Config) policy() engine.Policy {
 			Trigger:       cb.Trigger,
 			SelfHealGrace: cb.SelfHealGrace,
 			Once:          containsBot(c.OnceBots, cb.Login),
+			Out:           c.accountOut(cb.Login),
 		})
 	}
 	return p

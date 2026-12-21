@@ -141,6 +141,10 @@ type Review struct {
 	Findings       []Finding  `json:"findings,omitempty"`
 	Body           string     `json:"body,omitempty"`
 	URL            string     `json:"url,omitempty"`
+	// AccountOut marks a check run saying the reviewer's account cannot
+	// review at all, such as a billing failure. Only the writer's account
+	// record reads it, so it is never journaled.
+	AccountOut bool `json:"-"`
 }
 
 type Resolution struct {
@@ -156,6 +160,7 @@ type Event struct {
 	Import   *Import   `json:"import,omitempty"`
 	Policy   *Policy   `json:"policy,omitempty"`
 	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
+	Outage   *Outage   `json:"outage,omitempty"`
 	Pull     *Pull     `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
@@ -416,8 +421,12 @@ func (j *Job) recorded(r Review) bool {
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
 	e := Event{Pull: &p, Version: JournalVersion}
+	live := slices.Clone(reviews)
+	for i := range live {
+		live[i].AccountOut = false // never journaled, so j.observed has lost it
+	}
 	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
-		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
+		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(live, j.observed)
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
@@ -488,6 +497,8 @@ type State struct {
 	reports        []ReportRecord
 	latestCommand  map[Request]uint64
 	commentRetryAt time.Time // shared GitHub throttle, separate from vendor allowance
+	outages        map[string]Outage
+	fleetRules     map[string]bool // rule IDs accepted as fleet rules, from version 19
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -499,6 +510,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
+		outages: map[string]Outage{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -660,7 +672,7 @@ func (s *State) Check(e Event) error {
 			return fmt.Errorf("comparison base or model reviewer does not match the current assignment")
 		}
 	}
-	if e.Version < 16 && (e.Policy != nil || e.Import != nil) {
+	if e.Version < 19 && (e.Policy != nil || e.Import != nil) {
 		p := e.Policy
 		if e.Import != nil {
 			p = &e.Import.Policy
@@ -683,7 +695,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil,
+	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -744,6 +756,8 @@ func (s *State) Check(e Event) error {
 		if h.ReconciledV2 || h.CancelPrior != "" {
 			return s.checkV2Reconciliation(j, h)
 		}
+	case e.Outage != nil:
+		return s.checkOutage(*e.Outage, e.Version)
 	case e.RuleEdit != nil:
 		if e.RuleEdit.Set != nil {
 			if err := e.RuleEdit.Set.checkVersion(e.Version); err != nil {
@@ -936,9 +950,12 @@ func (s *State) Accept(e Event) uint64 {
 		}
 		j.Hold = strings.TrimSpace(e.Hold.Reason)
 		s.activate(j)
+	case e.Outage != nil:
+		s.acceptOutage(*e.Outage)
 	case e.Policy != nil || e.RuleEdit != nil:
 		if e.RuleEdit != nil {
 			s.Policy = s.Policy.edited(*e.RuleEdit)
+			s.fleetRules[e.RuleEdit.ID] = e.Version >= 19 && IsFleetRule(e.RuleEdit.ID) && e.RuleEdit.Set != nil
 		} else {
 			s.Policy = *e.Policy
 		}

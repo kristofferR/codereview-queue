@@ -77,17 +77,17 @@ func (live Snapshot) OwnedSummary() (Comment, error) {
 
 // Plan only proposes cleanup once the full archive is visible on GitHub.
 // A proposal alone never authorizes a write.
-func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
-	return PlanAs(s, live, now, "")
+func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal, error) {
+	return PlanAs(s, live, now, "", adjust...)
 }
 
 // PlanAs includes an optional model attribution within the integrity check.
-func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string) (Proposal, error) {
+func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string, adjust ...Adjust) (Proposal, error) {
 	note, err := summary.Note(attribution)
 	if err != nil {
 		return Proposal{}, err
 	}
-	d, err := s.Why(live.Repo, live.PR, now)
+	d, err := decide(s, live.Repo, live.PR, now, adjust)
 	if err != nil {
 		return Proposal{}, err
 	}

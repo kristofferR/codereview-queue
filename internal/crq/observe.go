@@ -2,6 +2,7 @@ package crq
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -236,6 +237,12 @@ func (s *Service) observe(ctx context.Context, cfg Config, repo string, pr int, 
 				if run.Status == "completed" && !confirmationFresh(run.CompletedAt, confirmationAt) {
 					continue
 				}
+				if verdict == dialect.CheckUnable && round != nil {
+					// It refused while its account was out, which it no longer is.
+					if again := round.Co(login).AskAgainAfter; again != nil && run.CompletedAt.Before(*again) {
+						continue
+					}
+				}
 				o.eng.Checks = append(o.eng.Checks, seen)
 			}
 		}
@@ -318,6 +325,9 @@ func (s *Service) observe(ctx context.Context, cfg Config, repo string, pr int, 
 		o.eng.Commands = cr
 		for key, cmds := range co {
 			if entry, ok := o.eng.Co[key]; ok {
+				if again := round.Co(key).AskAgainAfter; again != nil {
+					cmds = slices.DeleteFunc(cmds, func(c engine.CommandSeen) bool { return c.CreatedAt.Before(*again) })
+				}
 				entry.Commands = cmds
 				o.eng.Co[key] = entry
 			}

@@ -9,6 +9,7 @@ package state
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -185,6 +186,10 @@ type Round struct {
 	// need one immediate trigger on an existing round. Once their command is
 	// recorded, normal per-bot dedupe makes the force harmless.
 	ForceCoReviewers []string `json:"force_co_reviewers,omitempty"`
+	// Waived names required reviewers this round ended without because their
+	// account was out: waived when it completed, or still waited for when it
+	// expired. Once one is back, enqueue reopens the round to ask it.
+	Waived []string `json:"waived,omitempty"`
 
 	// ConfirmationAfter starts the single allowed same-head confirmation pass.
 	// Evidence predating it cannot confirm a fixer's dismissal. A replacement
@@ -240,6 +245,10 @@ type CoBotRound struct {
 	// an account for reads as working — crq asks, records that it asked, and
 	// nothing ever answers. Only this field is about the bot.
 	AnsweredAt *time.Time `json:"answered_at,omitempty"`
+	// AskAgainAfter is when this reviewer's account came back while it still
+	// owed this head an answer. Commands and cannot-review notices from
+	// before then no longer keep crq from asking it.
+	AskAgainAfter *time.Time `json:"ask_again_after,omitempty"`
 
 	// unknown carries members a newer binary wrote inside this record. Round's
 	// carrier cannot: it sees "cobots" as a member it knows and hands the map
@@ -250,7 +259,7 @@ type CoBotRound struct {
 
 func (c CoBotRound) empty() bool {
 	return c.CommandID == 0 && c.CommandedAt == nil && c.ClaimedAt == nil &&
-		c.SeenActiveAt == nil && !c.ActivityCarried && c.AnsweredAt == nil &&
+		c.SeenActiveAt == nil && !c.ActivityCarried && c.AnsweredAt == nil && c.AskAgainAfter == nil &&
 		len(c.unknown) == 0
 }
 
@@ -301,6 +310,22 @@ func (r *Round) SetCoCommand(login string, commandID int64, at time.Time) {
 	t := at.UTC()
 	c.CommandedAt = &t
 	c.ClaimedAt = nil
+	r.setCo(login, c)
+}
+
+// AskAgain lets crq ask login once more on this head, unless it already
+// answered. back is when its account returned. The command it never answered
+// is forgotten, and older ones on the pull request stop counting.
+func (r *Round) AskAgain(login string, back time.Time) {
+	c := r.Co(login)
+	if c.AnsweredAt != nil {
+		return
+	}
+	if c.CommandID != 0 && r.Active() && !r.ForceCoReviewer(login) {
+		r.ForceCoReviewers = append(slices.Clone(r.ForceCoReviewers), login)
+	}
+	t := back.UTC()
+	c.CommandID, c.CommandedAt, c.AskAgainAfter = 0, nil, &t
 	r.setCo(login, c)
 }
 
@@ -399,17 +424,13 @@ func (r *Round) ClearCoClaim(login string) {
 // directions: they overwrite the mirror entry, and an empty legacy set clears
 // a stale mirror (a writer zeroed the legacy fields directly).
 // Authoritative about what they CARRY, which is the three trigger fields.
-// AnsweredAt has no legacy counterpart — it is what crq observed the bot do,
-// not bookkeeping about crq's own post — so no writer of any version can state
-// it there. Overwriting the whole entry therefore erased it on every load, and
-// Codex alone read as a bot that never answers.
+// The rest of the entry has no legacy counterpart, so it stays: overwriting
+// it whole erased AnsweredAt on every load, and Codex alone read as a bot that
+// never answers.
 func (r *Round) foldLegacyCodex() {
-	prev := r.Co(codexCoBotKey)
-	r.setCo(codexCoBotKey, CoBotRound{
-		CommandID: r.CodexCommandID, CommandedAt: r.CodexCommandedAt, ClaimedAt: r.CodexClaimedAt,
-		SeenActiveAt: prev.SeenActiveAt, ActivityCarried: prev.ActivityCarried,
-		AnsweredAt: prev.AnsweredAt, unknown: prev.unknown,
-	})
+	c := r.Co(codexCoBotKey)
+	c.CommandID, c.CommandedAt, c.ClaimedAt = r.CodexCommandID, r.CodexCommandedAt, r.CodexClaimedAt
+	r.setCo(codexCoBotKey, c)
 }
 
 // inferCoOnly backfills CoOnly for rounds written before the flag existed. The
@@ -631,12 +652,14 @@ type State struct {
 	// observations of one review for new work. An explicitly empty entry is a
 	// reset cycle; Normalize must not reconstruct it from the archive.
 	ReviewedHeads map[string][]string `json:"reviewed_heads,omitempty"`
-	// CoUnable keeps, per reviewer and repository owner, the newest notice crq
-	// observed in which the reviewer said it cannot review at all — out of
-	// credits, usage limit, billing — and the newest answer it has given there
-	// since. Keyed by owner because those are account facts and an account is
-	// the closest thing GitHub shows. Display-only: decisions read the notice
-	// itself from the pull request.
+	// CoUnable is the fleet's record of reviewer accounts that cannot review
+	// at all: out of credits, usage limit, billing. It is keyed per reviewer
+	// and repository owner, because those are account facts and an account is
+	// the closest thing GitHub shows. A notice or a person marks an account
+	// out, and an answer anywhere under it or a person marks it back. While
+	// it is out, every repository using that reviewer continues without it
+	// unless the repository says to block (RepoReviewers.BlockWhenOut). Both
+	// engines read it, and v3 writers feed it the notices and answers they see.
 	CoUnable map[string]map[string]CoUnableNote `json:"co_unable,omitempty"`
 
 	// Autofix records the watcher's dispatch health. It is separate from Warn
@@ -731,7 +754,12 @@ const SchemaVersion = 7
 
 // WriterCaps is what THIS binary understands. Bump it when a state field starts
 // changing decisions, so a fleet running two versions can tell.
-const WriterCaps = 22
+const WriterCaps = 23
+
+// CapsAccountOut waives a reviewer whose account is out (CoUnable) instead of
+// waiting for it, and honours RepoReviewers.BlockWhenOut. An older host keeps
+// gating on such a reviewer and keeps triggering it.
+const CapsAccountOut = 23
 
 // CapsPrimaryAdoption records already charged IDs across v2 requests.
 const CapsPrimaryAdoption = 22
@@ -932,11 +960,14 @@ type RepoReviewers struct {
 	Once []string `json:"once,omitempty"`
 	// SetCoBots/SetRequired/SetOnce record whether each list was set at all, so
 	// "explicitly none" survives a JSON round trip that drops empty slices.
-	SetCoBots   bool       `json:"set_cobots,omitempty"`
-	SetRequired bool       `json:"set_required,omitempty"`
-	SetOnce     bool       `json:"set_once,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
-	By          string     `json:"by,omitempty"`
+	SetCoBots   bool `json:"set_cobots,omitempty"`
+	SetRequired bool `json:"set_required,omitempty"`
+	SetOnce     bool `json:"set_once,omitempty"`
+	// BlockWhenOut are the logins this repository keeps waiting for while
+	// their account is out (CoUnable). Every other reviewer is waived there.
+	BlockWhenOut []string   `json:"block_when_out,omitempty"`
+	UpdatedAt    *time.Time `json:"updated_at,omitempty"`
+	By           string     `json:"by,omitempty"`
 
 	// unknown carries JSON members this binary has no field for. State
 	// recognises "repos" and hands each value to an ordinary decoder, so the
@@ -1061,12 +1092,20 @@ func (r *Round) ReleaseToQueue(reason string, now time.Time) error {
 // what happened. A caller whose effective primary changed clears that
 // settlement explicitly.
 //
+// An expired round reopens only for reviewers whose account was out, and
+// asks them alone: its primary had its chance, and firing it again would
+// spend a second review on the same head.
+//
 // LastAttemptAt is deliberately left alone: it is the adoption floor for a
 // FAILED attempt, and moving it would discard a newly required co-reviewer's own
 // unanswered trigger comment as too old to adopt — so crq would post that bot a
 // second request for the very round the reopen exists to let it answer.
 func (r *Round) Reopen() error {
-	if r.Phase != PhaseCompleted {
+	switch {
+	case r.Phase == PhaseCompleted:
+	case r.Phase == PhaseExpired && len(r.Waived) > 0:
+		r.PrimarySettled = true
+	default:
 		return r.illegal(PhaseQueued)
 	}
 	r.Phase = PhaseQueued
@@ -1075,6 +1114,7 @@ func (r *Round) Reopen() error {
 	r.WaitDeadline = nil
 	r.RetryAt = nil
 	r.ReviewersChanged = false
+	r.Waived = nil
 	r.Note = "reviewer configuration changed"
 	return nil
 }
@@ -1532,20 +1572,36 @@ func (s *State) CoReviewerAnswered(repo string, pr int, login string) bool {
 
 // CoUnableNote is a reviewer's newest cannot-review notice under one owner,
 // where crq saw it, and the newest answer the reviewer has given under that
-// owner. Both times are GitHub's, so they compare.
+// owner. Both times are GitHub's, so they compare. A person can also mark the
+// account out (Manual, with At their own clock) or back (RestoredAt).
 type CoUnableNote struct {
 	At         time.Time `json:"at"`
 	Repo       string    `json:"repo"`
 	PR         int       `json:"pr"`
 	AnsweredAt time.Time `json:"answered_at,omitempty"`
+	// Manual says a person marked the account out, for Reason, rather than a
+	// notice on Repo#PR.
+	Manual     bool      `json:"manual,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	RestoredAt time.Time `json:"restored_at,omitempty"`
+	RestoredBy string    `json:"restored_by,omitempty"`
 
 	// unknown carries members a newer binary added inside a note; "co_unable"
 	// is a member this binary recognises, so the State carrier cannot.
 	unknown unknownFields
 }
 
-// Unable reports whether the notice still stands: no answer since.
-func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) }
+// Unable reports whether the account is out: nothing has brought it back since.
+func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) }
+
+// Evidence names the notice that marked the account out, or "" when a
+// person did.
+func (n CoUnableNote) Evidence() string {
+	if n.Manual || n.Repo == "" {
+		return ""
+	}
+	return Key(n.Repo, n.PR)
+}
 
 func repoOwner(repo string) string {
 	owner, _, _ := strings.Cut(strings.ToLower(repo), "/")
@@ -1567,20 +1623,100 @@ func (s *State) NoteCoUnable(login, repo string, pr int, at time.Time) bool {
 		s.CoUnable[login] = map[string]CoUnableNote{}
 	}
 	cur.At, cur.Repo, cur.PR = at.UTC(), strings.ToLower(repo), pr
+	cur.Manual, cur.Reason = false, ""
 	s.CoUnable[login][owner] = cur
 	return true
 }
 
-// NoteCoAnswerSeen records that login answered on repo at at, which clears an
-// earlier notice under that owner. It writes only where a notice exists.
-func (s *State) NoteCoAnswerSeen(login, repo string, at time.Time) bool {
-	login, owner := coBotKey(login), repoOwner(repo)
+// MarkAccountOut records a person's word that login's account under owner
+// cannot review, from now until something brings it back. It reports false
+// when the account is already out.
+func (s *State) MarkAccountOut(login, owner, reason string, now time.Time) bool {
+	login, owner = coBotKey(login), strings.ToLower(owner)
 	cur, ok := s.CoUnable[login][owner]
-	if !ok || !at.After(cur.AnsweredAt) {
+	if ok && cur.Unable() || !now.After(cur.At) {
 		return false
 	}
+	if s.CoUnable == nil {
+		s.CoUnable = map[string]map[string]CoUnableNote{}
+	}
+	if s.CoUnable[login] == nil {
+		s.CoUnable[login] = map[string]CoUnableNote{}
+	}
+	cur.At, cur.Repo, cur.PR = now.UTC(), "", 0
+	cur.Manual, cur.Reason = true, strings.TrimSpace(reason)
+	s.CoUnable[login][owner] = cur
+	return true
+}
+
+// RestoreAccount records a person's word that login's account under owner can
+// review again. A notice older than now no longer counts against it, so a
+// sweep that rereads the original notice cannot mark it out again. It reports
+// false when the account is not out.
+func (s *State) RestoreAccount(login, owner, by string, now time.Time) bool {
+	login, owner = coBotKey(login), strings.ToLower(owner)
+	cur, ok := s.CoUnable[login][owner]
+	if !ok || !cur.Unable() || !now.After(cur.At) {
+		return false
+	}
+	cur.RestoredAt, cur.RestoredBy = now.UTC(), by
+	s.CoUnable[login][owner] = cur
+	s.askAgain(login, owner, "", now)
+	return true
+}
+
+// askAgain lets crq ask login once more on every head under owner that it
+// left unanswered before its account came back. answered is the key of the
+// pull request whose answer brought it back, if one did.
+func (s *State) askAgain(login, owner, answered string, back time.Time) {
+	for key, r := range s.Rounds {
+		if _, known := r.CoBots[login]; known && key != answered && repoOwner(r.Repo) == owner {
+			r.AskAgain(login, back)
+			s.Rounds[key] = r
+		}
+	}
+}
+
+// AccountOut returns the standing record for login's account under the
+// owner of repo, if that account is out.
+func (s *State) AccountOut(login, repo string) (CoUnableNote, bool) {
+	note, ok := s.CoUnable[coBotKey(login)][repoOwner(repo)]
+	return note, ok && note.Unable()
+}
+
+// WaiverLifted names the reviewers r ended without whose account is back.
+func (s *State) WaiverLifted(r Round) []string {
+	var back []string
+	for _, login := range r.Waived {
+		if _, out := s.AccountOut(login, r.Repo); !out {
+			back = append(back, login)
+		}
+	}
+	return back
+}
+
+// NoteCoAnswerSeen records login's newest answer under repo's owner, on pr,
+// which clears an earlier notice there. It is kept with no notice on record too:
+// observation order across pull requests is arbitrary, and an older notice
+// read after a newer answer must not mark a working account out.
+func (s *State) NoteCoAnswerSeen(login, repo string, pr int, at time.Time) bool {
+	login, owner := coBotKey(login), repoOwner(repo)
+	cur := s.CoUnable[login][owner]
+	if owner == "" || !at.After(cur.AnsweredAt) {
+		return false
+	}
+	if s.CoUnable == nil {
+		s.CoUnable = map[string]map[string]CoUnableNote{}
+	}
+	if s.CoUnable[login] == nil {
+		s.CoUnable[login] = map[string]CoUnableNote{}
+	}
+	out := cur.Unable()
 	cur.AnsweredAt = at.UTC()
 	s.CoUnable[login][owner] = cur
+	if out && !cur.Unable() {
+		s.askAgain(login, owner, Key(repo, pr), at)
+	}
 	return true
 }
 

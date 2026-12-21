@@ -30,6 +30,54 @@ type control struct {
 	reporting  sync.Map // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
+	// refused holds each reviewer's standing dispatch refusal. It is the
+	// writer's own knowledge, so it is shown on decisions, never journaled.
+	refusedMu sync.Mutex
+	refused   map[string]refusal
+	// unfollowed holds, per repository, why the fleet record's current
+	// requirements are not in the journal yet. Until they are, no PR there
+	// may report done under the old ones.
+	unfollowed map[string]string
+}
+
+type refusal struct {
+	since time.Time
+	err   string
+}
+
+// refusalPatience is how long a refusal must last before a round stops
+// waiting for the reviewer. A throttled request usually goes through by then.
+const refusalPatience = 5 * time.Minute
+
+func (c *control) noteFollowed(repo string, err error) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	if err == nil {
+		delete(c.unfollowed, repo)
+		return
+	}
+	if c.unfollowed == nil {
+		c.unfollowed = map[string]string{}
+	}
+	c.unfollowed[repo] = err.Error()
+}
+
+func (c *control) noteDispatch(name string, err error, now time.Time) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	if err == nil {
+		delete(c.refused, name)
+		return
+	}
+	if c.refused == nil {
+		c.refused = map[string]refusal{}
+	}
+	r, ok := c.refused[name]
+	if !ok {
+		r.since = now
+	}
+	r.err = err.Error()
+	c.refused[name] = r
 }
 
 func newControl(store *journal.Store) *control {
@@ -66,6 +114,8 @@ func (c *control) runner(repo string) string {
 
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
+	c.holdDone(d)
+	c.showRefusals(d)
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
 	d.AutofixRunner = c.runner(d.Pull.Repo)
 	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
@@ -73,6 +123,51 @@ func (c *control) dispatchStatus(d *v3.Decision) {
 	}
 	if w := d.Work; w != nil && (w.Host != d.AutofixHost || w.Runner != d.AutofixRunner) {
 		w.MayStart = false
+	}
+}
+
+// unapplied says why d may not count as done yet: its repository has
+// requirements the journal cannot take, and next is when to look again.
+func (c *control) unapplied(d v3.Decision) (why string, next *time.Time) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	refused, ok := c.unfollowed[d.Pull.Repo]
+	if !ok || d.Action != "done" {
+		return "", nil
+	}
+	at := time.Now().Add(30 * time.Second) // the next follow pass
+	return "the fleet's reviewer requirements are not applied yet: " + refused, &at
+}
+
+// holdDone turns done into wait while d's repository has such requirements.
+func (c *control) holdDone(d *v3.Decision) {
+	if why, next := c.unapplied(*d); why != "" {
+		d.Action, d.Reason, d.RecheckAt = "wait", why, next
+	}
+}
+
+// showRefusals marks reviewers this writer could not ask, and blocks a
+// round whose required reviewer has been refused for refusalPatience.
+func (c *control) showRefusals(d *v3.Decision) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	for i := range d.Reviewers {
+		r := &d.Reviewers[i]
+		refused, ok := c.refused[r.Name]
+		if !ok || r.Status != "ready" {
+			continue
+		}
+		r.Status, r.Reason = "not_asked", "not asked: "+refused.err
+		if r.Mode != "required" || d.Action != "review" && d.Action != "wait" {
+			continue
+		}
+		if end := refused.since.Add(refusalPatience); time.Now().Before(end) {
+			if d.RecheckAt == nil || end.Before(*d.RecheckAt) {
+				d.RecheckAt = &end // wake a waiting agent when the patience runs out
+			}
+			continue
+		}
+		d.Action, d.Reason = "blocked", r.Name+" cannot be asked: "+refused.err
 	}
 }
 
@@ -132,6 +227,9 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 }
 
 func (c *control) rule(id string, rule *v3.Rule) error {
+	if v3.IsFleetRule(id) && rule != nil {
+		return errors.New("fleet rules follow the fleet record, change reviewers with crq reviewers set")
+	}
 	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {
 		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
 	})
@@ -232,7 +330,7 @@ func (c *control) reads(mux *http.ServeMux) {
 		repo, pr := target(r)
 		var summary string
 		var err error
-		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC()) })
+		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC(), c.holdDone) })
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -299,7 +397,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &live) {
 			return
 		}
-		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now) })
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now, c.holdDone) })
 	})
 	mux.HandleFunc("PUT /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		var p v3.Policy
@@ -331,7 +429,7 @@ func (c *control) local() http.Handler {
 			return
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
-			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil ||
+			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -77,7 +78,7 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	// a round nothing else will finish.
 	carriedReviewer := false
 	for _, cp := range p.coReviewers() {
-		if cp.Trigger != TriggerNever && r.Co(cp.Login).SeenActiveAt != nil && !p.doneForPR(obs, cp.Login) {
+		if cp.Trigger != TriggerNever && !cp.Out && r.Co(cp.Login).SeenActiveAt != nil && !p.doneForPR(obs, cp.Login) {
 			carriedReviewer = true
 			break
 		}
@@ -88,7 +89,10 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	roundActivated := r.FiredAt != nil || primaryUnavailable || p.doneForPR(obs, p.Bot)
 	if roundActivated || carriedReviewer {
 		for _, cp := range p.coReviewers() {
-			if requiredBot(p, cp.Login) || p.doneForPR(obs, cp.Login) {
+			// An account that is out answers nowhere, so participation on an
+			// earlier head is no reason to wait for it here. A review already
+			// running on this head may still deliver, so it keeps the gate.
+			if requiredBot(p, cp.Login) || p.doneForPR(obs, cp.Login) || cp.Out && !coRunningOnHead(obs, cp.Login) {
 				continue
 			}
 			co := obs.co(cp.Login)
@@ -199,7 +203,7 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	// With no co-reviewer enabled at all, "every co-reviewer is satisfied" is
 	// vacuously true and would converge a head nobody reviewed; step 5 reports
 	// that instead.
-	noStandIn := len(p.coReviewers()) == 0
+	noStandIn := !p.canStandIn(obs)
 	if primaryUnavailable && !noStandIn && needsBotReview(reviewedBy, p.Bot) &&
 		coReviewersSatisfied(r, obs, p, cutoff, reviewedBy) {
 		markReviewed(reviewedBy, p.Bot)
@@ -217,9 +221,29 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 	if primaryUnavailable && noStandIn && needsBotReview(reviewedBy, p.Bot) {
 		unreviewable = p.Bot + " " + PrimaryUnavailableReason(obs, p, r.Head) +
 			", and no co-reviewer is enabled for this repository to review instead"
+		if len(p.coReviewers()) > 0 {
+			unreviewable = p.Bot + " " + PrimaryUnavailableReason(obs, p, r.Head) +
+				", and no required co-reviewer can review instead while its account is out"
+		}
 	}
 
 	return CompletionStatus{ReviewedBy: reviewedBy, Done: allReviewed(reviewedBy), Unreviewable: unreviewable}
+}
+
+// canStandIn reports whether a co-reviewer can review a head the primary
+// will not. One that reviewed this head, or is doing so now, can. So can a
+// required one: with its account out it keeps the round open until it is
+// back. Any other whose account is out never answers. Once a waiver has
+// dropped a required co-reviewer, another required one has to remain:
+// optional co-reviewers that stay silent would otherwise converge the head
+// on nobody's review.
+func (p Policy) canStandIn(obs Observation) bool {
+	return slices.ContainsFunc(p.coReviewers(), func(cp CoReviewerPolicy) bool {
+		if requiredBot(p, cp.Login) || coReviewedHead(obs, cp.Login) || coRunningOnHead(obs, cp.Login) {
+			return true
+		}
+		return !cp.Out && len(p.Waived) == 0
+	})
 }
 
 // coReviewersSatisfied generalizes v2's codexInactiveOrThumbed rule to every
@@ -232,6 +256,9 @@ func coReviewersSatisfied(r state.Round, obs Observation, p Policy, cutoff time.
 	for _, cp := range p.coReviewers() {
 		if reviewedByBot(reviewedBy, cp.Login) || coReviewedRound(r, obs, cp.Login, cutoff) || p.doneForPR(obs, cp.Login) {
 			continue
+		}
+		if cp.Out && !requiredBot(p, cp.Login) && !coRunningOnHead(obs, cp.Login) {
+			continue // waived: with its account out, an older comment promises nothing
 		}
 		// The bot either gates by configuration, or participates via a
 		// round-window comment/clean summary; its notices (unable, acks,

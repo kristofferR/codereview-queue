@@ -13,6 +13,7 @@ export function OverviewRoute() {
       events={snapshot.events}
       repos={snapshot.repos}
       bots={snapshot.bots}
+      accounts={snapshot.accounts}
       onSnapshot={setSnapshot}
     />
   );

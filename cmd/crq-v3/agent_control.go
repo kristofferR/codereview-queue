@@ -26,6 +26,9 @@ type agentView struct {
 	Receipt uint64            `json:"receipt,omitempty"`
 	Now     time.Time         `json:"now"`
 	Logins  map[string]string `json:"reviewer_logins,omitempty"`
+	// Unapplied keeps a done decision from counting as converged. It leaves
+	// the action alone, because an open receipt settles only by pushing.
+	Unapplied string `json:"unapplied,omitempty"`
 
 	Dismissed []string `json:"dismissed,omitempty"`
 	Already   []string `json:"already_dismissed,omitempty"`
@@ -177,7 +180,12 @@ func (c *control) agentView(s *v3.State, now time.Time, repo string, pr int, hos
 		return agentView{}, errors.New("stale manual receipt")
 	}
 	d, err := s.ManualDecision(repo, pr, now, host, receipt)
-	v := agentView{Decision: d, Enabled: c.agentEnabled(repo), Receipt: receipt, Now: now, Logins: make(map[string]string)}
+	why, next := c.unapplied(d)
+	if why != "" {
+		d.RecheckAt = next
+	}
+	c.showRefusals(&d)
+	v := agentView{Decision: d, Enabled: c.agentEnabled(repo), Receipt: receipt, Now: now, Logins: make(map[string]string), Unapplied: why}
 	for _, reviewer := range d.Reviewers {
 		if login := s.Policy.Reviewers[reviewer.Name].Login; login != "" {
 			v.Logins[reviewer.Name] = login

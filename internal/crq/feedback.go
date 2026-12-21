@@ -284,6 +284,7 @@ func (s *Service) feedbackIn(ctx context.Context, st State, repo string, pr int,
 			// reviewer is active. Use the post-update state for completion so the
 			// same observation cannot converge past the reviewer it just restored.
 			st = *updated
+			cfg = cfg.withAccounts(st, repo)
 			round = st.Round(repo, pr)
 			dismissalRound = round
 		}
@@ -1230,6 +1231,7 @@ func (s *Service) completeWaitRound(ctx context.Context, repo string, pr int, he
 		if err := r.Complete(); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, repo).Waived()
 		releaseSlot(st, QueueKey(repo, pr), ownerToken)
 		st.PutRound(*r)
 		changed = true

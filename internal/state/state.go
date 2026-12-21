@@ -420,17 +420,13 @@ func (r *Round) ClearCoClaim(login string) {
 // directions: they overwrite the mirror entry, and an empty legacy set clears
 // a stale mirror (a writer zeroed the legacy fields directly).
 // Authoritative about what they CARRY, which is the three trigger fields.
-// AnsweredAt has no legacy counterpart — it is what crq observed the bot do,
-// not bookkeeping about crq's own post — so no writer of any version can state
-// it there. Overwriting the whole entry therefore erased it on every load, and
-// Codex alone read as a bot that never answers.
+// The rest of the entry has no legacy counterpart, so it stays: overwriting
+// it whole erased AnsweredAt on every load, and Codex alone read as a bot that
+// never answers.
 func (r *Round) foldLegacyCodex() {
-	prev := r.Co(codexCoBotKey)
-	r.setCo(codexCoBotKey, CoBotRound{
-		CommandID: r.CodexCommandID, CommandedAt: r.CodexCommandedAt, ClaimedAt: r.CodexClaimedAt,
-		SeenActiveAt: prev.SeenActiveAt, ActivityCarried: prev.ActivityCarried,
-		AnsweredAt: prev.AnsweredAt, unknown: prev.unknown,
-	})
+	c := r.Co(codexCoBotKey)
+	c.CommandID, c.CommandedAt, c.ClaimedAt = r.CodexCommandID, r.CodexCommandedAt, r.CodexClaimedAt
+	r.setCo(codexCoBotKey, c)
 }
 
 // inferCoOnly backfills CoOnly for rounds written before the flag existed. The

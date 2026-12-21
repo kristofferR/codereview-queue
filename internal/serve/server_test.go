@@ -1166,19 +1166,19 @@ func TestBotCardShowsUnableUntilTheBotAnswersAgain(t *testing.T) {
 	st := state.State{}
 	// The pause at 10:05 is observed together with a review from 10:00.
 	st.NoteCoUnable(greptile, "o/repo", 7, now.Add(-115*time.Minute))
-	st.NoteCoAnswerSeen(greptile, "o/repo", now.Add(-2*time.Hour))
+	st.NoteCoAnswerSeen(greptile, "o/repo", 7, now.Add(-2*time.Hour))
 	got := card(st)
 	if len(got.UnableOwners) != 1 || got.UnableOwners[0] != "o" ||
 		got.UnableReason != "out of review credits" || got.UnableOn != "o/repo#7" {
 		t.Fatalf("card = %+v, want unable under o: out of review credits on o/repo#7", got)
 	}
 	// An answer under another owner says nothing about this one's credits.
-	st.NoteCoAnswerSeen(greptile, "other/repo", now.Add(-time.Minute))
+	st.NoteCoAnswerSeen(greptile, "other/repo", 8, now.Add(-time.Minute))
 	if got := card(st); len(got.UnableOwners) != 1 {
 		t.Fatalf("an answer elsewhere must not clear the notice: %+v", got)
 	}
 	// A later answer under the same owner, even on the same head, clears it.
-	st.NoteCoAnswerSeen(greptile, "o/repo", now.Add(-time.Minute))
+	st.NoteCoAnswerSeen(greptile, "o/repo", 7, now.Add(-time.Minute))
 	if got := card(st); len(got.UnableOwners) != 0 || got.UnableAt != nil {
 		t.Fatalf("an answer after the notice must clear it: %+v", got)
 	}

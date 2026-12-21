@@ -181,7 +181,7 @@ func (c *control) noteAccounts(ctx context.Context, policy v3.Policy, pull v3.Pu
 			if n.out {
 				changed = st.NoteCoUnable(n.login, pull.Repo, pull.PR, n.at) || changed
 			} else {
-				changed = st.NoteCoAnswerSeen(n.login, pull.Repo, n.at) || changed
+				changed = st.NoteCoAnswerSeen(n.login, pull.Repo, pull.PR, n.at) || changed
 			}
 		}
 		if !changed {

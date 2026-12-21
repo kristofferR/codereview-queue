@@ -148,7 +148,7 @@ func TestAnswerBeforeOlderNotice(t *testing.T) {
 	const repo = "kristofferr/selfhq"
 	notice := time.Date(2026, 12, 16, 15, 0, 22, 0, time.UTC)
 	st := State{}
-	if !st.NoteCoAnswerSeen("greptile-apps[bot]", repo, notice.Add(time.Hour)) {
+	if !st.NoteCoAnswerSeen("greptile-apps[bot]", repo, 1891, notice.Add(time.Hour)) {
 		t.Fatal("an answer with no notice on record was dropped")
 	}
 	st.NoteCoUnable("greptile-apps[bot]", "kristofferr/other", 7, notice)

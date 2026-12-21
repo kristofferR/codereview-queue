@@ -237,6 +237,12 @@ func (s *Service) observe(ctx context.Context, cfg Config, repo string, pr int, 
 				if run.Status == "completed" && !confirmationFresh(run.CompletedAt, confirmationAt) {
 					continue
 				}
+				if verdict == dialect.CheckUnable && round != nil {
+					// It refused while its account was out, which it no longer is.
+					if again := round.Co(login).AskAgainAfter; again != nil && run.CompletedAt.Before(*again) {
+						continue
+					}
+				}
 				o.eng.Checks = append(o.eng.Checks, seen)
 			}
 		}

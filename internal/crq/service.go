@@ -3767,7 +3767,7 @@ func (s *Service) noteCoAnswers(ctx context.Context, cfg Config, round Round, ob
 			}
 		}
 		for login, at := range answeredAt {
-			if st.NoteCoAnswerSeen(login, round.Repo, at) {
+			if st.NoteCoAnswerSeen(login, round.Repo, round.PR, at) {
 				indexChanged = true
 			}
 		}

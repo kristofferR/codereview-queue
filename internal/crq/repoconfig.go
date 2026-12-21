@@ -716,8 +716,6 @@ func requeueIfReviewersChanged(st *State, r *Round) bool {
 		r.PrimarySettled = r.PrimarySettled || settled
 	}
 	for _, login := range back {
-		note, _ := st.AccountOut(login, r.Repo)
-		r.AskAgain(login, note.Back())
 		if !containsBot(r.ForceCoReviewers, login) {
 			r.ForceCoReviewers = append(r.ForceCoReviewers, login)
 		}

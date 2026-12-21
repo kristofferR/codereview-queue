@@ -9,6 +9,7 @@ package state
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -319,6 +320,9 @@ func (r *Round) AskAgain(login string, back time.Time) {
 	c := r.Co(login)
 	if c.AnsweredAt != nil {
 		return
+	}
+	if c.CommandID != 0 && r.Active() && !r.ForceCoReviewer(login) {
+		r.ForceCoReviewers = append(slices.Clone(r.ForceCoReviewers), login)
 	}
 	t := back.UTC()
 	c.CommandID, c.CommandedAt, c.AskAgainAfter = 0, nil, &t
@@ -1590,14 +1594,6 @@ type CoUnableNote struct {
 // Unable reports whether the account is out: nothing has brought it back since.
 func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) }
 
-// Back is when an answer or a person last brought the account back.
-func (n CoUnableNote) Back() time.Time {
-	if n.RestoredAt.After(n.AnsweredAt) {
-		return n.RestoredAt
-	}
-	return n.AnsweredAt
-}
-
 // Evidence names the notice that marked the account out, or "" when a
 // person did.
 func (n CoUnableNote) Evidence() string {
@@ -1665,7 +1661,20 @@ func (s *State) RestoreAccount(login, owner, by string, now time.Time) bool {
 	}
 	cur.RestoredAt, cur.RestoredBy = now.UTC(), by
 	s.CoUnable[login][owner] = cur
+	s.askAgain(login, owner, "", now)
 	return true
+}
+
+// askAgain lets crq ask login once more on every head under owner that it
+// left unanswered before its account came back. answered is the key of the
+// pull request whose answer brought it back, if one did.
+func (s *State) askAgain(login, owner, answered string, back time.Time) {
+	for key, r := range s.Rounds {
+		if _, known := r.CoBots[login]; known && key != answered && repoOwner(r.Repo) == owner {
+			r.AskAgain(login, back)
+			s.Rounds[key] = r
+		}
+	}
 }
 
 // AccountOut returns the standing record for login's account under the
@@ -1686,11 +1695,11 @@ func (s *State) WaiverLifted(r Round) []string {
 	return back
 }
 
-// NoteCoAnswerSeen records login's newest answer under repo's owner, which
-// clears an earlier notice there. It is kept with no notice on record too:
+// NoteCoAnswerSeen records login's newest answer under repo's owner, on pr,
+// which clears an earlier notice there. It is kept with no notice on record too:
 // observation order across pull requests is arbitrary, and an older notice
 // read after a newer answer must not mark a working account out.
-func (s *State) NoteCoAnswerSeen(login, repo string, at time.Time) bool {
+func (s *State) NoteCoAnswerSeen(login, repo string, pr int, at time.Time) bool {
 	login, owner := coBotKey(login), repoOwner(repo)
 	cur := s.CoUnable[login][owner]
 	if owner == "" || !at.After(cur.AnsweredAt) {
@@ -1702,8 +1711,12 @@ func (s *State) NoteCoAnswerSeen(login, repo string, at time.Time) bool {
 	if s.CoUnable[login] == nil {
 		s.CoUnable[login] = map[string]CoUnableNote{}
 	}
+	out := cur.Unable()
 	cur.AnsweredAt = at.UTC()
 	s.CoUnable[login][owner] = cur
+	if out && !cur.Unable() {
+		s.askAgain(login, owner, Key(repo, pr), at)
+	}
 	return true
 }
 

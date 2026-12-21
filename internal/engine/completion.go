@@ -231,16 +231,18 @@ func Completion(r state.Round, obs Observation, p Policy) CompletionStatus {
 }
 
 // canStandIn reports whether a co-reviewer can review a head the primary
-// will not. One whose account is out never answers, unless it already
-// reviewed this head. Once a waiver has dropped a required co-reviewer,
-// another required one has to remain: optional co-reviewers that stay
-// silent would otherwise converge the head on nobody's review.
+// will not. One that reviewed this head, or is doing so now, can. So can a
+// required one: with its account out it keeps the round open until it is
+// back. Any other whose account is out never answers. Once a waiver has
+// dropped a required co-reviewer, another required one has to remain:
+// optional co-reviewers that stay silent would otherwise converge the head
+// on nobody's review.
 func (p Policy) canStandIn(obs Observation) bool {
 	return slices.ContainsFunc(p.coReviewers(), func(cp CoReviewerPolicy) bool {
-		if coReviewedHead(obs, cp.Login) {
+		if requiredBot(p, cp.Login) || coReviewedHead(obs, cp.Login) || coRunningOnHead(obs, cp.Login) {
 			return true
 		}
-		return !cp.Out && (len(p.Waived) == 0 || requiredBot(p, cp.Login))
+		return !cp.Out && len(p.Waived) == 0
 	})
 }
 

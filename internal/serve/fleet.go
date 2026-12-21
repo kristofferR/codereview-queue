@@ -94,7 +94,9 @@ type RepoRow struct {
 	Enrollment string `json:"enrollment"` // state|env|excluded|scope|off
 	EnvHost    string `json:"env_host,omitempty"`
 	// Reviewed is the resolved answer; Enrollment is only where it came from.
-	Reviewed     bool       `json:"reviewed"`
+	Reviewed bool `json:"reviewed"`
+	// V3 says a v3 writer reviews this repository, so v2 has it turned off.
+	V3           bool       `json:"v3,omitempty"`
 	EnvConflict  bool       `json:"env_conflict,omitempty"`
 	ClearEnables bool       `json:"clear_enables,omitempty"`
 	EnrollReason string     `json:"enroll_reason,omitempty"`
@@ -165,9 +167,7 @@ func accountsOut(st state.State, rows []RepoRow, botsFor BotsFor) []AccountOut {
 				a.Reason = note.Reason
 			}
 			for _, row := range rows {
-				rec, ok := st.Enrollment(row.Repo)
-				v3 := ok && !rec.Enabled && strings.HasPrefix(rec.Reason, state.V3FencePrefix)
-				if !row.Reviewed && !v3 || !strings.HasPrefix(strings.ToLower(row.Repo), owner+"/") {
+				if !row.Reviewed && !row.V3 || !strings.HasPrefix(strings.ToLower(row.Repo), owner+"/") {
 					continue
 				}
 				for _, b := range botsFor(row.Repo) {
@@ -492,7 +492,7 @@ func repoRows(st state.State, cfg FleetConfig, now time.Time, botsFor BotsFor, e
 	}
 	for repo, rv := range st.Repos {
 		row := get(repo)
-		row.Override = rv.SetCoBots || rv.SetRequired || rv.PrimaryOff || rv.SetOnce
+		row.Override = rv.SetCoBots || rv.SetRequired || rv.PrimaryOff || rv.SetOnce || len(rv.BlockWhenOut) > 0
 		row.OverrideBy, row.OverrideAt = rv.By, rv.UpdatedAt
 		row.PrimaryOff = rv.PrimaryOff
 	}
@@ -540,6 +540,8 @@ func repoRows(st state.State, cfg FleetConfig, now time.Time, botsFor BotsFor, e
 				row.BlockWhenOut = append(row.BlockWhenOut, b.Name)
 			}
 		}
+		rec, ok := st.Enrollment(row.Repo)
+		row.V3 = ok && !rec.Enabled && strings.HasPrefix(rec.Reason, state.V3FencePrefix)
 		if enrollFor != nil {
 			e := enrollFor(st, row.Repo)
 			row.Enrollment, row.Reviewed, row.EnvConflict, row.ClearEnables = e.Source, e.Enabled, e.EnvConflict, e.ClearEnables

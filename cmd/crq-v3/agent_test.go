@@ -832,6 +832,39 @@ func TestAgentSeesStandingRefusal(t *testing.T) {
 	}
 }
 
+// Requirements the journal cannot take yet hold done, never the push that
+// settles the receipt they are waiting for.
+func TestAgentPushesWhileRequirementsAreUnapplied(t *testing.T) {
+	f := newAgentFixture(t, true)
+	f.p.Merge, f.p.Reason = "fix", "CI failed: test"
+	f.p.Checks = []v3.Check{{Name: "test", State: "fail", ID: "345"}}
+	f.seed(f.snapshot("clean"))
+	f.report("fix", "next")
+	if err := os.WriteFile("local-change", []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, "add", "local-change")
+	commit := agentCommit(t)
+	f.report("push", "next")
+	f.c.noteFollowed("o/r", errors.New("settle the open receipt first"))
+	// The failed check passes on a rerun, so nothing is left to fix.
+	f.p.Merge, f.p.Reason, f.p.Checks = "ready", "", nil
+	f.seed(f.snapshot("clean"))
+	f.report("push", "next")
+	f.p.Head = commit
+	fresh := f.snapshot("clean")
+	f.live.Store(&fresh)
+	r := f.report("wait", "next")
+	if r.Converged || r.Receipt != 0 || r.RecheckAfter == nil || !strings.Contains(r.Reason, "settle the open receipt first") {
+		t.Fatalf("done under requirements the journal does not have yet: %+v", r)
+	}
+	if r := f.report("", "feedback", "o/r", "1"); r.Converged || r.Status != "waiting" {
+		t.Fatalf("feedback converged under old requirements: %+v", r)
+	}
+	f.c.noteFollowed("o/r", nil)
+	f.report("done", "next")
+}
+
 func TestAgentBranchResolutionAndReviewQueue(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.snapshot(""))

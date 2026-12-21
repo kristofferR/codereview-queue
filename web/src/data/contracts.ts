@@ -221,6 +221,8 @@ export const RepoRowSchema = Schema.Struct({
   repo: Schema.String,
   enrollment: Schema.Literals(["state", "env", "excluded", "scope", "off"]),
   reviewed: Schema.Boolean,
+  /** A v3 writer reviews it, so v2 reports it as not reviewed. */
+  v3: Optional(Schema.Boolean),
   env_conflict: Optional(Schema.Boolean),
   clear_enables: Optional(Schema.Boolean),
   enroll_reason: Optional(Schema.String),

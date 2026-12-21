@@ -1091,6 +1091,19 @@ func TestOutAccountCannotStandIn(t *testing.T) {
 	if c := Completion(round, reviewed, only); c.Unreviewable != "" {
 		t.Fatalf("a head review from an account now out could not stand in: %+v", c)
 	}
+	// So does one still running, and one the repository waits for: both keep
+	// the round open instead of ending it as unreviewable.
+	running := summaryOnly
+	running.Checks = []CheckSeen{{Bot: greptile, Verdict: dialect.CheckInProgress}}
+	running.Co = map[string]CoSeen{dialect.NormalizeBotName(greptile): {ActiveThisRound: true}}
+	if c := Completion(round, running, only); c.Unreviewable != "" || c.Done {
+		t.Fatalf("a review running on this head did not keep the round open: %+v", c)
+	}
+	waits := Policy{Bot: "coderabbitai[bot]", RequiredBots: []string{"coderabbitai[bot]", greptile},
+		CoReviewers: []CoReviewerPolicy{{Login: greptile, Out: true}}}
+	if c := Completion(round, summaryOnly, waits); c.Unreviewable != "" || c.Done {
+		t.Fatalf("a reviewer the repository waits for did not keep the round open: %+v", c)
+	}
 }
 
 // A reviewer the repository still requires while its account is out keeps

@@ -128,7 +128,7 @@ export function markableOwners(bot: Reviewer, repos: RepoRow[], accounts: Accoun
   const out = new Set(
     accounts.filter((a) => isAccountOf(a, bot)).map((a) => a.account.toLowerCase()),
   );
-  return [...new Set(repos.filter((r) => r.reviewed).map((r) => ownerOf(r.repo)))]
+  return [...new Set(repos.filter((r) => r.reviewed || r.v3).map((r) => ownerOf(r.repo)))]
     .filter((owner) => owner !== "" && !out.has(owner))
     .sort();
 }

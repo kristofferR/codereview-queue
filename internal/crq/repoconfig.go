@@ -696,14 +696,14 @@ func containsCoBot(bots []CoBotConfig, login string) bool {
 // the other half of reopenForChangedReviewers: the enqueue paths call it when
 // the PR turns out to be alive after all, which is the moment the round stops
 // being a harmless dead marker and starts being the thing that strands the PR.
-// A round that completed without a reviewer whose account is now back is
-// reopened the same way, and that reviewer is asked once on this head.
+// A round that completed or expired without a reviewer whose account is now
+// back is reopened the same way, and that reviewer is asked once on this head.
 func requeueIfReviewersChanged(st *State, r *Round) bool {
-	if r == nil || r.Phase != PhaseCompleted {
+	if r == nil || r.Phase != PhaseCompleted && r.Phase != PhaseExpired {
 		return false
 	}
 	back := st.WaiverLifted(*r)
-	if !r.ReviewersChanged && len(back) == 0 {
+	if len(back) == 0 && (!r.ReviewersChanged || r.Phase == PhaseExpired) {
 		return false
 	}
 	if err := r.Reopen(); err != nil {

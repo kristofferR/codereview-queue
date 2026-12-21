@@ -120,11 +120,13 @@ func waivedReviewers(cfg Config, repo string) []WaivedReviewer {
 }
 
 // outPending explains why a pending required reviewer cannot answer: its
-// account is out and this repository has not waived it.
+// account is out and this repository has not waived it. A pending reviewer
+// that is not required is one already reviewing this head, which may finish.
 func outPending(cfg Config, repo string, pending []string) string {
+	required := cfg.policy().RequiredBots
 	for _, login := range pending {
 		note, out := cfg.AccountsOut[dialect.NormalizeBotName(login)]
-		if !out {
+		if !out || !containsBot(required, login) {
 			continue
 		}
 		account := newAccountView(login, repoOwner(repo), note)
@@ -354,6 +356,10 @@ func (s *Service) updateBlockWhenOut(ctx context.Context, repo string, next func
 			return ErrNoChange
 		}
 		ov.BlockWhenOut = logins
+		if repoOverrideEmpty(ov) {
+			st.ClearRepoOverride(repo)
+			return nil
+		}
 		ov.UpdatedAt, ov.By = &now, s.cfg.Host
 		st.SetRepoOverride(repo, ov)
 		return nil

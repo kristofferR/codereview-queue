@@ -101,9 +101,10 @@ describe("reviewer accounts", () => {
       repo("KristofferR/b"),
       repo("acme/c"),
       repo("seen/only", { reviewed: false }),
+      repo("routed/app", { reviewed: false, v3: true }),
     ];
     const bot = { login: "greptile-apps[bot]", name: "greptile" };
-    expect(markableOwners(bot, repos, [])).toEqual(["acme", "kristofferr"]);
-    expect(markableOwners(bot, repos, [greptile])).toEqual(["acme"]);
+    expect(markableOwners(bot, repos, [])).toEqual(["acme", "kristofferr", "routed"]);
+    expect(markableOwners(bot, repos, [greptile])).toEqual(["acme", "routed"]);
   });
 });

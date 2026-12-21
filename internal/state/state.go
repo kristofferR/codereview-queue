@@ -185,9 +185,9 @@ type Round struct {
 	// need one immediate trigger on an existing round. Once their command is
 	// recorded, normal per-bot dedupe makes the force harmless.
 	ForceCoReviewers []string `json:"force_co_reviewers,omitempty"`
-	// Waived names required reviewers this round completed without because
-	// their account was out. Once one is back the round answers for
-	// requirements that no longer hold, so enqueue reopens it.
+	// Waived names required reviewers this round ended without because their
+	// account was out: waived when it completed, or still waited for when it
+	// expired. Once one is back, enqueue reopens the round to ask it.
 	Waived []string `json:"waived,omitempty"`
 
 	// ConfirmationAfter starts the single allowed same-head confirmation pass.
@@ -1075,12 +1075,20 @@ func (r *Round) ReleaseToQueue(reason string, now time.Time) error {
 // what happened. A caller whose effective primary changed clears that
 // settlement explicitly.
 //
+// An expired round reopens only for reviewers whose account was out, and
+// asks them alone: its primary had its chance, and firing it again would
+// spend a second review on the same head.
+//
 // LastAttemptAt is deliberately left alone: it is the adoption floor for a
 // FAILED attempt, and moving it would discard a newly required co-reviewer's own
 // unanswered trigger comment as too old to adopt — so crq would post that bot a
 // second request for the very round the reopen exists to let it answer.
 func (r *Round) Reopen() error {
-	if r.Phase != PhaseCompleted {
+	switch {
+	case r.Phase == PhaseCompleted:
+	case r.Phase == PhaseExpired && len(r.Waived) > 0:
+		r.PrimarySettled = true
+	default:
 		return r.illegal(PhaseQueued)
 	}
 	r.Phase = PhaseQueued
@@ -1646,7 +1654,7 @@ func (s *State) AccountOut(login, repo string) (CoUnableNote, bool) {
 	return note, ok && note.Unable()
 }
 
-// WaiverLifted names the reviewers r completed without whose account is back.
+// WaiverLifted names the reviewers r ended without whose account is back.
 func (s *State) WaiverLifted(r Round) []string {
 	var back []string
 	for _, login := range r.Waived {

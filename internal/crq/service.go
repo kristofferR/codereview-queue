@@ -1438,6 +1438,7 @@ func (s *Service) applyTransition(st *State, r *Round, tr engine.Transition, now
 		if err := r.Expire(tr.Reason); err != nil {
 			return err
 		}
+		r.Waived = s.cfgFor(*st, r.Repo).requiredOut()
 	case engine.OutReviewing:
 		if err := r.Acknowledge(); err != nil {
 			return err

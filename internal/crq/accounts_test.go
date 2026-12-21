@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/engine"
 )
 
 // SelfHQ before its cutover: Codex and Greptile required, CodeRabbit off.
@@ -52,6 +54,10 @@ func TestOutAccountIsWaivedExceptWhereItMustGate(t *testing.T) {
 	if why := outPending(last, repo, []string{"greptile-apps[bot]"}); !strings.Contains(why, "no other required reviewer can review") {
 		t.Fatalf("last-gate reason = %q", why)
 	}
+	// A waived reviewer is pending only while its review of this head runs.
+	if why := outPending(accountsConfig(t, &st, repo, RepoReviewers{}), repo, []string{"greptile-apps[bot]"}); why != "" {
+		t.Fatalf("a running review was reported as blocked: %q", why)
+	}
 
 	// A person restores it; rereading the original notice does not undo that.
 	decided := accountsConfig(t, &st, repo, RepoReviewers{})
@@ -87,6 +93,44 @@ func TestRestoredAccountReopensWaivedRound(t *testing.T) {
 		t.Fatal("a round completed under a lifted waiver was not reopened")
 	}
 	if r = st.Round(repo, 1892); r.Phase != PhaseQueued || len(r.Waived) != 0 || !containsBot(r.ForceCoReviewers, "greptile-apps[bot]") {
+		t.Fatalf("reopened round = %+v", r)
+	}
+}
+
+// A round that expired waiting for a reviewer whose account was out asks it
+// once the account is back, without firing the primary at the head again.
+// Any other expired round stays the same-head marker.
+func TestRestoredAccountReopensExpiredRound(t *testing.T) {
+	const repo = "kristofferr/selfhq"
+	notice := time.Date(2026, 12, 16, 15, 0, 22, 0, time.UTC)
+	cfg, err := BuildConfig(map[string]string{"CRQ_REPOS": repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(cfg, nil, NewMemoryStore(cfg), nil)
+	st := State{}
+	st.NoteCoUnable("greptile-apps[bot]", repo, 1890, notice)
+	blocking := accountsConfig(t, &st, repo, RepoReviewers{BlockWhenOut: []string{"greptile-apps[bot]"}})
+	expire := func(pr int, cfg Config) {
+		r := Round{Repo: repo, PR: pr, Head: "abc1234", Phase: PhaseReviewing}
+		st.PutRound(r)
+		if err := s.applyTransition(&st, &r, engine.Transition{Outcome: engine.OutExpire, Reason: "co-review wait elapsed"}, notice.Add(time.Hour), cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire(1892, blocking)
+	if r := st.Round(repo, 1892); r.Phase != PhaseExpired || requeueIfReviewersChanged(&st, r) {
+		t.Fatalf("round reopened while its reviewer is still out: %+v", r)
+	}
+	st.RestoreAccount("greptile-apps", "kristofferr", "omarchy", notice.Add(2*time.Hour))
+	expire(1893, accountsConfig(t, &st, repo, RepoReviewers{}))
+	if requeueIfReviewersChanged(&st, st.Round(repo, 1893)) {
+		t.Fatal("a round that expired with every account working was reopened")
+	}
+	if !requeueIfReviewersChanged(&st, st.Round(repo, 1892)) {
+		t.Fatal("the reviewer is never asked on this head again")
+	}
+	if r := st.Round(repo, 1892); r.Phase != PhaseQueued || !r.PrimarySettled || !containsBot(r.ForceCoReviewers, "greptile-apps[bot]") {
 		t.Fatalf("reopened round = %+v", r)
 	}
 }
@@ -134,5 +178,9 @@ func TestBlockWhenOutChangesOneReviewer(t *testing.T) {
 	}
 	if ov, _ := st.RepoOverride(repo); len(ov.BlockWhenOut) != 1 || !sameBot(ov.BlockWhenOut[0], "macroscopeapp[bot]") {
 		t.Fatalf("block when out = %v, want macroscope alone", ov.BlockWhenOut)
+	}
+	// Clearing the last choice returns the repository to the fleet default.
+	if view, err := s.BlockWhenOut(ctx, repo, "macroscope", false); err != nil || view.Overridden {
+		t.Fatalf("an empty override was kept: %+v, %v", view, err)
 	}
 }

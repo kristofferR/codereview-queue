@@ -114,6 +114,9 @@ func (c *control) runner(repo string) string {
 
 // The host allowlist belongs to this writer, independent of the journal.
 func (c *control) dispatchStatus(d *v3.Decision) {
+	if why, next := c.unapplied(*d); why != "" {
+		d.Action, d.Reason, d.RecheckAt = "wait", why, next
+	}
 	c.showRefusals(d)
 	d.AutofixHost = c.fixHosts[d.Pull.Repo]
 	d.AutofixRunner = c.runner(d.Pull.Repo)
@@ -125,16 +128,24 @@ func (c *control) dispatchStatus(d *v3.Decision) {
 	}
 }
 
+// unapplied says why d may not count as done yet: its repository has
+// requirements the journal cannot take, and next is when to look again.
+func (c *control) unapplied(d v3.Decision) (why string, next *time.Time) {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	refused, ok := c.unfollowed[d.Pull.Repo]
+	if !ok || d.Action != "done" {
+		return "", nil
+	}
+	at := time.Now().Add(30 * time.Second) // the next follow pass
+	return "the fleet's reviewer requirements are not applied yet: " + refused, &at
+}
+
 // showRefusals marks reviewers this writer could not ask, and blocks a
-// round whose required reviewer has been refused for refusalPatience. A
-// PR whose repository has requirements the journal cannot take yet waits.
+// round whose required reviewer has been refused for refusalPatience.
 func (c *control) showRefusals(d *v3.Decision) {
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
-	if why, ok := c.unfollowed[d.Pull.Repo]; ok && d.Action == "done" {
-		next := time.Now().Add(30 * time.Second) // the next follow pass
-		d.Action, d.Reason, d.RecheckAt = "wait", "the fleet's reviewer requirements are not applied yet: "+why, &next
-	}
 	for i := range d.Reviewers {
 		r := &d.Reviewers[i]
 		refused, ok := c.refused[r.Name]

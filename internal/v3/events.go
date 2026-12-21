@@ -421,8 +421,12 @@ func (j *Job) recorded(r Review) bool {
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
 	e := Event{Pull: &p, Version: JournalVersion}
+	live := slices.Clone(reviews)
+	for i := range live {
+		live[i].AccountOut = false // never journaled, so j.observed has lost it
+	}
 	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
-		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
+		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(live, j.observed)
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}

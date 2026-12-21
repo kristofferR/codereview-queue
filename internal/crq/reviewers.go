@@ -399,6 +399,18 @@ func (c Config) accountOut(login string) bool {
 	return out
 }
 
+// requiredOut returns the required reviewers whose account is out, whether
+// this repository continues without them or waits.
+func (c Config) requiredOut() []string {
+	var out []string
+	for _, r := range c.Reviewers {
+		if r.Required && c.accountOut(r.Login) {
+			out = append(out, r.Login)
+		}
+	}
+	return out
+}
+
 // Waived returns the reviewers this repository continues without because
 // their account is out, in configuration order. The last required reviewer is
 // never waived, so a repository whose every gate is out waits rather than

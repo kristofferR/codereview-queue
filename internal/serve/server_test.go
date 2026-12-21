@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -828,6 +829,16 @@ func TestObservationStateKeyIncludesRoundState(t *testing.T) {
 	}
 }
 
+func TestObservationStateKeyFollowsTheOwnersAccounts(t *testing.T) {
+	before, elsewhere, out := state.New(), state.New(), state.New()
+	elsewhere.MarkAccountOut("greptile-apps", "other", "", time.Now())
+	out.MarkAccountOut("greptile-apps", "o", "", time.Now())
+	key := func(st state.State) string { return observationStateKey(st, "o/r", 1) }
+	if key(before) == key(out) || key(before) != key(elsewhere) {
+		t.Fatal("the PR observation cache does not follow this owner's reviewer accounts alone")
+	}
+}
+
 func TestPRObservationCacheSurvivesAnUnrelatedStateRevision(t *testing.T) {
 	now := time.Now().UTC()
 	observer := &sequenceObserver{observations: []Observation{{
@@ -1113,6 +1124,25 @@ func TestPRStateOnlyReadSkipsGitHubObservationAndPricing(t *testing.T) {
 	}
 	if observer.calls != 0 || coster.calls != 0 {
 		t.Fatalf("state-only read made %d observation and %d cost calls", observer.calls, coster.calls)
+	}
+}
+
+// Blocking while an account is out is an override of its own, and a
+// repository a v3 writer reviews is told apart from one turned off.
+func TestRepoRowsShowBlockOnlyOverridesAndV3(t *testing.T) {
+	st := state.New()
+	st.Repos = map[string]state.RepoReviewers{"o/waits": {BlockWhenOut: []string{dialect.GreptileLogin}}}
+	st.Enrolled = map[string]state.RepoEnrollment{
+		"o/routed": {Reason: state.V3FencePrefix + "abc"},
+		"o/off":    {Reason: "archived"},
+	}
+	got := map[string][2]bool{}
+	for _, row := range repoRows(st, FleetConfig{}, time.Now(), func(string) []BotName { return nil }, nil, nil) {
+		got[row.Repo] = [2]bool{row.Override, row.V3}
+	}
+	want := map[string][2]bool{"o/waits": {true, false}, "o/routed": {false, true}, "o/off": {false, false}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("override and v3 per repository = %v, want %v", got, want)
 	}
 }
 

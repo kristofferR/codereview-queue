@@ -501,6 +501,36 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 	})
 }
 
+// The catalog grows between releases, and hinting at a new bot asks nobody.
+func TestMergeWithReviewersAddedSince(t *testing.T) {
+	j := newJournal(t, "o/a", nil, v3.Rule{ID: "base", Reviewers: required("codex")})
+	target := j.see(1, 1)
+	j.state.Jobs[target.Key()].Pull.Public = true
+	j.state.Policy.Reviewers = maps.Clone(j.state.Policy.Reviewers)
+	known, added := v3.Reviewer{Login: "known[bot]", OSS: &v3.Eligibility{}}, v3.Reviewer{Login: "added[bot]", OSS: &v3.Eligibility{}}
+	j.state.Policy.Reviewers["known"] = known
+	set := settings(j)
+	set.Reviewers["known"], set.Reviewers["added"] = known, added
+	snap, err := Merge([]Source{j.source()}, set, none(), at(30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := snap.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := after.Why("o/a", 1, at(30)); !slices.Contains(d.Suggestions, "added") {
+		t.Fatalf("no hint at the added reviewer: %v", d.Suggestions)
+	}
+	if changes := Compare([]Source{j.source()}, after, at(30)); len(changes) > 0 {
+		t.Errorf("a new reviewer in the catalog: %+v", changes)
+	}
+	delete(after.Policy.Reviewers, "known")
+	if changes := Compare([]Source{j.source()}, after, at(30)); len(changes) != 1 || changes[0].What != "suggestions" {
+		t.Errorf("a hint that went away: %+v", changes)
+	}
+}
+
 func TestMergeRefusesWhatWouldChange(t *testing.T) {
 	codex := func(id string) v3.Rule { return v3.Rule{ID: id, Reviewers: required("codex")} }
 	capped := func(repo string) *transferred {

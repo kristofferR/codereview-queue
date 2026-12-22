@@ -82,6 +82,11 @@ func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 					d.Action = old.Action
 				}
 			}
+			// crq learned of more reviewers. Hinting at one asks nobody.
+			d.Suggestions = slices.DeleteFunc(d.Suggestions, func(name string) bool {
+				_, known := src.State.Policy.Reviewers[name]
+				return !known
+			})
 			compareDecision(old, d, func(what string, before, now any) { note(key, what, before, now) })
 			// An agent holds this claim. It must get the same answer.
 			if w := old.Work; w != nil && !w.Acknowledged && w.Runner == "manual" {

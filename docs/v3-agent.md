@@ -8,7 +8,7 @@ Never run both writers' fix loops for one repository.
 ## Discover the checkout protocol
 
 Run `crq-v3 contract` to read the [versioned JSON
-contract](../cmd/crq-v3/agent_contract.json) bundled with the installed client.
+contract](../internal/writer/agent_contract.json) bundled with the installed client.
 It works offline, including before the writer directory exists.
 It describes the client protocol. It cannot verify a route, writer version,
 user authorization or a repository's policy.

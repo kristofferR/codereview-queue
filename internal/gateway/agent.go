@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"bytes"
@@ -32,11 +32,11 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if strings.TrimSpace(s.opts.GatewayToken) == "" || s.opts.V3AgentDir == nil {
+	if strings.TrimSpace(s.opts.Token) == "" || s.opts.AgentDir == nil {
 		http.Error(w, "agent relay disabled", http.StatusForbidden)
 		return
 	}
-	if !s.authorizeGateway(w, r) {
+	if !s.Authorize(w, r) {
 		return
 	}
 
@@ -67,7 +67,7 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid agent target", http.StatusBadRequest)
 		return
 	}
-	dir, err := s.opts.V3AgentDir(repo)
+	dir, err := s.opts.AgentDir(repo)
 	if err != nil || !filepath.IsAbs(dir) {
 		http.Error(w, "agent route unavailable", http.StatusForbidden)
 		return

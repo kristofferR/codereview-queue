@@ -244,7 +244,7 @@ func (s *Server) allowDashboardRead(w http.ResponseWriter, r *http.Request) bool
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing dashboard header"})
 		return false
 	}
-	if err := s.addressedHere(r); err != nil {
+	if err := s.gateway.AddressedHere(r); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return false
 	}

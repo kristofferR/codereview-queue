@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -28,7 +28,7 @@ func relayRequest(method, suffix, body string) *http.Request {
 
 func TestV3AgentWaitWhenWriterRestarts(t *testing.T) {
 	dir := t.TempDir()
-	h := (&Server{opts: Options{GatewayToken: "test", V3AgentDir: func(string) (string, error) { return dir, nil }}}).routes()
+	h := New(Options{Token: "test", AgentDir: func(string) (string, error) { return dir, nil }}).Handler()
 	for _, tc := range []struct {
 		req    *http.Request
 		status int
@@ -47,7 +47,7 @@ func TestV3AgentWaitWhenWriterRestarts(t *testing.T) {
 }
 
 func TestV3AgentDenials(t *testing.T) {
-	opts := Options{GatewayToken: "test", V3AgentDir: func(repo string) (string, error) {
+	opts := Options{Token: "test", AgentDir: func(repo string) (string, error) {
 		t.Fatalf("invalid request reached route lookup for %q", repo)
 		return "", nil
 	}}
@@ -55,7 +55,7 @@ func TestV3AgentDenials(t *testing.T) {
 	reject := func(o Options, r *http.Request) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		(&Server{opts: o}).routes().ServeHTTP(w, r)
+		New(o).Handler().ServeHTTP(w, r)
 		if w.Code < 400 || w.Header().Get("X-CRQ-Agent") != "" {
 			t.Errorf("accepted %s %s: %d", r.Method, r.RequestURI, w.Code)
 		}
@@ -71,7 +71,7 @@ func TestV3AgentDenials(t *testing.T) {
 		reject(opts, r)
 	}
 	disabled := opts
-	disabled.GatewayToken = ""
+	disabled.Token = ""
 	r := relayRequest("GET", get, "")
 	r.RemoteAddr = "127.0.0.1:1234"
 	reject(disabled, r)
@@ -112,12 +112,12 @@ func relayWithWriter(t *testing.T, handle http.HandlerFunc) http.Handler {
 	writer := &http.Server{Handler: handle}
 	go writer.Serve(listener)
 	t.Cleanup(func() { writer.Close() })
-	return (&Server{opts: Options{GatewayToken: "test", V3AgentDir: func(repo string) (string, error) {
+	return New(Options{Token: "test", AgentDir: func(repo string) (string, error) {
 		if repo != "o/r" {
 			return "", errors.New("private route details")
 		}
 		return dir, nil
-	}}}).routes()
+	}}).Handler()
 }
 
 func TestV3AgentRelayRenewal(t *testing.T) {

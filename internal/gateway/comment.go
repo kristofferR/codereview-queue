@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 // Comment forwarding is deliberately separate from the retrying proxy.
 // The GET probe also works when the dashboard has no v2 queue snapshot.
 type commentGateway interface {
-	PostIssueCommentOnce(context.Context, string, int, string) (GitHubResponse, error)
+	PostIssueCommentOnce(context.Context, string, int, string) (Response, error)
 }
 
 func (s *Server) handleCommentOnce(w http.ResponseWriter, r *http.Request) {
@@ -26,7 +26,7 @@ func (s *Server) handleCommentOnce(w http.ResponseWriter, r *http.Request) {
 		refuse(&gh.CommentRefusal{Status: status, Local: true})
 		return
 	}
-	gateway, ok := s.opts.Gateway.(commentGateway)
+	gateway, ok := s.opts.GitHub.(commentGateway)
 	if !ok || s.opts.ReadOnly {
 		refuse(&gh.CommentRefusal{Status: http.StatusForbidden, Local: true})
 		return

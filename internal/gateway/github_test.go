@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -17,13 +17,13 @@ type recordingGateway struct {
 	method        string
 	uri           string
 	body          string
-	result        GitHubResponse
+	result        Response
 	err           error
 	canWrite      bool
 	canWriteError error
 }
 
-func (g *recordingGateway) Forward(_ context.Context, method, uri string, body []byte) (GitHubResponse, error) {
+func (g *recordingGateway) Forward(_ context.Context, method, uri string, body []byte) (Response, error) {
 	g.calls++
 	g.method, g.uri, g.body = method, uri, string(body)
 	return g.result, g.err
@@ -35,9 +35,9 @@ func (g *recordingGateway) CanWrite(context.Context, string) (bool, error) {
 
 type sizingGateway struct{ bodyBytes int }
 
-func (g *sizingGateway) Forward(_ context.Context, _ string, _ string, body []byte) (GitHubResponse, error) {
+func (g *sizingGateway) Forward(_ context.Context, _ string, _ string, body []byte) (Response, error) {
 	g.bodyBytes = len(body)
-	return GitHubResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+	return Response{Status: http.StatusOK, Body: []byte(`{}`)}, nil
 }
 
 func (*sizingGateway) CanWrite(context.Context, string) (bool, error) { return true, nil }
@@ -57,12 +57,12 @@ func gatewayRequest(t *testing.T, srv *Server, method, rawURL, remote, token str
 }
 
 func TestGitHubGatewayForwardsLoopbackRequests(t *testing.T) {
-	gateway := &recordingGateway{result: GitHubResponse{
+	gateway := &recordingGateway{result: Response{
 		Status: http.StatusCreated,
 		Header: http.Header{"X-RateLimit-Remaining": []string{"4999"}},
 		Body:   []byte(`{"ok":true}`),
 	}}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
 	rec := gatewayRequest(t, srv, http.MethodPost,
 		"http://127.0.0.1:7777/api/github/repos/o/r/issues?labels=bug", "127.0.0.1:4321", "")
 
@@ -78,12 +78,12 @@ func TestGitHubGatewayForwardsLoopbackRequests(t *testing.T) {
 }
 
 func TestGitHubGatewayPreservesEscapedPaths(t *testing.T) {
-	gateway := &recordingGateway{result: GitHubResponse{
+	gateway := &recordingGateway{result: Response{
 		Status: http.StatusOK,
 		Body:   []byte(`{"object":{"sha":"abc"}}`),
 	}}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
-	httpServer := httptest.NewServer(srv.routes())
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
+	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
 	client, err := ghapi.NewGitHubViaServer(httpServer.URL, "")
@@ -98,14 +98,14 @@ func TestGitHubGatewayPreservesEscapedPaths(t *testing.T) {
 
 func TestGitHubGatewayAcceptsStateBlobRequestsBeyondTheOldLimit(t *testing.T) {
 	gateway := &sizingGateway{}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
 	body := strings.Repeat("x", (16<<20)+1)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		"http://127.0.0.1:7777/api/github/repos/o/r/git/blobs", strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:4321"
 	req.Header.Set("X-CRQ-Client", "1")
 	rec := httptest.NewRecorder()
-	srv.routes().ServeHTTP(rec, req)
+	srv.Handler().ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK || gateway.bodyBytes != len(body) {
 		t.Fatalf("large gateway request = %d, forwarded %d of %d bytes", rec.Code, gateway.bodyBytes, len(body))
@@ -114,12 +114,12 @@ func TestGitHubGatewayAcceptsStateBlobRequestsBeyondTheOldLimit(t *testing.T) {
 
 type slowGateway struct{ delay time.Duration }
 
-func (g slowGateway) Forward(ctx context.Context, _ string, _ string, _ []byte) (GitHubResponse, error) {
+func (g slowGateway) Forward(ctx context.Context, _ string, _ string, _ []byte) (Response, error) {
 	select {
 	case <-ctx.Done():
-		return GitHubResponse{}, ctx.Err()
+		return Response{}, ctx.Err()
 	case <-time.After(g.delay):
-		return GitHubResponse{Status: http.StatusOK, Body: []byte(`{"number":7}`)}, nil
+		return Response{Status: http.StatusOK, Body: []byte(`{"number":7}`)}, nil
 	}
 }
 
@@ -133,8 +133,8 @@ func TestGatewayForwardOutlivesTheRequestReadDeadline(t *testing.T) {
 	gatewayReadFloor = 50 * time.Millisecond
 	t.Cleanup(func() { gatewayReadFloor = old })
 
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: slowGateway{delay: 400 * time.Millisecond}})
-	httpServer := httptest.NewServer(srv.routes())
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: slowGateway{delay: 400 * time.Millisecond}})
+	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
 	client, err := ghapi.NewGitHubViaServer(httpServer.URL, "")
@@ -159,12 +159,12 @@ func TestGatewayBodyReadTimeoutScalesWithDeclaredSize(t *testing.T) {
 }
 
 func TestServerRoutesGitHubClientsThroughTheGateway(t *testing.T) {
-	gateway := &recordingGateway{result: GitHubResponse{
+	gateway := &recordingGateway{result: Response{
 		Status: http.StatusOK,
 		Body:   []byte(`{"number":7,"state":"open","head":{"sha":"abc"}}`),
 	}}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
-	httpServer := httptest.NewServer(srv.routes())
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
+	httpServer := httptest.NewServer(srv.Handler())
 	defer httpServer.Close()
 
 	client, err := ghapi.NewGitHubViaServer(httpServer.URL, "")
@@ -182,7 +182,7 @@ func TestServerRoutesGitHubClientsThroughTheGateway(t *testing.T) {
 
 func TestGitHubGatewayRequiresClientHeader(t *testing.T) {
 	gateway := &recordingGateway{}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1:7777/api/github/repos/o/r", nil)
 	req.RemoteAddr = "127.0.0.1:4321"
@@ -207,12 +207,11 @@ func TestGatewayHealthReportsWriteCapability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gateway := &recordingGateway{canWrite: tc.canWrite}
-			srv := New(&stubLoader{}, Options{
-				Addr: "127.0.0.1:7777", Gateway: gateway, ReadOnly: tc.readOnly,
-				Fleet: FleetConfig{GateRepo: "o/gate"},
+			srv := New(Options{
+				Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: tc.readOnly,
+				GateRepo: "o/gate",
 			})
-			srv.refresh(t.Context())
-			httpServer := httptest.NewServer(srv.routes())
+			httpServer := httptest.NewServer(srv.Handler())
 			defer httpServer.Close()
 
 			if err := ghapi.ProbeServer(t.Context(), httpServer.URL, "", false); err != nil {
@@ -242,10 +241,10 @@ func TestGitHubGatewayRequiresATokenOffLoopback(t *testing.T) {
 		{name: "matching token", configured: "secret", provided: "secret", want: http.StatusOK, calls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gateway := &recordingGateway{result: GitHubResponse{Status: http.StatusOK, Body: []byte(`{}`)}}
-			srv := New(&stubLoader{}, Options{
+			gateway := &recordingGateway{result: Response{Status: http.StatusOK, Body: []byte(`{}`)}}
+			srv := New(Options{
 				Addr: "0.0.0.0:7777", Host: "atlas", AllowedHosts: []string{"crq.example.test"},
-				Gateway: gateway, GatewayToken: tc.configured,
+				GitHub: gateway, Token: tc.configured,
 			})
 			rec := gatewayRequest(t, srv, http.MethodGet,
 				"http://crq.example.test:7777/api/github/repos/o/r", "192.0.2.4:4321", tc.provided)
@@ -258,8 +257,8 @@ func TestGitHubGatewayRequiresATokenOffLoopback(t *testing.T) {
 
 func TestGitHubGatewayRequiresTheBearerScheme(t *testing.T) {
 	gateway := &recordingGateway{}
-	srv := New(&stubLoader{}, Options{
-		Addr: "0.0.0.0:7777", Gateway: gateway, GatewayToken: "secret",
+	srv := New(Options{
+		Addr: "0.0.0.0:7777", GitHub: gateway, Token: "secret",
 	})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://192.0.2.1:7777/api/github/repos/o/r", nil)
@@ -277,8 +276,8 @@ func TestGitHubGatewayRequiresTheBearerScheme(t *testing.T) {
 
 func TestGitHubGatewayDoesNotTrustALoopbackReverseProxyWithoutAToken(t *testing.T) {
 	gateway := &recordingGateway{}
-	srv := New(&stubLoader{}, Options{
-		Addr: "127.0.0.1:7777", AllowedHosts: []string{"crq.example.test"}, Gateway: gateway,
+	srv := New(Options{
+		Addr: "127.0.0.1:7777", AllowedHosts: []string{"crq.example.test"}, GitHub: gateway,
 	})
 	rec := gatewayRequest(t, srv, http.MethodGet,
 		"http://crq.example.test/api/github/repos/o/r", "127.0.0.1:4321", "")
@@ -288,8 +287,8 @@ func TestGitHubGatewayDoesNotTrustALoopbackReverseProxyWithoutAToken(t *testing.
 }
 
 func TestReadOnlyServerRefusesGitHubMutations(t *testing.T) {
-	gateway := &recordingGateway{result: GitHubResponse{Status: http.StatusOK, Body: []byte(`{}`)}}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway, ReadOnly: true})
+	gateway := &recordingGateway{result: Response{Status: http.StatusOK, Body: []byte(`{}`)}}
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: true})
 	rec := gatewayRequest(t, srv, http.MethodPost,
 		"http://127.0.0.1:7777/api/github/repos/o/r/issues", "127.0.0.1:4321", "")
 	if rec.Code != http.StatusForbidden || gateway.calls != 0 {
@@ -327,8 +326,8 @@ query Read { repository { ...mutation } }`,
 		{name: "mutation after query", query: `query Read { viewer { login } } mutation Write { deleteThing }`, want: http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gateway := &recordingGateway{result: GitHubResponse{Status: http.StatusOK, Body: []byte(`{"data":{}}`)}}
-			srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway, ReadOnly: true})
+			gateway := &recordingGateway{result: Response{Status: http.StatusOK, Body: []byte(`{"data":{}}`)}}
+			srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: true})
 			body, err := json.Marshal(map[string]string{"query": tc.query})
 			if err != nil {
 				t.Fatal(err)
@@ -338,7 +337,7 @@ query Read { repository { ...mutation } }`,
 			req.RemoteAddr = "127.0.0.1:4321"
 			req.Header.Set("X-CRQ-Client", "1")
 			rec := httptest.NewRecorder()
-			srv.routes().ServeHTTP(rec, req)
+			srv.Handler().ServeHTTP(rec, req)
 
 			if rec.Code != tc.want || gateway.calls != tc.calls {
 				t.Fatalf("response = %d, calls = %d; want %d, %d", rec.Code, gateway.calls, tc.want, tc.calls)

@@ -66,8 +66,12 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
                                Mark a reviewer's account out, or back
   filters [set --skip-authors NAMES --skip-labels NAMES --skip-marker TEXT]
   event FILE                   Submit one pull, review, resolution or priority
-  hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
-  unhold REPO PR HEAD          Lift a PR hold at its current head
+  hold REPO PR --reason TEXT   Suspend a PR across pushes
+  unhold REPO PR               Lift that hold
+  prioritize REPO PR           Review this PR before the others
+  resolve THREAD-ID...         Close review threads on GitHub
+  decline THREAD-ID... --reason TEXT [--keep-open]
+                               Answer review threads with why, and close them
   reconcile-v2 REPO PR [HEAD [--ids ID,...] --reason TEXT [--cancel-prior DIGEST]]
                                Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
@@ -198,6 +202,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	fs.Bool("json", false, "format errors as JSON")
 	dir := fs.String("dir", defaultDir(), "directory holding the local journal and control socket")
 	agentGateway := fs.Bool("agent-gateway", false, "route interactive agent commands over the configured HTTPS gateway")
+	server := fs.Bool("server", false, "use the crq serve --journal at CRQ_SERVER_URL")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(out, usage)
@@ -213,13 +218,15 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if len(args) > 0 && args[len(args)-1] == "--json" && cmd != "summary" && cmd != "serve" {
 		args = args[:len(args)-1]
 	}
-	if *agentGateway {
+	if *agentGateway || *server {
 		var hasDir bool
 		fs.Visit(func(f *flag.Flag) { hasDir = hasDir || f.Name == "dir" })
-		if hasDir || !agentInvocation(cmd, args) {
-			return errors.New("--agent-gateway requires an interactive agent command without --dir")
+		if hasDir || *agentGateway && (*server || !agentInvocation(cmd, args)) {
+			return errors.New("--agent-gateway requires an interactive agent command, and neither it nor --server takes --dir")
 		}
-		gateway, err := crq.NewAgentGateway()
+	}
+	if *agentGateway {
+		gateway, err := crq.NewWriterClient(true)
 		if err != nil {
 			return err
 		}
@@ -227,6 +234,8 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return agentCommand(ctx, gateway, cmd, args, out)
 	}
 	switch cmd {
+	case "resolve", "decline":
+		return threadCommand(ctx, cmd, args, out, gatewayClient)
 	case "contract":
 		if len(args) != 0 {
 			return errors.New("usage: crq-v3 contract")
@@ -303,6 +312,14 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		}
 		return printJSON(out, report)
 	}
+	if *server {
+		link, err := crq.NewWriterClient(false)
+		if err != nil {
+			return err
+		}
+		defer link.CloseIdleConnections()
+		return queueCommand(ctx, link, cmd, args, in, out)
+	}
 	if *dir == "" {
 		return errWriterDir
 	}
@@ -314,11 +331,6 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "review" {
 		return queuedReview(ctx, *dir, args, out, subscriptionReview{autofix.CheckCodexReview, autofix.ReviewInput.Review})
-	}
-	if agentInvocation(cmd, args) {
-		local := socketTransport(filepath.Join(*dir, "control.sock"))
-		defer local.CloseIdleConnections()
-		return agentCommand(ctx, local, cmd, args, out)
 	}
 	if cmd == "autofix" {
 		return fixCommand(ctx, *dir, args, in, out)
@@ -332,6 +344,17 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if cmd == "propagate" {
 		return propagateCommand(ctx, *dir, args, out)
 	}
+	local := socketTransport(filepath.Join(*dir, "control.sock"))
+	defer local.CloseIdleConnections()
+	return queueCommand(ctx, local, cmd, args, in, out)
+}
+
+// queueCommand asks a running writer, here or behind another machine's
+// gateway. The writer decides what it does for which of them.
+func queueCommand(ctx context.Context, link http.RoundTripper, cmd string, args []string, in io.Reader, out io.Writer) error {
+	if agentInvocation(cmd, args) {
+		return agentCommand(ctx, link, cmd, args, out)
+	}
 	if cmd == "status" && len(args) > 0 && args[0] == "--suggestions" {
 		path := "/api/suggestions"
 		if len(args) == 2 && v3.ValidRepo(strings.ToLower(args[1])) {
@@ -339,7 +362,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		} else if len(args) != 1 {
 			return errors.New("usage: crq-v3 status --suggestions [REPO]")
 		}
-		return request(ctx, filepath.Join(*dir, "control.sock"), "GET", path, nil, out)
+		return send(ctx, link, "GET", path, nil, out)
 	}
 	if cmd == "status" && len(args) > 0 && args[len(args)-1] == "--line" {
 		args = args[:len(args)-1]
@@ -348,7 +371,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 			return err
 		}
 		var b bytes.Buffer
-		if err := request(ctx, filepath.Join(*dir, "control.sock"), method, path, nil, &b); err != nil {
+		if err := send(ctx, link, method, path, nil, &b); err != nil {
 			return err
 		}
 		return statusLine(b.Bytes(), len(args) == 2, out)
@@ -357,7 +380,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	if err != nil {
 		return err
 	}
-	return request(ctx, filepath.Join(*dir, "control.sock"), method, path, body, out)
+	return send(ctx, link, method, path, body, out)
 }
 
 func printJSON(out io.Writer, v any) error {
@@ -527,19 +550,8 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			data, err := json.Marshal(p)
 			return "PUT", "/api/policy", data, err
 		}
-	case "hold", "unhold":
-		if cmd == "hold" && len(args) == 5 && args[3] == "--reason" || cmd == "unhold" && len(args) == 3 {
-			repo, pr, err := parseTarget(args[0], args[1])
-			if err != nil {
-				return "", "", nil, err
-			}
-			h := v3.Hold{Target: v3.Target{Repo: repo, PR: pr, Head: args[2]}, Release: cmd == "unhold"}
-			if !h.Release {
-				h.Reason = args[4]
-			}
-			body, err := json.Marshal(v3.Event{Hold: &h})
-			return "POST", "/api/event", body, err
-		}
+	case "hold", "unhold", "prioritize":
+		return steeringCommand(cmd, args)
 	case "event", "plan", "work":
 		if len(args) == 1 {
 			data, err := readInput(args[0], in)
@@ -598,13 +610,14 @@ func socketTransport(socket string) *http.Transport {
 func request(ctx context.Context, socket, method, path string, body []byte, out io.Writer) error {
 	tr := socketTransport(socket)
 	defer tr.CloseIdleConnections()
+	return send(ctx, tr, method, path, body, out)
+}
+
+func send(ctx context.Context, link http.RoundTripper, method, path string, body []byte, out io.Writer) error {
 	if method == http.MethodGet && strings.HasPrefix(path, "/api/wait?") {
-		if _, err := os.Stat(socket); err != nil {
-			return fmt.Errorf("contact v3 writer: %w", err)
-		}
-		return waitResponse(ctx, tr, path, out)
+		return waitResponse(ctx, link, path, out)
 	}
-	return exchange(ctx, tr, method, path, body, out)
+	return exchange(ctx, link, method, path, body, out)
 }
 
 var errRestart = errors.New("v3 writer restarting")
@@ -612,6 +625,7 @@ var errRestart = errors.New("v3 writer restarting")
 // A wait observes durable state. Reattach after a dropped connection, but
 // never retry writes or concatenate a partial response with the new one.
 func waitResponse(ctx context.Context, tr http.RoundTripper, path string, out io.Writer) error {
+	again := false
 	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
 		var b bytes.Buffer
 		err := exchange(ctx, tr, http.MethodGet, path, nil, &b)
@@ -623,6 +637,10 @@ func waitResponse(ctx context.Context, tr http.RoundTripper, path string, out io
 			return err
 		}
 		var netErr net.Error
+		if !again && errors.Is(err, os.ErrNotExist) {
+			return err // no writer has ever listened there
+		}
+		again = true
 		if !errors.As(err, &netErr) && !errors.Is(err, errRestart) &&
 			!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 			return err

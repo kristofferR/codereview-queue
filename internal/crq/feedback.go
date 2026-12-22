@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -1354,115 +1353,12 @@ func reviewedSummary(m map[string]bool) string {
 	return strings.Join(parts, " ")
 }
 
-type ResolvedThread struct {
-	ThreadID string `json:"thread_id"`
-	Resolved bool   `json:"resolved"`
+func (s *Service) ResolveThreads(ctx context.Context, threadIDs []string) ([]ghapi.ResolvedThread, error) {
+	return ghapi.ResolveThreads(ctx, s.gh, threadIDs)
 }
 
-func (s *Service) ResolveThreads(ctx context.Context, threadIDs []string) ([]ResolvedThread, error) {
-	var out []ResolvedThread
-	for _, id := range threadIDs {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		var result struct {
-			ResolveReviewThread struct {
-				Thread struct {
-					ID         string `json:"id"`
-					IsResolved bool   `json:"isResolved"`
-				} `json:"thread"`
-			} `json:"resolveReviewThread"`
-		}
-		err := s.gh.GraphQL(ctx, `mutation($id:ID!){
-  resolveReviewThread(input:{threadId:$id}) {
-    thread { id isResolved }
-  }
-}`, map[string]any{"id": id}, &result)
-		if err != nil {
-			return out, err
-		}
-		out = append(out, ResolvedThread{ThreadID: result.ResolveReviewThread.Thread.ID, Resolved: result.ResolveReviewThread.Thread.IsResolved})
-	}
-	return out, nil
-}
-
-// requireAdministeredThread refuses a reply on a review thread whose repository
-// the token user does not administer, matching postPRComment for issue comments.
-func (s *Service) requireAdministeredThread(ctx context.Context, id string) error {
-	var thread struct {
-		Node struct {
-			Repository struct {
-				NameWithOwner       string `json:"nameWithOwner"`
-				ViewerCanAdminister bool   `json:"viewerCanAdminister"`
-			} `json:"repository"`
-		} `json:"node"`
-	}
-	err := s.gh.GraphQL(ctx, `query($id:ID!){
-  node(id:$id) {
-    ... on PullRequestReviewThread { repository { nameWithOwner viewerCanAdminister } }
-  }
-}`, map[string]any{"id": id}, &thread)
-	if err != nil {
-		return err
-	}
-	if !thread.Node.Repository.ViewerCanAdminister {
-		return fmt.Errorf("thread %s is on %s: %w", id, thread.Node.Repository.NameWithOwner, errNotAdministered)
-	}
-	return nil
-}
-
-type DeclinedThread struct {
-	ThreadID string `json:"thread_id"`
-	URL      string `json:"url,omitempty"`
-	Resolved bool   `json:"resolved"`
-}
-
-// DeclineThreads posts a reason as a reply on each review thread, documenting why
-// a finding is not being addressed. By default the thread is left unresolved (an
-// on-the-record disagreement); pass resolve=true to also close it ("won't fix").
-func (s *Service) DeclineThreads(ctx context.Context, threadIDs []string, reason string, resolve bool) ([]DeclinedThread, error) {
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return nil, errors.New("a decline reason is required (--reason)")
-	}
-	var out []DeclinedThread
-	for _, id := range threadIDs {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		if err := s.requireAdministeredThread(ctx, id); err != nil {
-			return out, err
-		}
-		var reply struct {
-			AddPullRequestReviewThreadReply struct {
-				Comment struct {
-					URL string `json:"url"`
-				} `json:"comment"`
-			} `json:"addPullRequestReviewThreadReply"`
-		}
-		err := s.gh.GraphQL(ctx, `mutation($threadId:ID!,$body:String!){
-  addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId, body:$body}) {
-    comment { url }
-  }
-}`, map[string]any{"threadId": id, "body": reason}, &reply)
-		if err != nil {
-			return out, err
-		}
-		dt := DeclinedThread{ThreadID: id, URL: reply.AddPullRequestReviewThreadReply.Comment.URL}
-		if resolve {
-			resolved, rerr := s.ResolveThreads(ctx, []string{id})
-			if rerr != nil {
-				return out, rerr
-			}
-			if len(resolved) > 0 {
-				dt.Resolved = resolved[0].Resolved
-			}
-		}
-		out = append(out, dt)
-	}
-	return out, nil
+func (s *Service) DeclineThreads(ctx context.Context, threadIDs []string, reason string, resolve bool) ([]ghapi.DeclinedThread, error) {
+	return ghapi.DeclineThreads(ctx, s.gh, threadIDs, reason, resolve)
 }
 
 type reviewThread struct {

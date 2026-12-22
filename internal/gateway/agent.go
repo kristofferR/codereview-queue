@@ -26,9 +26,7 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/gateway")
-	switch r.Method + " " + path {
-	case "GET /agent", "GET /agent/inspect", "GET /agent/wait", "POST /agent", "POST /agent/verify":
-	default:
+	if !agentRoute(r.Method, path) {
 		http.NotFound(w, r)
 		return
 	}
@@ -43,8 +41,7 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 	var repo string
 	var body []byte
 	if r.Method == http.MethodPost {
-		if s.opts.ReadOnly || r.Header.Values("Origin") != nil || r.Header.Values("Sec-Fetch-Site") != nil ||
-			r.Header.Values("Sec-Fetch-Mode") != nil || r.Header.Values("Referer") != nil {
+		if s.opts.ReadOnly || fromPage(r) {
 			http.Error(w, "agent writes unavailable", http.StatusForbidden)
 			return
 		}
@@ -129,6 +126,14 @@ func (s *Server) handleV3Agent(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(data)
+}
+
+func agentRoute(method, path string) bool {
+	switch method + " " + path {
+	case "GET /agent", "GET /agent/inspect", "GET /agent/wait", "POST /agent", "POST /agent/verify":
+		return true
+	}
+	return false
 }
 
 func agentQueryRepo(path, raw string) string {

@@ -21,6 +21,7 @@ import (
 
 type pilotGateway struct {
 	mu      sync.Mutex
+	head    string // another commit than the usual one
 	replies []map[string]any
 	lose    bool
 	rerule  func()
@@ -47,6 +48,9 @@ func (g *pilotGateway) GraphQL(_ context.Context, query string, _ map[string]any
 	repo := data["repository"].(map[string]any)
 	repo["defaultBranchRef"] = map[string]string{"name": "main"}
 	pull := repo["pullRequest"].(map[string]any)
+	if g.head != "" {
+		pull["headRefOid"] = g.head
+	}
 	pull["commits"] = map[string]any{"nodes": []any{map[string]any{"commit": map[string]any{"oid": pull["headRefOid"], "committedDate": "2025-10-01T10:00:00Z"}}}}
 	if len(g.replies) != 0 {
 		comments := pull["comments"].(map[string]any)

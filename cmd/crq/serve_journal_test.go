@@ -137,6 +137,13 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 	if code, body := get("/api/gateway/agent/inspect?repo=o/r&pr=7", "", trusted); !strings.Contains(body, "has not been read yet") {
 		t.Fatalf("agent route: %d %s", code, body)
 	}
+	// Another machine with the token manages the same settings.
+	if code, body := get("/api/gateway/writer/repos", "", trusted); code != http.StatusOK || !strings.Contains(body, `"repo":"o/r"`) {
+		t.Fatalf("settings from another machine: %d %s", code, body)
+	}
+	if code, _ := get("/api/gateway/writer/repos", "", map[string]string{"X-CRQ-Client": "1"}); code != http.StatusUnauthorized {
+		t.Fatalf("settings without the token: %d", code)
+	}
 	// No page may offer the writer's control operations.
 	if code, _ := get("/api/policy", "", nil); code == http.StatusOK {
 		t.Fatal("the dashboard serves control operations")

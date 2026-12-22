@@ -134,6 +134,20 @@ func run(ctx context.Context, args []string) int {
 		fatal(err)
 		return 1
 	}
+	if args[0] == "migrate" {
+		// A saved state is previewed without any GitHub.
+		connect := func() (*ghapi.GitHub, error) {
+			ghapi.Caller = "migrate@" + cfg.Host
+			return configuredGitHub(ctx, cfg, direct)
+		}
+		if err := migrate(ctx, cfg, connect, args[1:]); err != nil {
+			if !errors.Is(err, flag.ErrHelp) {
+				fatal(err)
+			}
+			return 1
+		}
+		return 0
+	}
 	// init bootstraps the state the server needs, and serve IS the one process
 	// allowed to reach GitHub. Every other command fails closed through it unless
 	// an operator explicitly asks for the recovery-only --direct path.
@@ -157,15 +171,6 @@ func run(ctx context.Context, args []string) int {
 		gh.LimitThrottleWait(10 * time.Second)
 	}
 	gh.SetLogger(stderrLogger{})
-	if args[0] == "migrate" {
-		if err := migrate(ctx, cfg, gh, args[1:]); err != nil {
-			if !errors.Is(err, flag.ErrHelp) {
-				fatal(err)
-			}
-			return 1
-		}
-		return 0
-	}
 	store := crq.NewGitStateStore(cfg, gh, stderrLogger{})
 	defer store.Close()
 	service := crq.NewService(cfg, gh, store, stderrLogger{})

@@ -287,7 +287,7 @@ func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 	}
 	// Codex is asked in one repository. Elsewhere it is optional, and 2.x
 	// leaves it alone there. A repository that is off has no say.
-	st, err := readV2([]byte(`{"v":7,"rounds":{},"repos":{"o/a":{"set_required":true,"required":["chatgpt-codex-connector[bot]"]},"o/off":{"set_required":true,"required":["cursor[bot]"]}},
+	st, err := readV2([]byte(`{"v":7,"rounds":{},"repos":{"o/a":{"set_required":true,"required":["chatgpt-codex-connector[bot]"]},"o/off":{"set_required":true,"required":["cursor[bot]","codex[bot]"]}},
 		"enrolled":{"o/a":{"enabled":true},"o/off":{"enabled":false},"o/moved":{"enabled":false,"reason":"crq-v3:v3-m"}}}`))
 	if err == nil {
 		s, err = readSettings(map[string]string{"CRQ_REPO": "o/state", "CRQ_COBOTS": "codex,bugbot"}, st)

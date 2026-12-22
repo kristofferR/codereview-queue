@@ -72,8 +72,9 @@ type v2State struct {
 	Written       map[string][]v2Command          `json:"written_commands"`
 	Tidied        map[string][]v2Command          `json:"tidied_commands"`
 	PendingWrites map[string]struct {
-		Repo string
-		PR   int
+		Repo   string
+		PR     int
+		Merged bool
 	} `json:"v2_pending_writes"`
 }
 

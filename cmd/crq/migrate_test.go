@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -50,22 +51,23 @@ func TestMigratedJournalServes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(t.Context(), cfg, nil, []string{"--state", state, "--into", into}); err != nil {
+	offline := func() (*ghapi.GitHub, error) { return nil, errors.New("no token here") }
+	if err := migrate(t.Context(), cfg, offline, []string{"--state", state, "--into", into}); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(t.Context(), cfg, nil, []string{"--state", state, "--into", into, "--apply"}); err == nil {
+	if err := migrate(t.Context(), cfg, offline, []string{"--state", state, "--into", into, "--apply"}); err == nil {
 		t.Fatal("migrated from a saved file")
 	}
-	old := ghapi.NewTestClient(github.URL, nil)
+	online := func() (*ghapi.GitHub, error) { return ghapi.NewTestClient(github.URL, nil), nil }
 	refs = 1
-	if err := migrate(t.Context(), cfg, old, []string{"--into", into, "--apply"}); err == nil || !strings.Contains(err.Error(), "changed") {
+	if err := migrate(t.Context(), cfg, online, []string{"--into", into, "--apply"}); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("migrated while 2.x was writing: %v", err)
 	}
 	refs = 0
 	if _, err := os.Stat(into); !os.IsNotExist(err) {
 		t.Fatal("a preview or a refused migration wrote something")
 	}
-	if err := migrate(t.Context(), cfg, old, []string{"--into", into, "--apply"}); err != nil {
+	if err := migrate(t.Context(), cfg, online, []string{"--into", into, "--apply"}); err != nil {
 		t.Fatal(err)
 	}
 	client := ghapi.NewTestClient("http://127.0.0.1:1", nil)

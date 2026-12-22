@@ -242,6 +242,8 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 	for repo, c := range choices {
 		if reviewed, journal := out.scope(repo); reviewed || journal != "" || repo == "" {
 			asked.note(e, c)
+		} else {
+			delete(choices, repo)
 		}
 	}
 	// An optional bot that 2.x never asks would be asked if it has a command.

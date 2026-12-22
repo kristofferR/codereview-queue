@@ -203,17 +203,19 @@ func TestHistoryReadsTheMeteredSlot(t *testing.T) {
 func TestHistoryWaitsForRunningWork(t *testing.T) {
 	alive := object{"host": "box", "heartbeat": at(55)}
 	for name, st := range map[string]object{
-		"a fix session":              {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": alive})}},
-		"one that already pushed":    {"archive": []object{round(1, "abandoned", object{"dispatch": alive})}},
-		"one without a round":        {"dispatches": object{"o/r#1": alive}},
-		"an agent between two calls": {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
+		"a fix session":               {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": alive})}},
+		"one that already pushed":     {"archive": []object{round(1, "abandoned", object{"dispatch": alive})}},
+		"one without a round":         {"dispatches": object{"o/r#1": alive}},
+		"an agent between two calls":  {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
+		"an agent where nobody looks": {"work_claims": object{"p/o/r#1": object{}, "p/unlisted#1": object{"by": "o/r#1", "expires_at": at(90)}}},
+		"a comment sent elsewhere":    {"v2_pending_writes": object{"o/r#1": object{"repo": "p/other", "pr": 3}, "old": object{"repo": "p/other", "pr": 4, "merged": true}}},
 	} {
 		h, err := history(t, st)
 		if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#1") {
 			t.Errorf("%s: %+v, %v", name, h, err)
 		}
 	}
-	h, err := history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "p/other#1": object{"expires_at": at(90)}},
+	h, err := history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "o/moved#1": object{"expires_at": at(90)}},
 		"rounds": object{"o/r#2": round(2, "completed", object{"dismissed": object{"f1": "wrong", "f2": "fine"}}), "o/r#3": round(3, "abandoned", object{"dismissed": object{"f1": "wrong"}})}})
 	if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#2 has 2 findings") {
 		t.Errorf("expired, foreign and dismissed: %+v, %v", h, err)

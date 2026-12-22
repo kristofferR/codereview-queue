@@ -325,6 +325,50 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 			t.Fatalf("outages %+v, returns %+v, %v", snap.Outages, snap.Returns, err)
 		}
 	})
+	t.Run("or on an earlier commit", func(t *testing.T) {
+		a, b := newJournal(t, "o/a", nil, codex()), newJournal(t, "o/b", nil, codex())
+		a.apply(v3.Event{Outage: &v3.Outage{Reviewer: "codex", Owner: "o", Since: at(0), Means: "no credits"}})
+		b.see(1, 1)
+		b.now = at(15)
+		p := b.state.Jobs["o/b#1"].Pull
+		p.Prior = map[string]v3.Witness{"codex": {Head: sha(9), Observed: at(10)}}
+		b.apply(v3.Event{Snapshot: true, Pull: &p})
+		snap, err := Merge([]Source{a.source(), b.source()}, settings(a, b), none(), at(30))
+		if err != nil || len(snap.Outages) != 0 || len(snap.Returns) != 0 {
+			t.Fatalf("outages %+v, returns %+v, %v", snap.Outages, snap.Returns, err)
+		}
+	})
+	t.Run("a request the metered reviewer turned down", func(t *testing.T) {
+		head := sha(1)[:9]
+		job := func() map[string]v3.ImportedJob {
+			return map[string]v3.ImportedJob{"o/a#1": {Head: head, Queued: true, Sequence: 1, RetryAt: at(35), Commands: []v3.ImportedCommand{{Reviewer: "coderabbit", Head: head, ID: 7, At: at(-2)}}}}
+		}
+		set, hist := settings(), none()
+		set.Repos, set.Default.Reviewers = []v3.RepoSettings{{Repo: "o/a"}}, required("coderabbit")
+		hist.Jobs = job()
+		a := newJournal(t, "o/a", job(), v3.Rule{ID: "base", Reviewers: required("coderabbit")})
+		for name, merge := range map[string]func() (*v3.Snapshot, error){
+			"by 2.x":        func() (*v3.Snapshot, error) { return Merge(nil, set, hist, at(30)) },
+			"by a transfer": func() (*v3.Snapshot, error) { return Merge([]Source{a.source()}, settings(a), none(), at(30)) },
+		} {
+			snap, err := merge()
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			after, err := snap.Restore()
+			if err != nil {
+				t.Fatal(name, err)
+			}
+			first(t, after, "o/a", 1, 1)
+			if next := after.NextCommand("coderabbit", at(36)); next == nil {
+				d, _ := after.Why("o/a", 1, at(36))
+				t.Errorf("%s: never asked again, %+v", name, d.Reviewers)
+			}
+			if !after.AlreadyPosted("o/a#1", 7) {
+				t.Errorf("%s: forgot that it was sent", name)
+			}
+		}
+	})
 	t.Run("a reviewer that answers once per pull request", func(t *testing.T) {
 		set, hist := settings(), none()
 		set.Repos = []v3.RepoSettings{{Repo: "o/a"}}

@@ -92,8 +92,13 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 	}
 
 	busy := map[string]string{}
+	// An agent can work on a pull request that autoreview does not watch.
+	ours := func(key string) bool {
+		repo, ok := pullKey(key)
+		return ok && set.Transferred[repo] == ""
+	}
 	running := func(key string, d *v2Dispatch) {
-		if d != nil && selected(key) && now.Sub(d.Heartbeat) < dispatchTTL {
+		if d != nil && ours(key) && now.Sub(d.Heartbeat) < dispatchTTL {
 			busy[key] = "a fix session on " + d.Host
 		}
 	}
@@ -107,7 +112,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 		running(v3.Key(strings.ToLower(r.Repo), r.PR), r.Dispatch)
 	}
 	for key, c := range st.WorkClaims {
-		if selected(key) && c.ExpiresAt.After(now) {
+		if ours(key) && c.ExpiresAt.After(now) {
 			busy[key] = "an agent (" + c.By + ")"
 		}
 	}
@@ -265,9 +270,15 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 			}
 		}
 	}
-	for _, w := range st.PendingWrites {
-		if key := v3.Key(strings.ToLower(w.Repo), w.PR); selected(key) {
+	for _, id := range slices.Sorted(maps.Keys(st.PendingWrites)) {
+		w := st.PendingWrites[id]
+		if key := v3.Key(strings.ToLower(w.Repo), w.PR); w.Merged {
+			continue
+		} else if selected(key) {
 			uncertain(key)
+		} else if ours(key) {
+			// Nobody would verify it, and it may be using the shared account.
+			h.Blockers = append(h.Blockers, fmt.Sprintf("a comment on %s may have been sent, settle it with crq debug recover-v2-write %s", key, id))
 		}
 	}
 	if len(x.conflicts) > 0 {

@@ -32,6 +32,9 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		Usage: map[string]int64{}, Until: map[string]time.Time{}, Last: map[string]time.Time{}, Receipts: map[string]v3.Receipt{},
 		Outages: map[string]v3.Outage{}, Returns: map[string]time.Time{}, Answered: maps.Clone(hist.Answered), Noticed: maps.Clone(hist.Noticed),
 	}
+	for key, j := range out.Prior {
+		out.Prior[key] = retried(j, hist.Primary)
+	}
 	for _, r := range set.Repos {
 		out.Repos[r.Repo] = r
 	}
@@ -118,7 +121,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			if j.Hold {
 				j.HoldReason = hist.Holds[key]
 			}
-			out.Prior[key] = j
+			out.Prior[key] = retried(j, m.Primary)
 		}
 		accounts(out, snap, inService)
 		if until := weeklyReset(m, snap); until.After(now) {
@@ -304,14 +307,39 @@ func nativeRound(r v3.SnapshotRound, primary string) v3.SnapshotRound {
 	return r
 }
 
+// retried drops the commit from a request that the metered reviewer turned
+// down for now. It was spent, but nobody is working on it, and only a
+// transferred journal knows which reviewer the retry is for.
+func retried(j v3.ImportedJob, primary string) v3.ImportedJob {
+	if j.RetryAt.IsZero() {
+		return j
+	}
+	j.Commands = slices.Clone(j.Commands)
+	for i := range j.Commands {
+		if c := &j.Commands[i]; c.Reviewer == primary && c.Head == j.Head {
+			c.Head = ""
+		}
+	}
+	return j
+}
+
 // answers remembers when each reviewer last delivered, so an older notice
 // about its account does not count once it is read again.
 func answers(answered map[string]time.Time, j *v3.SnapshotJob) {
 	owner, _, _ := strings.Cut(j.Pull.Repo, "/")
+	answer := func(name string, at time.Time) {
+		later(answered, v3.Outage{Reviewer: name, Owner: owner}.Key(), at)
+	}
 	for _, r := range j.History {
 		if !r.Unbound && (r.Result == "clean" || r.Result == "findings") {
-			later(answered, v3.Outage{Reviewer: r.Reviewer, Owner: owner}.Key(), r.Observed)
+			answer(r.Reviewer, r.Observed)
 		}
+	}
+	for name, w := range j.Pull.Prior {
+		answer(name, w.Observed)
+	}
+	for _, c := range j.Pull.PriorSummaries {
+		answer(c.Reviewer, c.Completed)
 	}
 }
 

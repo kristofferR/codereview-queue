@@ -224,6 +224,9 @@ type Round struct {
 	// returned is when the writer learned that a reviewer's account was
 	// back, for each one that had not answered this round yet.
 	returned map[string]time.Time
+	// eligible is when a reviewer's allowance first let crq ask it, if the
+	// round began before that.
+	eligible map[string]time.Time
 }
 
 type attempt struct {
@@ -935,7 +938,7 @@ func (s *State) activate(j *Job) {
 		}
 		return
 	}
-	r.Started, r.early = time.Time{}, nil
+	r.Started, r.early, r.eligible = time.Time{}, nil, nil
 	if j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Unverified || j.Hold != "" {
 		return
 	}
@@ -944,6 +947,9 @@ func (s *State) activate(j *Job) {
 		for _, sel := range e.reviewers {
 			if sel.Mode == "required" {
 				r.Started, r.early = s.importStart(j, at, e)
+				if s.Native() {
+					r.eligible = s.firstEligible(e, at)
+				}
 				return
 			}
 		}
@@ -1221,7 +1227,7 @@ func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
 	for at := s.Now; ; {
 		var until time.Time
 		if w := e.windowFor(name); w.duration > 0 {
-			until = s.reviewDeadline(round, name, w.duration)
+			until = s.reviewDeadline(round, name, w)
 			if until.Before(at) {
 				until = at
 			}

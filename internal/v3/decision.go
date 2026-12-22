@@ -349,11 +349,11 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		} else if s.Native() && !d.StartedAt.IsZero() {
 			deadline = nil // it has none while it waits for an earlier stage
 			if !behind || !a.requested.IsZero() {
-				end := s.nativeDeadline(r, status.Name, w.duration, opened)
+				end := s.nativeDeadline(r, status.Name, w, opened)
 				deadline, status.Deadline = &end, &end
 			}
 		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "" || !r.returned[status.Name].IsZero()) {
-			if end := s.reviewDeadline(r, status.Name, w.duration); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
+			if end := s.reviewDeadline(r, status.Name, w); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}
 		}
@@ -620,7 +620,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		// Until the stand-in is actually skipped, keep its stage open.
 		// A real answer still qualifies after a skip deadline.
 		if w := e.windowFor(other); w.action == TimeoutSkip && !round.Started.IsZero() &&
-			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w.duration)) {
+			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w)) {
 			continue
 		}
 		return name, mode == "required"

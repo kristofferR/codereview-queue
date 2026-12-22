@@ -189,7 +189,7 @@ func (s *State) acceptSettings(e Event) {
 		if !s.Native() {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
-			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return compareScopes(a.Scope, b.Scope) })
+			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
 		for _, j := range s.Jobs {
@@ -267,11 +267,11 @@ func (s *State) checkSettled(repo string) error {
 	return nil
 }
 
-// compareScopes orders rules from the widest scope to the narrowest. A rule
+// CompareScopes orders rules from the widest scope to the narrowest. A rule
 // for one pull request beats one for its label, which beats its repository's,
 // no matter which was added last. A label in one repository beats that label
 // everywhere, and a label on one branch beats the label alone.
-func compareScopes(a, b Scope) int { return slices.Compare(a.rank(), b.rank()) }
+func CompareScopes(a, b Scope) int { return slices.Compare(a.rank(), b.rank()) }
 
 func (s Scope) rank() []int {
 	picks := 0
@@ -299,13 +299,13 @@ func (s Scope) rank() []int {
 // unless its scope got wider or narrower.
 func (p Policy) place(edit RuleEdit) Policy {
 	i := p.ruleIndex(edit.ID)
-	if edit.Set == nil || i >= 0 && compareScopes(p.Rules[i].Scope, edit.Set.Scope) == 0 {
+	if edit.Set == nil || i >= 0 && CompareScopes(p.Rules[i].Scope, edit.Set.Scope) == 0 {
 		return p.edited(edit)
 	}
 	if i >= 0 {
 		p = p.edited(RuleEdit{ID: edit.ID})
 	}
-	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return compareScopes(r.Scope, edit.Set.Scope) > 0 })
+	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return CompareScopes(r.Scope, edit.Set.Scope) > 0 })
 	if at < 0 {
 		at = len(p.Rules)
 	}
@@ -358,11 +358,16 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 	return false
 }
 
-// nativeDeadline ends a reviewer's response window. The window runs from the
-// request. Before that it runs from when the reviewer's stage opened, and
-// stands still while the reviewer cannot be asked. Nothing that happens after
-// it ended can open it again.
-func (s *State) nativeDeadline(r *Round, name string, window Duration, opened time.Time) time.Time {
+// nativeDeadline ends a reviewer's response window. A rule that says what
+// happens then limits the whole wait, so the queue counts. Any other window
+// is the reviewer's time to answer: it runs from the request, and before that
+// from when the reviewer's stage opened, standing still while the reviewer
+// cannot be asked. Nothing that happens after it ended can open it again.
+func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened time.Time) time.Time {
+	window := w.duration
+	if w.action != "" {
+		return latest(opened, r.eligible[name], s.askAfter(r, name)).Add(time.Duration(window))
+	}
 	a := r.attempts[name]
 	from := latest(r.Started, r.returned[name], a.requested)
 	if !a.requested.IsZero() && a.current.result != "retry" {
@@ -378,6 +383,21 @@ func (s *State) nativeDeadline(r *Round, name string, window Duration, opened ti
 		end = end.Add(b.to.Sub(latest(b.from, from)))
 	}
 	return end
+}
+
+// firstEligible remembers which allowances a new round has to wait for. What
+// other pull requests use later must not move it.
+func (s *State) firstEligible(e effective, at time.Time) map[string]time.Time {
+	var out map[string]time.Time
+	for name := range e.reviewers {
+		if until := s.availableAt(name); until.After(at) {
+			if out == nil {
+				out = map[string]time.Time{}
+			}
+			out[name] = until
+		}
+	}
+	return out
 }
 
 // askAfter is when a reviewer that may start by itself has had its chance.

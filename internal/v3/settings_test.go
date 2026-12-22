@@ -505,6 +505,33 @@ func TestSkippedReviewerIsNotAskedLater(t *testing.T) {
 	}
 }
 
+// "Skip CodeRabbit after 3 hours" means three hours, however long the queue.
+func TestSkipDeadlineCountsTheQueue(t *testing.T) {
+	j, p := nativeJournal(t)
+	three := Duration(3 * time.Hour)
+	free := j.s.Now.Add(time.Hour) // known when the round begins
+	j.s.Until["rabbit"] = free
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &three, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	waiting := p
+	waiting.PR = 50
+	j.record(Event{Pull: &waiting, Snapshot: true, Reviews: []Review{{Request: Request{waiting.Target, "codex"}, Result: "clean", Observed: base}}})
+	due := free.Add(3 * time.Hour)
+	j.at = time.Hour
+	for pr := 2; pr < 14; pr++ { // others keep the only slot busy
+		next := p
+		next.PR = pr
+		j.record(Event{Pull: &next, Snapshot: true}, Event{Prioritize: &next.Target})
+		j.ask(next, "rabbit")
+		j.at += 16 * time.Minute
+	}
+	why(t, j.s, waiting.Target, due.Add(-time.Second), "wait")
+	d := why(t, j.s, waiting.Target, due, "done")
+	if r := reviewer(d, "rabbit"); r.Status != "skipped" || !r.Deadline.Equal(due) {
+		t.Fatal("the queue moved a skip", r)
+	}
+}
+
 func TestLostRequestGivesItsSlotBack(t *testing.T) {
 	j, p := nativeJournal(t)
 	forever := Duration(0)

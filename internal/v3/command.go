@@ -97,9 +97,9 @@ func (s *State) RetryForCheck(req Request, at time.Time) (Command, bool) {
 		return Command{}, false
 	}
 	e := s.Policy.resolve(j.Pull, at)
-	window := e.windowFor(req.Reviewer).duration
+	w := e.windowFor(req.Reviewer)
 	return last, e.reviewers[req.Reviewer].Mode == "required" &&
-		(window == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, window)))
+		(w.duration == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, w)))
 }
 
 func (c Command) hasActivity(j *Job) bool {

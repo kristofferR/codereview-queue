@@ -585,3 +585,22 @@ func TestCommandsAroundAnAutomaticMerge(t *testing.T) {
 	refusedAs(t, j.s, command(j, p, 60, CommandExplain), "")
 	checkTrace(t, j.log.Bytes(), 0, int(j.s.Seq))
 }
+
+func TestNamedReReviewRestartsOnlyItsOwnSkipWindow(t *testing.T) {
+	v := newStaged(t, "cubic")
+	window := Duration(30 * time.Minute)
+	v.record(set(Rule{ID: "cubic", Scope: Scope{Repo: "o/r"}, Deadline: &window, DeadlineFor: "cubic", OnTimeout: TimeoutSkip}))
+	v.see(10, "codex", "clean")
+	v.again(20)
+	for _, s := range append(v.both(), restored(t, v.s)) {
+		for _, tc := range []struct {
+			minute       int
+			codex, cubic string
+		}{{29, "ready", "ready"}, {31, "ready", "skipped"}, {49, "ready", "skipped"}, {51, "skipped", "skipped"}} {
+			d, err := s.Why(v.p.Repo, v.p.PR, base.Add(time.Duration(tc.minute)*time.Minute))
+			if codex, cubic := reviewer(d, "codex").Status, reviewer(d, "cubic").Status; err != nil || codex != tc.codex || cubic != tc.cubic {
+				t.Fatalf("minute %d: codex %s, cubic %s, want %+v (%v)", tc.minute, codex, cubic, tc, err)
+			}
+		}
+	}
+}

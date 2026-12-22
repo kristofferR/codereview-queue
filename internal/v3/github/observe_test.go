@@ -471,6 +471,28 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 	}
 }
 
+// GitHub blocks the merge while a required check is only queued.
+func TestQueuedCheckIsNotABlocker(t *testing.T) {
+	for state, want := range map[string]string{"PENDING": "wait", "SUCCESS": "blocked", "FAILURE": "blocked"} {
+		p := pullPage()
+		p["mergeStateStatus"] = "BLOCKED"
+		p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
+			fields{"__typename": "StatusContext", "context": "build", "state": state})}
+		pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
+		if err != nil || pull.Merge != want {
+			t.Fatalf("%s: got %s (%s), want %s, %v", state, pull.Merge, pull.Reason, want, err)
+		}
+	}
+	p := pullPage()
+	p["mergeStateStatus"] = "BLOCKED"
+	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
+		fields{"__typename": "CheckRun", "name": "deploy", "status": "WAITING", "checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}}})}
+	pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
+	if err != nil || pull.Merge != "blocked" || !strings.Contains(pull.Reason, "deploy waits for someone") {
+		t.Fatal("waits forever for a person nobody told", pull.Merge, pull.Reason, err)
+	}
+}
+
 func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 	person := func(login, state string, when time.Time) fields {
 		return fields{"author": fields{"login": login, "__typename": "User"}, "state": state, "submittedAt": when}

@@ -63,11 +63,11 @@ crq-v3 rule set turns example/app --must-answer codex --stage 1
 The last rule asks Codex once the reviewers at stage 0 have finished.
 
 Each reviewer has its own `--deadline`. With `--on-timeout skip` or `halt` it
-limits the whole wait, so time in the queue counts: "skip CodeRabbit after 3
-hours" means three hours. Without it, the deadline is the reviewer's time to
-answer. It runs from the request and stands still while the reviewer waits for
-its allowance or a free slot. No deadline starts before the reviewer's stage
-does. The round goes on until every required reviewer has answered or run out
+limits the whole wait from the start of the reviewer's stage. The queue and any
+allowance limit count: "skip CodeRabbit after 3 hours" means three hours.
+Without it, the deadline is the reviewer's time to answer. It runs from the
+request and stands still while the reviewer waits for its allowance or a free
+slot. The round goes on until every required reviewer has answered or run out
 of time, and a stage that times out ends it for the later ones.
 
 When rules disagree, the narrower one wins, no matter which came last:

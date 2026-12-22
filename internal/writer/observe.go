@@ -186,7 +186,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	failed := func(err error) error {
 		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
 	}
-	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
+	opts := github.ObservationOptions{Repo: func(id int64) error { return c.checkID(repo, id) }, Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
 		return
 	}}

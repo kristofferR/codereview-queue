@@ -474,6 +474,41 @@ func TestFilterChangeDuringARead(t *testing.T) {
 	}
 }
 
+// numberedGateway serves the repository with this ID.
+type numberedGateway struct {
+	*nativeGateway
+	id int64
+}
+
+func (g numberedGateway) GraphQL(ctx context.Context, query string, vars map[string]any, out any) error {
+	var data map[string]any
+	if err := g.nativeGateway.GraphQL(ctx, query, vars, &data); err != nil {
+		return err
+	}
+	data["repository"].(map[string]any)["databaseId"] = g.id
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func TestReadsOnlyTheRepositoryThatWasAdded(t *testing.T) {
+	gw := new(nativeGateway)
+	dir := privateDir(t, filepath.Join(t.TempDir(), "w"))
+	c, stop := startWith(t, dir, func(c *control) { c.actNatively(&authority{client: gw}) })
+	defer stop()
+	cli(t, dir, "reviewers", "set", "*", "--must-answer", "codex")
+	cli(t, dir, "reviewers", "clear", "*") // also before the first repository
+	cli(t, dir, "repos", "add", "o/r")
+	for _, id := range []int64{7, 8, 7} { // the first one read is the one that was added
+		err := c.observe(t.Context(), numberedGateway{gw, id}, "o/r", 1)
+		if id == 7 && err != nil || id != 7 && (err == nil || !strings.Contains(err.Error(), "another repository")) {
+			t.Fatalf("repository %d: %v", id, err)
+		}
+	}
+}
+
 func privateDir(t *testing.T, dir string) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -488,10 +523,12 @@ func TestReviewerRequestMustBeKnown(t *testing.T) {
 	defer stop()
 	cli(t, dir, "repos", "add", "o/r")
 	cli(t, dir, "rule", "set", v3.ReviewersRuleID("o/two"), "o/two", "--require", "codex", "--only", "--deadline", "1h")
+	cli(t, dir, "rule", "set", v3.ReviewersRuleID("o/three"), "o/three", "--label", "docs", "--require", "codex")
 	for want, args := range map[string][]string{
 		"never send it":        {"reviewers", "edit", "codex", "--command", "@codex please"},
 		"no reviewers are set": {"reviewers", "clear", "o/r"},
 		"use rule remove":      {"reviewers", "clear", "o/two"},
+		"covers something":     {"reviewers", "set", "o/three", "--require", "codex"},
 	} {
 		err := run(t.Context(), append([]string{"--dir", dir}, args...), strings.NewReader(""), io.Discard)
 		if err == nil || !strings.Contains(err.Error(), want) {

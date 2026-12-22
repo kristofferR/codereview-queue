@@ -28,7 +28,7 @@ const queryStart = `query Observe($owner:String!, $name:String!, $number:Int!,
   $skipThreads:Boolean = false, $skipChecks:Boolean = false) {
   viewer { login }
   repository(owner:$owner, name:$name) {
-    nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
+    databaseId nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
     pullRequest(number:$number) {`
 
 const diffFields = `
@@ -175,6 +175,7 @@ type pullInfo struct {
 }
 
 type repository struct {
+	DatabaseID                int64
 	NameWithOwner, Visibility string
 	ViewerPermission          string
 	DefaultBranchRef          struct{ Name string }

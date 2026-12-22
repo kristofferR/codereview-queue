@@ -590,3 +590,32 @@ func TestRemovedRepositoryIsNotReadAgain(t *testing.T) {
 		t.Fatal("still reads a removed repository", len(s.hooks.pending), s.Status().Repositories)
 	}
 }
+
+func TestDiscoveryStopsForARemovedRepository(t *testing.T) {
+	s, err := New(Config{Repos: []string{"acme/repo", "acme/gone"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	for pr := 1; pr <= maxPending; pr++ {
+		s.enqueue(target{"acme/repo", pr}, false)
+	}
+	s.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		s.discovered(t.Context(), "acme/gone", 1) // waits for room in a full queue
+		close(done)
+	}()
+	if err := s.SetRepos([]string{"acme/repo"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting to read a removed repository")
+	}
+	if s.polls.pending[target{"acme/gone", 1}] != nil {
+		t.Fatal("queued a removed repository")
+	}
+}

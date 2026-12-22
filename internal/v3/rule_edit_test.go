@@ -289,6 +289,7 @@ func TestTransferredRuleCannotCreateSummaryWaiver(t *testing.T) {
 
 func TestTransferredRuleBusyWriter(t *testing.T) {
 	m, p := dispatchFixture()
+	m.Policy.Rules[0].RetryChecks = []CheckRef{{AppSlug: "github-actions", Name: "build"}}
 	s := New()
 	apply(t, s, Event{At: base, Version: JournalVersion, Import: &m})
 	apply(t, s, Event{Version: JournalVersion, Pull: &p, Snapshot: true})
@@ -307,7 +308,9 @@ func TestTransferredRuleBusyWriter(t *testing.T) {
 	if s.NextCommand("bot", s.Now) != nil || s.NextCommand("bot", until) == nil {
 		t.Fatal("unrelated edit changed retry timing")
 	}
-	grant := approvedReport(s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("report")})
+	p.Merge, p.Checks = "fix", []Check{{AppSlug: "github-actions", Name: "build", State: "fail", ID: "CR_1"}}
+	apply(t, s, Event{Version: JournalVersion, Pull: &p, Snapshot: true})
+	grant := approvedReport(s, ReportGrant{Target: p.Target, Kind: "rerun", Actor: "owner", Rule: "gate", CheckName: "build", CheckID: "CR_1", RunID: 8, JobID: 13, Attempt: 2})
 	apply(t, s, Event{Version: JournalVersion, Report: &grant})
 	if s.Check(edit(s)) == nil {
 		t.Fatal("orphaned a report")

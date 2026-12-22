@@ -220,6 +220,7 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	if c.active != nil {
 		group.Go(func() { c.sendCommands(ctx) })
 		group.Go(func() { c.runPRCommands(ctx) })
+		group.Go(func() { c.keepReports(ctx) })
 	}
 	if c.owners != nil {
 		group.Go(func() { c.followRepos(ctx) })

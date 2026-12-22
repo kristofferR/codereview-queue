@@ -19,6 +19,11 @@ type ReportGrant struct {
 	Actor    string `json:"actor"`
 	Digest   string `json:"digest"`
 	Previous uint64 `json:"previous,omitempty"`
+	// Auto marks an action under the repository's standing permission. View
+	// identifies what the journal alone contributes to a summary, so the
+	// writer can tell without reading GitHub that nothing changed.
+	Auto bool   `json:"auto,omitempty"`
+	View string `json:"view,omitempty"`
 
 	SummaryID      int64  `json:"summary_id,omitempty"`
 	BodyDigest     string `json:"body_digest,omitempty"`
@@ -63,7 +68,19 @@ type ReportRecord struct {
 	Outcome        *ReportOutcome `json:"outcome,omitempty"`
 	ReportedAt     time.Time      `json:"reported_at,omitzero"`
 	restored       bool
+	fence          bool // holds back reviews and fixes until it settles
 }
+
+// ReportLapse is how long after an automatic action a complete read without
+// its effect settles it as failed. The gateway gives up on a request long
+// before that, and the next action starts from what GitHub shows by then.
+const ReportLapse = 15 * time.Minute
+
+func (g ReportGrant) summary() bool { return g.Kind == "create" || g.Kind == "update" }
+
+// AutoReports is the repository's standing permission to keep its reports up
+// to date.
+func (s *State) AutoReports(repo string) bool { return s.Owns(repo) && s.repos[repo].AutoReport }
 
 func (r ReportRecord) Pending() bool { return r.Outcome == nil || r.Outcome.Status == "uncertain" }
 
@@ -108,6 +125,13 @@ func (s *State) ReportReceipt(digest string) uint64 {
 	return 0
 }
 
+func (s *State) ReportReservedAt(digest string) time.Time {
+	if r := s.reportRecord(digest); r != nil {
+		return r.ReservedAt
+	}
+	return time.Time{}
+}
+
 func (s *State) latestReport(key string) *ReportRecord {
 	if j := s.Jobs[key]; j != nil && j.lastReport > 0 {
 		return &s.reports[j.lastReport-1]
@@ -126,6 +150,16 @@ func (s *State) PendingReport(key string) *ReportGrant {
 	if r := s.latestReport(key); r != nil && r.Pending() {
 		g := r.Grant
 		return &g
+	}
+	return nil
+}
+
+// A cleanup or a rerun changes the evidence a review or fix starts from, so
+// those wait for it. A summary is only a view of that evidence. Earlier
+// journals held everything back, and replay has to choose the same reviews.
+func (s *State) reportFence(key string) *ReportGrant {
+	if r := s.latestReport(key); r != nil && r.fence {
+		return s.PendingReport(key)
 	}
 	return nil
 }
@@ -149,6 +183,16 @@ func (s *State) reportSummary(key string) *ReportRecord {
 	return nil
 }
 
+// LastSummary is the most recent attempt to publish the report of a PR.
+func (s *State) LastSummary(key string) (ReportRecord, bool) {
+	for i := len(s.reports) - 1; i >= 0; i-- {
+		if r := s.reports[i]; r.Grant.Key() == key && r.Grant.summary() {
+			return r.clone(), true
+		}
+	}
+	return ReportRecord{}, false
+}
+
 func (s *State) ReportSummaryID(key string) int64 {
 	if r := s.reportSummary(key); r != nil {
 		return r.Outcome.SummaryID
@@ -164,7 +208,8 @@ var (
 
 func (g ReportGrant) ValidReceipt() bool {
 	if !ValidRepo(g.Repo) || g.PR <= 0 || !commitRE.MatchString(g.Head) && !reportDigest.MatchString(g.Head) ||
-		!reportActor.MatchString(g.Actor) || g.Digest != g.ComputeDigest() {
+		!reportActor.MatchString(g.Actor) || g.Digest != g.ComputeDigest() ||
+		(g.Auto || g.View != "") && !g.summary() || g.View != "" && !reportDigest.MatchString(g.View) {
 		return false
 	}
 	noBot := g.CommentID == 0 && g.BotLogin == "" && g.BotDigest == ""
@@ -193,7 +238,7 @@ func (g ReportGrant) ValidReceipt() bool {
 func (s *State) reserveReport(g ReportGrant) {
 	j := s.Jobs[g.Key()]
 	s.reports = append(s.reports, ReportRecord{Receipt: s.Seq, Grant: g, ReservedAt: s.Now,
-		JobRevision: j.Revision, PolicyRevision: s.PolicyFor(j.Pull.Repo)})
+		JobRevision: j.Revision, PolicyRevision: s.PolicyFor(j.Pull.Repo), fence: s.version < 21 || !g.summary()})
 	j.lastReport = len(s.reports)
 }
 
@@ -214,9 +259,10 @@ func (s *State) acceptReported(o ReportOutcome) {
 
 // A push, restart or revoked grant may prevent a write. It cannot make
 // positive readback of the original operation impossible to record.
-func (s *State) checkReported(o ReportOutcome) error {
+func (s *State) checkReported(o ReportOutcome, at time.Time, version uint8) error {
 	r := s.reportRecord(o.Digest)
-	if r == nil || r.Receipt != o.Receipt || !r.Pending() || (r.restored || r.Outcome != nil) && o.Status != "confirmed" {
+	lapsed := r != nil && r.Grant.Auto && version >= 21 && o.Status == "blocked" && !at.Before(r.ReservedAt.Add(ReportLapse))
+	if r == nil || r.Receipt != o.Receipt || !r.Pending() || (r.restored || r.Outcome != nil) && o.Status != "confirmed" && !lapsed {
 		return errors.New("expected the outstanding report receipt, uncertain effects need positive confirmation")
 	}
 	g := r.Grant
@@ -263,8 +309,21 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 		return errors.New("stale approval or pending report on this pull request")
 	}
 	j := s.Jobs[key]
-	if j == nil || j.Pull.Target != g.Target || !j.VerifiedHead() || j.HasImportedRuns() || j.Pull.ObservationOnly ||
-		j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" || s.workOwner(j.Pull) != nil {
+	if j == nil || j.Pull.Target != g.Target || !j.VerifiedHead() || j.Pull.ObservationOnly {
+		return errors.New("report needs a verified head in an administered repository")
+	}
+	if g.Auto && !s.AutoReports(g.Repo) {
+		return errors.New("automatic reports are off for this repository")
+	}
+	if g.summary() {
+		// The report describes any state, including a hold, running reviews
+		// and a closed PR. Only a new one needs a PR that crq reviews.
+		if g.Kind == "create" && (j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "") {
+			return errors.New("a new report needs an eligible open pull request")
+		}
+		return s.checkSummary(g)
+	}
+	if j.HasImportedRuns() || j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" || s.workOwner(j.Pull) != nil {
 		return errors.New("report needs a verified, eligible open head without active work")
 	}
 	for _, p := range s.PendingReviews() {
@@ -290,14 +349,8 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 		}
 		return errors.New("no matching failed check approved by policy")
 	}
-	if previous := s.reportSummary(key); previous != nil {
-		expected := g.BodyDigest
-		if g.Kind == "update" {
-			expected = g.PreviousDigest
-		}
-		if g.SummaryID != previous.Outcome.SummaryID || !strings.EqualFold(g.Actor, previous.Grant.Actor) || expected != previous.Grant.BodyDigest {
-			return errors.New("summary identity or previous content changed")
-		}
+	if err := s.checkSummary(g); err != nil {
+		return err
 	}
 	if g.Kind == "delete" || g.Kind == "minimize" {
 		c, ok := CleanupCandidates(d, j, s.Policy)[g.CommentID]
@@ -305,6 +358,22 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 			fmt.Sprintf("%x", sha256.Sum256([]byte(c.Review.Body))) != g.BotDigest {
 			return errors.New("cleanup requires matching review evidence and policy")
 		}
+	}
+	return nil
+}
+
+// checkSummary keeps every action on the one comment crq published last.
+func (s *State) checkSummary(g ReportGrant) error {
+	previous := s.reportSummary(g.Key())
+	if previous == nil {
+		return nil
+	}
+	expected := g.BodyDigest
+	if g.Kind == "update" {
+		expected = g.PreviousDigest
+	}
+	if g.SummaryID != previous.Outcome.SummaryID || !strings.EqualFold(g.Actor, previous.Grant.Actor) || expected != previous.Grant.BodyDigest {
+		return errors.New("summary identity or previous content changed")
 	}
 	return nil
 }

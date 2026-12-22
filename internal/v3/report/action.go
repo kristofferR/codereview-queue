@@ -19,6 +19,8 @@ const (
 	Confirmed = "confirmed"
 	Blocked   = "blocked"
 	Uncertain = "uncertain"
+	// Absent is an unconfirmed action whose effect a complete read did not show.
+	Absent = "absent"
 )
 
 // Action keeps private issue text in the live preview only. Its grant

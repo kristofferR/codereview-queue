@@ -201,12 +201,12 @@ func TestReportCreateAndUpdateRequireStableApprovalAndReadOnlyRecovery(t *testin
 	if r, err := ConfirmReport(t.Context(), c, mutated); err == nil || r.Status != report.Uncertain {
 		t.Fatal("changed receipt accepted")
 	}
-	if r, _ := ConfirmReport(t.Context(), c, pending); r.Status != report.Uncertain {
-		t.Fatal("absence treated as failure")
+	if r, _ := ConfirmReport(t.Context(), c, pending); r.Status != report.Absent {
+		t.Fatal("absence treated as an outcome")
 	}
 	spoof := issue(88, "other", "User", first.Body)
 	c.pages = []fields{reportPage(spoof)}
-	if r, _ := ConfirmReport(t.Context(), c, pending); r.Status != report.Uncertain {
+	if r, _ := ConfirmReport(t.Context(), c, pending); r.Status != report.Absent {
 		t.Fatal("another user's comment adopted")
 	}
 	mine := issue(89, "owner", "User", first.Body)
@@ -230,9 +230,19 @@ func TestReportCreateAndUpdateRequireStableApprovalAndReadOnlyRecovery(t *testin
 	if r, err := ApplyReport(t.Context(), c, update, approve); err != nil || r.Status != report.Confirmed || len(c.writes) != 2 || c.writes[1].PreviousBody != first.Body {
 		t.Fatalf("update failed: %+v %v", r, err)
 	}
-	if r, _ := ConfirmReport(t.Context(), c, update.Receipt()); r.Status != report.Uncertain {
+	if r, _ := ConfirmReport(t.Context(), c, update.Receipt()); r.Status != report.Absent {
 		t.Fatal("old body adopted")
 	}
+	mine["body"] = update.Body + "edited"
+	if r, _ := ConfirmReport(t.Context(), c, update.Receipt()); r.Status != report.Absent {
+		t.Fatal("an edited summary confirmed the update")
+	}
+	page := c.pages
+	c.pages = nil
+	if r, _ := ConfirmReport(t.Context(), c, update.Receipt()); r.Status != report.Uncertain {
+		t.Fatal("a failed read says nothing about the effect")
+	}
+	c.pages = page
 	mine["body"] = update.Body
 	if r, err := ConfirmReport(t.Context(), c, update.Receipt()); err != nil || r.Status != report.Confirmed || len(c.writes) != 2 {
 		t.Fatalf("update not recovered: %+v %v", r, err)
@@ -281,7 +291,7 @@ func TestReportCleanupRequiresPublishedEvidenceAndTypedBot(t *testing.T) {
 		if r, _ := ApplyReport(t.Context(), c, a, func() error { return nil }); r.Status != report.Blocked {
 			t.Fatal("definitive gateway refusal kept a reservation")
 		}
-		if r, _ := ConfirmReport(t.Context(), c, a.Receipt()); r.Status != report.Uncertain {
+		if r, _ := ConfirmReport(t.Context(), c, a.Receipt()); r.Status != report.Absent {
 			t.Fatal("visible bot comment treated as cleaned up")
 		}
 	}
@@ -296,7 +306,7 @@ func TestReportCleanupRequiresPublishedEvidenceAndTypedBot(t *testing.T) {
 		t.Fatal("cleanup proposed twice")
 	}
 	current["body"] = "Changed after approval"
-	if r, _ := ConfirmReport(t.Context(), c, actions[0].Receipt()); r.Status != report.Uncertain {
+	if r, _ := ConfirmReport(t.Context(), c, actions[0].Receipt()); r.Status != report.Absent {
 		t.Fatal("altered minimized comment adopted")
 	}
 	c.pages = []fields{reportPage(archive, issue(12, "old[bot]", "User", "@review #1"))}
@@ -304,7 +314,7 @@ func TestReportCleanupRequiresPublishedEvidenceAndTypedBot(t *testing.T) {
 		t.Fatal("login suffix alone permitted deletion")
 	}
 	archive["isMinimized"] = true
-	if r, _ := ConfirmReport(t.Context(), c, actions[1].Receipt()); r.Status != report.Uncertain {
+	if r, _ := ConfirmReport(t.Context(), c, actions[1].Receipt()); r.Status != report.Absent {
 		t.Fatal("hidden archive accepted")
 	}
 }

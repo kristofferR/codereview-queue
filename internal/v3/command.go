@@ -199,7 +199,7 @@ func (s *State) mayAsk(j *Job) bool {
 	p := j.Pull
 	if !s.Owns(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
 		j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
-		j.Rounds[p.Head].repeatedDismissal || s.PendingReport(p.Key()) != nil || j.mergedHead() {
+		j.Rounds[p.Head].repeatedDismissal || s.reportFence(p.Key()) != nil || j.mergedHead() {
 		return false
 	}
 	owner := s.workOwner(p)

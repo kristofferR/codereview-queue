@@ -100,7 +100,7 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 	var all connection[reportComment]
 	var change *report.Change
 	var updated time.Time
-	var head, viewer string
+	var head, viewer, state string
 	cursors := map[string]bool{}
 	for vars["skipComments"] != true {
 		var data struct {
@@ -127,12 +127,13 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 			p.Number != target.PR || p.UpdatedAt.IsZero() || !objectID.MatchString(p.HeadRefOID) {
 			return report.Snapshot{}, errors.New("missing report identity or pull request metadata")
 		}
-		// A completed write can still be recognized after a push or closure.
+		// A completed write can still be recognized after a push.
 		// A recovery snapshot can never be used for a new operation.
-		if !recovery && (p.HeadRefOID != target.Head || p.State != "OPEN" || p.IsDraft == nil || *p.IsDraft ||
-			r.IsArchived == nil || *r.IsArchived || r.ViewerPermission != "ADMIN") {
-			return report.Snapshot{}, errors.New("report requires current open head and repository admin permission")
+		if !recovery && (p.HeadRefOID != target.Head || p.State != "OPEN" && p.State != "CLOSED" && p.State != "MERGED" ||
+			p.IsDraft == nil || r.IsArchived == nil || *r.IsArchived || r.ViewerPermission != "ADMIN") {
+			return report.Snapshot{}, errors.New("report requires the current head and repository admin permission")
 		}
+		state = p.State
 		if viewer != "" && (viewer != data.Viewer.Login || !updated.Equal(p.UpdatedAt) || head != p.HeadRefOID) {
 			return report.Snapshot{}, errors.New("report snapshot changed during pagination")
 		}
@@ -153,7 +154,8 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 		}
 	}
 
-	live := report.Snapshot{Target: target, Actor: viewer, Complete: true, Verified: !recovery, Change: change}
+	live := report.Snapshot{Target: target, Actor: viewer, Complete: true, Verified: !recovery, Change: change,
+		Closed: state != "OPEN"}
 	seen := map[int64]bool{}
 	for _, c := range all.Nodes {
 		id, err := c.FullDatabaseID.Int64()

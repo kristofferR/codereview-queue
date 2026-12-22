@@ -53,18 +53,29 @@ func Summary(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) 
 	if err != nil {
 		return "", err
 	}
-	return render(s, d, nil, nil, v3.CleanupCandidates(d, s.Jobs[d.Pull.Key()], s.Policy)), nil
+	return preview(s, d), nil
+}
+
+func preview(s *v3.State, d v3.Decision) string {
+	return render(s, d, Snapshot{}, nil, v3.CleanupCandidates(d, s.Jobs[d.Pull.Key()], s.Policy))
+}
+
+// View identifies what Summary shows, to notice a change without reading
+// GitHub. The change summary only moves along with the commit.
+func View(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (string, error) {
+	body, err := Summary(s, repo, pr, now, adjust...)
+	return BodyDigest(body), err
 }
 
 // render never includes a hold text, a dismissal reason, a rule name, a
 // worker's own notes or the free-text reason of a decision. All of those can
 // hold private details. It words the public state itself instead.
-func render(s *v3.State, d v3.Decision, change *Change, archived []summary.Block, fold map[int64]v3.CleanupCandidate) string {
+func render(s *v3.State, d v3.Decision, live Snapshot, archived []summary.Block, fold map[int64]v3.CleanupCandidate) string {
 	job := s.Jobs[d.Pull.Key()]
 	found, private := issues(d, job, s.Policy)
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Review status · %s\n\n%s\n", commit(d.Pull.Target), headline(d))
-	if list := blockers(d, len(found)+private); len(list) > 0 {
+	if list := blockers(d, len(found)+private, d.Unverified && !job.Unverified); len(list) > 0 {
 		b.WriteString("\n- " + strings.Join(list, "\n- ") + "\n")
 	}
 	b.WriteString(reviewers(d, job, found))
@@ -83,7 +94,7 @@ func render(s *v3.State, d v3.Decision, change *Change, archived []summary.Block
 	size := b.Len() + len(archive)
 	for _, part := range []section{
 		{fmt.Sprintf("%d more open findings", len(found)-shown), rest(found[shown:])},
-		change.section(d.Pull.Target), proof(d, job), history(d, job),
+		live.Change.section(d.Pull.Target), proof(d, job), history(d, job),
 	} {
 		if part.body == "" {
 			continue
@@ -120,6 +131,8 @@ func rest(found []issue) string {
 
 func headline(d v3.Decision) string {
 	switch {
+	case d.Pull.Merged:
+		return "**Merged.**"
 	case d.Pull.Closed:
 		return "**Closed.**"
 	case d.Action == "done" && slices.ContainsFunc(d.Reviewers, wentWithout):
@@ -142,7 +155,7 @@ func headline(d v3.Decision) string {
 
 // blockers lists what stands between this commit and a merge, the most
 // urgent first, and then the reviewers the round went on without.
-func blockers(d v3.Decision, findings int) []string {
+func blockers(d v3.Decision, findings int, stale bool) []string {
 	p := d.Pull
 	var out []string
 	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
@@ -162,7 +175,9 @@ func blockers(d v3.Decision, findings int) []string {
 	if p.Conflict {
 		add("Merge conflict with %s", code(p.BaseBranch))
 	}
-	if onto := d.RestackOnto; onto != nil {
+	if stale {
+		add("Waiting for the pull request below this one in the stack")
+	} else if onto := d.RestackOnto; onto != nil {
 		add("Needs a restack onto [#%d](https://github.com/%s/pull/%d) at %s", onto.PR, p.Repo, onto.PR, commit(*onto))
 	} else if p.Behind {
 		add("Behind %s", code(p.BaseBranch))

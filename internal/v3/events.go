@@ -799,9 +799,12 @@ func (s *State) Check(e Event) error {
 	case e.Tidy != nil:
 		return s.checkTidy(*e.Tidy, e.At, e.Version)
 	case e.Report != nil:
+		if e.Version < 21 && (e.Report.Auto || e.Report.View != "") {
+			return fmt.Errorf("automatic reports require journal version 21 or later")
+		}
 		return s.checkReport(*e.Report, e.At, 0)
 	case e.Reported != nil:
-		return s.checkReported(*e.Reported)
+		return s.checkReported(*e.Reported, e.At, e.Version)
 	case e.Merge != nil:
 		return s.checkMerge(*e.Merge, e.At, e.Version)
 	case e.Propagation != nil:

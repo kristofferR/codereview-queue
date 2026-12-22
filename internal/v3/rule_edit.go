@@ -106,7 +106,7 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 				return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
 			}
 		}
-		if s.PendingReport(key) != nil {
+		if s.reportFence(key) != nil {
 			return fmt.Errorf("settle the report on %s before changing policy", key)
 		}
 	}

@@ -112,10 +112,10 @@ func TestHistoryKeepsWhatWasAsked(t *testing.T) {
 func TestHistoryOutlivesTheRound(t *testing.T) {
 	merged := round(3, "abandoned", object{"note": "merged", "cobots": object{"cursor": object{"answered_at": at(1)}}})
 	h, err := history(t, object{
-		"rounds": object{"o/r#1": round(1, "completed", nil), "p/other#9": object{"repo": "p/other", "pr": 9, "head": "x", "phase": "fired"}},
+		"rounds": object{"o/r#1": round(1, "completed", nil), "o/r#7": round(7, "abandoned", object{"note": "merged"}), "p/other#9": object{"repo": "p/other", "pr": 9, "head": "x", "phase": "fired"}},
 		"archive": []object{round(1, "abandoned", object{"head": "1111111", "command_id": 20, "fired_at": at(2)}), merged,
 			round(6, "abandoned", object{"cobots": object{"cursor": object{"claimed_at": at(1)}}}),
-			round(7, "abandoned", object{"note": "merged", "cobots": object{"cursor": object{"claimed_at": at(1)}}})},
+			round(7, "abandoned", object{"cobots": object{"cursor": object{"claimed_at": at(1)}}})},
 		"written_commands":  object{"o/r#1": []object{{"id": 20, "bot": "coderabbitai", "at": at(3)}, {"id": 21, "bot": "coderabbitai", "at": at(4)}}},
 		"tidied_commands":   object{"o/r#2": []object{{"id": 30, "bot": "cursor[bot]", "at": at(5)}}},
 		"reviewed_heads":    object{"o/r#1": []string{"2222222", "1111111", "2222222"}},

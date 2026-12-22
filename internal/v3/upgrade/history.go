@@ -150,7 +150,18 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 	}
 
 	x := commandIndex{byBot: byBot, primary: h.Primary, byID: map[int64]command{}, past: past}
-	uncertain := func(key string) { edit(key, func(j *v3.ImportedJob) { j.Uncertain = true }) }
+	rounds := slices.Collect(maps.Values(st.Rounds))
+	merged := map[string]bool{} // nothing can be asked there again
+	for _, r := range append(rounds, st.Archive...) {
+		if r.merged() {
+			merged[v3.Key(strings.ToLower(r.Repo), r.PR)] = true
+		}
+	}
+	uncertain := func(key string) {
+		if !merged[key] {
+			edit(key, func(j *v3.ImportedJob) { j.Uncertain = true })
+		}
+	}
 	for key, r := range st.Rounds {
 		if repo, ok := pullKey(key); !ok || key != v3.Key(strings.ToLower(r.Repo), r.PR) {
 			return nil, fmt.Errorf("the round for %q names another pull request", key)
@@ -190,17 +201,16 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 			return nil, fmt.Errorf("%s is in an unknown state %q", key, r.Phase)
 		}
 	}
-	rounds := slices.Collect(maps.Values(st.Rounds))
 	for _, r := range append(rounds, st.Archive...) {
 		key := v3.Key(strings.ToLower(r.Repo), r.PR)
 		if !selected(key) || !v2Head.MatchString(r.Head) {
 			continue
 		}
 		// A post may still go through after its round was replaced.
-		if x.round(key, r) && !r.merged() {
+		if x.round(key, r) {
 			uncertain(key)
 		}
-		if !r.merged() {
+		if !merged[key] {
 			for login, co := range r.CoBots {
 				if !co.SeenActiveAt.IsZero() || !co.AnsweredAt.IsZero() {
 					active(key, login)
@@ -231,7 +241,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 	}
 	for _, r := range append(rounds, st.Archive...) {
 		key := v3.Key(strings.ToLower(r.Repo), r.PR)
-		if !selected(key) || r.merged() {
+		if !selected(key) || merged[key] {
 			continue
 		}
 		answered(key, r.Head, r.PrimaryAnsweredBy, r.PrimaryAnsweredAt)
@@ -271,7 +281,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 			// One without a commit from before this round is only history. A
 			// newer one, or one without a date, may still be answered.
 			if c.At.IsZero() || c.Head == "" && (!current || !c.At.Before(r.EnqueuedAt)) {
-				j.Uncertain = true
+				j.Uncertain = !merged[c.key]
 			}
 			if c.At.IsZero() {
 				c.Head = "" // never invent when it was asked

@@ -8,19 +8,23 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/engine"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
-// asked are the bots 2.x sends a command to somewhere without having seen
-// them on the pull request first.
-func asked(service *crq.Service, st crq.State) map[string]bool {
+// asked are the bots 2.x sends a command to anywhere it still reviews.
+func asked(service *crq.Service, st crq.State, owners []string) map[string]bool {
 	out := map[string]bool{}
 	for _, repo := range append(slices.Collect(maps.Keys(st.Repos)), "") {
+		view := service.EnrollmentIn(st, repo)
+		if owner, _, _ := strings.Cut(repo, "/"); repo != "" && (!view.Enabled || view.Source == "scope" && !contains(owners, owner)) {
+			continue
+		}
 		for _, r := range service.ConfigIn(st, repo).Reviewers {
-			if r.Trigger == engine.TriggerAlways || r.Required && r.Trigger != engine.TriggerNever {
+			if r.Trigger != engine.TriggerNever {
 				out[bot(r.Login)] = true
 			}
 		}
@@ -36,7 +40,7 @@ func want(cfg crq.Config, s *Settings, asked map[string]bool) map[string]v3.Sele
 		return slices.ContainsFunc(list, func(v string) bool { return bot(v) == bot(login) })
 	}
 	for _, r := range cfg.Reviewers {
-		if !r.Required && !r.Metered() && r.Trigger != engine.TriggerAlways && asked[bot(r.Login)] {
+		if !r.Required && !r.Metered() && r.Trigger == engine.TriggerNever && asked[bot(r.Login)] {
 			continue
 		}
 		sel := v3.Selection{Mode: "optional", Once: has(cfg.OnceBots, r.Login)}
@@ -86,7 +90,7 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 		t.Fatal(err)
 	}
 	service := crq.NewService(cfg, nil, nil, nil)
-	asks := asked(service, old)
+	asks := asked(service, old, s.Owners)
 	for _, repo := range append([]string{""}, repos...) {
 		resolved := service.ConfigIn(old, repo)
 		if repo != "" {
@@ -146,7 +150,7 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 				if !asks[bot(r.Login)] {
 					command = ""
 				}
-				if now.Command != command || command != "" && r.Trigger == engine.TriggerSelfHeal && now.SelfStart != v3.Duration(r.SelfHealGrace) {
+				if now.Command != command || command != "" && r.Trigger == engine.TriggerSelfHeal && now.SelfStart != max(v3.Duration(r.SelfHealGrace), v3.Duration(time.Second)) {
 					t.Fatalf("%q: 2.x asks %s with %q (%s), migrated %+v", repo, name, r.Command, r.Trigger, now)
 				}
 			}
@@ -189,6 +193,7 @@ func TestSettingsMatchV2(t *testing.T) {
 		host := map[string]string{"CRQ_REPO": "o/state"}
 		maybe(host, "CRQ_BOT", "coderabbitai[bot]", "greptile-apps[bot]")
 		maybe(host, "CRQ_COBOT_GREPTILE_TRIGGER", "selfheal", "always")
+		maybe(host, "CRQ_COBOT_MACROSCOPE_GRACE", "0s", "3m")
 		maybe(host, "CRQ_COBOTS", "", "codex", "codex,bugbot", "greptile")
 		maybe(host, "CRQ_REQUIRED_BOTS", "coderabbitai[bot]", "coderabbitai[bot],chatgpt-codex-connector[bot]", "acme-review[bot]")
 		maybe(host, "CRQ_COBOT_CODEX_REQUIRED", "true", "false")
@@ -246,6 +251,14 @@ func TestSettingsMatchV2(t *testing.T) {
 	}
 }
 
+// selecting plans a journal whose own rule selects one reviewer.
+func selecting(t *testing.T, s *Settings, name, mode string) *Plan {
+	t.Helper()
+	plan := new(Plan)
+	plan.reviewers(&v3.Snapshot{Policy: v3.Policy{Reviewers: s.Reviewers, Rules: []v3.Rule{{ID: "journal", Reviewers: map[string]v3.Selection{name: {Mode: mode}}}}}}, s)
+	return plan
+}
+
 func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 	read := func(host map[string]string, fleet object) *Settings {
 		data, err := json.Marshal(object{"v": 7, "rev": 1, "rounds": object{}, "fleet": fleet})
@@ -263,23 +276,30 @@ func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 		return s
 	}
 	s := read(map[string]string{"CRQ_REPO": "o/state", "CRQ_REVIEW_CMD": "@coderabbitai look at this"}, nil)
-	if len(s.Blockers) != 1 || !strings.Contains(s.Blockers[0], "look at this") {
-		t.Errorf("a command 3.0 cannot send: %v", s.Blockers)
+	if plan := selecting(t, s, "coderabbit", "required"); len(plan.Blockers) != 1 || !strings.Contains(plan.Blockers[0], "look at this") {
+		t.Errorf("a command 3.0 cannot send: %v", plan.Blockers)
 	}
-	if s = read(map[string]string{"CRQ_REPO": "o/state"}, nil); len(s.Blockers) != 0 || s.Primary != "coderabbit" {
+	if plan := selecting(t, s, "coderabbit", "off"); len(plan.Blockers) != 0 {
+		t.Errorf("nobody sends it: %v", plan.Blockers)
+	}
+	if s = read(map[string]string{"CRQ_REPO": "o/state"}, nil); len(selecting(t, s, "coderabbit", "required").Blockers) != 0 || s.Primary != "coderabbit" {
 		t.Errorf("2.x defaults: primary %s, %v", s.Primary, s.Blockers)
 	}
-	// Bugbot is optional everywhere but in one repository.
-	st, err := readV2([]byte(`{"v":7,"rounds":{},"repos":{"o/a":{"set_required":true,"required":["cursor[bot]"]},"o/moved":{"set_required":true,"required":["chatgpt-codex-connector[bot]"]}},
-		"enrolled":{"o/a":{"enabled":true},"o/moved":{"enabled":false,"reason":"crq-v3:v3-m"}}}`))
+	// Codex is asked in one repository. Elsewhere it is optional, and 2.x
+	// leaves it alone there. A repository that is off has no say.
+	st, err := readV2([]byte(`{"v":7,"rounds":{},"repos":{"o/a":{"set_required":true,"required":["chatgpt-codex-connector[bot]"]},"o/off":{"set_required":true,"required":["cursor[bot]"]}},
+		"enrolled":{"o/a":{"enabled":true},"o/off":{"enabled":false},"o/moved":{"enabled":false,"reason":"crq-v3:v3-m"}}}`))
 	if err == nil {
-		s, err = readSettings(map[string]string{"CRQ_REPO": "o/state", "CRQ_COBOTS": "bugbot"}, st)
+		s, err = readSettings(map[string]string{"CRQ_REPO": "o/state", "CRQ_COBOTS": "codex,bugbot"}, st)
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if notes := strings.Join(s.Notes, "\n"); len(s.Notes) != 2 || !strings.Contains(notes, "bugbot is now off in repositories without") || !strings.Contains(notes, "bugbot will now be asked in o/moved") {
-		t.Errorf("notes: %s", notes)
+	if len(s.Notes) != 1 || !strings.Contains(s.Notes[0], "codex is now off in repositories without") || s.Reviewers["bugbot"].SelfStart != v3.Duration(10*time.Minute) {
+		t.Errorf("notes %v, bugbot %+v", s.Notes, s.Reviewers["bugbot"])
+	}
+	if plan := selecting(t, s, "codex", "optional"); len(plan.Notes) != 1 || !strings.Contains(plan.Notes[0], "codex will now be asked under rule journal") {
+		t.Errorf("a journal's own rule: %v", plan.Notes)
 	}
 	// What the fleet agreed on wins over this machine.
 	if s = read(map[string]string{"CRQ_REPO": "o/state"}, object{"env": object{"CRQ_BOT": "cursor[bot]"}}); s.Primary != "bugbot" {

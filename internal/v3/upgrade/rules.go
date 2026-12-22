@@ -128,7 +128,8 @@ func overlaps(a, b v3.Rule) bool {
 			return true
 		}
 	}
-	return a.Deadline != nil && b.Deadline != nil && (a.DeadlineFor == "" || b.DeadlineFor == "" || a.DeadlineFor == b.DeadlineFor) ||
+	return a.Only && len(b.Reviewers) > 0 || b.Only && len(a.Reviewers) > 0 ||
+		a.Deadline != nil && b.Deadline != nil && (a.DeadlineFor == "" || b.DeadlineFor == "" || a.DeadlineFor == b.DeadlineFor) ||
 		a.OnePass != nil && b.OnePass != nil || a.MaxReviewRounds != nil && b.MaxReviewRounds != nil
 }
 

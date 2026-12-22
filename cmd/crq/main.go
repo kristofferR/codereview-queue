@@ -137,8 +137,7 @@ func run(ctx context.Context, args []string) int {
 	// init bootstraps the state the server needs, and serve IS the one process
 	// allowed to reach GitHub. Every other command fails closed through it unless
 	// an operator explicitly asks for the recovery-only --direct path.
-	// The migration reads GitHub itself, because crq serve is stopped for it.
-	gh, err := configuredGitHub(ctx, cfg, direct || args[0] == "init" || args[0] == "serve" || args[0] == "migrate")
+	gh, err := configuredGitHub(ctx, cfg, direct || args[0] == "init" || args[0] == "serve")
 	if err != nil {
 		fatal(err)
 		return 1

@@ -23,7 +23,7 @@ const migrateUsage = "usage: crq migrate [--apply [--stopped]] [--into DIR] [--j
 
 // migrate previews or performs the one-time move from 2.x to a journal that
 // owns its settings. It reads the old state and journals and never writes
-// to them.
+// to them. The old crq serve may keep running for it, else use crq --direct.
 func migrate(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, args []string) error {
 	o := upgrade.Options{Env: cfg.Env(), Claim: writer.Claim}
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)

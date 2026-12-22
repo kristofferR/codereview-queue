@@ -248,6 +248,9 @@ func TestMergeRefusals(t *testing.T) {
 	inverted := newJournal(t, "o/a", nil, rule(),
 		v3.Rule{ID: "pr", Scope: v3.Scope{PRs: []int{1}}, Reviewers: required("greptile")},
 		v3.Rule{ID: "label", Scope: v3.Scope{Label: "docs"}, Reviewers: map[string]v3.Selection{"greptile": {Mode: "off"}}})
+	replaced := newJournal(t, "o/a", nil, rule(),
+		v3.Rule{ID: "pr", Scope: v3.Scope{PRs: []int{1}}, Reviewers: required("bugbot")},
+		v3.Rule{ID: "label", Scope: v3.Scope{Label: "docs"}, Reviewers: required("greptile"), Only: true})
 	other := newJournal(t, "o/b", nil, rule())
 	custom := other.state.Policy.Reviewers["codex"]
 	custom.Login = "impostor[bot]"
@@ -257,6 +260,7 @@ func TestMergeRefusals(t *testing.T) {
 	for want, err := range map[string]error{
 		"settle work receipt": try(nil, fixing),
 		"would not in 3.0":    try(nil, inverted),
+		"rule label":          try(nil, replaced),
 		"include that journal": try(func(s *Settings) {
 			s.Transferred["o/c"] = "v3-c"
 			s.Repos = append(s.Repos, v3.RepoSettings{Repo: "o/c"})
@@ -306,6 +310,16 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 		hist.InService["codex/o"] = at(0).Add(-time.Minute)
 		if snap, err = Merge([]Source{a.source()}, settings(a), hist, at(30)); err != nil || len(snap.Outages) != 1 {
 			t.Fatalf("an older answer ended the outage: %+v, %v", snap.Outages, err)
+		}
+	})
+	t.Run("another journal saw that account answer since", func(t *testing.T) {
+		a, b := newJournal(t, "o/a", nil, codex()), newJournal(t, "o/b", nil, codex())
+		a.apply(v3.Event{Outage: &v3.Outage{Reviewer: "codex", Owner: "o", Since: at(0), Means: "no credits"}})
+		b.now = at(10)
+		b.see(1, 1, v3.Review{Request: v3.Request{Reviewer: "codex"}, Result: "clean"})
+		snap, err := Merge([]Source{a.source(), b.source()}, settings(a, b), none(), at(30))
+		if err != nil || len(snap.Outages) != 0 || len(snap.Returns) != 0 {
+			t.Fatalf("outages %+v, returns %+v, %v", snap.Outages, snap.Returns, err)
 		}
 	})
 	t.Run("a reviewer that answers once per pull request", func(t *testing.T) {

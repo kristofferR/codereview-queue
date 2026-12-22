@@ -12,7 +12,6 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
-	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
 
 // Settings are a 2.x installation's choices in a native journal's terms.
@@ -33,6 +32,9 @@ type Settings struct {
 	// listed, except the ones in Excluded.
 	Owners   []string
 	Excluded map[string]string // repository to reason
+	// Quiet are reviewers 2.x never asked where they were optional, although
+	// it asks them elsewhere.
+	Quiet    []string
 	Blockers []string
 	Notes    []string
 }
@@ -228,18 +230,36 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		return nil, err
 	}
 	fleet := base.with(st.Fleet.v2Reviewers)
-	modes := triggers{e, map[string]map[string]bool{}}
-	modes.note(fleet)
-	choices := map[string]choice{}
+	choices := map[string]choice{"": fleet}
 	for repo, ov := range st.Repos {
 		choices[repo] = fleet.with(ov)
-		modes.note(choices[repo])
 	}
-	dropped := map[string][]string{}
+	if err := out.repositories(e, st, note); err != nil {
+		return nil, err
+	}
+	asked := usage{}
 	for repo, c := range choices {
-		choices[repo], dropped[repo] = modes.apply(c)
+		if reviewed, journal := out.scope(repo); reviewed || journal != "" || repo == "" {
+			asked.note(e, c)
+		}
 	}
-	fleet, dropped[""] = modes.apply(fleet)
+	// An optional bot that 2.x never asks would be asked if it has a command.
+	for _, repo := range slices.Sorted(maps.Keys(choices)) {
+		c := choices[repo]
+		c.enabled = slices.DeleteFunc(slices.Clone(c.enabled), func(name string) bool {
+			co, _ := dialect.CoReviewerByName(name)
+			if name == c.primary || contains(c.required, name) || !asked[name].asked || e.trigger(co, false) != "never" {
+				return false
+			}
+			if reviewed, _ := out.scope(repo); reviewed || repo == "" {
+				note("%s is now off in %s. 2.x never asked it where it was optional", co.Name, cmp.Or(repo, "repositories without a choice of their own"))
+			}
+			return true
+		})
+		choices[repo] = c
+	}
+	fleet = choices[""]
+	delete(choices, "")
 
 	byBot := map[string]string{}
 	for name, r := range out.Reviewers {
@@ -267,7 +287,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		}
 	}
 	out.Primary = byBot[fleet.primary]
-	if err := out.commands(e, st, byBot, fleet.primary, modes.used, note); err != nil {
+	if err := out.commands(e, st, byBot, fleet.primary, asked, note); err != nil {
 		return nil, err
 	}
 
@@ -287,21 +307,6 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		return &limit
 	}
 	out.Default = v3.Rule{ID: "default", Reviewers: fleet.selections(byBot), Deadline: &forever, MaxReviewRounds: rounds("")}
-	if err := out.repositories(e, st, note); err != nil {
-		return nil, err
-	}
-	for _, repo := range slices.Sorted(maps.Keys(dropped)) {
-		reviewed, journal := out.scope(repo)
-		for _, name := range dropped[repo] {
-			switch {
-			case journal != "": // its journal's own rules move
-				note("%s will now be asked in %s, where it is optional. 2.x did that only on pull requests it had already started on by itself", byBot[name], repo)
-			case reviewed || repo == "":
-				note("%s is now off in %s. 2.x asked it only on pull requests it had already started on by itself", byBot[name], cmp.Or(repo, "repositories without a choice of their own"))
-			}
-		}
-	}
-
 	// A repository reviewed through its owner has rules before it is listed.
 	ruled := map[string]bool{}
 	for _, r := range out.Repos {
@@ -357,15 +362,6 @@ func lower(list []string) []string {
 	return out
 }
 
-// triggers decides whom 2.x would ask. It chose that per repository, and it
-// nudged an optional bot that starts by itself only on a pull request where it
-// had already been at work. A native journal has one answer per reviewer, so
-// it may ask a bot only if 2.x asks for it somewhere without that condition.
-type triggers struct {
-	env  env
-	used map[string]map[string]bool // trigger modes in use, by bot
-}
-
 // command is what asks co for a review, if anything does.
 func (e env) command(co dialect.CoReviewer) string {
 	key := "CRQ_COBOT_" + strings.ToUpper(co.Name) + "_CMD"
@@ -376,9 +372,11 @@ func (e env) command(co dialect.CoReviewer) string {
 	return command
 }
 
-func (t triggers) mode(co dialect.CoReviewer, required bool) string {
-	switch mode := strings.ToLower(t.env.or("CRQ_COBOT_"+strings.ToUpper(co.Name)+"_TRIGGER", "")); {
-	case t.env.command(co) == "":
+// trigger is when 2.x asked co: always, never, or as "selfheal" once the bot
+// had been given time to start by itself.
+func (e env) trigger(co dialect.CoReviewer, required bool) string {
+	switch mode := strings.ToLower(e.or("CRQ_COBOT_"+strings.ToUpper(co.Name)+"_TRIGGER", "")); {
+	case e.command(co) == "":
 		return "never"
 	case mode == "never" || mode == "selfheal" || mode == "always":
 		return mode
@@ -388,37 +386,25 @@ func (t triggers) mode(co dialect.CoReviewer, required bool) string {
 	return cmp.Or(co.DefaultTrigger, "selfheal")
 }
 
-func (t triggers) note(c choice) {
+// usage collects how 2.x asked each bot, over everything it reviews. A native
+// journal has one answer per reviewer.
+type usage map[string]struct{ asked, selfStart, always, required bool }
+
+func (u usage) note(e env, c choice) {
 	for _, name := range c.enabled {
 		co, _ := dialect.CoReviewerByName(name)
 		required := contains(c.required, name)
-		if t.used[name] == nil {
-			t.used[name] = map[string]bool{}
-		}
-		mode := t.mode(co, required)
-		t.used[name][mode] = true
-		if mode == "always" || required && mode == "selfheal" {
-			t.used[name]["asked"] = true
-		}
+		mode, seen := e.trigger(co, required), u[name]
+		seen.asked = seen.asked || mode != "never"
+		seen.always = seen.always || mode == "always"
+		seen.selfStart = seen.selfStart || mode == "selfheal"
+		seen.required = seen.required || mode == "selfheal" && required
+		u[name] = seen
 	}
 }
 
-// apply switches an optional bot off where 2.x would not ask it outright but
-// the native journal would.
-func (t triggers) apply(c choice) (_ choice, dropped []string) {
-	c.enabled = slices.DeleteFunc(slices.Clone(c.enabled), func(name string) bool {
-		co, _ := dialect.CoReviewerByName(name)
-		drop := name != c.primary && !contains(c.required, name) && t.used[name]["asked"] && t.mode(co, false) != "always"
-		if drop {
-			dropped = append(dropped, name)
-		}
-		return drop
-	})
-	return c, dropped
-}
-
 // commands carries over how each reviewer is asked and paced.
-func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary string, used map[string]map[string]bool, note func(string, ...any)) error {
+func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary string, used usage, note func(string, ...any)) error {
 	duration := func(key, value string, fallback time.Duration) (v3.Duration, error) {
 		if value == "" {
 			return v3.Duration(fallback), nil
@@ -450,27 +436,29 @@ func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary
 		if login == primary {
 			continue
 		}
-		name, key, modes := byBot[login], "CRQ_COBOT_"+strings.ToUpper(co.Name), used[login]
+		name, key, seen := byBot[login], "CRQ_COBOT_"+strings.ToUpper(co.Name), used[login]
 		r := s.Reviewers[name]
 		r.Command = e.command(co)
-		switch {
-		case len(modes) > 0 && !modes["asked"]:
+		if _, inUse := used[login]; inUse && !seen.asked {
 			r.Command = "" // only its own reviews count
-		case modes["selfheal"]:
+		}
+		if e.trigger(co, false) == "never" && r.Command != "" {
+			s.Quiet = append(s.Quiet, name)
+		}
+		if seen.selfStart {
 			if r.SelfStart, err = duration(key+"_GRACE", e.or(key+"_GRACE", ""), 10*time.Minute); err != nil {
 				return err
 			}
-			if modes["always"] {
+			// Zero would mean that it never starts by itself.
+			r.SelfStart = max(r.SelfStart, v3.Duration(time.Second))
+			if seen.always {
 				note("%s now gets %s to start by itself everywhere before it is asked. 2.x gave it that only where it was optional", name, time.Duration(r.SelfStart))
+			}
+			if seen.required {
+				note("%s is required and will also be asked on pull requests it has not started on within %s. 2.x kept waiting for it there", name, time.Duration(r.SelfStart))
 			}
 		}
 		s.Reviewers[name] = r
-	}
-	// The dispatcher only sends commands it can recognize afterwards.
-	for _, name := range append(slices.Sorted(maps.Keys(used)), primary) {
-		if r := s.Reviewers[byBot[name]]; r.Command != "" && !dispatch.SupportsCommand(r) {
-			s.Blockers = append(s.Blockers, fmt.Sprintf("3.0 cannot ask %s with %q, set its command back to the default first", byBot[name], r.Command))
-		}
 	}
 	return nil
 }

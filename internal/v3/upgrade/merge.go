@@ -165,7 +165,9 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		}
 	}
 
-	maps.DeleteFunc(out.Outages, func(key string, o v3.Outage) bool { return inService[key].After(o.Since) })
+	maps.DeleteFunc(out.Outages, func(key string, o v3.Outage) bool {
+		return inService[key].After(o.Since) || out.Answered[key].After(o.Since)
+	})
 
 	merged, err := mergeRules(set, rules)
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
 
@@ -123,6 +124,7 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	}
 	plan.Changes = append(plan.Changes, Compare(sources, after, now)...)
 	plan.Notes = append(set.Notes, hist.Notes...)
+	plan.reviewers(snap, set)
 	plan.describe(snap, now)
 	if !o.Apply {
 		return plan, nil
@@ -153,6 +155,28 @@ func Run(o Options, now time.Time) (*Plan, error) {
 		err = os.WriteFile(filepath.Join(o.Into, "migrated.json"), append(record, '\n'), 0600)
 	}
 	return plan, errors.Join(err, store.Close())
+}
+
+// reviewers checks whoever the new rules select, also those only a journal's
+// own rule selects.
+func (p *Plan) reviewers(snap *v3.Snapshot, set *Settings) {
+	refused := map[string]bool{}
+	for _, rule := range snap.Policy.Rules {
+		for _, name := range slices.Sorted(maps.Keys(rule.Reviewers)) {
+			r, mode := snap.Policy.Reviewers[name], rule.Reviewers[name].Mode
+			if r.Command == "" || mode == "off" {
+				continue
+			}
+			if !dispatch.SupportsCommand(r) && !refused[name] {
+				// The dispatcher only sends what it can recognize afterwards.
+				refused[name] = true
+				p.Blockers = append(p.Blockers, fmt.Sprintf("3.0 cannot ask %s with %q, set its command back to the default first", name, r.Command))
+			}
+			if mode == "optional" && slices.Contains(set.Quiet, name) {
+				p.Notes = append(p.Notes, fmt.Sprintf("%s will now be asked under rule %s, where it is optional. 2.x never did that", name, rule.ID))
+			}
+		}
+	}
 }
 
 func (p *Plan) describe(snap *v3.Snapshot, now time.Time) {

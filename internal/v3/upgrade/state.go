@@ -110,6 +110,7 @@ type v2Round struct {
 	Token             string             `json:"token"`
 	Posted            []v2Command        `json:"posted_commands"`
 	CoBots            map[string]v2CoBot `json:"cobots"`
+	Note              string             `json:"note"`
 	Dispatch          *v2Dispatch        `json:"dispatch"`
 	// The queue state a running fix session hides.
 	HeldRetryAt time.Time `json:"dispatch_hold_retry_at"`

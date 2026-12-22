@@ -553,3 +553,35 @@ func TestStageStaysOpenWhenAnEarlierReviewerRunsAgain(t *testing.T) {
 		v.until(136, ended)
 	}
 }
+
+func TestCommandsAroundAnAutomaticMerge(t *testing.T) {
+	j, p := mergeJournal(t)
+	done := reviewed(p, Review{Request: Request{p.Target, "rabbit"}, Result: "clean", Observed: base.Add(5 * time.Second)})
+	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Merge: "squash", Commands: true}}, Event{Pull: &p, Snapshot: true, Reviews: done})
+	if j.s.NextMerge(anyPull, j.s.Now) == nil {
+		t.Fatal("not ready to merge")
+	}
+	// Rabbit is optional and the pull request stays done, but someone just
+	// asked for its opinion again.
+	again := command(j, p, 41, CommandReReview)
+	again.Reviewer = "rabbit"
+	j.record(Event{PRCommand: again})
+	for _, s := range append(j.both(), restored(t, j.s)) {
+		why(t, s, p.Target, s.Now, "done")
+		until, err := s.CheckMerge(mergeOf(p), s.Now)
+		if err == nil || err.Error() != "waiting for rabbit to finish" || !until.Equal(s.Now.Add(mergePatience)) {
+			t.Fatalf("merge until %v: %v", until, err)
+		}
+		if _, err := s.CheckMerge(mergeOf(p), until); err != nil {
+			t.Fatalf("still waiting after %s: %v", mergePatience, err)
+		}
+	}
+	j.at = mergePatience
+	m := mergeOf(p)
+	j.record(Event{Merge: &m})
+	for i, name := range []string{CommandStop, CommandReview, CommandReReview} {
+		refusedAs(t, j.s, command(j, p, int64(50+i), name), RefusedMerging)
+	}
+	refusedAs(t, j.s, command(j, p, 60, CommandExplain), "")
+	checkTrace(t, j.log.Bytes(), 0, int(j.s.Seq))
+}

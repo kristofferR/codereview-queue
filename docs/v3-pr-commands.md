@@ -51,13 +51,16 @@ push code or run anything on the host.
 
 - `re-review` follows the [same-head confirmation](v3.md#same-head-confirmation)
   rules: one fresh pass per commit, and not while findings are open or a fix
-  is in progress. An optional reviewer asked by name does not become required.
+  is in progress. An optional reviewer asked by name does not become required,
+  but it holds an [automatic merge](v3-merge.md) for up to 30 minutes.
   As with any request, the pull request waits while the comment that asks is
   being posted or looked up.
 - A reviewer that only starts by itself cannot be asked again.
 - `resume` lifts any ordinary hold, including one set with `crq-v3 hold`. It
   cannot lift a hold placed after the comment was written, or the one that
-  waits for [`reconcile-v2`](v3-account.md).
+  waits for [`reconcile-v2`](v3-account.md). A finished pull request can then
+  merge automatically where that is turned on.
+- `stop` cannot stop an automatic merge that has already been sent to GitHub.
 - The text after `stop` is never stored or passed on. The hold links to the
   comment, so agents that read hold reasons do not read it.
 - `explain` leaves out the operator's hold reason and any problem on the

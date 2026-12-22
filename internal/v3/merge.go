@@ -235,8 +235,12 @@ func (s *State) mergeReviews(j *Job, d Decision, now time.Time) (time.Time, erro
 			reviewed = reviewed || r.AnsweredHead == j.Pull.Head
 			continue
 		}
-		a := j.Rounds[j.Pull.Head].attempts[r.Name]
+		round := j.Rounds[j.Pull.Head]
+		a := round.attempts[r.Name]
 		since := a.requested
+		if since.IsZero() && round.confirmOnly == r.Name {
+			since = round.ConfirmationAfter // someone asked for this one by name
+		}
 		if a.current.result == "running" {
 			since = a.current.observed
 		} else if a.current.result != "" || since.IsZero() {

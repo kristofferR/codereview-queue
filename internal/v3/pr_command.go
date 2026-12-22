@@ -53,12 +53,13 @@ const (
 	RefusedFixing          = "fix_in_progress"
 	RefusedNoAnswer        = "no_answer_yet"
 	RefusedCannotAsk       = "cannot_ask"
+	RefusedMerging         = "merging"
 )
 
 // PRCommandRefusals lists every reason, so the wording can be checked for gaps.
 var PRCommandRefusals = []string{RefusedAccess, RefusedEdited, RefusedUnknownCommand, RefusedUnknownReviewer, RefusedHeld,
 	RefusedNotHeld, RefusedNewerHold, RefusedOperatorHold, RefusedExcluded, RefusedBehind, RefusedNothingOwed,
-	RefusedFindings, RefusedConfirmed, RefusedOnePass, RefusedFixing, RefusedNoAnswer, RefusedCannotAsk}
+	RefusedFindings, RefusedConfirmed, RefusedOnePass, RefusedFixing, RefusedNoAnswer, RefusedCannotAsk, RefusedMerging}
 
 var errPRCommandLater = errors.New("the pull request is being verified or published, the command waits")
 
@@ -81,6 +82,8 @@ func (s *State) PRCommandRefusal(c PRCommand, now time.Time) (string, error) {
 		switch {
 		case c.Name == CommandStop && j.Hold != "":
 			return RefusedHeld, nil
+		case c.Name == CommandStop && j.merging():
+			return RefusedMerging, nil
 		case c.Name == CommandStop:
 			return "", nil
 		case j.Hold == "":
@@ -100,6 +103,8 @@ func (s *State) PRCommandRefusal(c PRCommand, now time.Time) (string, error) {
 	}
 	d := s.reviewDecision(j, now, s.occupied(now))
 	switch {
+	case j.mergedHead():
+		return RefusedMerging, nil
 	case j.Hold != "":
 		return RefusedHeld, nil
 	case d.Pull.Draft || d.Pull.SkipReason != "" || d.Pull.ObservationOnly:

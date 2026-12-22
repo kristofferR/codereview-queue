@@ -70,6 +70,7 @@ var refusals = map[string]string{
 	v3.RefusedFixing:          "A fix is in progress on this pull request. Its commit gets a new review.",
 	v3.RefusedNoAnswer:        "There is no review of this commit to repeat yet. `/crq review` asks for one.",
 	v3.RefusedCannotAsk:       "crq cannot ask for this review again, because that reviewer only starts by itself. Push a new commit, or name another reviewer.",
+	v3.RefusedMerging:         "This commit is already being merged, and crq cannot stop that any more.",
 }
 
 // Refusal words the reply to a command that did not run. It is empty for

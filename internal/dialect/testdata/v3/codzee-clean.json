@@ -1,0 +1,15 @@
+{
+  "head_sha": "e8d71bfd649d167756a93d7655441969bc2668c4",
+  "app": {
+    "slug": "codzee-app"
+  },
+  "name": "Codzee review",
+  "started_at": "2026-11-04T11:19:11Z",
+  "completed_at": "2026-11-04T11:20:10Z",
+  "status": "completed",
+  "conclusion": "success",
+  "output": {
+    "title": "No issues found",
+    "summary": "Minor cleanup PR: reorders an import, adds a docstring to `_selected_model` in pplx_cli/ollama.py, bumps the package version to 1.1.0, and extends the test suite with a new test for overview batching "
+  }
+}

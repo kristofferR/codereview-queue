@@ -1,0 +1,15 @@
+{
+  "head_sha": "057078c6fa0015b335a5f10aa8fb7c5bac3ba2ed",
+  "app": {
+    "slug": "codzee-app"
+  },
+  "name": "Codzee review",
+  "started_at": "2026-10-19T16:11:45Z",
+  "completed_at": "2026-10-19T16:13:15Z",
+  "status": "completed",
+  "conclusion": "success",
+  "output": {
+    "title": "3 findings · 1 major · not blocking (merge gate: Critical)",
+    "summary": "Adds a diet/target calculator feature: household members gain optional height, weight, activity level and goal fields; a new `target-calculator` module suggests daily kcal/protein targets (DRI equatio"
+  }
+}

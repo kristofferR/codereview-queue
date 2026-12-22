@@ -300,11 +300,6 @@ func (s *State) acceptSettings(e Event) {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
 			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
-			for name, until := range s.Until {
-				if until.After(s.Now) {
-					s.limits[name] = []span{{s.Now, until}}
-				}
-			}
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
 		delete(s.renames, e.Repo.Repo) // the name is in use again
@@ -696,14 +691,15 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 }
 
 // nativeDeadline ends a reviewer's response window. A rule that says what
-// happens then limits the whole wait, so the queue counts. Any other window
-// is the reviewer's time to answer: it runs from the request, and before that
-// from when the reviewer's stage opened, standing still while the reviewer
-// cannot be asked. Nothing that happens after it ended can open it again.
+// happens then limits the whole wait from the start of the reviewer's stage,
+// whatever keeps crq from asking. Any other window is the reviewer's time to
+// answer: it runs from the request, and before that from when the stage
+// opened, standing still while the reviewer cannot be asked. Nothing that
+// happens after it ended can open it again.
 func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened time.Time) time.Time {
 	window := w.duration
 	if w.action != "" {
-		return s.limitAt(name, latest(opened, s.askAfter(r, name))).Add(time.Duration(window))
+		return latest(r.Started, opened, r.ConfirmationAfter, r.returned[name]).Add(time.Duration(window))
 	}
 	a := r.attempts[name]
 	from := latest(r.Started, r.returned[name], a.requested)
@@ -763,16 +759,6 @@ func (e effective) stages(before int) []int {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// limitAt is when name's allowance let crq ask again, as reported by then.
-// Later limits do not move a deadline that began before them.
-func (s *State) limitAt(name string, at time.Time) time.Time {
-	limits := s.limits[name]
-	if i := sort.Search(len(limits), func(i int) bool { return limits[i].from.After(at) }); i > 0 {
-		return latest(at, limits[i-1].to)
-	}
-	return at
 }
 
 // askAfter is when a reviewer that may start by itself has had its chance.

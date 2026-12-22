@@ -530,7 +530,6 @@ type State struct {
 	answered   map[string]time.Time // newest answer per account
 	noticed    map[string]time.Time // and newest notice that it cannot review
 	busy       map[string][]span    // when each reviewer could not be asked, oldest first
-	limits     map[string][]span    // each allowance limit, from when it was reported
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -542,7 +541,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, limits: map[string][]span{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, fleetRules: map[string]bool{},
 	}
 }
 

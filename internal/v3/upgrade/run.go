@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -77,10 +78,8 @@ func Run(o Options, now time.Time) (*Plan, error) {
 		return nil, err
 	}
 	plan := &Plan{Into: o.Into, At: now.UTC(), StateSHA256: fmt.Sprintf("%x", sha256.Sum256(o.State)), StateRev: st.Rev, Changes: []Change{}, Blockers: []string{}}
-	if entries, err := os.ReadDir(o.Into); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	} else if len(entries) > 0 {
-		plan.Blockers = append(plan.Blockers, o.Into+" is not empty, choose a new directory")
+	if err := unused(o.Into); err != nil {
+		plan.Blockers = append(plan.Blockers, err.Error())
 	}
 	if !o.Stopped {
 		for _, service := range st.services(now) {
@@ -138,7 +137,7 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	if o.Unchanged == nil {
 		return plan, errors.New("a saved 2.x state can only be previewed")
 	}
-	if err := o.Unchanged(); err != nil {
+	if err := cmp.Or(o.Unchanged(), unused(o.Into)); err != nil {
 		return plan, err
 	}
 	// after went through Compare, so start from the untouched snapshot.
@@ -159,6 +158,17 @@ func Run(o Options, now time.Time) (*Plan, error) {
 		}
 	}
 	return plan, errors.Join(err, store.Close())
+}
+
+func unused(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil && len(entries) > 0 {
+		err = errors.New(dir + " is not empty, choose a new directory")
+	}
+	return err
 }
 
 // reviewers checks whoever the new rules select, also those only a journal's

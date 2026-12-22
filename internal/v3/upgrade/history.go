@@ -189,6 +189,12 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 				if j.RetryAt = r.RetryAt.UTC(); r.HeldRetryAt.After(j.RetryAt) {
 					j.RetryAt = r.HeldRetryAt.UTC()
 				}
+			case "fired":
+				// Nobody has acknowledged it. 2.x would have waited this long
+				// and then asked again.
+				if lease := time.Duration(set.Reviewers[h.Primary].Lease); r.CommandID > 0 && !r.CoOnly && !r.FiredAt.IsZero() {
+					j.Queued, j.Sequence, j.RetryAt = true, r.Seq, r.FiredAt.UTC().Add(lease)
+				}
 			case "completed", "expired", "abandoned":
 				j.Finalized = !r.ReviewersChanged
 			}
@@ -272,7 +278,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.PendingWrites)) {
 		w := st.PendingWrites[id]
-		if key := v3.Key(strings.ToLower(w.Repo), w.PR); selected(key) && !w.Merged {
+		if key := v3.Key(strings.ToLower(w.Repo), w.PR); selected(key) && !w.Merged && !merged[key] {
 			uncertain(key)
 		} else if ours(key) {
 			// Nobody would verify it, and it may be using the shared account.

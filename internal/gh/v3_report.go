@@ -135,7 +135,15 @@ func (g *GitHub) reportGateway(ctx context.Context, method string, payload []byt
 	return g.once(ctx, method, address, payload, "")
 }
 
+// CheckReportGateway verifies, without writing, that this client can apply
+// one report action, as CheckCommentGateway does for comments.
 func (g *GitHub) CheckReportGateway(ctx context.Context) error {
+	if g.gatewayURL == "" {
+		if g.authToken() == "" {
+			return errNoCredential
+		}
+		return nil
+	}
 	r, err := g.reportGateway(ctx, http.MethodGet, nil)
 	if err != nil {
 		return err
@@ -151,6 +159,16 @@ func (g *GitHub) CheckReportGateway(ctx context.Context) error {
 func (g *GitHub) ApplyReportOnce(ctx context.Context, op ReportOperation) (ReportReceipt, error) {
 	if !op.Valid() {
 		return ReportReceipt{}, &CommentRefusal{Status: http.StatusBadRequest, Local: true}
+	}
+	if g.gatewayURL == "" {
+		receipt, err := g.ForwardReportOnce(ctx, op)
+		if refused, ok := err.(*CommentRefusal); ok && refused.Valid() {
+			return ReportReceipt{}, refused
+		}
+		if err != nil || !receipt.Matches(op) {
+			return ReportReceipt{}, ErrReportUnconfirmed
+		}
+		return receipt, nil
 	}
 	body, err := json.Marshal(op)
 	if err != nil {

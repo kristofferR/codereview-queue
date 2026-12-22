@@ -119,7 +119,14 @@ func reportPageForTest(op gh.ReportOperation, mode string, after any) reportMap 
 	return reportMap{"data": reportMap{"viewer": viewer, "repository": repo}}
 }
 
+// reportFixture returns a client behind the gateway. directReportFixture
+// returns the one that owns the credential.
 func reportFixture(t *testing.T, op gh.ReportOperation, mode string) (*gh.GitHub, *atomic.Int32) {
+	direct, writes := directReportFixture(t, op, mode)
+	return commentClient(t, Options{GitHub: &testReportGateway{g: direct}}, "test"), writes
+}
+
+func directReportFixture(t *testing.T, op gh.ReportOperation, mode string) (*gh.GitHub, *atomic.Int32) {
 	t.Helper()
 	var writes atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -244,14 +251,19 @@ func reportFixture(t *testing.T, op gh.ReportOperation, mode string) (*gh.GitHub
 	t.Cleanup(upstream.Close)
 	direct := gh.NewTestClient(upstream.URL, upstream.Client())
 	direct.EnableRequestLog("test")
-	return commentClient(t, Options{GitHub: &testReportGateway{g: direct}}, "test"), &writes
+	return direct, &writes
 }
 
 func TestReportGatewayValidatesThenWritesOnce(t *testing.T) {
+	t.Run("gateway", func(t *testing.T) { testReportGatewayValidatesThenWritesOnce(t, reportFixture) })
+	t.Run("direct", func(t *testing.T) { testReportGatewayValidatesThenWritesOnce(t, directReportFixture) })
+}
+
+func testReportGatewayValidatesThenWritesOnce(t *testing.T, fixture func(*testing.T, gh.ReportOperation, string) (*gh.GitHub, *atomic.Int32)) {
 	for _, action := range []string{"create", "update", "minimize", "delete", "rerun"} {
 		t.Run(action, func(t *testing.T) {
 			op := reportOp(action)
-			client, writes := reportFixture(t, op, "")
+			client, writes := fixture(t, op, "")
 			if err := client.CheckReportGateway(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -290,6 +302,11 @@ func TestReportGatewayFollowsAnExistingSummary(t *testing.T) {
 }
 
 func TestReportGatewayRejectsStaleOrAmbiguousTargets(t *testing.T) {
+	t.Run("gateway", func(t *testing.T) { testReportGatewayRejectsStaleOrAmbiguousTargets(t, reportFixture) })
+	t.Run("direct", func(t *testing.T) { testReportGatewayRejectsStaleOrAmbiguousTargets(t, directReportFixture) })
+}
+
+func testReportGatewayRejectsStaleOrAmbiguousTargets(t *testing.T, fixture func(*testing.T, gh.ReportOperation, string) (*gh.GitHub, *atomic.Int32)) {
 	for action, modes := range map[string][]string{
 		"create": {"new head", "draft", "closed", "no permission", "switched actor", "duplicate", "missing page"},
 		"update": {"archive edit", "no owner"},
@@ -299,7 +316,7 @@ func TestReportGatewayRejectsStaleOrAmbiguousTargets(t *testing.T) {
 		for _, mode := range modes {
 			t.Run(action+"/"+mode, func(t *testing.T) {
 				op := reportOp(action)
-				client, writes := reportFixture(t, op, mode)
+				client, writes := fixture(t, op, mode)
 				_, err := client.ApplyReportOnce(t.Context(), op)
 				if refusal, ok := err.(*gh.CommentRefusal); !ok || !refusal.Local || refusal.Status != 409 || writes.Load() != 0 {
 					t.Fatalf("writes=%d, err=%v", writes.Load(), err)
@@ -310,10 +327,15 @@ func TestReportGatewayRejectsStaleOrAmbiguousTargets(t *testing.T) {
 }
 
 func TestReportGatewayAmbiguityAndThrottle(t *testing.T) {
+	t.Run("gateway", func(t *testing.T) { testReportGatewayAmbiguityAndThrottle(t, reportFixture) })
+	t.Run("direct", func(t *testing.T) { testReportGatewayAmbiguityAndThrottle(t, directReportFixture) })
+}
+
+func testReportGatewayAmbiguityAndThrottle(t *testing.T, fixture func(*testing.T, gh.ReportOperation, string) (*gh.GitHub, *atomic.Int32)) {
 	for mode, action := range map[string]string{"lost": "rerun", "error": "create", "redirect": "update", "wrong receipt": "create", "graphql error": "delete", "throttle": "minimize"} {
 		t.Run(mode, func(t *testing.T) {
 			op := reportOp(action)
-			client, writes := reportFixture(t, op, mode)
+			client, writes := fixture(t, op, mode)
 			got, err := client.ApplyReportOnce(t.Context(), op)
 			if got != (gh.ReportReceipt{}) || writes.Load() != 1 {
 				t.Fatalf("writes=%d, receipt=%+v", writes.Load(), got)

@@ -86,8 +86,19 @@ func (g *GitHub) commentGateway(ctx context.Context, method, route string, paylo
 	return r, nil
 }
 
-// CheckCommentGateway verifies the authenticated route without posting.
+// errNoCredential stops a write that GitHub would only refuse.
+var errNoCredential = errors.New("no GitHub credential for writes")
+
+// CheckCommentGateway verifies, without posting, that this client can send
+// a comment once: through the authenticated gateway, or by itself in the
+// process that owns the GitHub credential.
 func (g *GitHub) CheckCommentGateway(ctx context.Context) error {
+	if g.gatewayURL == "" {
+		if g.authToken() == "" {
+			return errNoCredential
+		}
+		return nil
+	}
 	_, err := g.commentGateway(ctx, http.MethodGet, "comment", nil, http.StatusNoContent)
 	return err
 }
@@ -95,24 +106,34 @@ func (g *GitHub) CheckCommentGateway(ctx context.Context) error {
 // PostIssueCommentOnce never retries an ambiguous outcome. Callers must
 // reconcile the original command before considering another handoff.
 func (g *GitHub) PostIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (IssueComment, error) {
-	payload, err := json.Marshal(map[string]any{"repo": repo, "pr": pr, "body": body})
-	if err != nil {
-		return IssueComment{}, err
+	var r ForwardResponse
+	var err error
+	if g.gatewayURL == "" {
+		r, err = g.ForwardIssueCommentOnce(ctx, repo, pr, body)
+		if _, refused := err.(*CommentRefusal); !refused && (err != nil || r.Status != http.StatusCreated) {
+			// The cause can quote a private GitHub reply.
+			err = errors.New("could not confirm comment creation")
+		}
+	} else {
+		var payload []byte
+		if payload, err = json.Marshal(map[string]any{"repo": repo, "pr": pr, "body": body}); err == nil {
+			r, err = g.commentGateway(ctx, http.MethodPost, "comment", payload, http.StatusCreated)
+		}
 	}
-	r, err := g.commentGateway(ctx, http.MethodPost, "comment", payload, http.StatusCreated)
 	if err != nil {
 		return IssueComment{}, err
 	}
 	var comment IssueComment
 	if err := json.Unmarshal(r.Body, &comment); err != nil {
-		return IssueComment{}, errors.New("invalid comment receipt from the gateway")
+		return IssueComment{}, errors.New("invalid comment receipt")
 	}
 	return comment, nil
 }
 
 var commentRepo = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)
 
-// ForwardIssueCommentOnce is the server half of PostIssueCommentOnce.
+// ForwardIssueCommentOnce sends the one request PostIssueCommentOnce allows.
+// Only the client that owns the GitHub credential can use it.
 // No caller-supplied path, query, headers or redirect can change the target.
 func (g *GitHub) ForwardIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (ForwardResponse, error) {
 	if g.gatewayURL != "" || !commentRepo.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") ||

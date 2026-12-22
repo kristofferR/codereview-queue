@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -29,6 +30,7 @@ import (
 	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/serve"
 	"github.com/kristofferR/codereview-queue/internal/state"
+	"github.com/kristofferR/codereview-queue/internal/writer"
 )
 
 type stderrLogger struct{}
@@ -682,6 +684,9 @@ func run(ctx context.Context, args []string) int {
 			"extra names actions may be addressed to (comma-separated), for a proxy or DNS alias in front of the dashboard")
 		readOnly := fs.Bool("read-only", false, "refuse every write from the dashboard")
 		poll := fs.Duration("poll", 5*time.Second, "how often to re-read the state ref")
+		journalDir := fs.String("journal", "", "run the v3 journal in this directory with its own dashboard, in place of the v2 one")
+		var writerOpts writer.Options
+		writerOpts.Register(fs)
 		dryRun := fs.Bool("dry-run", false, "with install: print the plan, write nothing")
 		skipAuth := fs.Bool("skip-auth-check", false,
 			"with install: install without proving the service can authenticate (a macOS host reached over SSH, where gh's keychain is the GUI session's)")
@@ -700,6 +705,10 @@ func run(ctx context.Context, args []string) int {
 			// expanded-empty shell variable on the documented loopback listener.
 			*addr = "127.0.0.1:7777"
 		}
+		if install && *journalDir != "" {
+			fatal(errors.New("crq serve install cannot set up --journal yet, run it by hand"))
+			return 1
+		}
 		if !install && (*dryRun || *skipAuth) {
 			fatal(errors.New("--dry-run and --skip-auth-check apply to `crq serve install` only"))
 			return 1
@@ -715,6 +724,21 @@ func run(ctx context.Context, args []string) int {
 				return 1
 			}
 			printJSON(plan)
+			return 0
+		}
+		if *journalDir != "" {
+			if *readOnly {
+				fatal(errors.New("--journal runs an active writer, --read-only cannot apply"))
+				return 1
+			}
+			listen, err := net.Listen("tcp", *addr)
+			if err == nil {
+				err = serveJournal(ctx, cfg, gh, listen, splitList(allowHosts), *journalDir, writerOpts)
+			}
+			if err != nil {
+				fatal(err)
+				return 1
+			}
 			return 0
 		}
 		if err := cfg.RequireState(); err != nil {

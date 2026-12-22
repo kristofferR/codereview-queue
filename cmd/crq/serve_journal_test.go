@@ -1,0 +1,151 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/crq"
+	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/journal"
+	"github.com/kristofferR/codereview-queue/internal/writer"
+)
+
+// One process answers for the gateway, the agents and the dashboard, each
+// under its own rules, and its own reads go out through the same client.
+func TestServeJournalIsOneProcess(t *testing.T) {
+	var direct, forwarded atomic.Int32
+	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r/pulls/7" {
+			forwarded.Add(1)
+			io.WriteString(w, `{"number":7}`)
+			return
+		}
+		direct.Add(1)
+		http.Error(w, `{"message":"no"}`, http.StatusNotFound)
+	}))
+	defer github.Close()
+	client := ghapi.NewTestClient(github.URL, github.Client())
+	client.EnableRequestLog("serve")
+
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []v3.Event{
+		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "default", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}},
+		{Repo: &v3.RepoSettings{Repo: "o/r"}},
+	} {
+		if err := store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	listen, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := crq.BuildConfig(map[string]string{"CRQ_SERVER_TOKEN": "secret", "CRQ_HOST": "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opts writer.Options
+	opts.Register(flag.NewFlagSet("", flag.ContinueOnError))
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serveJournal(ctx, cfg, client, listen, []string{"crq.example.test"}, dir, opts) }()
+
+	get := func(path, host string, header map[string]string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, "http://"+listen.Addr().String()+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	trusted := map[string]string{"X-CRQ-Client": "1", "Authorization": "Bearer secret"}
+
+	if code, body := get("/", "crq.example.test", nil); code != http.StatusOK || !strings.Contains(body, "Code Review Queue") {
+		t.Fatalf("dashboard: %d", code)
+	}
+	if code, _ := get("/api/overview", "evil.test", nil); code != http.StatusForbidden {
+		t.Fatalf("a rebound name read the queue: %d", code)
+	}
+	code, body := get("/api/overview", "", nil)
+	var overview struct {
+		Active []string `json:"active"`
+	}
+	if err := json.Unmarshal([]byte(body), &overview); code != http.StatusOK || err != nil || len(overview.Active) != 1 || overview.Active[0] != "o/r" {
+		t.Fatalf("overview: %d %.200s", code, body)
+	}
+	if code, _ := get("/api/github/repos/o/r/pulls/7", "", nil); code != http.StatusForbidden || forwarded.Load() != 0 {
+		t.Fatalf("the gateway forwarded for a browser: %d", code)
+	}
+	if code, body := get("/api/github/repos/o/r/pulls/7", "", trusted); code != http.StatusOK || body != `{"number":7}` {
+		t.Fatalf("gateway: %d %s", code, body)
+	}
+	if code, body := get("/api/gateway/health", "", trusted); code != http.StatusOK || !strings.Contains(body, `"ok": true`) {
+		t.Fatalf("health: %d %s", code, body)
+	}
+	// The agent route reaches the writer, which has not seen this one.
+	if code, body := get("/api/gateway/agent/inspect?repo=o/r&pr=7", "", trusted); !strings.Contains(body, "unknown") {
+		t.Fatalf("agent route: %d %s", code, body)
+	}
+	// No page may offer the writer's control operations.
+	if code, _ := get("/api/policy", "", nil); code == http.StatusOK {
+		t.Fatal("the dashboard serves control operations")
+	}
+	for i := 0; direct.Load() == 0 && i < 100; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if direct.Load() == 0 {
+		t.Fatal("the writer never looked at GitHub")
+	}
+
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still running")
+	}
+	// Both locks are free again, so a restart can take over.
+	again, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Close()
+}

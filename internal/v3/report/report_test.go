@@ -413,12 +413,14 @@ func TestReportFitsWithAFullArchive(t *testing.T) {
 		findings = append(findings, v3.Finding{ID: fmt.Sprint(i), Title: strings.Repeat("#[", 200) + fmt.Sprint(i), Path: strings.Repeat("@", 300) + fmt.Sprint(i), Line: 9})
 	}
 	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, Result: "findings", CommentID: 3, Body: "text", Findings: findings}})
-	full := summary.Block{Caption: "One", Payload: strings.Repeat("x", archiveLimit-100)}
-	old := summary.Stamp(target.Key(), "", "## Review status\n"+details(section{"Archived bot comments · 1", full.String()}))
-	p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Comments: []Comment{{ID: 5, Author: "owner", Body: old}}}, s.Now)
-	if err != nil || p.Action != Update || len(p.Body) > 65_536 || !strings.Contains(p.Body, full.Payload) || !strings.Contains(p.Body, "Open findings (60)") ||
-		!strings.Contains(p.Body, "more open findings: left out, the report is at GitHub's size limit.") {
-		t.Fatalf("%s of %d bytes, %v", p.Action, len(p.Body), err)
+	for _, size := range []int{archiveLimit, 45_000, 59_000} { // the last two only from another version
+		full := summary.Block{Caption: "One", Payload: strings.Repeat("x", size-100)}
+		old := summary.Stamp(target.Key(), "", "## Review status\n"+details(section{"Archived bot comments · 1", full.String()}))
+		p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Comments: []Comment{{ID: 5, Author: "owner", Body: old}}}, s.Now)
+		if err != nil || p.Action != Update || len(p.Body) > 65_536 || !strings.Contains(p.Body, full.Payload) || !strings.Contains(p.Body, "Open findings (60)") ||
+			!strings.Contains(p.Body, "more open findings: left out, the report is at GitHub's size limit.") {
+			t.Fatalf("%s of %d bytes with %d archived, %v", p.Action, len(p.Body), size, err)
+		}
 	}
 }
 

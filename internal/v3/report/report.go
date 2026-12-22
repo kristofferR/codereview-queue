@@ -68,10 +68,11 @@ func render(s *v3.State, d v3.Decision, change *Change, archived []summary.Block
 		b.WriteString("\n- " + strings.Join(list, "\n- ") + "\n")
 	}
 	b.WriteString(reviewers(d, job, found))
-	shown := 0
+	archive := archiveSection(archived, fold)
+	room, shown := min(visibleLimit, bodyLimit-len(archive)), 0
 	if len(d.Findings) > 0 {
 		fmt.Fprintf(&b, "\n### Open findings (%d)\n\n", len(found)+private)
-		for ; shown < min(len(found), maxVisible) && b.Len() < visibleLimit; shown++ {
+		for ; shown < min(len(found), maxVisible) && b.Len() < room; shown++ {
 			fmt.Fprintf(&b, "- %s\n", found[shown])
 		}
 		if private > 0 {
@@ -79,7 +80,6 @@ func render(s *v3.State, d v3.Decision, change *Change, archived []summary.Block
 		}
 	}
 
-	archive := archiveSection(archived, fold)
 	size := b.Len() + len(archive)
 	for _, part := range []section{
 		{fmt.Sprintf("%d more open findings", len(found)-shown), rest(found[shown:])},

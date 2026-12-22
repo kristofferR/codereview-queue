@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -144,12 +146,13 @@ func (c *control) agentRead(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if err := c.meet(r.Context(), repo, pr, q.Get("branch")); err != nil {
-		http.Error(w, "this pull request has not been read yet, and reading it now failed: "+err.Error(), http.StatusBadRequest)
+	pr, err = c.meet(r.Context(), repo, pr, q.Get("branch"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
-		if q.Get("pr") == "" && q.Get("branch") != "" {
+		if pr == 0 && q.Get("branch") != "" {
 			for _, j := range s.Jobs {
 				p := j.Pull
 				if !onBranch(p, repo, q.Get("branch")) {
@@ -171,49 +174,79 @@ func (c *control) agentRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// meet reads a pull request the writer has never seen. An agent asks for its
-// next action right after opening one, long before discovery gets there.
-func (c *control) meet(ctx context.Context, repo string, pr int, branch string) error {
+// meet finds the pull request an agent means and reads it if the writer never
+// has. An agent asks for its next action right after opening one, long before
+// discovery gets there. Zero leaves the choice to what was already observed.
+func (c *control) meet(ctx context.Context, repo string, pr int, branch string) (int, error) {
 	if !c.agentEnabled(repo) || pr == 0 && branch == "" {
-		return nil
-	}
-	known := false
-	c.store.Read(func(s *v3.State) {
-		if pr != 0 {
-			known = s.Jobs[v3.Key(repo, pr)] != nil
-			return
-		}
-		for _, j := range s.Jobs {
-			known = known || onBranch(j.Pull, repo, branch)
-		}
-	})
-	if known {
-		return nil
+		return pr, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	if pr == 0 {
-		// The scheduler rations reads of pull requests. This one lookup comes
-		// before it, so an agent asking in a loop must not repeat it.
-		key := repo + " " + branch
-		if at, asked := c.missed.Load(key); asked && time.Since(at.(time.Time)) < branchPatience {
-			return nil
-		}
-		if until := c.intake.Status().BlockedUntil; time.Now().Before(until) {
-			return errors.New("GitHub allows no more reads until " + until.UTC().Format(time.RFC3339))
-		}
-		c.missed.Store(key, time.Now())
-		var err error
-		if pr, err = github.OpenPull(ctx, c.active.client, repo, branch); err != nil || pr == 0 {
-			return err
-		}
-		c.missed.Delete(key)
+	known := func() (known bool) {
+		c.store.Read(func(s *v3.State) {
+			known = s.Jobs[v3.Key(repo, pr)] != nil
+			for _, j := range s.Jobs {
+				known = known || pr == 0 && onBranch(j.Pull, repo, branch)
+			}
+		})
+		return known
 	}
-	return c.intake.RefreshOnce(ctx, repo, pr)
+	if pr == 0 {
+		// The journal can still show the branch's last pull request as open
+		// when it was merged a minute ago and the next one is already there.
+		found, err := c.branchPull(ctx, repo, branch)
+		if err != nil {
+			if !errors.Is(err, github.ErrManyPulls) && known() {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("find the pull request for this branch: %w", err)
+		}
+		if found == 0 {
+			return 0, errors.New("no open pull request for this branch")
+		}
+		pr = found
+	}
+	if known() {
+		return pr, nil
+	}
+	if err := c.intake.RefreshOnce(ctx, repo, pr); err != nil {
+		return 0, fmt.Errorf("this pull request has not been read yet, and reading it now failed: %w", err)
+	}
+	return pr, nil
 }
 
-// branchPatience is how long a branch without a pull request stays that way.
+// branchPatience is how long GitHub's answer about a branch is used again.
+// The scheduler does not ration this lookup, and agents ask in loops.
 const branchPatience = 10 * time.Second
+
+type branchLookup struct {
+	at   time.Time
+	pull func() (int, error)
+}
+
+// branchPull asks GitHub which pull request a branch has. Everyone who asks
+// at once shares one request.
+func (c *control) branchPull(ctx context.Context, repo, branch string) (int, error) {
+	if until := c.intake.Status().BlockedUntil; time.Now().Before(until) {
+		return 0, errors.New("GitHub allows no more reads until " + until.UTC().Format(time.RFC3339))
+	}
+	key, now := repo+" "+branch, time.Now()
+	c.mu.Lock()
+	maps.DeleteFunc(c.branches, func(_ string, l branchLookup) bool { return now.Sub(l.at) >= branchPatience })
+	l, asked := c.branches[key]
+	if !asked {
+		shared := context.WithoutCancel(ctx) // the others still want it
+		l = branchLookup{now, sync.OnceValues(func() (int, error) {
+			ctx, cancel := context.WithTimeout(shared, 30*time.Second)
+			defer cancel()
+			return github.OpenPull(ctx, c.active.client, repo, branch)
+		})}
+		c.branches[key] = l
+	}
+	c.mu.Unlock()
+	return l.pull()
+}
 
 // onBranch reports an open pull request from one of repo's own branches. A
 // fork can use the same branch name.

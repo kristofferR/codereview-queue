@@ -554,6 +554,7 @@ func TestReviewerRequestMustBeKnown(t *testing.T) {
 type branchGateway struct {
 	nativeGateway
 	reads, lookups atomic.Int32
+	two            atomic.Bool // the branch has a second one
 }
 
 func (g *branchGateway) GraphQL(ctx context.Context, query string, vars map[string]any, out any) error {
@@ -566,6 +567,9 @@ func (g *branchGateway) GraphQL(ctx context.Context, query string, vars map[stri
 	if vars["branch"] == "feature" {
 		nodes += `,{"number":1,"headRepository":{"nameWithOwner":"O/r"}}`
 	}
+	if g.two.Load() {
+		nodes += `,{"number":2,"headRepository":{"nameWithOwner":"o/r"}}`
+	}
 	return json.Unmarshal([]byte(`{"repository":{"pullRequests":{"nodes":[`+nodes+`]}}}`), out)
 }
 
@@ -575,14 +579,14 @@ func TestFirstRead(t *testing.T) {
 	for name, tc := range map[string]struct {
 		query string
 		reads int32
-	}{"number": {"pr=1", 1}, "branch": {"branch=feature", 1}, "none": {"branch=nothing-open", 0}} {
+	}{"number": {"pr=1", 1}, "branch": {"branch=feature", 1}, "reused": {"branch=feature", 1}, "none": {"branch=nothing-open", 0}} {
 		t.Run(name, func(t *testing.T) { // short, a socket path has a limit
 			query, reads := tc.query, tc.reads
 			dir, gw := filepath.Join(t.TempDir(), "w"), new(branchGateway)
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			_, stop := startWith(t, dir, func(c *control) {
+			c, stop := startWith(t, dir, func(c *control) {
 				var err error
 				c.intake, err = intake.New(intake.Config{WebhookPerHour: 360000, PollPerHour: 360000},
 					func(context.Context, []string, func(string, int)) error { return nil },
@@ -597,10 +601,19 @@ func TestFirstRead(t *testing.T) {
 			})
 			defer stop()
 			cli(t, dir, "repos", "add", "o/r")
+			if name == "reused" { // nobody has noticed yet that this one was merged
+				old := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 5, Head: strings.Repeat("b", 40)}, Branch: "feature", HeadRepo: "o/r"}
+				if err := c.store.Apply(v3.Event{Snapshot: true, Pull: &old}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			var out bytes.Buffer
 			err := request(t.Context(), filepath.Join(dir, "control.sock"), "GET", "/api/agent/inspect?repo=o/r&"+query, nil, &out)
 			if (err == nil) != (reads > 0) || gw.reads.Load() != reads {
 				t.Fatalf("%d reads, %v: %.200s", gw.reads.Load(), err, out.String())
+			}
+			if reads > 0 && !strings.Contains(out.String(), `"pr":1`) {
+				t.Fatalf("answered for another pull request: %.300s", out.String())
 			}
 			if name == "none" { // an agent may ask in a loop
 				request(t.Context(), filepath.Join(dir, "control.sock"), "GET", "/api/agent/inspect?repo=o/r&"+query, nil, &out)

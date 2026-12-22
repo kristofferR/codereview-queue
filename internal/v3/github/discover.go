@@ -135,6 +135,9 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 	}
 }
 
+// ErrManyPulls means a branch name alone does not settle which one is meant.
+var ErrManyPulls = errors.New("multiple open PRs on the branch, specify REPO PR")
+
 // OpenPull finds the open pull request that repo has for one of its own
 // branches, or zero. Two of them are ambiguous.
 func OpenPull(ctx context.Context, client Observer, repo, branch string) (int, error) {
@@ -163,14 +166,14 @@ func OpenPull(ctx context.Context, client Observer, repo, branch string) (int, e
 	}
 	pulls, pr := out.Repository.PullRequests, 0
 	if pulls.PageInfo.HasNextPage {
-		return 0, errors.New("too many open PRs on branches of that name, specify REPO PR")
+		return 0, ErrManyPulls
 	}
 	for _, n := range pulls.Nodes {
 		if n.HeadRepository == nil || !strings.EqualFold(n.HeadRepository.NameWithOwner, repo) {
 			continue
 		}
 		if pr != 0 {
-			return 0, errors.New("multiple open PRs on the branch, specify REPO PR")
+			return 0, ErrManyPulls
 		}
 		pr = n.Number
 	}

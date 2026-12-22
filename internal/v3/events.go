@@ -1110,9 +1110,7 @@ func (s *State) Accept(e Event) uint64 {
 				delete(j.settled, k)
 			}
 		}
-		if e.Version >= 21 && e.Snapshot {
-			j.closeUnlisted(e.Reviews)
-		}
+		settledSummary := e.Version >= 21 && e.Snapshot && j.closeUnlisted(e.Reviews)
 		if j.Rounds[p.Head] == nil {
 			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
@@ -1162,7 +1160,7 @@ func (s *State) Accept(e Event) uint64 {
 				s.activate(j)
 			}
 		}
-		if sameHead && (settledThread || settledPrior && round.confirmPending) {
+		if sameHead && (settledThread || settledSummary || settledPrior && round.confirmPending) {
 			if settledThread {
 				round.legacyPass = legacyPass
 			}
@@ -1291,7 +1289,9 @@ func (s *State) confirm(j *Job) {
 // A bot edits its summary comment as findings are fixed, dismissed or given
 // a thread. Close what it no longer lists, unless the comment is missing or
 // could not be read in full. An operator's own ruling stays on record.
-func (j *Job) closeUnlisted(reviews []Review) {
+// It reports whether it closed any. Like a resolved thread, that needs
+// confirmation, which waits while a thread that replaced one is open.
+func (j *Job) closeUnlisted(reviews []Review) (closed bool) {
 	listed := map[findingKey]bool{}
 	for _, r := range reviews {
 		for _, f := range r.Findings {
@@ -1303,8 +1303,10 @@ func (j *Job) closeUnlisted(reviews []Review) {
 			return strings.HasPrefix(k.id, fmt.Sprintf("comment:%d:", id))
 		}) {
 			delete(j.open, k)
+			closed = true
 		}
 	}
+	return closed
 }
 
 // SummaryTiming asks for history only when a reused comment spans a

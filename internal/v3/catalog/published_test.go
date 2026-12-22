@@ -176,12 +176,14 @@ func TestSummaryFindingClosesOnlyAfterACompleteRead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			var action string
 			open := func() []v3.Finding {
 				t.Helper()
 				d, err := s.Why("o/r", 1, at)
 				if err != nil {
 					t.Fatal(err)
 				}
+				action = d.Action
 				return d.Findings
 			}
 			observe := func(threads map[string]bool, reviews ...v3.Review) {
@@ -198,12 +200,16 @@ func TestSummaryFindingClosesOnlyAfterACompleteRead(t *testing.T) {
 				apply(v3.Event{Resolve: &v3.Resolution{Target: target, ID: id, Reason: "intended"}})
 			}
 			observe(map[string]bool{"thread:1": false}, summary, thread)
-			if got := open(); len(got) != tc.left+1 {
-				t.Fatalf("summary and thread: %+v", got)
+			if got := open(); len(got) != tc.left+1 || action != "fix" {
+				t.Fatalf("summary and thread: %s %+v", action, got)
 			}
 			observe(map[string]bool{"thread:1": true}, summary, thread)
 			if got := open(); len(got) != tc.left {
 				t.Fatalf("resolved thread: %+v", got)
+			}
+			// Moving to the thread did not use up the one confirmation.
+			if tc.left == 0 && !tc.ruled && action != "review" {
+				t.Fatalf("resolved thread gave %q", action)
 			}
 			if tc.ruled {
 				if observe(map[string]bool{"thread:1": true}, summary); len(open()) != 0 || len(s.Jobs[target.Key()].Resolutions) != 1 {
@@ -211,6 +217,58 @@ func TestSummaryFindingClosesOnlyAfterACompleteRead(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Dismissing the last finding on the bot's own dashboard edits the summary.
+// That needs the same fresh review as resolving a thread, and only once.
+func TestFindingDismissedInTheSummaryNeedsConfirmation(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{"qodo": {Mode: "required"}}}}}
+	c := gh.IssueComment{ID: 7, Body: string(corpus(t, "v3/qodo-findings.md")), CreatedAt: time.Date(2026, 12, 22, 20, 3, 26, 0, time.UTC)}
+	c.User.Login = p.Reviewers["qodo"].Login
+	pull := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: "728f536129a458a68de82b1697242b50f40afcba"}, Merge: "ready", Summaries: []int64{7}}
+	const title = "Old gateway still serves the new listener without its rules"
+	dismissed := strings.NewReplacer(title, "<s>"+title+"</s>", "Bugs (1)", "Bugs (0)").Replace(c.Body)
+
+	s := v3.New()
+	at := c.CreatedAt
+	apply := func(e v3.Event) {
+		t.Helper()
+		e.At, e.Version = at, v3.JournalVersion
+		if _, err := s.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe := func(body, dated string) string {
+		t.Helper()
+		at = at.Add(10 * time.Minute)
+		c.Body, c.UpdatedAt = strings.Replace(body, "Dec 22, 2026 20:03 UTC", dated, 1), at.Add(-time.Second)
+		r, ok := Comment(p, pull.Target, c)
+		if !ok {
+			t.Fatal("unreadable summary")
+		}
+		apply(v3.Event{Pull: &pull, Snapshot: true, Reviews: Unique([]v3.Review{r})})
+		d, err := s.Why("o/r", 1, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d.Action
+	}
+	first := "Dec 22, 2026 20:03 UTC"
+	apply(v3.Event{Policy: &p})
+	if got := observe(c.Body, first); got != "fix" {
+		t.Fatalf("finding gave %q", got)
+	}
+	found := c.Body
+	if got := observe(dismissed, first); got != "review" {
+		t.Fatalf("a dismissal passed without a fresh review: %q", got)
+	}
+	// The confirming run lists it again. A second dismissal needs a person.
+	if got := observe(found, at.Add(5*time.Minute).UTC().Format("Jan 2, 2006 15:04 UTC")); got != "fix" {
+		t.Fatalf("repeated finding gave %q", got)
+	}
+	if got := observe(dismissed, at.Add(-time.Minute).UTC().Format("Jan 2, 2006 15:04 UTC")); got != "blocked" {
+		t.Fatalf("second dismissal gave %q", got)
 	}
 }
 

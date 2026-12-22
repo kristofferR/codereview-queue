@@ -26,7 +26,7 @@ type v2ReceiptCheck struct {
 }
 
 func reconcileV2Command(args []string) (string, string, []byte, error) {
-	usage := errors.New("expected reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]")
+	usage := errors.New("expected reconcile-v2 REPO PR [HEAD [--ids ID,...] --reason TEXT [--cancel-prior DIGEST]]")
 	if len(args) < 2 {
 		return "", "", nil, usage
 	}
@@ -47,7 +47,11 @@ func reconcileV2Command(args []string) (string, string, []byte, error) {
 	if fs.Parse(args[3:]) != nil || fs.NArg() != 0 || req.Head == "" || strings.TrimSpace(req.Reason) == "" {
 		return "", "", nil, usage
 	}
+	// A request that was cut off while it was sent left no ID behind.
 	for raw := range strings.SplitSeq(*ids, ",") {
+		if *ids == "" {
+			break
+		}
 		id, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || id <= 0 {
 			return "", "", nil, usage
@@ -60,17 +64,15 @@ func reconcileV2Command(args []string) (string, string, []byte, error) {
 }
 
 // Guard local mutations only. A historical journal can contain a valid
-// pre-upgrade release. Checking the reason alone would also trap operator holds.
-func needsV2Check(s *v3.State, key string) bool {
-	return s.Imported != nil && s.Imported.FenceID != "" && s.Imported.Jobs[key].Uncertain &&
-		s.Jobs[key] != nil && s.Jobs[key].Hold == v3.ImportedCommandHold
-}
-
+// pre-upgrade release.
 func checkV2Hold(s *v3.State, h *v3.Hold) error {
-	if h != nil && (h.ReconciledV2 || h.CancelPrior != "") {
+	if h == nil {
+		return nil
+	}
+	if h.ReconciledV2 || h.CancelPrior != "" {
 		return errors.New("only reconcile-v2 can verify imported commands")
 	}
-	if h != nil && needsV2Check(s, h.Key()) {
+	if _, held := s.Unreconciled(h.Key()); held {
 		return fmt.Errorf("verify the imported commands with reconcile-v2 %s %d before changing this hold", h.Repo, h.PR)
 	}
 	return nil
@@ -89,10 +91,11 @@ type v2ReceiptView struct {
 }
 
 func inspectV2Receipts(s *v3.State, key string) (v2ReceiptView, error) {
-	if !needsV2Check(s, key) {
+	old, held := s.Unreconciled(key)
+	if !held {
 		return v2ReceiptView{}, errors.New("no unresolved imported command hold on this PR")
 	}
-	old, j := s.Imported.Jobs[key], s.Jobs[key]
+	j := s.Jobs[key]
 	view := v2ReceiptView{Target: j.Pull.Target, HeldInV2: old.Hold, Verified: j.VerifiedHead(), Refresh: s.NeedsV2Refresh(key)}
 	// Journals retain the original command IDs but not v2's enqueue
 	// timestamp. Include every command that lacks a time or head witness.
@@ -129,8 +132,8 @@ func (c *control) registerV2Reconciliation(mux *http.ServeMux) {
 }
 
 func (c *control) reconcileV2(ctx context.Context, req v2ReceiptCheck) error {
-	if !c.agentEnabled(req.Repo) || len(req.IDs) == 0 || strings.TrimSpace(req.Reason) == "" {
-		return errors.New("reconciliation requires an active repository, every command ID and the verification evidence")
+	if !c.agentEnabled(req.Repo) || strings.TrimSpace(req.Reason) == "" {
+		return errors.New("reconciliation requires an active repository and the verification evidence")
 	}
 	// A legacy cutoff repair keeps the original hold and invalidates the
 	// snapshot. The second pass runs only after another complete observation.

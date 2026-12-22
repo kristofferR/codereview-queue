@@ -322,6 +322,13 @@ func (s *State) v2RequestRepair(j *Job, head string) map[string]time.Time {
 	return repair
 }
 
+// Unreconciled returns what 2.x recorded about a pull request that is held
+// because a request may have been sent without crq knowing.
+func (s *State) Unreconciled(key string) (old ImportedJob, held bool) {
+	j, old := s.Jobs[key], s.prior(key)
+	return old, s.live() && old.Uncertain && j != nil && j.Hold == ImportedCommandHold
+}
+
 func (s *State) NeedsV2Refresh(key string) bool {
 	j := s.Jobs[key]
 	return j != nil && s.prior(key).Uncertain && len(s.v2RequestRepair(j, j.Pull.Head)) > 0
@@ -391,8 +398,7 @@ func (s *State) V2Cancellation(key string) ([]ImportedRun, string, error) {
 }
 
 func (s *State) checkV2Reconciliation(j *Job, h *Hold) error {
-	if !h.ReconciledV2 || h.Release || !j.VerifiedHead() || j.Hold != ImportedCommandHold ||
-		!s.live() || !s.prior(h.Key()).Uncertain {
+	if _, held := s.Unreconciled(h.Key()); !h.ReconciledV2 || h.Release || !j.VerifiedHead() || !held {
 		return errors.New("reconciliation needs a verified import with an outstanding command hold")
 	}
 	if s.NeedsV2Refresh(h.Key()) != (strings.TrimSpace(h.Reason) == ImportedCommandHold) {

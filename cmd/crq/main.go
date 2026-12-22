@@ -25,6 +25,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/dialect"
+	"github.com/kristofferR/codereview-queue/internal/gateway"
 	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/serve"
 	"github.com/kristofferR/codereview-queue/internal/state"
@@ -54,12 +55,12 @@ type githubGateway struct {
 	client *ghapi.GitHub
 }
 
-func (g githubGateway) Forward(ctx context.Context, method, requestURI string, body []byte) (serve.GitHubResponse, error) {
-	result, err := g.client.Forward(ghapi.WithCaller(ctx, serve.CallerOf(ctx)), method, requestURI, body)
+func (g githubGateway) Forward(ctx context.Context, method, requestURI string, body []byte) (gateway.Response, error) {
+	result, err := g.client.Forward(ghapi.WithCaller(ctx, gateway.CallerOf(ctx)), method, requestURI, body)
 	if err != nil {
-		return serve.GitHubResponse{}, err
+		return gateway.Response{}, err
 	}
-	return serve.GitHubResponse{Status: result.Status, Header: result.Header, Body: result.Body}, nil
+	return gateway.Response{Status: result.Status, Header: result.Header, Body: result.Body}, nil
 }
 
 func (g githubGateway) CanWrite(ctx context.Context, repo string) (bool, error) {

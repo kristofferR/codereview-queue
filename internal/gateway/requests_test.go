@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -11,9 +11,9 @@ import (
 
 type callerGateway struct{ caller string }
 
-func (g *callerGateway) Forward(ctx context.Context, _ string, _ string, _ []byte) (GitHubResponse, error) {
+func (g *callerGateway) Forward(ctx context.Context, _ string, _ string, _ []byte) (Response, error) {
 	g.caller = CallerOf(ctx)
-	return GitHubResponse{Status: http.StatusOK, Body: []byte(`{}`)}, nil
+	return Response{Status: http.StatusOK, Body: []byte(`{}`)}, nil
 }
 
 func (*callerGateway) CanWrite(context.Context, string) (bool, error) { return true, nil }
@@ -22,7 +22,7 @@ func (*callerGateway) CanWrite(context.Context, string) (bool, error) { return t
 // handler has to carry what the client called itself through to the forward.
 func TestGatewayForwardsTheCallerItWasTold(t *testing.T) {
 	gateway := &callerGateway{}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: gateway})
+	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway})
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1:7777/api/github/repos/o/r/pulls/7", nil)
 	req.RemoteAddr = "127.0.0.1:4321"
@@ -37,7 +37,7 @@ func TestGatewayForwardsTheCallerItWasTold(t *testing.T) {
 
 func TestRequestsEndpointServesTheAccountingItIsGiven(t *testing.T) {
 	var asked time.Duration
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Requests: func(window time.Duration) any {
+	srv := New(Options{Addr: "127.0.0.1:7777", Requests: func(window time.Duration) any {
 		asked = window
 		return map[string]int{"counted": 42}
 	}})
@@ -48,7 +48,7 @@ func TestRequestsEndpointServesTheAccountingItIsGiven(t *testing.T) {
 			req.Header.Set("X-CRQ-Client", "1")
 		}
 		rec := httptest.NewRecorder()
-		srv.routes().ServeHTTP(rec, req)
+		srv.Handler().ServeHTTP(rec, req)
 		return rec
 	}
 	rec := get(srv, "http://127.0.0.1:7777/api/requests?window=15m", true)
@@ -62,7 +62,7 @@ func TestRequestsEndpointServesTheAccountingItIsGiven(t *testing.T) {
 	}
 	// A server with no accounting says so rather than serving an empty report
 	// that reads as "nothing was asked".
-	if rec := get(New(&stubLoader{}, Options{Addr: "127.0.0.1:7777"}), "http://127.0.0.1:7777/api/requests", true); rec.Code != http.StatusNotFound {
+	if rec := get(New(Options{Addr: "127.0.0.1:7777"}), "http://127.0.0.1:7777/api/requests", true); rec.Code != http.StatusNotFound {
 		t.Fatalf("status without accounting = %d, want 404", rec.Code)
 	}
 }

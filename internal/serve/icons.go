@@ -314,7 +314,7 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "icon requests must come from this dashboard"})
 		return
 	}
-	if err := s.addressedHere(r); err != nil {
+	if err := s.gateway.AddressedHere(r); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gateway"
 	"github.com/kristofferR/codereview-queue/internal/state"
 )
 
@@ -76,7 +77,7 @@ type Options struct {
 	LookupToken func(context.Context) string
 	// Gateway is the one direct GitHub transport owned by this persistent
 	// process. CLI processes proxy through it so ETags and backoff are shared.
-	Gateway GitHubGateway
+	Gateway gateway.GitHub
 	// GatewayToken authenticates non-loopback gateway clients. Empty is safe
 	// only for the default loopback-bound server; the handler enforces that.
 	GatewayToken string
@@ -148,8 +149,9 @@ func (s *Server) pacing(st state.State) Pacing {
 
 // Server holds the latest snapshot and fans it out to connected browsers.
 type Server struct {
-	opts   Options
-	loader Loader
+	opts    Options
+	loader  Loader
+	gateway *gateway.Server
 
 	// refreshMu serializes whole refreshes. The poller and every action handler
 	// call refresh, and without this a poll that started first could finish last
@@ -194,10 +196,23 @@ func New(loader Loader, opts Options) *Server {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Server{opts: opts, loader: loader, subs: map[chan []byte]struct{}{},
+	s := &Server{opts: opts, loader: loader, subs: map[chan []byte]struct{}{},
 		tools: LocalTools(), icons: NewIcons(opts.Token, opts.LookupToken), observer: opts.Observer,
 		observations: &observeCache{}, actor: opts.Actor,
 		events: newEventLog(300), discovered: &discoverCache{}, costs: &costCache{}}
+	s.gateway = gateway.New(gateway.Options{
+		Addr: opts.Addr, Host: opts.Host, AllowedHosts: opts.AllowedHosts,
+		Token: opts.GatewayToken, ReadOnly: opts.ReadOnly, GitHub: opts.Gateway, Requests: opts.Requests,
+		GateRepo: opts.Fleet.GateRepo, AgentDir: opts.V3AgentDir,
+		Health: func() (int64, error) {
+			snap, loaded, err := s.snapshot()
+			if err == nil && !loaded {
+				err = errors.New(firstLoadError(nil))
+			}
+			return snap.Overview.Rev, err
+		},
+	})
+	return s
 }
 
 // Run polls the state ref and serves until ctx is cancelled.
@@ -232,19 +247,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/overview", s.handleOverview)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
-	mux.HandleFunc("GET /api/gateway/health", s.handleGatewayHealth)
-	mux.HandleFunc("GET /api/gateway/comment", s.handleCommentOnce)
-	mux.HandleFunc("POST /api/gateway/comment", s.handleCommentOnce)
-	mux.HandleFunc("GET /api/gateway/report", s.handleReportOnce)
-	mux.HandleFunc("POST /api/gateway/report", s.handleReportOnce)
-	mux.HandleFunc("/api/gateway/agent", s.handleV3Agent)
-	mux.HandleFunc("/api/gateway/agent/", s.handleV3Agent)
-	mux.HandleFunc("GET /api/requests", s.handleRequests)
+	s.gateway.Register(mux)
 	mux.HandleFunc("POST /api/state-lock", s.handleStateLock)
 	mux.HandleFunc("DELETE /api/state-lock", s.handleStateUnlock)
-	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
-		mux.HandleFunc(method+" /api/github/{path...}", s.handleGitHub)
-	}
 	mux.HandleFunc("GET /api/icon/{kind}/{name...}", s.handleIcon)
 	mux.HandleFunc("GET /api/pr/{owner}/{name}/{pr}", s.handlePR)
 	mux.HandleFunc("GET /api/discover", s.handleDiscover)
@@ -500,7 +505,7 @@ func (s *Server) snapshot() (Snapshot, bool, error) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	if err := s.addressedHere(r); err != nil {
+	if err := s.gateway.AddressedHere(r); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
@@ -513,7 +518,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	if err := s.addressedHere(r); err != nil {
+	if err := s.gateway.AddressedHere(r); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
@@ -551,7 +556,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // handleEvents streams whole snapshots. The state blob is small, so replacing
 // it wholesale is simpler than diffing and makes reconnection trivially correct.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if err := s.addressedHere(r); err != nil {
+	if err := s.gateway.AddressedHere(r); err != nil {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}

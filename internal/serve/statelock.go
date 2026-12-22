@@ -21,7 +21,7 @@ const stateLockWait = 20 * time.Second
 // for it if another write holds it. Authorized like the gateway: the clients
 // that write state are the ones that reach GitHub through it.
 func (s *Server) handleStateLock(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeGateway(w, r) {
+	if !s.gateway.Authorize(w, r) {
 		return
 	}
 	if s.opts.WriteLock == nil {
@@ -39,7 +39,7 @@ func (s *Server) handleStateLock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStateUnlock(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeGateway(w, r) {
+	if !s.gateway.Authorize(w, r) {
 		return
 	}
 	if s.opts.WriteLock != nil {

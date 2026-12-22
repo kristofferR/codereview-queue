@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -13,15 +13,15 @@ import (
 
 const maxGatewayRequestBody = 256 << 20
 
-// GitHubGateway is the direct, persistent GitHub transport supplied by the crq
+// GitHub is the direct, persistent GitHub transport supplied by the crq
 // process. Keeping this as an interface avoids teaching the dashboard package
 // anything about GitHub's API client.
-type GitHubGateway interface {
-	Forward(ctx context.Context, method, requestURI string, body []byte) (GitHubResponse, error)
+type GitHub interface {
+	Forward(ctx context.Context, method, requestURI string, body []byte) (Response, error)
 	CanWrite(ctx context.Context, repo string) (bool, error)
 }
 
-type GitHubResponse struct {
+type Response struct {
 	Status int
 	Header http.Header
 	Body   []byte
@@ -40,11 +40,11 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 	// distinguish "GitHub returned 502 and serve relayed it" from "serve is
 	// gone". The counterpart to the X-CRQ-Client header clients send.
 	w.Header().Set("X-CRQ-Gateway", "1")
-	if s.opts.Gateway == nil {
+	if s.opts.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "the GitHub gateway is not configured"})
 		return
 	}
-	if !s.authorizeGateway(w, r) {
+	if !s.Authorize(w, r) {
 		return
 	}
 
@@ -75,7 +75,7 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "this server is read-only"})
 		return
 	}
-	result, err := s.opts.Gateway.Forward(withCaller(r), r.Method, requestURI, body)
+	result, err := s.opts.GitHub.Forward(withCaller(r), r.Method, requestURI, body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -299,11 +299,11 @@ func isGraphQLNameContinue(c byte) bool {
 }
 
 func (s *Server) handleGatewayHealth(w http.ResponseWriter, r *http.Request) {
-	if s.opts.Gateway == nil {
+	if s.opts.GitHub == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "the GitHub gateway is not configured"})
 		return
 	}
-	if !s.authorizeGateway(w, r) {
+	if !s.Authorize(w, r) {
 		return
 	}
 	if r.URL.Query().Get("write") == "1" && s.opts.ReadOnly {
@@ -311,11 +311,11 @@ func (s *Server) handleGatewayHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("write") == "1" {
-		if strings.TrimSpace(s.opts.Fleet.GateRepo) == "" {
+		if strings.TrimSpace(s.opts.GateRepo) == "" {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "the gate repository is not configured"})
 			return
 		}
-		canWrite, err := s.opts.Gateway.CanWrite(r.Context(), s.opts.Fleet.GateRepo)
+		canWrite, err := s.opts.GitHub.CanWrite(r.Context(), s.opts.GateRepo)
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "could not verify GitHub write access: " + err.Error()})
 			return
@@ -325,15 +325,19 @@ func (s *Server) handleGatewayHealth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	snap, loaded, err := s.snapshot()
-	body := map[string]any{"ok": loaded && err == nil, "rev": snap.Overview.Rev}
-	if err != nil || !loaded {
-		body["error"] = firstLoadError(err)
+	var rev int64
+	var err error
+	if s.opts.Health != nil {
+		rev, err = s.opts.Health()
+	}
+	body := map[string]any{"ok": err == nil, "rev": rev}
+	if err != nil {
+		body["error"] = err.Error()
 	}
 	writeJSON(w, http.StatusOK, body)
 }
 
-func (s *Server) authorizeGateway(w http.ResponseWriter, r *http.Request) bool {
+func (s *Server) Authorize(w http.ResponseWriter, r *http.Request) bool {
 	if status, reason := s.gatewayDenial(r); status != 0 {
 		writeJSON(w, status, map[string]string{"error": reason})
 		return false
@@ -345,7 +349,7 @@ func (s *Server) gatewayDenial(r *http.Request) (int, string) {
 	if r.Header.Get("X-CRQ-Client") != "1" {
 		return http.StatusForbidden, "missing crq client header"
 	}
-	if err := s.addressedHere(r); err != nil {
+	if err := s.AddressedHere(r); err != nil {
 		return http.StatusForbidden, err.Error()
 	}
 	if !s.gatewayAuthorized(r) {
@@ -355,7 +359,7 @@ func (s *Server) gatewayDenial(r *http.Request) (int, string) {
 }
 
 func (s *Server) gatewayAuthorized(r *http.Request) bool {
-	want := strings.TrimSpace(s.opts.GatewayToken)
+	want := strings.TrimSpace(s.opts.Token)
 	if want == "" {
 		return remoteIsLoopback(r.RemoteAddr) && hostIsLoopback(r.Host)
 	}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -317,4 +318,20 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	read(nil)
 	deliver(3)
 	check("done") // a duplicate delivery cannot invalidate a later refresh
+}
+
+// A writer that cannot bind its address must not have touched its journal.
+func TestFailedStartLeavesTheJournalAlone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "w")
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	if err := serve(t.Context(), dir, []string{"--listen", taken.Addr().String()}, gatewayClient); err == nil {
+		t.Fatal("served on an address that was taken")
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "events.jsonl")); err == nil && len(data) > 0 {
+		t.Fatalf("wrote %d bytes without starting", len(data))
+	}
 }

@@ -64,13 +64,11 @@ func serve(ctx context.Context, dir string, args []string, connect gatewayFunc) 
 			return errors.New("--listen requires a numeric loopback IP and port")
 		}
 	}
-	w, err := open(ctx, dir, o, *own, *active, *repos, connect)
-	if err != nil {
-		return err
-	}
-	defer w.Close()
+	// Take the address first. A writer that cannot start leaves no trace in
+	// its journal.
 	var web net.Listener
 	if *listen != "" {
+		var err error
 		web, err = net.Listen("tcp", *listen)
 		if err != nil {
 			return err
@@ -78,6 +76,11 @@ func serve(ctx context.Context, dir string, args []string, connect gatewayFunc) 
 		defer web.Close()
 		fmt.Fprintln(os.Stderr, "crq-v3 dashboard at http://"+web.Addr().String())
 	}
+	w, err := open(ctx, dir, o, *own, *active, *repos, connect, intakeClient)
+	if err != nil {
+		return err
+	}
+	defer w.Close()
 	return w.c.run(ctx, w.local, web)
 }
 
@@ -93,7 +96,7 @@ type Writer struct {
 // the GitHub client. connect is asked for that client by the name its
 // requests are counted under.
 func Open(ctx context.Context, dir string, o Options, connect func(caller string) (*gh.GitHub, crq.Config, error)) (*Writer, error) {
-	return open(ctx, dir, o, true, "", "", connect)
+	return open(ctx, dir, o, true, "", "", connect, connect)
 }
 
 func (w *Writer) Close() error {
@@ -107,7 +110,7 @@ func (w *Writer) Run(ctx context.Context) error { return w.c.run(ctx, w.local, n
 // caller decides which hosts it answers to.
 func (w *Writer) Dashboard() http.Handler { return w.c.pages() }
 
-func open(ctx context.Context, dir string, o Options, own bool, active, watch string, connect gatewayFunc) (_ *Writer, err error) {
+func open(ctx context.Context, dir string, o Options, own bool, active, watch string, connect, observe gatewayFunc) (_ *Writer, err error) {
 	opts := o.intake
 	if opts.SweepInterval <= 0 || opts.WebhookPerHour <= 0 || opts.PollPerHour <= 0 {
 		return nil, errors.New("serve requires a positive sweep interval and budgets")
@@ -150,7 +153,7 @@ func open(ctx context.Context, dir string, o Options, own bool, active, watch st
 			opts.Repos = strings.Split(watch, ",")
 		}
 		opts.Secret = []byte(os.Getenv("CRQ_V3_WEBHOOK_SECRET"))
-		if err := c.startIntake(opts, active != "" || own, connect); err != nil {
+		if err := c.startIntake(opts, active != "" || own, observe); err != nil {
 			return nil, err
 		}
 	}
@@ -187,11 +190,13 @@ func open(ctx context.Context, dir string, o Options, own bool, active, watch st
 	if err := c.configurePropagation(o.propagation); err != nil {
 		return nil, err
 	}
-	if err := c.prepare(); err != nil {
-		return nil, err
-	}
 	local, err := listenLocal(dir)
 	if err != nil {
+		return nil, err
+	}
+	// Nobody is answered on it before the journal is ready.
+	if err := c.prepare(); err != nil {
+		local.Close()
 		return nil, err
 	}
 	fmt.Fprintln(os.Stderr, "crq-v3 writer on", local.Addr())

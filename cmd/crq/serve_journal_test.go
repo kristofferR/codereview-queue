@@ -70,7 +70,19 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	var opts writer.Options
-	opts.Register(flag.NewFlagSet("", flag.ContinueOnError))
+	flags := flag.NewFlagSet("", flag.ContinueOnError)
+	opts.Register(flags)
+	// This journal was not made here, so it could be a copy.
+	refused, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serveJournal(t.Context(), cfg, client, refused, nil, dir, opts); err == nil || !strings.Contains(err.Error(), "--take-over") {
+		t.Fatalf("acts with a journal from elsewhere: %v", err)
+	}
+	if err := flags.Parse([]string{"--take-over"}); err != nil {
+		t.Fatal(err)
+	}
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- serveJournal(ctx, cfg, client, listen, []string{"crq.example.test"}, dir, opts) }()
@@ -127,11 +139,14 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 	if code, _ := get("/api/policy", "", nil); code == http.StatusOK {
 		t.Fatal("the dashboard serves control operations")
 	}
-	for i := 0; direct.Load() == 0 && i < 100; i++ {
+	seen := func() bool {
+		return slices.ContainsFunc(client.Requests(0).Rows, func(r ghapi.RequestRow) bool { return r.Caller == "v3-discovery" })
+	}
+	for i := 0; !seen() && i < 200; i++ {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if rows := client.Requests(0).Rows; direct.Load() == 0 || !slices.ContainsFunc(rows, func(r ghapi.RequestRow) bool { return r.Caller == "v3-discovery" }) {
-		t.Fatalf("the writer never looked at GitHub: %+v", rows)
+	if !seen() || direct.Load() == 0 {
+		t.Fatalf("the writer never looked at GitHub: %+v", client.Requests(0).Rows)
 	}
 
 	// A journal has one writer. The loser gives its address back.

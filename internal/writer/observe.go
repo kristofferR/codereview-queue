@@ -31,8 +31,17 @@ func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
 		return nil, cfg, err
 	}
 	client.EnableRequestLog(caller + "@" + cfg.Host)
-	client.LimitThrottleWait(5 * time.Second)
 	return client, cfg, nil
+}
+
+// intakeClient gives up on a throttle early, because the scheduler has its own
+// queue. Other reads of a separate writer wait one out.
+func intakeClient(caller string) (*gh.GitHub, crq.Config, error) {
+	client, cfg, err := gatewayClient(caller)
+	if err == nil {
+		client.LimitThrottleWait(5 * time.Second)
+	}
+	return client, cfg, err
 }
 
 func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFunc) error {

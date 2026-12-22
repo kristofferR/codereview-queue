@@ -47,6 +47,7 @@ func (c *control) steer(w http.ResponseWriter, r *http.Request, change func(*v3.
 		if !v3.ValidRepo(in.Repo) || in.PR <= 0 {
 			return errors.New("expected owner/repo and a positive PR number")
 		}
+		c.store.Read(func(s *v3.State) { in.Repo = s.CurrentRepo(in.Repo) })
 		// It may have been opened a moment ago.
 		if _, err := c.meet(ctx, in.Repo, in.PR, ""); err != nil {
 			return err

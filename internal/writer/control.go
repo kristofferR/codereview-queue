@@ -356,7 +356,9 @@ func (c *control) reads(mux *http.ServeMux) {
 	})
 }
 
-func (c *control) local() http.Handler {
+func (c *control) local() http.Handler { return c.currentNames(c.localRoutes()) }
+
+func (c *control) localRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 	c.registerV2Reconciliation(mux)
 	c.reads(mux)
@@ -494,7 +496,7 @@ func (c *control) local() http.Handler {
 		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})
-	return c.currentNames(mux)
+	return mux
 }
 
 // currentNames answers questions about a repository's former name with what

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -117,6 +118,24 @@ func TestClientReachesTheWriter(t *testing.T) {
 	}
 	if code, got := ask("PUT", "/api/repos?repo=o%2Fr", "{}"); code != http.StatusOK || got != "PUT /api/repos?repo=o%2Fr {}" {
 		t.Fatalf("%d %s", code, got)
+	}
+	// While it restarts, its proxy answers. A wait has to come back.
+	restarting := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+	defer restarting.Close()
+	away, err := NewClient(restarting.URL, "fixture", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	away.transport = restarting.Client().Transport.(*http.Transport).Clone()
+	defer away.CloseIdleConnections()
+	for method, again := range map[string]bool{"GET": true, "POST": false} {
+		req, err := http.NewRequestWithContext(t.Context(), method, "http://crq/api/agent/wait", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := away.RoundTrip(req); errors.Is(err, io.ErrUnexpectedEOF) != again || err == nil {
+			t.Errorf("%s during a restart: %v", method, err)
+		}
 	}
 	// The writer's own refusal comes through as such.
 	if code, got := ask("GET", "/api/private", ""); code != http.StatusForbidden || !strings.Contains(got, "not from here") {

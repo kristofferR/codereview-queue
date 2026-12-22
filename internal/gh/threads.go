@@ -30,7 +30,7 @@ type DeclinedThread struct {
 // with the error that stopped it.
 func ResolveThreads(ctx context.Context, g graphQL, ids []string) ([]ResolvedThread, error) {
 	var out []ResolvedThread
-	for _, id := range ids {
+	for _, id := range given(ids) {
 		var result struct {
 			ResolveReviewThread struct {
 				Thread struct {
@@ -58,7 +58,7 @@ func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string,
 		return nil, errors.New("a decline reason is required (--reason)")
 	}
 	var out []DeclinedThread
-	for _, id := range ids {
+	for _, id := range given(ids) {
 		if err := administeredThread(ctx, g, id); err != nil {
 			return out, err
 		}
@@ -85,6 +85,17 @@ func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string,
 		out = append(out, declined)
 	}
 	return out, nil
+}
+
+// given leaves out what a shell expanded to nothing.
+func given(ids []string) []string {
+	var out []string
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 func administeredThread(ctx context.Context, g graphQL, id string) error {

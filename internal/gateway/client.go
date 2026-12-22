@@ -3,6 +3,7 @@ package gateway
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,6 +59,11 @@ func (c *Client) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp.Header.Get(marker) != "1" || resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		resp.Body.Close()
+		if req.Method == http.MethodGet && resp.StatusCode >= 502 && resp.StatusCode <= 504 {
+			// A proxy in front of a server that is restarting. A wait attaches
+			// again, as it does after a lost connection.
+			return nil, fmt.Errorf("the crq at %s is not answering (HTTP %d): %w", c.endpoint.Host, resp.StatusCode, io.ErrUnexpectedEOF)
+		}
 		return nil, fmt.Errorf("no authenticated reply from the crq at %s (HTTP %d)", c.endpoint.Host, resp.StatusCode)
 	}
 	return resp, nil

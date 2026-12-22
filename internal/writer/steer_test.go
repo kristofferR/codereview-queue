@@ -58,7 +58,7 @@ func TestRemoteCommands(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"unhold", "o/r", "1"}, {"prioritize", "o/r", "1"}, {"feedback", "o/r", "1"}, {"why", "--agent", "o/r", "1"},
-		{"status"}, {"status", "--line"}, {"status", "--agent", "o/r", "1", "--line"}, {"repos"}, {"reviewers", "o/r"}, {"filters"},
+		{"status"}, {"status", "--line"}, {"status", "o/r", "1"}, {"status", "o/r", "1", "--line"}, {"status", "--agent", "o/r", "1", "--line"}, {"repos"}, {"reviewers", "o/r"}, {"filters"},
 		{"rule", "set", "slow", "o/r", "--deadline", "3h"}, {"rule", "remove", "slow"}, {"refresh", "o/r", "1"}, {"summary", "o/r", "1"},
 	} {
 		if out, err := remote(args...); err != nil || out == "" {
@@ -79,8 +79,14 @@ func TestRemoteCommands(t *testing.T) {
 			t.Errorf("%v from another machine: %v", args, err)
 		}
 	}
+	if err := c.renameRepo("o/r", "o/new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote("prioritize", "o/r", "7"); err == nil || strings.Contains(err.Error(), "does not review o/r") {
+		t.Errorf("steers the old name: %v", err)
+	}
 	// A route that no longer exists would be refused as if it were private.
-	local := c.local().(*http.ServeMux)
+	local := c.localRoutes()
 	for _, route := range remoteRoutes {
 		method, path, _ := strings.Cut(route, " ")
 		if _, pattern := local.Handler(httptest.NewRequest(method, path, nil)); pattern != route {

@@ -10,7 +10,7 @@ import (
 // handoffs, fix receipts, report writes and journal repair are not.
 var remoteRoutes = []string{
 	"GET /api/agent", "GET /api/agent/inspect", "GET /api/agent/wait", "POST /api/agent/verify", "POST /api/agent",
-	"GET /api/overview", "GET /api/summary", "GET /api/suggestions", "POST /api/refresh",
+	"GET /api/overview", "GET /api/why", "GET /api/wait", "GET /api/summary", "GET /api/suggestions", "POST /api/refresh",
 	"POST /api/hold", "POST /api/prioritize",
 	"GET /api/repos", "PUT /api/repos", "GET /api/filters", "PUT /api/filters",
 	"GET /api/reviewers", "PUT /api/reviewers", "POST /api/reviewers", "DELETE /api/reviewers", "PUT /api/accounts",

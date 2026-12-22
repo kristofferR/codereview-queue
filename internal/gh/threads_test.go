@@ -29,7 +29,7 @@ func (g *threadGitHub) GraphQL(_ context.Context, query string, vars map[string]
 
 func TestDeclineAnswersThenCloses(t *testing.T) {
 	g := new(threadGitHub)
-	done, err := DeclineThreads(t.Context(), g, []string{"a", "elsewhere", "b"}, " it is intended ", true)
+	done, err := DeclineThreads(t.Context(), g, []string{" a", "", "elsewhere", "b"}, " it is intended ", true)
 	if !errors.Is(err, ErrNotAdministered) || len(done) != 1 || !done[0].Resolved || done[0].URL == "" {
 		t.Fatalf("%+v, %v", done, err)
 	}

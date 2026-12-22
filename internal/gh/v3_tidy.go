@@ -65,7 +65,8 @@ func (g *GitHub) DeleteRequestOnce(ctx context.Context, d CommentDeletion) error
 // ForwardDeleteRequestOnce is the gateway half. It reads the comment right
 // before deleting it and refuses unless it is exactly the one named.
 func (g *GitHub) ForwardDeleteRequestOnce(ctx context.Context, d CommentDeletion) error {
-	if g.gatewayURL != "" || !d.Valid() {
+	credential := g.authToken()
+	if g.gatewayURL != "" || credential == "" || !d.Valid() {
 		return &CommentRefusal{Status: http.StatusBadRequest, Local: true}
 	}
 	path := fmt.Sprintf("/repos/%s/issues/comments/%d", repoPath(d.Repo), d.CommentID)
@@ -90,7 +91,7 @@ func (g *GitHub) ForwardDeleteRequestOnce(ctx context.Context, d CommentDeletion
 		!strings.EqualFold(live.User.Login, d.Author) || !strings.HasSuffix(strings.ToLower(live.IssueURL), strings.ToLower(fmt.Sprintf("/repos/%s/issues/%d", d.Repo, d.PR))):
 		return &CommentRefusal{Status: http.StatusConflict, Local: true}
 	}
-	r, err := g.writeOnce(ctx, http.MethodDelete, g.apiBase+path, nil, "")
+	r, err := g.writeOnce(ctx, http.MethodDelete, g.apiBase+path, nil, credential)
 	if err != nil {
 		return err
 	}

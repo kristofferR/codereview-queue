@@ -177,6 +177,56 @@ func TestMergeKeepsRequestsAndClaimsApart(t *testing.T) {
 	}
 }
 
+// An agent in the middle of a fix does not notice the move. The number it was
+// given still answers for its claim, in whichever journal that was.
+func TestMergeLetsAnAgentFinish(t *testing.T) {
+	journals := []*transferred{}
+	numbers := []uint64{}
+	for i, repo := range []string{"o/a", "o/b"} {
+		j := newJournal(t, repo, nil, v3.Rule{ID: "base", Reviewers: required("codex")})
+		target := j.see(1, i+1, v3.Review{Request: v3.Request{Reviewer: "codex"}, Result: "findings", Findings: []v3.Finding{{ID: "f", Title: "x", Head: sha(i + 1)}}})
+		numbers = append(numbers, j.apply(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "claim", Host: "agent-" + repo[2:], Runner: "manual",
+			Lease: v3.Duration(v3.ManualLease), FixBase: target.Head}}))
+		journals = append(journals, j)
+	}
+	if numbers[0] != numbers[1] {
+		t.Fatal("the claims no longer have the same number")
+	}
+	_, after := join(t, none(), journals...)
+	last, now := after.Seq, at(31)
+	step := func(e v3.Event) uint64 {
+		t.Helper()
+		now = now.Add(time.Second)
+		e.At, e.Version = now, v3.JournalVersion
+		seq, err := after.Apply(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	for i, j := range journals {
+		target, host := v3.Target{Repo: j.repo, PR: 1, Head: sha(i + 1)}, "agent-"+j.repo[2:]
+		if _, err := after.Apply(v3.Event{At: now, Version: v3.JournalVersion, Work: &v3.WorkEvent{Target: target, Action: "heartbeat", Host: host, Receipt: numbers[i] + last}}); err == nil {
+			t.Errorf("%s: another number answers for the claim", j.repo)
+		}
+		step(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "checkpoint", Host: host, Receipt: numbers[i], Commit: sha(i + 11)}})
+		pull := after.Jobs[target.Key()].Pull
+		pull.Head = sha(i + 11) // pushed
+		step(v3.Event{Snapshot: true, Pull: &pull})
+		step(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "finished", Host: host, Receipt: numbers[i], Commit: sha(i + 11)}})
+		step(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "ack", Host: host, Receipt: numbers[i]}})
+		if w := after.Jobs[target.Key()].Work; w.Receipt != numbers[i] || !w.Pushed || !w.Acknowledged {
+			t.Errorf("%s: %+v", j.repo, w)
+		}
+		// The next claim cannot get a number that somebody already has.
+		step(v3.Event{Snapshot: true, Pull: &pull, Reviews: []v3.Review{{Request: v3.Request{Target: pull.Target, Reviewer: "codex"}, Result: "findings",
+			Observed: now, Findings: []v3.Finding{{ID: "g", Title: "y", Head: pull.Head}}}}})
+		if next := step(v3.Event{Work: &v3.WorkEvent{Target: pull.Target, Action: "claim", Host: host, Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: pull.Head}}); next <= last {
+			t.Errorf("%s: the next claim is %d again", j.repo, next)
+		}
+	}
+}
+
 func TestMergeCarriesHoldsAndOldRequests(t *testing.T) {
 	head := sha(7)[:9]
 	jobs := map[string]v3.ImportedJob{
@@ -255,6 +305,11 @@ func TestMergeRefusals(t *testing.T) {
 	fixing := newJournal(t, "o/a", nil, rule())
 	target := fixing.see(1, 1, v3.Review{Request: v3.Request{Reviewer: "codex"}, Result: "findings", Findings: []v3.Finding{{ID: "f", Title: "x", Head: sha(1)}}})
 	fixing.apply(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "claim", Host: "box", Runner: "t3"}})
+	// Launched, and nobody knows the thread yet. Its title has this number.
+	launched := newJournal(t, "o/b", nil, rule())
+	target = launched.see(1, 1, v3.Review{Request: v3.Request{Reviewer: "codex"}, Result: "findings", Findings: []v3.Finding{{ID: "f", Title: "x", Head: sha(1)}}})
+	number := launched.apply(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "claim", Host: "box", Runner: "t3"}})
+	launched.apply(v3.Event{Work: &v3.WorkEvent{Target: target, Action: "start", Host: "box", Receipt: number, ProjectID: "project"}})
 	inverted := newJournal(t, "o/a", nil, rule(),
 		v3.Rule{ID: "pr", Scope: v3.Scope{PRs: []int{1}}, Reviewers: required("greptile")},
 		v3.Rule{ID: "label", Scope: v3.Scope{Label: "docs"}, Reviewers: map[string]v3.Selection{"greptile": {Mode: "off"}}})
@@ -269,8 +324,9 @@ func TestMergeRefusals(t *testing.T) {
 	impostor.state.Policy.Reviewers["codex"] = custom
 	for want, err := range map[string]error{
 		"settle work receipt": try(nil, fixing),
-		"would not in 3.0":    try(nil, inverted),
-		"rule label":          try(nil, replaced),
+		fmt.Sprintf("settle work receipt %d on o/b#1", number): try(nil, newJournal(t, "o/a", nil, rule()), launched),
+		"would not in 3.0": try(nil, inverted),
+		"rule label":       try(nil, replaced),
 		"include that journal": try(func(s *Settings) {
 			s.Transferred["o/c"] = "v3-c"
 			s.Repos = append(s.Repos, v3.RepoSettings{Repo: "o/c"})

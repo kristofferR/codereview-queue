@@ -48,6 +48,11 @@ func (m Model) Validate() error { _, err := m.options(); return err }
 
 func title(w v3.Work) string { return fmt.Sprintf("crq %s fix %d", w.Key(), w.Receipt) }
 
+// launched recognizes the thread of w, also one that crq-v3 started.
+func (t thread) launched(w v3.Work) bool {
+	return t.Title == title(w) || t.Title == strings.Replace(title(w), "crq ", "crq-v3 ", 1)
+}
+
 // A path inside another T3 project may resolve to that project's root.
 // Register the exact checkout, require its echoed canonical root, then pass
 // the new id to start. A changed CLI response must fail before dispatch.
@@ -155,7 +160,7 @@ func (c Checkout) Recover(ctx context.Context, w v3.Work) (string, error) {
 		return "", ErrNoThread
 	}
 	if len(threads) != 1 || threads[0].Project != w.ProjectID ||
-		threads[0].Title != title(w) || !optionName.MatchString(threads[0].ID) {
+		!threads[0].launched(w) || !optionName.MatchString(threads[0].ID) {
 		return "", errors.New("cannot identify exactly one existing T3 thread, keep the claim for reconciliation")
 	}
 	return threads[0].ID, nil

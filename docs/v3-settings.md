@@ -27,6 +27,7 @@ crq-v3 repos remove example/app --reason "archived"
 | --- | --- |
 | `--autofix`, `--autofix=false` | let a permitted worker fix it unattended |
 | `--merge squash`, `merge`, `rebase` or `off` | [merge finished pull requests](v3-merge.md) by themselves |
+| `--keep-requests`, `--keep-requests=false` | leave [answered review requests](v3-tidy.md) instead of deleting them |
 
 Removing a repository keeps its history and stops new requests. Adding it
 again picks up where it left off.

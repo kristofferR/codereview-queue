@@ -28,6 +28,8 @@ resend it. Preserve the entire stopped writer directory for rollback.
 [Automatic merges](docs/v3-merge.md) are off until a repository opts in.
 `internal/v3/merge.go` holds every rule, and the gateway reads the pull
 request again before it asks GitHub once for one exact commit.
+The writer deletes its own [answered requests](docs/v3-tidy.md). Dispatch
+reads a deleted request from the journal as if its comment were still there.
 Only explicitly shared agent routes can use the authenticated HTTPS
 gateway from another host. Keep administrative and worker operations local.
 

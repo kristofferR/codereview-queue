@@ -433,7 +433,7 @@ func (n *Snapshot) outstanding() map[string]bool {
 	m := n.Imported
 	shared := m != nil && m.FenceID != "" && m.SharedPrimary
 	for _, c := range n.Commands {
-		if c.Unconfirmed() || shared && c.Reviewer == m.Primary {
+		if c.Unconfirmed() || c.Tidy != nil && c.Tidy.Status == TidyReserved || shared && c.Reviewer == m.Primary {
 			owed[c.Key()] = true
 		}
 	}

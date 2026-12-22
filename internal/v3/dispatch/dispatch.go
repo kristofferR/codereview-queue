@@ -46,6 +46,7 @@ type Job struct {
 	Skip                      func(author, body string, labels []string) string
 	SkipAuthors, SkipLabels   map[string]bool
 	SkipMarker                string
+	Removed                   []v3.Command // earlier requests whose comments the writer deleted
 }
 
 const (
@@ -212,6 +213,7 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	if err != nil {
 		return failure("could not verify GitHub evidence", errors.New("incomplete dispatch observation"))
 	}
+	j.remember(&view)
 	// Cooldowns learned on the final read must survive competing reasons
 	// to defer this particular PR, including an intervening head change.
 	now := time.Now().UTC()

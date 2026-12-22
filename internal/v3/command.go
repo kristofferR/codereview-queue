@@ -28,6 +28,7 @@ type Command struct {
 	SeenActive        bool       `json:"seen_active,omitempty"`
 	Outcome           *Delivery  `json:"outcome,omitempty"`
 	RefusedAt         time.Time  `json:"refused_at,omitzero"`
+	Tidy              *Tidy      `json:"tidy,omitempty"`
 	budgets           []Budget
 }
 

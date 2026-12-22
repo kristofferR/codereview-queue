@@ -38,6 +38,9 @@ type RepoSettings struct {
 	// KeepRequests leaves this writer's review requests on the pull request
 	// after they are answered. By default it deletes them.
 	KeepRequests bool `json:"keep_requests,omitempty"`
+	// Commands lets people with write access post /crq commands on its pull
+	// requests.
+	Commands bool `json:"commands,omitempty"`
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -157,6 +160,9 @@ func (s *State) mayAutofix(repo string) bool {
 	return s.Owns(repo) && !slices.Contains(s.Imported.AutofixDisabled, repo)
 }
 
+// TakesCommands reports whether people may steer repo from its pull requests.
+func (s *State) TakesCommands(repo string) bool { return s.Owns(repo) && s.repos[repo].Commands }
+
 // prior is what an earlier installation did on this pull request.
 func (s *State) prior(key string) ImportedJob {
 	if j, ok := s.Prior[key]; ok || s.Imported == nil {
@@ -230,7 +236,7 @@ func (s *State) checkSettings(e Event) error {
 		if !ValidRepo(r.Repo) && !r.everything() {
 			return errors.New("use a lowercase owner/repo or owner/*")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Merge != "" || r.KeepRequests) {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
 		if r.Merge != "" && !ValidMergeMethod(r.Merge) {
@@ -657,7 +663,7 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 		return false
 	}
 	round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
-	if old.Finalized && !round.ConfirmationAfter.After(old.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
+	if old.Finalized && !round.confirmedAfter(r.Name).After(old.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
 		r.Status, r.Reason = "observing", "this commit was finished before the migration, verify the old review before requesting another"
 		return true
 	}
@@ -676,6 +682,9 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 // from when the reviewer's stage opened, standing still while the reviewer
 // cannot be asked. Nothing that happens after it ended can open it again.
 func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened time.Time) time.Time {
+	if at, kept := r.opened[name]; kept {
+		opened = at
+	}
 	window := w.duration
 	if w.action != "" {
 		return s.limitAt(name, latest(opened, s.askAfter(r, name))).Add(time.Duration(window))
@@ -728,6 +737,22 @@ func (s *State) stageOpened(j *Job, e effective, stage int, except string) time.
 	return opened
 }
 
+// keepStages holds on to when each stage opened before only is asked again.
+// Its new answer must neither cut short nor extend a window that is already
+// running. A reviewer that has not begun, or whose stage is still closed,
+// gets its window when the stage opens.
+func (s *State) keepStages(j *Job, only string) {
+	r, e := j.Rounds[j.Pull.Head], s.Policy.resolve(j.Pull, s.Now)
+	summaryOnly, _ := s.summaryOnlyPrimary(j, e, s.Now)
+	r.opened = map[string]time.Time{}
+	for _, status := range s.reviewDecision(j, s.Now, s.occupied(s.Now)).Reviewers {
+		a := r.attempts[status.Name]
+		if status.Name != only && status.Deadline != nil && (!a.requested.IsZero() || a.current.result != "") {
+			r.opened[status.Name] = s.stageOpened(j, e, status.Stage, summaryOnly)
+		}
+	}
+}
+
 // stages lists the stages before the given one that have reviewers.
 func (e effective) stages(before int) []int {
 	var out []int
@@ -752,7 +777,7 @@ func (s *State) limitAt(name string, at time.Time) time.Time {
 
 // askAfter is when a reviewer that may start by itself has had its chance.
 func (s *State) askAfter(r *Round, name string) time.Time {
-	return latest(r.Started, r.ConfirmationAfter, r.returned[name]).Add(time.Duration(s.Policy.Reviewers[name].SelfStart))
+	return latest(r.Started, r.confirmedAfter(name), r.returned[name]).Add(time.Duration(s.Policy.Reviewers[name].SelfStart))
 }
 
 func latest(times ...time.Time) time.Time {

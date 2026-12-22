@@ -190,6 +190,10 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
 		return
 	}}
+	var comments []github.PersonComment
+	if c.active != nil {
+		opts.Comments = func(read []github.PersonComment) { comments = read }
+	}
 	pull, reviews, err := github.ObserveWith(ctx, client, policy, repo, pr, started, opts)
 	if err != nil {
 		return failed(err)
@@ -229,6 +233,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	if err != nil && !errors.Is(err, errUnchanged) {
 		return failed(err)
 	}
+	c.offerPRCommands(repo, pr, comments)
 	if c.active != nil && c.active.fleet != nil {
 		c.noteAccounts(ctx, policy, pull, reviews)
 	}

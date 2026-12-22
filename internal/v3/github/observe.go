@@ -27,6 +27,7 @@ type ObservationOptions struct {
 	Skip          func(author, body string, labels []string) string
 	Pending       []v3.Command
 	SummaryTiming func(v3.Review) (cutoff, recovered time.Time)
+	Comments      func([]PersonComment) // from the same read, in GitHub's order
 }
 
 // ObserveWith evaluates fleet exclusions against the same snapshot
@@ -57,6 +58,9 @@ func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo st
 	}
 	if err == nil && opts.SummaryTiming != nil {
 		s.verifySummaries(ctx, client, reviews, opts)
+	}
+	if err == nil && opts.Comments != nil {
+		opts.Comments(s.personComments())
 	}
 	return p, reviews, err
 }

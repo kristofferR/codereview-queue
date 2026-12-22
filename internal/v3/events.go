@@ -197,6 +197,7 @@ type Event struct {
 	Review      *Review        `json:"review,omitempty"`
 	Resolve     *Resolution    `json:"resolve,omitempty"`
 	Hold        *Hold          `json:"hold,omitempty"`
+	PRCommand   *PRCommand     `json:"pr_command,omitempty"`
 	Work        *WorkEvent     `json:"work,omitempty"`
 	Propagation *Propagation   `json:"propagation,omitempty"`
 	Tick        bool           `json:"tick,omitempty"`
@@ -223,15 +224,35 @@ type Round struct {
 	Priority          uint64
 	ConfirmationAfter time.Time
 	confirmationSeq   uint64
+	confirmOnly       string // the one reviewer asked for a fresh pass, empty means all
 	legacyPass        *carriedPass
 	confirmPending    bool
 	repeatedDismissal bool
 	reviewed          bool
 	attempts          map[string]attempt
 	importRuns        []ImportedRun
-	// returned is when the writer learned that a reviewer's account was
-	// back, for each one that had not answered this round yet.
+	// returned is when one reviewer's response window started over: its
+	// account came back before it answered, or it was asked for a re-review.
 	returned map[string]time.Time
+	// opened is when the stage opened for each reviewer that had begun its
+	// window before an earlier one was asked for a re-review.
+	opened map[string]time.Time
+}
+
+// confirmedAfter is when name's fresh pass on this head began. It is zero
+// for a reviewer that was not asked for one, whose answer still stands.
+func (r *Round) confirmedAfter(name string) time.Time {
+	if r.confirmOnly != "" && r.confirmOnly != name {
+		return time.Time{}
+	}
+	return r.ConfirmationAfter
+}
+
+func (r *Round) restart(name string, at time.Time) {
+	if r.returned == nil {
+		r.returned = map[string]time.Time{}
+	}
+	r.returned[name] = at
 }
 
 type attempt struct {
@@ -296,7 +317,7 @@ func (s *State) reduce(req Request, a *attempt) {
 	})
 	var v verdict
 	var workerRunning, previousCompletion bool
-	after := s.Jobs[req.Key()].Rounds[req.Head].ConfirmationAfter
+	after := s.Jobs[req.Key()].Rounds[req.Head].confirmedAfter(req.Reviewer)
 	back := s.AccountBack(req.Reviewer, req.Repo)
 	for _, u := range a.updates {
 		if u.accountOut && !u.at.After(back) {
@@ -373,6 +394,7 @@ type modelComparison struct {
 type Job struct {
 	Pull          Pull
 	Hold          string
+	heldAt        time.Time // an older resume comment cannot lift a newer hold
 	v2Repaired    bool
 	lastReport    int             // one-based index into the writer's report history
 	merge         *MergeRecord    // the latest automatic merge
@@ -472,7 +494,7 @@ func (j *Job) resolvedBetweenReads(e Event) (settled, ambiguous bool) {
 		}
 		for _, f := range r.Findings {
 			if _, seen := j.threads[f.ID]; !seen && e.Pull.Threads[f.ID] {
-				after := r.Observed.After(round.ConfirmationAfter)
+				after := r.Observed.After(round.confirmedAfter(r.Reviewer))
 				if e.Version >= 2 && !r.Observed.Before(start) && (after || repair) {
 					return true, false
 				}
@@ -521,6 +543,7 @@ type State struct {
 	outages        map[string]Outage
 	returns        map[string]time.Time // when each account last came back
 	fleetRules     map[string]bool      // rule IDs accepted as fleet rules, from version 19
+	prCommands     map[int64]time.Time  // handled comment IDs and when each was written
 
 	repos      map[string]RepoSettings // nil until the journal owns its settings
 	filters    Filters
@@ -543,6 +566,7 @@ func New() *State {
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
 		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, limits: map[string][]span{}, fleetRules: map[string]bool{},
+		prCommands: map[int64]time.Time{},
 	}
 }
 
@@ -732,7 +756,7 @@ func (s *State) Check(e Event) error {
 	n := 0
 	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil,
-		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
+		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
 		}
@@ -801,6 +825,8 @@ func (s *State) Check(e Event) error {
 		if h.ReconciledV2 || h.CancelPrior != "" {
 			return s.checkV2Reconciliation(j, h)
 		}
+	case e.PRCommand != nil:
+		return s.checkPRCommand(*e.PRCommand, e.At, e.Version)
 	case e.Outage != nil:
 		return s.checkOutage(*e.Outage, e.Version, e.At)
 	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
@@ -1016,8 +1042,10 @@ func (s *State) Accept(e Event) uint64 {
 		if e.Hold.ReconciledV2 {
 			s.restoreV2Requests(j, e.Hold.CancelPrior != "")
 		}
-		j.Hold = strings.TrimSpace(e.Hold.Reason)
+		j.Hold, j.heldAt = strings.TrimSpace(e.Hold.Reason), s.Now
 		s.activate(j)
+	case e.PRCommand != nil:
+		s.acceptPRCommand(*e.PRCommand)
 	case e.Outage != nil:
 		s.acceptOutage(*e.Outage)
 	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
@@ -1193,7 +1221,7 @@ func (s *State) Accept(e Event) uint64 {
 			if settledThread {
 				round.legacyPass = legacyPass
 			}
-			s.confirm(j)
+			s.confirm(j, "")
 		}
 		if s.Native() && e.Snapshot {
 			s.noteAccounts(p, e.Reviews)
@@ -1239,7 +1267,7 @@ func (s *State) Accept(e Event) uint64 {
 		j.settled[k] = s.Now
 		j.Resolutions = append(j.Resolutions, *e.Resolve)
 		j.Rounds[e.Resolve.Head].legacyPass = nil
-		s.confirm(j)
+		s.confirm(j, "")
 	}
 	if j := s.Jobs[s.about(e)]; j != nil {
 		j.changed = s.Now
@@ -1277,6 +1305,8 @@ func (s *State) about(e Event) string {
 		return e.Prioritize.Key()
 	case e.Hold != nil:
 		return e.Hold.Key()
+	case e.PRCommand != nil:
+		return e.PRCommand.Key()
 	case e.Work != nil:
 		return e.Work.Key()
 	case e.Propagation != nil:
@@ -1311,7 +1341,8 @@ func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
 // Settling the last finding without a push buys at most one confirmation.
 // Preserve the receipt so late workers can release their slots and redeliver
 // reports, but do not let an answer to the first pass certify the second.
-func (s *State) confirm(j *Job) {
+// A re-review command can ask for the same pass, from only one reviewer.
+func (s *State) confirm(j *Job, only string) {
 	if s.legacy {
 		return
 	}
@@ -1336,9 +1367,19 @@ func (s *State) confirm(j *Job) {
 	if r.legacyPass != nil {
 		r.legacyPass.save(r)
 	}
-	r.ConfirmationAfter, r.confirmationSeq = s.Now, s.Seq
-	r.Started = time.Time{}
+	if only != "" {
+		s.keepStages(j, only) // as they were before anything below changes
+	}
+	r.ConfirmationAfter, r.confirmationSeq, r.confirmOnly = s.Now, s.Seq, only
+	if only == "" {
+		r.Started = time.Time{}
+	} else {
+		r.restart(only, s.Now)
+	}
 	for name, a := range r.attempts {
+		if only != "" && name != only {
+			continue
+		}
 		next := attempt{handoff: a.handoff, updates: slices.DeleteFunc(a.updates, func(u reviewUpdate) bool { return !u.github })}
 		// A different reviewer's dismissal cannot retire a pending comment.
 		// Its eventual response still has to pass the confirmation cutoff.
@@ -1398,7 +1439,7 @@ func (s *State) SummaryTiming(r Review) (cutoff, recovered time.Time) {
 	// An older command can still need settlement during a confirmation.
 	// Look for the first boundary the known run has not cleared.
 	start, _ := j.summaryTimes(r)
-	for _, at := range []time.Time{round.attempts[r.Reviewer].requested, round.ConfirmationAfter} {
+	for _, at := range []time.Time{round.attempts[r.Reviewer].requested, round.confirmedAfter(r.Reviewer)} {
 		if !at.IsZero() && !start.After(at) && r.Observed.Truncate(time.Second).After(at) &&
 			(cutoff.IsZero() || at.Before(cutoff)) {
 			cutoff = at
@@ -1538,7 +1579,8 @@ func (s *State) acceptReview(r Review, external bool) {
 		j.ReviewedHeads++
 	}
 	a := round.attempts[r.Reviewer]
-	if r.Handoff != 0 && (r.Handoff != a.handoff || r.Handoff <= round.confirmationSeq) {
+	confirmed := round.confirmedAfter(r.Reviewer)
+	if r.Handoff != 0 && (r.Handoff != a.handoff || !confirmed.IsZero() && r.Handoff <= round.confirmationSeq) {
 		// Keep late worker results with their original request, in
 		// case a later read disproves this legacy confirmation.
 		if pass := round.legacyPass; pass != nil && r.Handoff == a.handoff {
@@ -1556,7 +1598,7 @@ func (s *State) acceptReview(r Review, external bool) {
 		}
 		return
 	}
-	if !external && r.Handoff == 0 && !r.Observed.After(round.ConfirmationAfter) {
+	if !external && r.Handoff == 0 && !r.Observed.After(confirmed) {
 		return
 	}
 	// A same-second GitHub response may predate a live comment. It can

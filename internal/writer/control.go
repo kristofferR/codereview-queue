@@ -30,6 +30,7 @@ type control struct {
 	mergeNext  map[string]time.Time // per PR, when the sender looks at its merge again
 	tidyNext   map[string]time.Time // per PR, when the sender reads its requests again
 	reporting  sync.Map             // PR key while applying or reconciling an action
+	commands   prCommands
 	mu         sync.Mutex
 	changed    chan struct{}
 	// refused holds each reviewer's standing dispatch refusal. It is the
@@ -90,7 +91,7 @@ func (c *control) noteDispatch(name string, err error, now time.Time) {
 }
 
 func newControl(store *journal.Store) *control {
-	return &control{store: store, changed: make(chan struct{}), adopt: make(chan struct{}, 1)}
+	return &control{store: store, changed: make(chan struct{}), adopt: make(chan struct{}, 1), commands: prCommands{wake: make(chan struct{}, 1)}}
 }
 
 type snapshot struct {
@@ -445,7 +446,7 @@ func (c *control) local() http.Handler {
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
-			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
+			event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}

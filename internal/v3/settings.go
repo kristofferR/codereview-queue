@@ -183,7 +183,7 @@ func (s *State) acceptSettings(e Event) {
 		if !s.Native() {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
-			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return a.Scope.tier() - b.Scope.tier() })
+			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return compareScopes(a.Scope, b.Scope) })
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
 		for _, j := range s.Jobs {
@@ -261,36 +261,44 @@ func (s *State) checkSettled(repo string) error {
 	return nil
 }
 
-// tier orders rules from the widest scope to the narrowest. A rule for one
-// pull request beats one for its label, which beats its repository's, no
-// matter which was added last. A label in one repository beats that label
-// everywhere.
-func (s Scope) tier() int {
-	picky := s.Stack != "" || s.Label != "" || s.Branch != "" || s.Author != ""
+// compareScopes orders rules from the widest scope to the narrowest. A rule
+// for one pull request beats one for its label, which beats its repository's,
+// no matter which was added last. A label in one repository beats that label
+// everywhere, and a label on one branch beats the label alone.
+func compareScopes(a, b Scope) int { return slices.Compare(a.rank(), b.rank()) }
+
+func (s Scope) rank() []int {
+	picks := 0
+	for _, v := range []string{s.Stack, s.Label, s.Branch, s.Author} {
+		if v != "" {
+			picks++
+		}
+	}
+	tier := 0
 	switch {
 	case len(s.PRs) > 0:
-		return 4
-	case picky && s.Repo != "":
-		return 3
-	case picky:
-		return 2
+		tier = 4
+	case picks > 0 && s.Repo != "":
+		tier = 3
+	case picks > 0:
+		tier = 2
 	case s.Repo != "":
-		return 1
+		tier = 1
 	}
-	return 0
+	return []int{tier, -len(s.PRs), picks}
 }
 
 // place applies an edit to a native policy. A rule keeps its position
-// unless its scope moves it to another tier.
+// unless its scope got wider or narrower.
 func (p Policy) place(edit RuleEdit) Policy {
 	i := p.ruleIndex(edit.ID)
-	if edit.Set == nil || i >= 0 && p.Rules[i].Scope.tier() == edit.Set.Scope.tier() {
+	if edit.Set == nil || i >= 0 && compareScopes(p.Rules[i].Scope, edit.Set.Scope) == 0 {
 		return p.edited(edit)
 	}
 	if i >= 0 {
 		p = p.edited(RuleEdit{ID: edit.ID})
 	}
-	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return r.Scope.tier() > edit.Set.Scope.tier() })
+	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return compareScopes(r.Scope, edit.Set.Scope) > 0 })
 	if at < 0 {
 		at = len(p.Rules)
 	}
@@ -343,32 +351,45 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 	return false
 }
 
-// nativeStart is when the first required reviewer can be asked. A round
-// does not spend its response window waiting for an allowance.
-// Later stages do not count, because nobody asks them yet.
-func (s *State) nativeStart(j *Job, at time.Time, e effective) time.Time {
-	var first time.Time
-	stage := -1
-	used := s.occupied(at)
-	for name, sel := range e.reviewers {
-		if sel.Mode != "required" || s.outage(name, j.Pull.Repo) != nil || stage >= 0 && sel.Stage > stage {
-			continue
+// nativeDeadline ends a reviewer's response window. The window runs from the
+// request. Before that it runs from when the reviewer could first be asked,
+// so waiting for an allowance, a slot or an earlier stage uses none of it.
+func (s *State) nativeDeadline(r *Round, name string, window Duration, opened, now time.Time) time.Time {
+	a := r.attempts[name]
+	from := latest(r.Started, r.returned[name], a.requested)
+	if a.requested.IsZero() || a.current.result == "retry" {
+		cfg := s.Policy.Reviewers[name]
+		from = latest(from, opened, s.Until[name], s.slotFree[name])
+		if cfg.Interval > 0 {
+			from = latest(from, s.Last[name].Add(time.Duration(cfg.Interval)))
 		}
-		until := s.availableAt(name)
-		if n := s.Policy.Reviewers[name].Slots; n > 0 && used[name].count >= n && used[name].until.After(until) {
-			until = used[name].until
-		}
-		if until.Before(at) {
-			until = at
-		}
-		if first.IsZero() || sel.Stage < stage || until.Before(first) {
-			first, stage = until, sel.Stage
+		if cfg.Slots > 0 && s.occupied(now)[name].count >= cfg.Slots {
+			from = latest(from, now)
 		}
 	}
-	if first.IsZero() {
-		return at
+	return from.Add(time.Duration(window))
+}
+
+func latest(times ...time.Time) time.Time {
+	return slices.MaxFunc(times, time.Time.Compare)
+}
+
+// take gives req a review slot until its lease ends. Zero has no end.
+func (s *State) take(req Request, until time.Time) {
+	s.inFlight[req] = until
+	if n := s.Policy.Reviewers[req.Reviewer].Slots; n > 0 {
+		if used := s.occupied(s.Now)[req.Reviewer]; used.count >= n {
+			s.slotFree[req.Reviewer] = latest(s.Now, used.until)
+		}
 	}
-	return first
+}
+
+func (s *State) release(req Request) {
+	n := s.Policy.Reviewers[req.Reviewer].Slots
+	if _, held := s.ReviewSlot(req, s.Now); held && n > 0 && s.occupied(s.Now)[req.Reviewer].count >= n {
+		s.slotFree[req.Reviewer] = s.Now
+	}
+	delete(s.inFlight, req)
 }
 
 // noteAccounts keeps a native journal's record of which reviewer accounts
@@ -405,7 +426,9 @@ func (s *State) noteAccounts(p Pull, reviews []Review) {
 		switch {
 		case !out && notice.After(answer) && notice.After(s.returns[key]):
 			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Since: notice, Evidence: p.Key()})
-		case out && !answer.Before(cur.Since) && !answer.Before(notice): // an answer wins a tie
+		case out && answer.Equal(cur.Since) && !answer.Before(notice):
+			delete(s.outages, key) // an answer wins a tie, so it never was out
+		case out && answer.After(cur.Since) && !answer.Before(notice):
 			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Back: answer})
 		}
 	}

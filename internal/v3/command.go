@@ -99,7 +99,7 @@ func (s *State) RetryForCheck(req Request, at time.Time) (Command, bool) {
 	e := s.Policy.resolve(j.Pull, at)
 	window := e.windowFor(req.Reviewer).duration
 	return last, e.reviewers[req.Reviewer].Mode == "required" &&
-		(window == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, window)))
+		(window == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, window, at)))
 }
 
 func (c Command) hasActivity(j *Job) bool {
@@ -335,6 +335,14 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 
 func (s *State) reserveCommand(req Request) {
 	c := s.nextCommand(req.Reviewer, s.Now, 0, s.version >= 17)
+	if s.Native() && c.RetryOf == 0 {
+		c.Deadline = nil
+		e := s.Policy.resolve(s.Jobs[req.Key()].Pull, s.Now)
+		if w := e.windowFor(req.Reviewer); w.duration > 0 {
+			until := s.Now.Add(time.Duration(w.duration))
+			c.Deadline = &until
+		}
+	}
 	if s.version >= 16 && c.Deadline == nil {
 		j := s.Jobs[req.Key()]
 		if until := s.reviewLease(j, req.Reviewer, s.Policy.resolve(j.Pull, s.Now)); !until.IsZero() {
@@ -399,7 +407,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 			deadline = until
 		}
 	}
-	s.inFlight[req] = deadline
+	s.take(req, deadline)
 	a := attempt{handoff: c.Handoff, requested: r.CreatedAt}
 	// A snapshot can arrive while the POST is in flight. Associate only
 	// same-head activity after the command, never manufacture an answer.
@@ -433,7 +441,7 @@ func (s *State) settlePrior(j *Job) {
 			return
 		}
 		if ok {
-			delete(s.inFlight, c.Request)
+			s.release(c.Request)
 			delete(s.pending, a.handoff)
 		}
 		if a.current.result == "running" {

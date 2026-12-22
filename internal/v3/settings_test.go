@@ -83,6 +83,26 @@ func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
 	}
 }
 
+func TestExtraSelectorMakesARuleNarrower(t *testing.T) {
+	branch := Rule{ID: "branch", Scope: Scope{Repo: "o/r", Label: "docs", Branch: "main"}, Reviewers: map[string]Selection{"cubic": gate}}
+	label := Rule{ID: "label", Scope: Scope{Repo: "o/r", Label: "docs"}, Reviewers: map[string]Selection{"cubic": {Mode: "off"}}}
+	one := Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{1}}, OnePass: new(bool)}
+	some := Rule{ID: "some", Scope: Scope{Repo: "o/r", PRs: []int{1, 2}}, OnePass: new(bool)}
+	for _, rules := range [][]Rule{{branch, label, one, some}, {some, one, label, branch}} {
+		j, _ := nativeJournal(t)
+		var order []string
+		for _, r := range rules {
+			j.record(set(r))
+		}
+		for _, r := range j.s.Policy.Rules {
+			order = append(order, r.ID)
+		}
+		if !slices.Equal(order, []string{"all", "label", "branch", "some", "one"}) {
+			t.Fatal("the narrower rule does not win", order)
+		}
+	}
+}
+
 func TestReviewersCanTakeTurns(t *testing.T) {
 	j, p := nativeJournal(t)
 	last := gate
@@ -284,6 +304,12 @@ func TestAccountStatusIgnoresReadingOrder(t *testing.T) {
 	}
 	for _, order := range [][]int{{30, -30}, {-30, 30}} {
 		j, p := nativeJournal(t)
+		asked := p
+		asked.PR = 9
+		req := Request{asked.Target, "cubic"}
+		j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}}),
+			Event{Pull: &asked, Snapshot: true}, Event{Prioritize: &asked.Target}, Event{Reserve: &req})
+		j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: j.s.Now, Actor: "me"}})
 		j.at = time.Hour
 		for i, m := range order {
 			pull := p
@@ -296,6 +322,9 @@ func TestAccountStatusIgnoresReadingOrder(t *testing.T) {
 		}
 		if j.s.outage("cubic", "o/r") != nil {
 			t.Fatalf("reading in the order %v decided a tie", order)
+		}
+		if a := j.s.Jobs[asked.Key()].Rounds[asked.Head].attempts["cubic"]; a.requested.IsZero() {
+			t.Fatalf("reading in the order %v forgot a request that was already sent", order)
 		}
 	}
 }
@@ -338,6 +367,61 @@ func TestRoundWaitsForAFreeSlot(t *testing.T) {
 	if d.Deadline == nil || d.Deadline.Before(sent.Add(45*time.Minute)) {
 		t.Fatal("waiting for a slot used up the response window", d.Deadline)
 	}
+}
+
+// Nobody answers, so each pull request gets the slot when the last lease ends.
+func TestEveryPullGetsItsTurnForASlot(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	for pr := 2; pr <= 5; pr++ {
+		next := p
+		next.PR = pr
+		j.record(Event{Pull: &next, Snapshot: true})
+	}
+	for turn, now := 1, j.s.Now; turn <= 5; turn++ {
+		c := j.s.NextCommand("rabbit", now)
+		if c == nil {
+			t.Fatalf("pull request %d never got a turn", turn)
+		}
+		j.record(Event{Reserve: &c.Request})
+		sent := j.s.Now
+		j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: int64(turn), CreatedAt: sent, Actor: "me"}})
+		d := why(t, j.s, c.Target, j.s.Now, "wait")
+		if due := reviewer(d, "rabbit").Deadline; due == nil || !due.Equal(sent.Add(30*time.Minute)) {
+			t.Fatal("the response window does not run from the request", due, sent)
+		}
+		now = sent.Add(15 * time.Minute)
+		j.at += 15 * time.Minute
+	}
+}
+
+func TestLaterStageHasItsOwnWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "cubic": last}}))
+	req := Request{p.Target, "codex"}
+	j.record(Event{Reserve: &req})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: sent, Actor: "me"}})
+	// The first stage timing out ends the round, or cubic would wait forever.
+	why(t, j.s, p.Target, sent.Add(30*time.Minute), "blocked")
+	answered := sent.Add(29 * time.Minute)
+	j.at = 29 * time.Minute
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: req, Result: "clean", Observed: answered}}})
+	d := why(t, j.s, p.Target, sent.Add(40*time.Minute), "review")
+	if due := reviewer(d, "cubic").Deadline; due == nil || !due.Equal(answered.Add(30*time.Minute)) {
+		t.Fatal("the second stage did not get a window of its own", due)
+	}
+}
+
+func TestOneTimeoutLeavesTheOthersTheirWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.s.Until["rabbit"] = j.s.Now.Add(time.Hour)
+	j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "rabbit": gate}}))
+	why(t, j.s, p.Target, j.s.Now.Add(40*time.Minute), "wait")
+	why(t, j.s, p.Target, j.s.Now.Add(70*time.Minute), "review")
+	why(t, j.s, p.Target, j.s.Now.Add(2*time.Hour), "blocked")
 }
 
 func TestReviewerMayStartByItself(t *testing.T) {

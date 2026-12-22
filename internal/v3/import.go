@@ -462,7 +462,7 @@ const fireWindow = 7 * 24 * time.Hour
 // the clock when the first required reviewer actually becomes eligible.
 func (s *State) importStart(j *Job, at time.Time, e effective) (time.Time, *earlyReview) {
 	if s.Native() {
-		return s.nativeStart(j, at, e), nil
+		return at, nil // each reviewer has its own window
 	}
 	m := s.Imported
 	if m == nil || !m.Contains(j.Pull.Repo) {
@@ -566,7 +566,10 @@ func (s *State) updateEarlyReview(j *Job, r *Round) {
 }
 
 // A reviewer whose account was out gets its whole window once it is back.
-func (s *State) reviewDeadline(r *Round, name string, window Duration) time.Time {
+func (s *State) reviewDeadline(r *Round, name string, window Duration, now time.Time) time.Time {
+	if s.Native() {
+		return s.nativeDeadline(r, name, window, r.Started, now)
+	}
 	end := s.plannedDeadline(r, name, window)
 	if back := r.returned[name]; !back.IsZero() && back.Add(time.Duration(window)).After(end) {
 		return back.Add(time.Duration(window))

@@ -72,7 +72,7 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 			strings.EqualFold(s.HeadRepository.NameWithOwner, repo) && (s.StackNumber == 0 || s.DefaultBranchRef.Name != ""),
 		ObservationOnly: s.ViewerPermission != "ADMIN",
 		Public:          s.Visibility == "PUBLIC", Stars: s.StargazerCount, License: s.LicenseInfo.SPDXID,
-		Closed: s.archived || s.State != "OPEN", Draft: s.draft || s.MergeStateStatus == "DRAFT",
+		Closed: s.archived || s.State != "OPEN", Merged: s.State == "MERGED", Draft: s.draft || s.MergeStateStatus == "DRAFT",
 	}
 	if s.StackNumber > 0 {
 		p.Stack, p.StackBase = strconv.Itoa(s.StackNumber), s.StackBase

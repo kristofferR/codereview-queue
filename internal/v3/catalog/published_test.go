@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -260,6 +261,23 @@ func TestFindingDismissedInTheSummaryNeedsConfirmation(t *testing.T) {
 		t.Fatalf("finding gave %q", got)
 	}
 	found := c.Body
+	// A trimmed journal starts over from a snapshot in between.
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Trim()
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored v3.Snapshot
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = restored.Restore(); err != nil {
+		t.Fatal(err)
+	}
 	if got := observe(dismissed, first); got != "review" {
 		t.Fatalf("a dismissal passed without a fresh review: %q", got)
 	}

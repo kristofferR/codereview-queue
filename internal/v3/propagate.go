@@ -216,6 +216,7 @@ func (j *Job) StackPublication() (*Work, string) {
 func (s *State) acceptPropagation(e Propagation) {
 	j := s.Jobs[e.Key()]
 	parent := s.Jobs[e.Parent.Key()]
+	parent.changed = s.Now // the event names only the child
 	if e.Receipt != 0 {
 		j.Work.Acknowledged, j.Work.Updated = true, s.Now
 		j.Work.stackConfirmed = e.Disposition == ""

@@ -312,7 +312,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		return cmp.Or(cmp.Compare(a.Stage, b.Stage), cmp.Compare(a.Name, b.Name))
 	})
 
-	var required, pending, ready, expired, owed, hard, denied, skipped bool
+	var required, pending, ready, expired, owed, refused, hard, denied, skipped bool
 	stage, opened, cleared := -1, r.Started, r.Started // when this stage could begin, and the next
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
 	waive, outBlocked := s.waivers(j, d.Reviewers, summaryOnly)
@@ -326,6 +326,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 		a := r.attempts[status.Name]
 		review := a.current
+		behind := pendingStage >= 0 && pendingStage < status.Stage
 		if s.legacy && review.result == "running" && !review.observed.After(r.ConfirmationAfter) {
 			review = verdict{} // the previous writer dropped activity at confirmation
 		}
@@ -347,12 +348,12 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			deadline, status.NoDeadline = nil, true
 		} else if s.Native() && !d.StartedAt.IsZero() {
 			deadline = nil // it has none while it waits for an earlier stage
-			if pendingStage < 0 || pendingStage == status.Stage || !a.requested.IsZero() || reviewEvidence(review) {
-				end := s.nativeDeadline(r, status.Name, w.duration, opened, now)
+			if !behind || !a.requested.IsZero() {
+				end := s.nativeDeadline(r, status.Name, w.duration, opened)
 				deadline, status.Deadline = &end, &end
 			}
 		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "" || !r.returned[status.Name].IsZero()) {
-			if end := s.reviewDeadline(r, status.Name, w.duration, now); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
+			if end := s.reviewDeadline(r, status.Name, w.duration); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}
 		}
@@ -418,10 +419,8 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			if needs && review.result == "" && (pendingStage < 0 || pendingStage == status.Stage) {
 				s.checkSilence(j, &d, status, e, now, used[status.Name])
 			}
-		case pendingStage >= 0 && pendingStage < status.Stage:
+		case behind:
 			status.Status, status.Reason = "waiting", "earlier stage has not cleared"
-			// A stage that timed out never clears.
-			hard = hard || s.Native() && expired && status.MustAnswer
 		default:
 			s.admit(&d, status, e, now, used[status.Name])
 			ready = ready || status.Status == "ready"
@@ -429,10 +428,12 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 		if needs {
 			pending = true
-			switch status.Status {
-			case "timed_out", "unavailable", "budget":
-			case "waiting":
-				owed = owed || !expired
+			switch {
+			case !s.Native() || status.Status == "timed_out":
+			case status.Status == "unavailable" || status.Status == "budget":
+				refused = refused || status.MustAnswer
+			case behind && expired: // a stage that timed out never clears
+				hard = hard || status.MustAnswer
 			default:
 				owed = true
 			}
@@ -482,11 +483,13 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 	case !required:
 		d.Action, d.Reason = "blocked", "no required reviewer selected"
-	case hard:
+	case refused:
+		d.Action, d.Reason = "blocked", "a mandatory reviewer is unavailable or over budget"
+	case hard && !owed: // one reviewer's window says nothing about another's
 		d.Action, d.Reason = "blocked", "a mandatory reviewer missed the deadline"
 	case outBlocked != "" && denied:
 		d.Action, d.Reason = "blocked", "a required reviewer's account is out"+outBlocked
-	case expired && !(s.Native() && owed): // one reviewer's window says nothing about another's
+	case expired && !owed:
 		d.Action, d.Reason = "advance", "deadline elapsed with missing reviews"
 	case denied:
 		d.Action, d.Reason = "blocked", "a required reviewer is unavailable or over budget"
@@ -613,7 +616,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		// Until the stand-in is actually skipped, keep its stage open.
 		// A real answer still qualifies after a skip deadline.
 		if w := e.windowFor(other); w.action == TimeoutSkip && !round.Started.IsZero() &&
-			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w.duration, now)) {
+			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w.duration)) {
 			continue
 		}
 		return name, mode == "required"
@@ -834,15 +837,8 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 			return
 		}
 	}
-	if wait := time.Duration(cfg.SelfStart); s.Native() && wait > 0 && status.RequestedAt.IsZero() {
-		round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
-		from := round.Started
-		for _, at := range []time.Time{round.ConfirmationAfter, round.returned[name]} {
-			if at.After(from) {
-				from = at
-			}
-		}
-		if until := from.Add(wait); now.Before(until) {
+	if s.Native() && cfg.SelfStart > 0 && status.RequestedAt.IsZero() {
+		if until := s.askAfter(s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head], name); now.Before(until) {
 			status.Status, status.Window, status.RetryAfter = "cooldown", "time to start by itself", until
 			status.Reason = "asked at " + until.UTC().Format(time.RFC3339) + " unless it starts by itself"
 			d.recheck(until, now)

@@ -88,7 +88,8 @@ func TestExtraSelectorMakesARuleNarrower(t *testing.T) {
 	label := Rule{ID: "label", Scope: Scope{Repo: "o/r", Label: "docs"}, Reviewers: map[string]Selection{"cubic": {Mode: "off"}}}
 	one := Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{1}}, OnePass: new(bool)}
 	some := Rule{ID: "some", Scope: Scope{Repo: "o/r", PRs: []int{1, 2}}, OnePass: new(bool)}
-	for _, rules := range [][]Rule{{branch, label, one, some}, {some, one, label, branch}} {
+	twice := Rule{ID: "twice", Scope: Scope{Repo: "o/r", PRs: []int{1, 1}, Branch: "main"}, OnePass: new(bool)}
+	for _, rules := range [][]Rule{{branch, label, twice, one, some}, {some, one, twice, label, branch}} {
 		j, _ := nativeJournal(t)
 		var order []string
 		for _, r := range rules {
@@ -97,7 +98,7 @@ func TestExtraSelectorMakesARuleNarrower(t *testing.T) {
 		for _, r := range j.s.Policy.Rules {
 			order = append(order, r.ID)
 		}
-		if !slices.Equal(order, []string{"all", "label", "branch", "some", "one"}) {
+		if !slices.Equal(order, []string{"all", "label", "branch", "some", "one", "twice"}) {
 			t.Fatal("the narrower rule does not win", order)
 		}
 	}
@@ -422,6 +423,131 @@ func TestOneTimeoutLeavesTheOthersTheirWindow(t *testing.T) {
 	why(t, j.s, p.Target, j.s.Now.Add(40*time.Minute), "wait")
 	why(t, j.s, p.Target, j.s.Now.Add(70*time.Minute), "review")
 	why(t, j.s, p.Target, j.s.Now.Add(2*time.Hour), "blocked")
+}
+
+// ask reserves and posts name's command on p, and returns when.
+func (j *journal) ask(p Pull, name string) time.Time {
+	j.t.Helper()
+	j.record(Event{Reserve: &Request{p.Target, name}})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: int64(1000 + j.s.Seq), CreatedAt: sent, Actor: "me"}})
+	return sent
+}
+
+func (j *journal) edit(name string, change func(*Reviewer)) {
+	j.t.Helper()
+	r := j.s.Policy.Reviewers[name]
+	change(&r)
+	j.record(Event{ReviewerEdit: &ReviewerEdit{Name: name, Set: r}})
+}
+
+// A window that ended stays ended, whatever the reviewer does elsewhere.
+func TestSkippedReviewerIsNotAskedLater(t *testing.T) {
+	j, p := nativeJournal(t)
+	window := Duration(30 * time.Minute)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &window, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: j.s.Now}}})
+	other := p
+	other.PR = 2
+	j.at = 40 * time.Minute
+	j.record(Event{Pull: &other, Snapshot: true})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	sent := j.ask(other, "rabbit")
+	for _, after := range []time.Duration{time.Minute, 16 * time.Minute, time.Hour} {
+		why(t, j.s, p.Target, sent.Add(after), "done")
+	}
+}
+
+func TestLostRequestGivesItsSlotBack(t *testing.T) {
+	j, p := nativeJournal(t)
+	forever := Duration(0)
+	j.record(set(Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Reviewers: map[string]Selection{"codex": gate}, Deadline: &forever}),
+		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate}}))
+	sent := j.ask(p, "codex")
+	j.edit("codex", func(r *Reviewer) { r.Slots = 1 })
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	why(t, j.s, next.Target, sent.Add(50*time.Minute), "wait")
+	why(t, j.s, next.Target, sent.Add(70*time.Minute), "review")
+	why(t, j.s, next.Target, sent.Add(48*time.Hour), "blocked")
+}
+
+func TestLowerLimitCountsWhatIsAlreadyOut(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.Slots, r.Lease = 2, Duration(time.Hour) })
+	window := Duration(2 * time.Hour)
+	j.record(set(Rule{ID: "slow", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Deadline: &window}))
+	sent := j.ask(p, "codex")
+	j.edit("codex", func(r *Reviewer) { r.Slots = 1 })
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	why(t, j.s, next.Target, sent.Add(61*time.Minute), "review")
+}
+
+func TestSlotLastsAsLongAsTheAnswerMayTake(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.Slots, r.Lease = 1, Duration(2*time.Hour) })
+	next := p
+	next.PR = 2
+	req := Request{p.Target, "codex"}
+	j.record(Event{Pull: &next, Snapshot: true}, Event{Reserve: &req})
+	id := j.s.Seq
+	j.at = 10 * time.Minute
+	posted := j.s.Now.Add(10 * time.Minute)
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: id, CommentID: 5, CreatedAt: posted, Actor: "me"}})
+	if j.s.NextCommand("codex", posted.Add(29*time.Minute)) != nil {
+		t.Fatal("gave the slot away while the first request could still be answered")
+	}
+	if c := j.s.NextCommand("codex", posted.Add(30*time.Minute)); c == nil || c.PR != 2 {
+		t.Fatal("the slot was not free after the first request timed out", c)
+	}
+}
+
+func TestMandatoryReviewerOutlastsOthers(t *testing.T) {
+	short := Duration(5 * time.Minute)
+	t.Run("a mandatory one times out first", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		j.s.Until["rabbit"] = j.s.Now.Add(40 * time.Minute)
+		j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}))
+		at := j.s.Now.Add(41 * time.Minute)
+		why(t, j.s, p.Target, at, "review")
+		if j.s.NextCommand("rabbit", at) == nil {
+			t.Fatal("codex timing out stopped a request to rabbit")
+		}
+	})
+	t.Run("over budget", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		cents, limit := int64(100), int64(10)
+		j.edit("cubic", func(r *Reviewer) { r.EstimateCents = &cents })
+		j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate, "codex": {Mode: "required"}}}),
+			set(Rule{ID: "short", Scope: Scope{Repo: "o/r"}, Deadline: &short, DeadlineFor: "codex"}))
+		zero := int64(0)
+		j.edit("codex", func(r *Reviewer) { r.EstimateCents = &zero })
+		j.record(set(Rule{ID: "cap", Scope: Scope{Repo: "o/r"}, BudgetCents: &limit}))
+		why(t, j.s, p.Target, j.s.Now.Add(10*time.Minute), "blocked")
+	})
+	t.Run("a later stage started by itself", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		last := gate
+		last.Stage = 1
+		j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "cubic": last}}),
+			set(Rule{ID: "short", Scope: Scope{Repo: "o/r"}, Deadline: &short, DeadlineFor: "cubic"}))
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "running", Observed: j.s.Now}}})
+		at := j.s.Now.Add(10 * time.Minute)
+		if why(t, j.s, p.Target, at, "review"); j.s.NextCommand("codex", at) == nil {
+			t.Fatal("the later stage's window ran out before the first was asked")
+		}
+	})
+}
+
+func TestSelfStartIsNotPartOfTheWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.SelfStart = Duration(time.Hour) })
+	why(t, j.s, p.Target, j.s.Now.Add(50*time.Minute), "wait")
+	why(t, j.s, p.Target, j.s.Now.Add(70*time.Minute), "review")
 }
 
 func TestReviewerMayStartByItself(t *testing.T) {

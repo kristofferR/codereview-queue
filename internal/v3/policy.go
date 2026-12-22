@@ -49,7 +49,8 @@ type Reviewer struct {
 	Slots         int      `json:"slots,omitempty"`
 	Interval      Duration `json:"interval,omitempty"`
 	EstimateCents *int64   `json:"estimate_cents,omitempty"`
-	// Lease is how long a sent command holds a slot without an answer.
+	// Lease is how long a request holds a slot without an answer. A native
+	// journal gives a limited reviewer an hour when it is zero.
 	Lease Duration `json:"lease,omitempty"`
 	// SelfStart is how long to let the reviewer begin by itself before it
 	// is asked. Zero asks at once.

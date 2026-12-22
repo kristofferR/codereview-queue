@@ -115,10 +115,15 @@ func (s *State) metered(name string) bool {
 	return s.Imported != nil && name == s.Imported.Primary
 }
 
-// slotLease is how long a sent command keeps a limited reviewer's slot.
+// slotLease is how long a request keeps a limited reviewer's slot. A native
+// journal always has one, or a lost request would block everyone else's.
 func (s *State) slotLease(name string) time.Duration {
 	if s.Native() {
-		return time.Duration(s.Policy.Reviewers[name].Lease)
+		cfg := s.Policy.Reviewers[name]
+		if cfg.Slots > 0 && cfg.Lease == 0 {
+			return time.Hour
+		}
+		return time.Duration(cfg.Lease)
 	}
 	if s.metered(name) {
 		return time.Duration(s.Imported.InflightTimeout)
@@ -285,7 +290,8 @@ func (s Scope) rank() []int {
 	case s.Repo != "":
 		tier = 1
 	}
-	return []int{tier, -len(s.PRs), picks}
+	prs := slices.Compact(slices.Sorted(slices.Values(s.PRs)))
+	return []int{tier, -len(prs), picks}
 }
 
 // place applies an edit to a native policy. A rule keeps its position
@@ -352,44 +358,96 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 }
 
 // nativeDeadline ends a reviewer's response window. The window runs from the
-// request. Before that it runs from when the reviewer could first be asked,
-// so waiting for an allowance, a slot or an earlier stage uses none of it.
-func (s *State) nativeDeadline(r *Round, name string, window Duration, opened, now time.Time) time.Time {
+// request. Before that it runs from when the reviewer's stage opened, and
+// stands still while the reviewer cannot be asked. Nothing that happens after
+// it ended can open it again.
+func (s *State) nativeDeadline(r *Round, name string, window Duration, opened time.Time) time.Time {
 	a := r.attempts[name]
 	from := latest(r.Started, r.returned[name], a.requested)
-	if a.requested.IsZero() || a.current.result == "retry" {
-		cfg := s.Policy.Reviewers[name]
-		from = latest(from, opened, s.Until[name], s.slotFree[name])
-		if cfg.Interval > 0 {
-			from = latest(from, s.Last[name].Add(time.Duration(cfg.Interval)))
+	if !a.requested.IsZero() && a.current.result != "retry" {
+		return from.Add(time.Duration(window))
+	}
+	from = latest(from, opened, s.askAfter(r, name))
+	end := from.Add(time.Duration(window))
+	for _, b := range s.busy[name] {
+		if !b.from.Before(end) {
+			break
 		}
-		if cfg.Slots > 0 && s.occupied(now)[name].count >= cfg.Slots {
-			from = latest(from, now)
+		if b.to.After(from) {
+			end = end.Add(b.to.Sub(latest(b.from, from)))
 		}
 	}
-	return from.Add(time.Duration(window))
+	return end
+}
+
+// askAfter is when a reviewer that may start by itself has had its chance.
+func (s *State) askAfter(r *Round, name string) time.Time {
+	return latest(r.Started, r.ConfirmationAfter, r.returned[name]).Add(time.Duration(s.Policy.Reviewers[name].SelfStart))
 }
 
 func latest(times ...time.Time) time.Time {
 	return slices.MaxFunc(times, time.Time.Compare)
 }
 
-// take gives req a review slot until its lease ends. Zero has no end.
-func (s *State) take(req Request, until time.Time) {
-	s.inFlight[req] = until
-	if n := s.Policy.Reviewers[req.Reviewer].Slots; n > 0 {
-		if used := s.occupied(s.Now)[req.Reviewer]; used.count >= n {
-			s.slotFree[req.Reviewer] = latest(s.Now, used.until)
+// nativeLease is when a request sent at the given time gives its slot back.
+func (s *State) nativeLease(name string, sent time.Time, window Duration) time.Time {
+	var end time.Time
+	if window > 0 {
+		end = sent.Add(time.Duration(window))
+	}
+	if lease := s.slotLease(name); lease > 0 && (end.IsZero() || sent.Add(lease).Before(end)) {
+		end = sent.Add(lease)
+	}
+	return end
+}
+
+// span is a time a reviewer could not be asked, by an allowance, its pacing
+// or because every slot was taken. An open one ends when that is expected to.
+type span struct{ from, to time.Time }
+
+func (s *State) noteBusy() {
+	for name, cfg := range s.Policy.Reviewers {
+		until := s.availableAt(name)
+		if cfg.Slots > 0 {
+			var ends []time.Time
+			for req, end := range s.inFlight {
+				if req.Reviewer != name {
+					continue
+				}
+				if end.IsZero() { // sent before the limit was set
+					end = s.Now.Add(s.slotLease(name))
+					s.inFlight[req] = end
+				}
+				if end.After(s.Now) {
+					ends = append(ends, end)
+				}
+			}
+			if n := len(ends) - cfg.Slots; n >= 0 {
+				slices.SortFunc(ends, time.Time.Compare)
+				until = latest(until, ends[n])
+			}
+		}
+		spans := s.busy[name]
+		if n := len(spans) - 1; n >= 0 && spans[n].to.After(s.Now) {
+			spans[n].to = latest(until, s.Now)
+		} else if until.After(s.Now) {
+			s.busy[name] = append(s.trimmed(spans), span{s.Now, until})
 		}
 	}
 }
 
-func (s *State) release(req Request) {
-	n := s.Policy.Reviewers[req.Reviewer].Slots
-	if _, held := s.ReviewSlot(req, s.Now); held && n > 0 && s.occupied(s.Now)[req.Reviewer].count >= n {
-		s.slotFree[req.Reviewer] = s.Now
+// trimmed drops what ended before any open round began.
+func (s *State) trimmed(spans []span) []span {
+	if len(spans) < 100 {
+		return spans
 	}
-	delete(s.inFlight, req)
+	oldest := s.Now
+	for _, j := range s.Jobs {
+		if at := j.Rounds[j.Pull.Head].Started; !j.Pull.Closed && s.Owns(j.Pull.Repo) && !at.IsZero() && at.Before(oldest) {
+			oldest = at
+		}
+	}
+	return slices.DeleteFunc(spans, func(b span) bool { return b.to.Before(oldest) })
 }
 
 // noteAccounts keeps a native journal's record of which reviewer accounts

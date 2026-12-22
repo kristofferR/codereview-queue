@@ -173,7 +173,7 @@ func (s *State) retireUnanswered(j *Job, reviewer string, back time.Time) {
 			delete(s.pending, id)
 		}
 	}
-	s.release(req)
+	delete(s.inFlight, req)
 	a.requested = time.Time{}
 	s.reduce(req, &a)
 	round.attempts[reviewer] = a

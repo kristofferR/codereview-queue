@@ -344,7 +344,7 @@ func (s *State) reduce(req Request, a *attempt) {
 		}
 		a.requested = time.Time{}
 	}
-	s.release(req)
+	delete(s.inFlight, req)
 	delete(s.pending, a.handoff)
 }
 
@@ -518,7 +518,7 @@ type State struct {
 	repoPolicy map[string]uint64    // and for one
 	answered   map[string]time.Time // newest answer per account
 	noticed    map[string]time.Time // and newest notice that it cannot review
-	slotFree   map[string]time.Time // when a reviewer with every slot taken has one again
+	busy       map[string][]span    // when each reviewer could not be asked, oldest first
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -530,7 +530,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, slotFree: map[string]time.Time{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -1185,7 +1185,7 @@ func (s *State) Accept(e Event) uint64 {
 				delete(s.inFlight, request)
 			}
 		}
-		s.take(*req, s.reviewLease(j, req.Reviewer, effective))
+		s.inFlight[*req] = s.reviewLease(j, req.Reviewer, effective)
 		s.pending[s.Seq] = *req
 		s.Last[req.Reviewer] = e.At
 		s.noteImportedFire(*req)
@@ -1204,18 +1204,24 @@ func (s *State) Accept(e Event) uint64 {
 		j.Rounds[e.Resolve.Head].legacyPass = nil
 		s.confirm(j)
 	}
+	if s.Native() {
+		s.noteBusy()
+	}
 	return s.Seq
 }
 
 // Finite handoffs keep their lease. A temporary exemption only reserves
 // capacity until the first applicable deadline after the exemption ends.
 func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
+	if s.Native() {
+		return s.nativeLease(name, s.Now, e.windowFor(name).duration)
+	}
 	round := j.Rounds[j.Pull.Head]
 	finite := e.windowFor(name).duration > 0
 	for at := s.Now; ; {
 		var until time.Time
 		if w := e.windowFor(name); w.duration > 0 {
-			until = s.reviewDeadline(round, name, w.duration, at)
+			until = s.reviewDeadline(round, name, w.duration)
 			if until.Before(at) {
 				until = at
 			}
@@ -1394,7 +1400,7 @@ func (s *State) acceptReview(r Review, external bool) {
 		if r.Result != "running" {
 			delete(s.pending, r.Handoff)
 			if round.attempts[r.Reviewer].handoff == r.Handoff {
-				s.release(r.Request)
+				delete(s.inFlight, r.Request)
 			}
 		}
 		return
@@ -1448,7 +1454,7 @@ func (s *State) acceptReview(r Review, external bool) {
 		if r.Result != "running" {
 			delete(s.pending, r.Handoff)
 			if a.handoff == r.Handoff {
-				s.release(r.Request)
+				delete(s.inFlight, r.Request)
 			}
 		}
 		return

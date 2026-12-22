@@ -185,7 +185,9 @@ func (c *control) meet(ctx context.Context, repo string, pr int, branch string) 
 	defer cancel()
 	known := func() (known bool) {
 		c.store.Read(func(s *v3.State) {
-			known = s.Jobs[v3.Key(repo, pr)] != nil
+			j := s.Jobs[v3.Key(repo, pr)]
+			// GitHub just called it open, so a closed one was reopened.
+			known = j != nil && (branch == "" || !j.Pull.Closed)
 			for _, j := range s.Jobs {
 				known = known || pr == 0 && onBranch(j.Pull, repo, branch)
 			}
@@ -221,8 +223,8 @@ func (c *control) meet(ctx context.Context, repo string, pr int, branch string) 
 const branchPatience = 10 * time.Second
 
 type branchLookup struct {
-	at   time.Time
-	pull func() (int, error)
+	answered time.Time // zero while GitHub is being asked
+	pull     func() (int, error)
 }
 
 // branchPull asks GitHub which pull request a branch has. Everyone who asks
@@ -231,17 +233,24 @@ func (c *control) branchPull(ctx context.Context, repo, branch string) (int, err
 	if until := c.intake.Status().BlockedUntil; time.Now().Before(until) {
 		return 0, errors.New("GitHub allows no more reads until " + until.UTC().Format(time.RFC3339))
 	}
-	key, now := repo+" "+branch, time.Now()
+	key := repo + " " + branch
 	c.mu.Lock()
-	maps.DeleteFunc(c.branches, func(_ string, l branchLookup) bool { return now.Sub(l.at) >= branchPatience })
-	l, asked := c.branches[key]
-	if !asked {
+	maps.DeleteFunc(c.branches, func(_ string, l *branchLookup) bool {
+		return !l.answered.IsZero() && time.Since(l.answered) >= branchPatience
+	})
+	l := c.branches[key]
+	if l == nil {
+		l = new(branchLookup)
 		shared := context.WithoutCancel(ctx) // the others still want it
-		l = branchLookup{now, sync.OnceValues(func() (int, error) {
+		l.pull = sync.OnceValues(func() (int, error) {
 			ctx, cancel := context.WithTimeout(shared, 30*time.Second)
 			defer cancel()
-			return github.OpenPull(ctx, c.active.client, repo, branch)
-		})}
+			pr, err := github.OpenPull(ctx, c.active.client, repo, branch)
+			c.mu.Lock()
+			l.answered = time.Now()
+			c.mu.Unlock()
+			return pr, err
+		})
 		c.branches[key] = l
 	}
 	c.mu.Unlock()

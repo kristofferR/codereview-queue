@@ -579,7 +579,7 @@ func TestFirstRead(t *testing.T) {
 	for name, tc := range map[string]struct {
 		query string
 		reads int32
-	}{"number": {"pr=1", 1}, "branch": {"branch=feature", 1}, "reused": {"branch=feature", 1}, "none": {"branch=nothing-open", 0}} {
+	}{"number": {"pr=1", 1}, "branch": {"branch=feature", 1}, "reused": {"branch=feature", 1}, "reopened": {"branch=feature", 1}, "none": {"branch=nothing-open", 0}} {
 		t.Run(name, func(t *testing.T) { // short, a socket path has a limit
 			query, reads := tc.query, tc.reads
 			dir, gw := filepath.Join(t.TempDir(), "w"), new(branchGateway)
@@ -601,8 +601,13 @@ func TestFirstRead(t *testing.T) {
 			})
 			defer stop()
 			cli(t, dir, "repos", "add", "o/r")
-			if name == "reused" { // nobody has noticed yet that this one was merged
+			if name == "reused" || name == "reopened" {
+				// Nobody has noticed yet that the first of these was merged, and
+				// that the other one is open again.
 				old := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 5, Head: strings.Repeat("b", 40)}, Branch: "feature", HeadRepo: "o/r"}
+				if name == "reopened" {
+					old.PR, old.Closed = 1, true
+				}
 				if err := c.store.Apply(v3.Event{Snapshot: true, Pull: &old}); err != nil {
 					t.Fatal(err)
 				}

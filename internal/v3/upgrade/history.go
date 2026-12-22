@@ -189,12 +189,6 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 				if j.RetryAt = r.RetryAt.UTC(); r.HeldRetryAt.After(j.RetryAt) {
 					j.RetryAt = r.HeldRetryAt.UTC()
 				}
-			case "fired":
-				// Nobody has acknowledged it. 2.x would have waited this long
-				// and then asked again.
-				if lease := time.Duration(set.Reviewers[h.Primary].Lease); r.CommandID > 0 && !r.CoOnly && !r.FiredAt.IsZero() {
-					j.Queued, j.Sequence, j.RetryAt = true, r.Seq, r.FiredAt.UTC().Add(lease)
-				}
 			case "completed", "expired", "abandoned":
 				j.Finalized = !r.ReviewersChanged
 			}
@@ -206,7 +200,12 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 			if r.Token != "" { // a finished round keeps an old one
 				uncertain(key)
 			}
-		case "fired", "reviewing": // the commands below stay unanswered
+		case "fired":
+			if r.CommandID > 0 && !r.CoOnly {
+				// Only 2.x knows how to go on from here, and does within minutes.
+				h.Blockers = append(h.Blockers, fmt.Sprintf("%s was just asked for on %s and has not reacted yet. Start 2.x again until crq status shows it reviewing or waiting to retry", h.Primary, key))
+			}
+		case "reviewing": // the commands below stay unanswered
 		case "completed", "expired", "abandoned":
 		default:
 			return nil, fmt.Errorf("%s is in an unknown state %q", key, r.Phase)

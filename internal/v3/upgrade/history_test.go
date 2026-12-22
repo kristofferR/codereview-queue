@@ -59,10 +59,6 @@ func TestHistoryKeepsWhatWasAsked(t *testing.T) {
 			round(1, "reviewing", object{"command_id": 11, "fired_at": at(20), "cobots": object{"chatgpt-codex-connector": object{"command_id": 12, "commanded_at": at(21)}}}),
 			v3.ImportedJob{Head: "abcdef123", Commands: []v3.ImportedCommand{asked("coderabbit", 11, 20), asked("codex", 12, 21)}},
 		},
-		"asked, and no sign of life yet": {
-			round(1, "fired", object{"command_id": 11, "fired_at": at(50)}),
-			v3.ImportedJob{Head: "abcdef123", Queued: true, Sequence: 4, RetryAt: at(65), Commands: []v3.ImportedCommand{asked("coderabbit", 11, 50)}},
-		},
 		"a finished round keeps its old reservation": {
 			round(1, "completed", object{"command_id": 11, "fired_at": at(20), "token": "old"}),
 			v3.ImportedJob{Head: "abcdef123", Finalized: true, Commands: []v3.ImportedCommand{asked("coderabbit", 11, 20)}},
@@ -212,6 +208,7 @@ func TestHistoryWaitsForRunningWork(t *testing.T) {
 		"one without a round":             {"dispatches": object{"o/r#1": alive}},
 		"an agent between two calls":      {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
 		"an agent where nobody looks":     {"work_claims": object{"p/o/r#1": object{}, "p/unlisted#1": object{"by": "o/r#1", "expires_at": at(90)}}},
+		"a request nobody reacted to":     {"rounds": object{"o/r#1": round(1, "fired", object{"command_id": 11, "fired_at": at(50)}), "o/r#2": round(2, "fired", object{"co_only": true, "command_id": 12, "fired_at": at(50)})}},
 		"a comment sent elsewhere":        {"v2_pending_writes": object{"o/r#1": object{"repo": "p/other", "pr": 3}, "moved": object{"repo": "o/moved", "pr": 4}}},
 		"one on a merged pull request":    {"v2_pending_writes": object{"w": object{"repo": "o/r", "pr": 1, "merged": true}}},
 		"one that a merge caught up with": {"v2_pending_writes": object{"w": object{"repo": "o/r", "pr": 1}}, "archive": []object{round(1, "abandoned", object{"note": "merged"})}},

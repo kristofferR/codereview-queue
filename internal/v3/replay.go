@@ -17,8 +17,9 @@ const (
 // transferred repository. Version 20 records when an account came back, and
 // which check runs reported an account that could not review. Version 21 can
 // own its settings: repositories, reviewers, filters and account status. It
-// can also start from a Snapshot, and records which pull requests merged and
-// which ones the writer merged itself.
+// can also start from a Snapshot, records which pull requests merged and
+// which ones the writer merged itself, and closes a finding once the bot
+// removes it from its summary comment.
 const JournalVersion = 21
 
 // Replay uses only recorded inputs and time. No config, credentials or

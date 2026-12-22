@@ -1110,3 +1110,36 @@ func TestDeclineReplyRequiresOurCommentAndTheOriginalBot(t *testing.T) {
 		}
 	}
 }
+
+// Qodo keeps one comment for every run. Its date, not the comment's, says
+// when it answered for an earlier commit.
+func TestReusedSummaryWitnessesItsLatestRunOnAnEarlierHead(t *testing.T) {
+	const reviewed = "728f536129a458a68de82b1697242b50f40afcba"
+	body, err := os.ReadFile("../../dialect/testdata/v3/qodo-findings.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := time.Date(2026, 12, 22, 20, 3, 0, 0, time.UTC)
+	p := pullPage()
+	p["comments"] = connectionOf(fields{"fullDatabaseId": 7, "author": fields{"__typename": "Bot", "login": "qodo-code-review"},
+		"createdAt": run.Add(-time.Hour), "updatedAt": run.Add(time.Hour), "body": string(body)})
+	cfg := v3.Policy{Reviewers: catalog.Reviewers()}
+	observe := func() (v3.Pull, []v3.Review) {
+		t.Helper()
+		pull, reviews, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, cfg, "org/app", 7, run.Add(2*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pull, reviews
+	}
+	pull, reviews := observe()
+	if w := pull.Prior["qodo"]; len(reviews) != 0 || len(pull.Summaries) != 0 || w.Head != reviewed || !w.Observed.Equal(run) {
+		t.Fatalf("prior = %+v, reviews = %+v", w, reviews)
+	}
+	p["headRefOid"] = reviewed
+	delete(p, "commits")
+	if pull, reviews = observe(); len(pull.Prior) != 0 || len(reviews) != 1 || reviews[0].Result != "findings" || reviews[0].Unbound ||
+		!slices.Equal(pull.Summaries, []int64{7}) {
+		t.Fatalf("current review = %+v, prior = %+v", reviews, pull.Prior)
+	}
+}

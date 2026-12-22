@@ -1,0 +1,15 @@
+{
+  "head_sha": "30910531839d00ed8a63535250a4780b3d14a33d",
+  "app": {
+    "slug": "gitar-bot"
+  },
+  "name": "Gitar",
+  "started_at": "2026-12-15T17:59:48Z",
+  "completed_at": null,
+  "status": "in_progress",
+  "conclusion": "",
+  "output": {
+    "title": "Working",
+    "summary": ""
+  }
+}

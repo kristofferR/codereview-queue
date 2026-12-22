@@ -1,0 +1,15 @@
+{
+  "head_sha": "cd7bcf3bc3f04b1c8d7ad891efbf9fb61bbd2649",
+  "app": {
+    "slug": "codzee-app"
+  },
+  "name": "Codzee review",
+  "started_at": "2026-11-04T11:38:24Z",
+  "completed_at": "2026-11-04T11:43:31Z",
+  "status": "completed",
+  "conclusion": "failure",
+  "output": {
+    "title": "⛔ 2 findings open · 3 findings",
+    "summary": "This PR adds Ollama local inference support to the CLI, enabling offline question-answering and wiki compilation with source citations. It introduces the Ollama provider with daemon verification, cont"
+  }
+}

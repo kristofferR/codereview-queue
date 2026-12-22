@@ -804,3 +804,25 @@ func TestReturnedAccountIgnoresItsBillingCheck(t *testing.T) {
 		t.Fatalf("a billing check from before the return still blocks: %+v, %v", r, err)
 	}
 }
+
+// Qodo answers in an issue comment. An answer that lands after the writer
+// reserved the request still has to stop the command.
+func TestPublishedReviewStopsARedundantCommand(t *testing.T) {
+	const reviewed = "f1c8ee86757429fbc5ca5222fa4c493ee98a2953"
+	for file, want := range map[string]string{"qodo-clean.md": Blocked, "qodo-billing.md": Posted} {
+		body, err := os.ReadFile("../../dialect/testdata/v3/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, f := fixture("qodo-oss")
+		at := j.StartedAt.Add(time.Minute)
+		c := comment(strings.NewReplacer(reviewed, j.Head, "Dec 22, 2026 20:20 UTC", at.UTC().Format("Jan 2, 2006 15:04 UTC")).Replace(string(body)), at)
+		c["author"] = data{"__typename": "Bot", "login": dialect.NormalizeBotName(j.ReviewerConfig.Login)}
+		c["viewerDidAuthor"] = false
+		f.pull["comments"] = page(c)
+		j.AccountBack = at.Add(time.Second) // an ended subscription was renewed
+		if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != want || (want == Posted) != (f.sends == 1) {
+			t.Errorf("%s: %+v, %v", file, r, err)
+		}
+	}
+}

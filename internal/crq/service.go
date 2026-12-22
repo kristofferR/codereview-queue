@@ -483,7 +483,7 @@ type EnqueueResult struct {
 
 // errNotAdministered refuses a pull-request comment on a repository the token
 // user does not administer.
-var errNotAdministered = errors.New("crq posts only on repositories you administer")
+var errNotAdministered = ghapi.ErrNotAdministered
 
 // administers reports whether the token user administers repo. crq speaks as
 // that user, so it posts only where the user runs the project.

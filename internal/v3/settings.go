@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -369,13 +370,12 @@ func (s *State) nativeDeadline(r *Round, name string, window Duration, opened ti
 	}
 	from = latest(from, opened, s.askAfter(r, name))
 	end := from.Add(time.Duration(window))
-	for _, b := range s.busy[name] {
+	spans := s.busy[name]
+	for _, b := range spans[sort.Search(len(spans), func(i int) bool { return spans[i].to.After(from) }):] {
 		if !b.from.Before(end) {
 			break
 		}
-		if b.to.After(from) {
-			end = end.Add(b.to.Sub(latest(b.from, from)))
-		}
+		end = end.Add(b.to.Sub(latest(b.from, from)))
 	}
 	return end
 }
@@ -436,12 +436,13 @@ func (s *State) noteBusy() {
 	}
 }
 
-// trimmed drops what ended before any open round began.
+// trimmed drops what ended before any open round began. A closed pull request
+// can reopen and needs its own, so the last month always stays.
 func (s *State) trimmed(spans []span) []span {
-	if len(spans) < 100 {
+	oldest := s.Now.Add(-30 * 24 * time.Hour)
+	if len(spans) == 0 || !spans[0].to.Before(oldest) {
 		return spans
 	}
-	oldest := s.Now
 	for _, j := range s.Jobs {
 		if at := j.Rounds[j.Pull.Head].Started; !j.Pull.Closed && s.Owns(j.Pull.Repo) && !at.IsZero() && at.Before(oldest) {
 			oldest = at

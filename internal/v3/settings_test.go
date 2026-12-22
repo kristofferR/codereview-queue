@@ -416,6 +416,52 @@ func TestLaterStageHasItsOwnWindow(t *testing.T) {
 	}
 }
 
+// The second stage opened when the first was skipped, and stays over.
+func TestLateAnswerDoesNotReopenTheNextStage(t *testing.T) {
+	j, p := nativeJournal(t)
+	five := Duration(5 * time.Minute)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "cubic": last}, Deadline: &five}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &five, DeadlineFor: "codex", OnTimeout: TimeoutSkip}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	why(t, j.s, p.Target, start.Add(6*time.Minute), "review")
+	why(t, j.s, p.Target, start.Add(11*time.Minute), "blocked")
+	j.at = 12 * time.Minute
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: start.Add(12 * time.Minute)}}})
+	if d := why(t, j.s, p.Target, start.Add(13*time.Minute), "blocked"); reviewer(d, "codex").Status != "clean" {
+		t.Fatal("lost the late answer", d.Reviewers)
+	}
+}
+
+func TestReopenedPullKeepsItsPauses(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	j.s.busy["rabbit"] = []span{{start.Add(time.Minute), start.Add(16 * time.Minute)}}
+	j.at = 35 * time.Minute
+	clean := []Review{{Request: Request{p.Target, "rabbit"}, Result: "clean", Observed: start.Add(35 * time.Minute)}}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: clean})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	closed := p
+	closed.Closed = true
+	j.record(Event{Pull: &closed, Snapshot: true, Reviews: clean})
+	for range 150 {
+		j.at += time.Hour
+		j.s.Until["rabbit"] = base.Add(j.at + 10*time.Minute)
+		j.record(set(Rule{ID: "noise", Scope: Scope{Repo: "o/two"}, OnePass: new(bool)}))
+	}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: clean})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	j.at += 60 * 24 * time.Hour
+	j.s.Until["rabbit"] = base.Add(j.at + 10*time.Minute)
+	closed.Closed = true
+	j.record(Event{Pull: &closed, Snapshot: true, Reviews: clean})
+	if n := len(j.s.busy["rabbit"]); n != 1 {
+		t.Fatal("old spans are never dropped", n)
+	}
+}
+
 func TestOneTimeoutLeavesTheOthersTheirWindow(t *testing.T) {
 	j, p := nativeJournal(t)
 	j.s.Until["rabbit"] = j.s.Now.Add(time.Hour)

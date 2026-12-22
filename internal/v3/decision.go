@@ -392,8 +392,12 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			status.Status = review.result
 			status.AnsweredHead = p.Head
 			answeredGate = answeredGate || needs
-			if needs {
-				cleared = latest(cleared, review.answered)
+			if needs { // a late answer does not reopen the next stage
+				at := review.answered
+				if deadline != nil && deadline.Before(at) {
+					at = *deadline
+				}
+				cleared = latest(cleared, at)
 			}
 			continue
 		case needs && w.action == TimeoutSkip && deadline != nil && !now.Before(*deadline):

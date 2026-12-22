@@ -91,6 +91,8 @@ func ReviewLabelsFor(bot, body string) ReviewLabels {
 		return singleScaleLabels(body, macroscopeScale)
 	case "greptile-apps":
 		return greptileLabels(body)
+	case "codzee-app":
+		return codzeeLabels(body)
 	default:
 		return ReviewLabels{}
 	}

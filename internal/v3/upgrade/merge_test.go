@@ -144,12 +144,19 @@ func TestMergeKeepsRequestsAndClaimsApart(t *testing.T) {
 		v3.Review{Request: v3.Request{Reviewer: "coderabbit"}, Result: "clean"})
 	receipt := b.apply(v3.Event{Work: &v3.WorkEvent{Target: three, Action: "claim", Host: "agent-1", Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: sha(3)}})
 
-	snap, after := join(t, none(), a, b)
+	// GitHub has this one, and its answer was lost. The marker in the comment
+	// is all that finds it again.
+	lost := b.apply(v3.Event{Reserve: &v3.Request{Target: b.see(4, 6), Reviewer: "codex"}})
+
+	snap, after := join(t, none(), a, b) // which compares the text of every request
 	handoffs := map[uint64]v3.Request{}
 	for _, c := range snap.Commands {
 		handoffs[c.Handoff] = c.Request
 	}
-	if len(handoffs) != 3 || len(snap.Pending) != 2 {
+	if c := after.Commands()[len(snap.Commands)-1]; c.Repo != "o/b" || c.Handoff == lost || c.Marked != lost {
+		t.Errorf("the lost request is %d, posted as %d and now looked for as %d", c.Handoff, lost, c.Marked)
+	}
+	if len(handoffs) != 4 || len(snap.Pending) != 3 {
 		t.Fatalf("lost a request: %+v, pending %+v", handoffs, snap.Pending)
 	}
 	for _, p := range snap.Pending {

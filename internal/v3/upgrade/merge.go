@@ -115,7 +115,19 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		}
 
 		// Receipts are sequence numbers, and every journal counted from one.
+		// What was posted keeps the number it has there.
+		posted := make([]uint64, len(snap.Commands))
+		for i, c := range snap.Commands {
+			posted[i] = cmp.Or(c.Marked, c.Handoff)
+		}
 		renumber(reflect.ValueOf(snap).Elem(), out.Seq)
+		for i := range snap.Commands {
+			if c := &snap.Commands[i]; c.Handoff != posted[i] {
+				c.Marked = posted[i]
+			} else {
+				c.Marked = 0
+			}
+		}
 		out.Seq = snap.Seq
 		for key, j := range m.Jobs {
 			if j.Hold {

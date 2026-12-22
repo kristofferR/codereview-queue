@@ -579,6 +579,9 @@ type Receipt struct {
 	Offer
 	Handoff  uint64 `json:"handoff,omitempty"`
 	Replayed bool   `json:"replayed,omitempty"`
+	// Marked is the number in the comment on GitHub, where a migration gave
+	// the receipt another one.
+	Marked uint64 `json:"marked,omitempty"`
 }
 
 func (s *State) Receipt(id string) (Receipt, bool) {

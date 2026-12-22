@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
 
 // Change is something the new journal would do or say differently.
@@ -94,6 +95,21 @@ func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 				is, errAfter := after.ManualDecision(pull.Repo, pull.PR, now, w.Host, w.Receipt)
 				note(key, "claim", claim(was, errBefore), claim(is, errAfter))
 			}
+		}
+	}
+	// The new journal has to recognize every request that was posted.
+	type sent struct {
+		v3.Request
+		at time.Time
+	}
+	text := map[sent]string{}
+	for _, c := range after.Commands() {
+		text[sent{c.Request, c.ReservedAt}], _ = dispatch.RequestBody(c)
+	}
+	for _, src := range sources {
+		for _, c := range src.State.Commands() {
+			was, _ := dispatch.RequestBody(c)
+			note(c.Key(), c.Reviewer+" request", was, text[sent{c.Request, c.ReservedAt}])
 		}
 	}
 	for _, key := range after.Keys() {

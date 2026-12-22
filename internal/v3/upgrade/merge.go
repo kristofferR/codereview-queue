@@ -135,6 +135,13 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			answers(out.Answered, j)
 		}
 		out.Jobs = append(out.Jobs, snap.Jobs...)
+		for i := range snap.Commands {
+			// A refusal stands for the rules it was made under. The new number
+			// is not known yet.
+			if c := &snap.Commands[i]; c.Outcome != nil || c.PolicyRevision == snap.PolicyRevision {
+				c.PolicyRevision = 0
+			}
+		}
 		out.Commands = append(out.Commands, snap.Commands...)
 		out.Reports = append(out.Reports, snap.Reports...)
 		out.Pending = append(out.Pending, snap.Pending...)
@@ -176,6 +183,9 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	out.Policy = v3.Policy{Reviewers: reviewers, Rules: merged}
 	out.Seq++
 	out.PolicyRevision, out.PolicyBase, out.RepoPolicy = out.Seq, out.Seq, map[string]uint64{}
+	for i := range out.Commands {
+		out.Commands[i].PolicyRevision = cmp.Or(out.Commands[i].PolicyRevision, out.PolicyBase)
+	}
 	for i := range out.Jobs {
 		// The rules did not change for these agents, only their number.
 		if w := out.Jobs[i].Work; w != nil && !w.Acknowledged {

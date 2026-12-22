@@ -137,6 +137,9 @@ func TestMergeKeepsRequestsAndClaimsApart(t *testing.T) {
 	if b.ask(two, "codex", 200) != asked {
 		t.Fatal("the journals no longer use the same numbers")
 	}
+	refused := a.see(3, 5)
+	number := a.apply(v3.Event{Reserve: &v3.Request{Target: refused, Reviewer: "codex"}})
+	a.apply(v3.Event{Delivery: &v3.Delivery{Handoff: number, Status: "blocked", Reason: "reviewer already replied on this head"}})
 	three := b.see(2, 3, v3.Review{Request: v3.Request{Reviewer: "codex"}, Result: "findings", Findings: []v3.Finding{{ID: "f1", Title: "wrong", Head: sha(3)}}},
 		v3.Review{Request: v3.Request{Reviewer: "coderabbit"}, Result: "clean"})
 	receipt := b.apply(v3.Event{Work: &v3.WorkEvent{Target: three, Action: "claim", Host: "agent-1", Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: sha(3)}})
@@ -146,7 +149,7 @@ func TestMergeKeepsRequestsAndClaimsApart(t *testing.T) {
 	for _, c := range snap.Commands {
 		handoffs[c.Handoff] = c.Request
 	}
-	if len(handoffs) != 2 || len(snap.Pending) != 2 {
+	if len(handoffs) != 3 || len(snap.Pending) != 2 {
 		t.Fatalf("lost a request: %+v, pending %+v", handoffs, snap.Pending)
 	}
 	for _, p := range snap.Pending {

@@ -38,7 +38,7 @@ type testReportWriter struct {
 	onRead                  func() error
 }
 
-func (g *testReportWriter) CheckReportGateway(context.Context) error { return nil }
+func (g *testReportWriter) CheckWrites() error { return nil }
 
 func (g *testReportWriter) GraphQL(ctx context.Context, q string, vars map[string]any, out any) error {
 	if g.onRead != nil {
@@ -118,7 +118,7 @@ func (g *testReportWriter) FindAttemptJob(context.Context, string, string, int64
 	return gh.ActionsJob{HeadSHA: reportHead, Name: "Lint", ID: 43, RunID: 820, RunAttempt: 2}, nil
 }
 
-func (g *testReportWriter) start(t *testing.T, dir, summaries, cleanup, reruns string) (*control, func()) {
+func (g *testReportWriter) start(t *testing.T, dir string) (*control, func()) {
 	t.Helper()
 	return startWith(t, dir, func(c *control) {
 		scope := v3.Import{SHA256: strings.Repeat("1", 64), Repos: []string{"o/r"}, Primary: "audit", FenceID: "test", WriterHost: "local",
@@ -145,7 +145,7 @@ func (g *testReportWriter) start(t *testing.T, dir, summaries, cleanup, reruns s
 				t.Fatal(err)
 			}
 		}
-		c.active = &authority{scope: &scope, client: g, check: func(_ context.Context, target v3.Target, autofix bool) error {
+		c.active = &authority{owned: owns(scope.Repos...), client: g, check: func(_ context.Context, target v3.Target, autofix bool) error {
 			if target != pull.Target || autofix || g.checks.Add(1) == g.revokeAt.Load() {
 				return errors.New(privateDiagnostic)
 			}
@@ -170,9 +170,6 @@ func (g *testReportWriter) start(t *testing.T, dir, summaries, cleanup, reruns s
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := c.configureReports(t.Context(), summaries, cleanup, reruns); err != nil {
-			t.Fatal(err)
-		}
 	})
 }
 
@@ -194,36 +191,33 @@ func reportCLI(t *testing.T, dir string, expectErr bool, args ...string) reportV
 	return view
 }
 
-func reportChoice(t *testing.T, v reportView, kind string, enabled bool) reportOption {
+func reportChoice(t *testing.T, v reportView, kind string) reportOption {
 	t.Helper()
 	for _, opt := range v.Actions {
-		if opt.Kind == kind && opt.Enabled == enabled && opt.ValidReceipt() {
+		if opt.Kind == kind && opt.ValidReceipt() {
 			return opt
 		}
 	}
-	t.Fatalf("missing %s (enabled %t) in %+v", kind, enabled, v)
+	t.Fatalf("missing %s in %+v", kind, v)
 	return reportOption{}
 }
 
 func TestReportPermissions(t *testing.T) {
 	dir := t.TempDir()
 	g := new(testReportWriter)
-	c, stop := g.start(t, dir, "", "", "")
-	preview := reportChoice(t, reportCLI(t, dir, false), report.Create, false)
-	reportCLI(t, dir, true, "--apply", preview.Digest)
+	c, _ := g.start(t, dir)
+	preview := reportChoice(t, reportCLI(t, dir, false), report.Create)
 	rec := httptest.NewRecorder()
 	c.web("local").ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://local/api/report", strings.NewReader("{}")))
 	if rec.Code == http.StatusOK || g.calls.Load() != 0 {
-		t.Fatal("report enabled on dashboard or by default")
+		t.Fatal("a preview or the dashboard published a report")
 	}
 	if err := run(t.Context(), []string{"--agent-gateway", "report", "o/r", "1"}, nil, io.Discard); err == nil {
 		t.Fatal("report exposed via agent gateway")
 	}
-	stop()
-	_, stop = g.start(t, dir, "o/r", "", "")
 	reportCLI(t, dir, true, "--apply", preview.Digest, "--confirm", preview.Digest)
 	reportCLI(t, dir, true, "--model", "Example Model")
-	approved := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
+	approved := reportChoice(t, reportCLI(t, dir, false), report.Create)
 	payload, err := json.Marshal(v3.Event{Report: &approved.ReportGrant})
 	if err != nil {
 		t.Fatal(err)
@@ -238,14 +232,10 @@ func TestReportPermissions(t *testing.T) {
 	if v.Result == nil || v.Result.Status != report.Confirmed || v.Result.SummaryID != 711 || g.calls.Load() != 1 {
 		t.Fatalf("summary not confirmed: %+v", v)
 	}
-	cleanup := reportChoice(t, reportCLI(t, dir, false), report.Minimize, false)
-	reportCLI(t, dir, true, "--apply", cleanup.Digest)
-	stop()
-	g.start(t, dir, "", "o/r", "")
-	cleanup = reportChoice(t, reportCLI(t, dir, false), report.Minimize, true)
+	cleanup := reportChoice(t, reportCLI(t, dir, false), report.Minimize)
 	v = reportCLI(t, dir, false, "--apply", cleanup.Digest)
 	if v.Result == nil || v.Result.CommentID != 93 || g.calls.Load() != 2 {
-		t.Fatal("independent cleanup grant failed")
+		t.Fatal("cleanup by hand failed")
 	}
 	if v := reportCLI(t, dir, false); len(v.Actions) != 0 {
 		t.Fatal("already-minimized comment still offered")
@@ -258,8 +248,8 @@ func TestReportRecovery(t *testing.T) {
 			dir := t.TempDir()
 			g := &testReportWriter{ci: kind == report.Rerun}
 			g.lose = true
-			_, stop := g.start(t, dir, "o/r", "", "o/r")
-			a := reportChoice(t, reportCLI(t, dir, false), kind, true)
+			_, stop := g.start(t, dir)
+			a := reportChoice(t, reportCLI(t, dir, false), kind)
 			args := []string{"--apply", a.Digest}
 			v := reportCLI(t, dir, true, args...)
 			if v.Result == nil || v.Result.Status != report.Uncertain || v.Receipt == 0 {
@@ -271,7 +261,7 @@ func TestReportRecovery(t *testing.T) {
 			if err != nil || bytes.Contains(data, []byte("## Review status")) {
 				t.Fatalf("journal retained report body: %v", err)
 			}
-			g.start(t, dir, "", "", "")
+			g.start(t, dir)
 			if next := reportCLI(t, dir, false); next.Pending == nil || next.Pending.Digest != a.Digest || len(next.Actions) != 0 {
 				t.Fatal("restart lost reservation")
 			}
@@ -298,14 +288,14 @@ func TestReportRecovery(t *testing.T) {
 func TestReportRevocation(t *testing.T) {
 	dir := t.TempDir()
 	g := new(testReportWriter)
-	g.start(t, dir, "o/r", "", "")
-	a := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
+	g.start(t, dir)
+	a := reportChoice(t, reportCLI(t, dir, false), report.Create)
 	g.revokeAt.Store(g.checks.Load() + 2)
 	v := reportCLI(t, dir, true, "--apply", a.Digest)
 	if v.Result == nil || v.Result.Status != report.Blocked || g.calls.Load() != 0 {
 		t.Fatalf("revoked grant sent: %+v", v)
 	}
-	b := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
+	b := reportChoice(t, reportCLI(t, dir, false), report.Create)
 	if a.Digest == b.Digest || b.Previous != v.Receipt {
 		t.Fatal("stale approval reused")
 	}
@@ -319,14 +309,14 @@ func TestReportRevocation(t *testing.T) {
 func TestReportIndependentRerun(t *testing.T) {
 	dir := t.TempDir()
 	g := &testReportWriter{ci: true}
-	g.start(t, dir, "", "", "o/r")
-	a := reportChoice(t, reportCLI(t, dir, false), report.Rerun, true)
+	g.start(t, dir)
+	a := reportChoice(t, reportCLI(t, dir, false), report.Rerun)
 	g.mu.Lock()
 	g.replies = append(g.replies, map[string]any{"fullDatabaseId": "711", "viewerDidAuthor": true, "isMinimized": false,
 		"body": "<!-- crq:v3:summary old -->\nEdited", "author": map[string]string{"login": "operator", "__typename": "User"}})
 	g.mu.Unlock()
 	v := reportCLI(t, dir, false)
-	if v.Summary != "unavailable" || len(v.Actions) != 1 || reportChoice(t, v, report.Rerun, true).Digest != a.Digest {
+	if v.Summary != "unavailable" || len(v.Actions) != 1 || reportChoice(t, v, report.Rerun).Digest != a.Digest {
 		t.Fatal("edited summary should disable only comment actions", v)
 	}
 	v = reportCLI(t, dir, false, "--apply", a.Digest)
@@ -339,8 +329,8 @@ func TestReportTargetScope(t *testing.T) {
 	for _, pr := range []int{1, 2} {
 		dir := t.TempDir()
 		g := new(testReportWriter)
-		c, _ := g.start(t, dir, "o/r", "", "")
-		a := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
+		c, _ := g.start(t, dir)
+		a := reportChoice(t, reportCLI(t, dir, false), report.Create)
 		g.onRead = func() error {
 			d, err := c.current("o/r", 1)
 			if err != nil {
@@ -361,9 +351,9 @@ func TestReportTargetScope(t *testing.T) {
 func TestReportConcurrentApply(t *testing.T) {
 	dir := t.TempDir()
 	g := &testReportWriter{ci: true, denyWorkflow: true, sending: make(chan struct{}), resume: make(chan struct{})}
-	g.start(t, dir, "o/r", "", "o/r")
+	g.start(t, dir)
 	preview := reportCLI(t, dir, false)
-	a := reportChoice(t, preview, report.Create, true)
+	a := reportChoice(t, preview, report.Create)
 	if !preview.RerunsUnavailable || len(preview.Actions) != 1 {
 		t.Fatal("an inaccessible workflow should suppress only the rerun")
 	}

@@ -37,15 +37,6 @@ func IsCodexBot(login string) bool {
 	return NormalizeBotName(login) == NormalizeBotName(CodexBotLogin)
 }
 
-func HasCodexBot(bots []string) bool {
-	for _, bot := range bots {
-		if IsCodexBot(bot) {
-			return true
-		}
-	}
-	return false
-}
-
 func IsCodexNoActionReviewCompletion(text string) bool {
 	text = NormalizeReviewText(text)
 	if !strings.Contains(text, "didn't find any major issues") {
@@ -166,20 +157,6 @@ func CodexReviewedCommitSHA(text string) string {
 		return strings.ToLower(match[1])
 	}
 	return ""
-}
-
-// SHAPrefixMatch reports whether two commit-hash abbreviations refer to the
-// same commit: both are prefixes of the full SHA, so the shorter must prefix
-// the longer (crq truncates heads to 9 chars; Codex abbreviates to 10).
-func SHAPrefixMatch(a, b string) bool {
-	a, b = strings.ToLower(a), strings.ToLower(b)
-	if a == "" || b == "" {
-		return false
-	}
-	if len(a) <= len(b) {
-		return strings.HasPrefix(b, a)
-	}
-	return strings.HasPrefix(a, b)
 }
 
 func CleanCodexReviewText(text string) string {

@@ -57,7 +57,7 @@ func (k *reportKeeper) fail(job reportJob, now time.Time) {
 
 // next picks the PR that has waited longest among those whose report differs
 // from the published one. It reads the journal only.
-func (k *reportKeeper) next(s *v3.State, now time.Time, adjust report.Adjust) *reportJob {
+func (k *reportKeeper) next(s *v3.State, now time.Time) *reportJob {
 	var due []reportJob
 	for _, key := range s.Keys() {
 		j := s.Jobs[key]
@@ -88,7 +88,7 @@ func (k *reportKeeper) next(s *v3.State, now time.Time, adjust report.Adjust) *r
 			continue
 		}
 		var err error
-		if job.view, err = report.View(s, p.Repo, p.PR, now, adjust); err != nil {
+		if job.view, err = report.View(s, p.Repo, p.PR, now); err != nil {
 			continue
 		}
 		done = done && last.Grant.View == job.view
@@ -118,11 +118,11 @@ func (c *control) keepReports(ctx context.Context) {
 		change := c.changed
 		c.mu.Unlock()
 		var job *reportJob
-		c.store.Read(func(s *v3.State) { job = k.next(s, time.Now().UTC(), c.holdDone) })
+		c.store.Read(func(s *v3.State) { job = k.next(s, time.Now().UTC()) })
 		if job != nil {
 			err := c.keepReport(ctx, client, &k, *job)
 			if err != nil && ctx.Err() == nil {
-				fmt.Fprintf(os.Stderr, "crq-v3: report on %s: %v\n", job.Key(), err)
+				fmt.Fprintf(os.Stderr, "crq: report on %s: %v\n", job.Key(), err)
 			}
 			sleep(ctx, k.pause)
 			continue

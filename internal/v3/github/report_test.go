@@ -63,7 +63,7 @@ func (f *reportFake) GraphQL(_ context.Context, query string, vars map[string]an
 	return json.Unmarshal(data, out)
 }
 
-func (f *reportFake) CheckReportGateway(context.Context) error { return f.gatewayErr }
+func (f *reportFake) CheckWrites() error { return f.gatewayErr }
 
 func (f *reportFake) ApplyReportOnce(_ context.Context, op gh.ReportOperation) (gh.ReportReceipt, error) {
 	f.writes = append(f.writes, op)

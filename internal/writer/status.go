@@ -1,10 +1,13 @@
 package writer
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
+	"text/tabwriter"
 	"time"
 	"unicode"
 
@@ -87,12 +90,42 @@ func statusLine(data []byte, single bool, out io.Writer) error {
 			parts = append(parts, "local only")
 		}
 	}
-	line := strings.Map(func(r rune) rune {
+	_, err := fmt.Fprintln(out, oneLine(strings.Join(parts, " · ")))
+	return err
+}
+
+// statusTable is every open pull request in one line each, those that need
+// somebody first.
+func statusTable(data []byte, out io.Writer) error {
+	var view snapshot
+	if err := json.Unmarshal(data, &view); err != nil {
+		return err
+	}
+	order := []string{"blocked", "fix", "advance", "review", "wait", "done"}
+	jobs := slices.DeleteFunc(view.Jobs, func(d v3.Decision) bool { return d.Pull.Closed })
+	slices.SortStableFunc(jobs, func(a, b v3.Decision) int {
+		return cmp.Or(cmp.Compare(slices.Index(order, a.Action), slices.Index(order, b.Action)), cmp.Compare(a.Pull.Repo, b.Pull.Repo), cmp.Compare(a.Pull.PR, b.Pull.PR))
+	})
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for _, d := range jobs {
+		why := d.Reason
+		if d.Hold != "" {
+			why = "on hold: " + d.Hold
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\n", d.Pull.Key(), d.Action, oneLine(why))
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return statusLine(data, false, out)
+}
+
+// oneLine keeps a title or a reason from moving the cursor.
+func oneLine(text string) string {
+	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, strings.Join(parts, " · "))
-	_, err := fmt.Fprintln(out, strings.Join(strings.Fields(line), " "))
-	return err
+	}, text)), " ")
 }

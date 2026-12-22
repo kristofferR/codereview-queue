@@ -106,6 +106,19 @@ func TestCheckoutRetainsUnpublishedAndIgnoredWork(t *testing.T) {
 	}
 }
 
+// The title is all that ties a thread to its claim until that is recorded.
+func TestThreadBelongsToOneClaim(t *testing.T) {
+	w := v3.Work{Target: v3.Target{Repo: "o/r", PR: 1}, Receipt: 7}
+	for title, want := range map[string]bool{
+		"crq o/r#1 fix 7": true, "crq-v3 o/r#1 fix 7": true, // started before 3.0
+		"crq-v3 o/r#1 fix 8": false, "crq-v3 o/r#2 fix 7": false, "crq-v3 o/r#1 fix 71": false, "o/r#1 fix 7": false,
+	} {
+		if (thread{Title: title}).launched(w) != want {
+			t.Errorf("%q: expected %t", title, want)
+		}
+	}
+}
+
 func TestT3BindsExactCheckoutAndRecoversLostLaunch(t *testing.T) {
 	c, w := fixture(t)
 	ctx := t.Context()
@@ -120,7 +133,7 @@ test -z "${GH_TOKEN-}${CRQ_V3_WEBHOOK_SECRET-}${T3CODE_THREAD_ID-}" || exit 14
 case "$1 $2" in
   "project add") test "$5" = "$PWD"; echo "Added project project-a ($4) at $5." ;;
   "thread start")
-    test "$3 $4 $5" = "--json --title crq-v3 o/r#1 fix 7"
+    test "$3 $4 $5" = "--json --title crq o/r#1 fix 7"
     shift 5
     test "$*" = "--provider codex --model local-test --option reasoningEffort=high project-a -"
     cat > ../prompt
@@ -128,7 +141,7 @@ case "$1 $2" in
     echo '{"threadId":"thread-b","projectId":"project-a","runId":"run-c"}' ;;
   "thread list")
     test "$4 $5" = "--project project-a"
-    echo '[{"threadId":"thread-b","projectId":"project-a","title":"crq-v3 o/r#1 fix 7"}]' ;;
+    echo '[{"threadId":"thread-b","projectId":"project-a","title":"crq o/r#1 fix 7"}]' ;;
   "thread show")
     test "$3 $4 $5 $6" = "--json --messages 0 thread-b"
     cat ../status ;;

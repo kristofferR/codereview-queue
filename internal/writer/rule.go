@@ -15,7 +15,7 @@ import (
 func parseRule(args []string) (v3.Rule, error) {
 	var r v3.Rule
 	if len(args) < 2 {
-		return r, errors.New("usage: crq-v3 rule set ID REPO [--prs 12,14] [--require codex,greptile] [--skip coderabbit]")
+		return r, errors.New("usage: crq rule set ID REPO [--prs 12,14] [--require codex,greptile] [--skip coderabbit]")
 	}
 	r.ID = args[0]
 	if args[1] != "*" {
@@ -24,7 +24,7 @@ func parseRule(args []string) (v3.Rule, error) {
 			return r, errors.New("expected owner/repo or *")
 		}
 	}
-	fs := flag.NewFlagSet("crq-v3 rule set ID REPO", flag.ContinueOnError)
+	fs := flag.NewFlagSet("crq rule set ID REPO", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	prs := fs.String("prs", "", "comma-separated pull request numbers")
 	fs.StringVar(&r.Scope.Stack, "stack", "", "GitHub stack number")
@@ -43,6 +43,7 @@ func parseRule(args []string) (v3.Rule, error) {
 	must := fs.String("must-answer", "", "required reviewers that block on timeout")
 	optional := fs.String("optional", "", "optional reviewers")
 	once := fs.String("once", "", "review once per PR, for reviewers enabled by this rule")
+	block := fs.String("block-when-out", "", "keep waiting for them while their account is out")
 	skip := fs.String("skip", "", "disable reviewers")
 	fs.BoolVar(&r.Only, "only", false, "drop every reviewer this rule does not name")
 	check := fs.String("suggest-check", "", "advisory CI check, app-slug:check name")
@@ -138,14 +139,24 @@ func parseRule(args []string) (v3.Rule, error) {
 			r.Reviewers[name] = group.selection
 		}
 	}
-	if *once != "" {
-		for _, name := range strings.Split(*once, ",") {
+	for _, group := range []struct {
+		flag, names string
+		optional    bool // it also means something for an optional reviewer
+		set         func(*v3.Selection)
+	}{
+		{"--once", *once, true, func(sel *v3.Selection) { sel.Once = true }},
+		{"--block-when-out", *block, false, func(sel *v3.Selection) { sel.IfOut = "block" }},
+	} {
+		if group.names == "" {
+			continue
+		}
+		for _, name := range strings.Split(group.names, ",") {
 			name = strings.TrimSpace(name)
 			sel, ok := r.Reviewers[name]
-			if !ok || sel.Mode == "off" || sel.Once {
-				return r, fmt.Errorf("--once needs a reviewer enabled once in this rule, got %q", name)
+			if !ok || sel.Mode != "required" && (sel.Mode != "optional" || !group.optional) {
+				return r, fmt.Errorf("%s does not fit how this rule selects %q", group.flag, name)
 			}
-			sel.Once = true
+			group.set(&sel)
 			r.Reviewers[name] = sel
 		}
 	}

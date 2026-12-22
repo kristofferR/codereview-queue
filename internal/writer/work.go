@@ -64,22 +64,22 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 		e.Action = strings.TrimPrefix(e.Action, "auto_")
 	}
 	launch := e.Action == "start" || localBind
+	runner := e.Runner
 	if launch || e.Action == "claim" && v3.AutomatedRunner(e.Runner) || e.Action == "begin_publish" || e.Action == "verify_publish" {
-		runner := e.Runner
-		if e.Action != "claim" {
-			c.store.Read(func(s *v3.State) {
-				if j := s.Jobs[e.Key()]; j != nil && j.Work != nil {
-					runner = j.Work.Runner
-				}
-			})
-		}
-		if c.intake == nil || !c.intake.Watches(e.Repo) || e.Host == "" || c.fixHosts[e.Repo] != e.Host || runner != c.runner(e.Repo) {
-			return v3.Decision{}, errors.New("autofix is not enabled for this watched repository, host and runner")
+		allowed := false
+		c.store.Read(func(s *v3.State) {
+			allowed = s.FixesUnattended(e.Repo)
+			if j := s.Jobs[e.Key()]; e.Action != "claim" && j != nil && j.Work != nil {
+				runner = j.Work.Runner
+			}
+		})
+		if c.intake == nil || !c.intake.Watches(e.Repo) || !allowed || e.Host == "" || e.Host != c.host || !v3.AutomatedRunner(runner) {
+			return v3.Decision{}, errors.New("unattended fixing is off for this repository, or this is not the machine crq serve runs on")
 		}
 	}
 	if e.Action == "verify_publish" || e.Action == "begin_publish" {
-		if !c.agentEnabled(e.Repo) || e.Host == "" || c.fixHosts[e.Repo] != e.Host {
-			return v3.Decision{}, errors.New("publishing needs an active writer and an enabled fix host")
+		if !c.agentEnabled(e.Repo) {
+			return v3.Decision{}, errors.New("publishing needs an active writer")
 		}
 		verified, err := c.verifyStack(ctx, e.Target, true, nil)
 		if err != nil {
@@ -93,7 +93,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 				if verified != s.Seq {
 					return v3.Event{}, errors.New("writer changed while verifying publication")
 				}
-				if c.runner(e.Repo) == "codex" {
+				if runner == "codex" {
 					current, err := s.Why(e.Repo, e.PR, now)
 					if err != nil {
 						return v3.Event{}, err
@@ -119,7 +119,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 				return
 			}
 			d, err = s.VerifyPublish(e, time.Now().UTC())
-			c.dispatchStatus(&d)
+			c.dispatchStatus(s, &d)
 		})
 		return d, err
 	}
@@ -170,7 +170,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 		if localBind && !s.Jobs[e.Key()].ProposalCurrent() {
 			return v3.Event{}, errors.New("local worker assignment changed before execution")
 		}
-		proposal := e.Action == "claim" && e.Runner == "codex" || launch && c.runner(e.Repo) == "codex"
+		proposal := runner == "codex" && (e.Action == "claim" || launch)
 		if proposal || req.Coverage.Scoped() {
 			current, err := s.Why(e.Repo, e.PR, now)
 			if err != nil {
@@ -190,7 +190,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 		// The prompt and the publication assignment must describe the
 		// same observation, even if another refresh is already waiting.
 		d, readErr = s.Why(e.Repo, e.PR, s.Now)
-		c.dispatchStatus(&d)
+		c.dispatchStatus(s, &d)
 		if launch && d.Work != nil && d.Work.MayStart {
 			d.FixEvidence = s.Jobs[d.Pull.Key()].FixEvidence()
 		}

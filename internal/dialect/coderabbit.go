@@ -169,9 +169,6 @@ var (
 	// reviewSkippedHeadRE captures the head SHA a skip was evaluated against,
 	// from "Reviewing files that changed ... between <base> and <head>.".
 	reviewSkippedHeadRE = regexp.MustCompile(`(?i)between\s+[0-9a-f]{7,40}\s+and\s+([0-9a-f]{7,40})`)
-	// reviewSkippedReasonRE captures the human-readable reason CodeRabbit gives
-	// under the heading (the first non-empty, non-heading callout line).
-	reviewSkippedReasonRE = regexp.MustCompile(`(?mi)^\s*>\s*(?:##+\s*)?([A-Z][^\n]*?[.!])\s*$`)
 )
 
 // IsReviewSkipped reports whether body is CodeRabbit REFUSING to review this
@@ -200,20 +197,6 @@ func (d CodeRabbit) IsReviewSkipped(body string) bool {
 func ReviewSkippedHeadSHA(body string) string {
 	if match := reviewSkippedHeadRE.FindStringSubmatch(body); len(match) == 2 {
 		return strings.ToLower(match[1])
-	}
-	return ""
-}
-
-// ReviewSkippedReason returns the first explanatory sentence CodeRabbit gives
-// for skipping ("Too many files!", "This PR contains 119 files, ..."), for
-// surfacing to the agent as actionable work. Empty when none parses.
-func ReviewSkippedReason(body string) string {
-	for _, line := range reviewSkippedReasonRE.FindAllStringSubmatch(body, -1) {
-		text := strings.TrimSpace(line[1])
-		if text == "" || strings.EqualFold(text, "Review skipped") {
-			continue
-		}
-		return text
 	}
 	return ""
 }
@@ -304,28 +287,6 @@ func scanDurationPhrase(frag string) time.Duration {
 	return d
 }
 
-// ParseCLIWaitTime reads the local CLI's bare wait-time value ("32 minutes",
-// from the rate_limit error's metadata) and returns base+duration.
-//
-// The CLI states the window without the "available in" preamble its PR comments
-// use, so it needs its own entry point — but the same scanner, so both formats
-// stay in step. An unparseable value returns nil and the caller falls back to its
-// conservative window rather than inventing a short one.
-func ParseCLIWaitTime(waitTime string, base time.Time) *time.Time {
-	d := scanDurationPhrase(strings.ToLower(strings.TrimSpace(waitTime)))
-	if d <= 0 {
-		return nil
-	}
-	t := base.Add(d)
-	return &t
-}
-
-func ParseQuota(text string, base time.Time) (*int, *time.Time) {
-	remaining := ParseRemainingReviews(text)
-	reset := ParseAvailableIn(text, base)
-	return remaining, reset
-}
-
 func ParseRemainingReviews(text string) *int {
 	lower := strings.ToLower(text)
 	words := strings.FieldsFunc(lower, func(r rune) bool {
@@ -367,10 +328,6 @@ var (
 		`(?:<dl>\n<dd>\n<br>\n)?\n?Reviewing files that changed (?:from the base of the PR and )?between [0-9a-f]{40} and ([0-9a-f]{40})\.\n` +
 		`\n?(?:</dd>\n</dl>\n)?</details>$`)
 )
-
-func ParseDetailedReviewFindings(body string, review ReviewMeta, bot string) []Finding {
-	return parseDetailedReviewFindings(body, review, bot, nil)
-}
 
 // A fenced example can itself contain a complete review and shorter fences.
 type reviewFence string
@@ -720,10 +677,6 @@ func reportMetadata(body string) string {
 	}
 	return visible.String()
 }
-func ParsePromptReviewFindings(body string, review ReviewMeta, bot string) []Finding {
-	return parsePromptReviewFindings(body, review, bot, false)
-}
-
 func parsePromptReviewFindings(body string, review ReviewMeta, bot string, outsideOnly bool) []Finding {
 	var out []Finding
 	for _, blockMatch := range promptBlockRE.FindAllStringSubmatch(body, -1) {
@@ -862,10 +815,6 @@ func ParseCLIError(event map[string]any) CLIError {
 	}
 	return out
 }
-
-// IsAccountBlock reports whether this failure means the shared account quota is
-// exhausted, rather than something local being wrong.
-func (e CLIError) IsAccountBlock() bool { return IsCLIRateLimit(e.Type) }
 
 func cliStringField(m map[string]any, key string) string {
 	if v, ok := m[key].(string); ok {

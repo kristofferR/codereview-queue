@@ -78,7 +78,7 @@ func (m *trafficMinute) record(k requestKey) {
 	switch caller {
 	case "crq-v3-shadow":
 		add(&m.counts[shadowTraffic])
-	case "crq-v3", "v3-discovery", "v3-poll", "v3-webhook":
+	case "crq-v3", "crq", "v3-discovery", "v3-poll", "v3-webhook":
 		// A separate writer sends every request under its own name. One in
 		// this process says what each of them is for.
 		add(&m.counts[activeTraffic])

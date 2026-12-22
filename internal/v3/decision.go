@@ -58,8 +58,7 @@ type Decision struct {
 	Work              *WorkStatus       `json:"work,omitempty"`
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
-	AutofixRunner     string            `json:"autofix_runner,omitempty"`
-	AutoMerge         string            `json:"auto_merge,omitempty"` // supplied by the live writer
+	AutoMerge         string            `json:"auto_merge,omitempty"`   // supplied by the live writer
 	ProposalBlocked   string            `json:"proposal_blocked,omitempty"`
 	Reason            string            `json:"reason"`
 	StartedAt         time.Time         `json:"started_at,omitzero"`

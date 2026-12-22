@@ -128,7 +128,7 @@ function detail(job) {
       "One pass": job.one_pass ? "Yes" : null,
       "Reviewed heads": job.reviewed_heads == null ? null : `${job.reviewed_heads} / ${job.max_review_rounds || "unlimited"}`,
       Hold: job.hold && (p.closed ? `Dormant · ${job.hold}` : job.hold),
-      "Fix host": job.autofix_host ?? snapshot.autofix_hosts?.[p.repo] ?? "Disabled",
+      "Fix host": job.autofix_host ?? "Disabled",
       "GitHub access": p.observation_only ? "Observation only" : null,
       "Fix paused": job.stack_plan ? null : job.autofix_blocked ?? job.proposal_blocked,
       "Stack update": job.stack_plan && `Parent fix ${job.stack_plan.parent_receipt} eligible for validation`,

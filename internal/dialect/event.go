@@ -65,15 +65,6 @@ type BotEvent struct {
 	Approved *bool
 }
 
-// PairTime is the timestamp used for command↔reply pairing (CreatedAt, with
-// UpdatedAt as fallback for API responses that omit it).
-func (e BotEvent) PairTime() time.Time {
-	if !e.CreatedAt.IsZero() {
-		return e.CreatedAt
-	}
-	return e.UpdatedAt
-}
-
 // ObservedTime is the timestamp used for round-window checks. In-place-edited
 // comments (top summary, rate-limit notice) belong to the round of their last
 // edit, so UpdatedAt wins when it is later.

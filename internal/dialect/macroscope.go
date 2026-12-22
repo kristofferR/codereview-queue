@@ -38,10 +38,6 @@ var (
 	macroscopeErrorRE = regexp.MustCompile(`(?i)encountered an error while reviewing`)
 )
 
-func IsMacroscopeBot(login string) bool {
-	return NormalizeBotName(login) == NormalizeBotName(MacroscopeLogin)
-}
-
 // IsMacroscopeComment reports whether a body carries Macroscope's hidden
 // marker (every comment it posts does).
 func IsMacroscopeComment(body string) bool {

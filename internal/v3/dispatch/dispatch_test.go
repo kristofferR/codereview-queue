@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -48,7 +47,7 @@ func (f *fakeClient) GraphQL(_ context.Context, q string, vars map[string]any, o
 	return json.Unmarshal(raw, out)
 }
 
-func (f *fakeClient) CheckCommentGateway(context.Context) error { return f.probe }
+func (f *fakeClient) CheckWrites() error { return f.probe }
 
 func (f *fakeClient) ListCommentReactions(_ context.Context, repo string, id int64) ([]gh.Reaction, error) {
 	if repo != "org/app" || id != 501 {
@@ -78,7 +77,7 @@ func fixture(name string) (Job, *fakeClient) {
 	target := v3.Target{Repo: "org/app", PR: 7, Head: strings.Repeat("a", 40)}
 	offer := v3.Offer{Request: v3.Request{Target: target, Reviewer: name}, ReviewerConfig: catalog.Reviewers()[name]}
 	now := time.Now().UTC().Truncate(time.Second)
-	j := Job{Receipt: v3.Receipt{Offer: offer, Handoff: 12}, Mode: "always", Actor: "Operator",
+	j := Job{Receipt: v3.Receipt{Offer: offer, Handoff: 12}, Actor: "Operator",
 		StartedAt: now.Add(-20 * time.Minute), BaseHead: strings.Repeat("b", 40)}
 	p := data{
 		"number": 7, "headRefOid": target.Head, "headRefName": "feature", "baseRefOid": j.BaseHead, "baseRefName": "main",
@@ -129,7 +128,7 @@ func TestLostResponseReconcilesOnlyExactOwnedReceipt(t *testing.T) {
 	if err == nil || r.Status != Uncertain || f.sends != 1 || !strings.HasPrefix(f.body, j.ReviewerConfig.Command+"\n\n") {
 		t.Fatalf("ambiguous result = %+v, %v, body %q", r, err, f.body)
 	}
-	j.Recover, j.Mode = true, "never"
+	j.Recover = true
 	f.probe = errors.New("read only")
 	f.pull["state"] = "CLOSED"
 	for _, test := range []struct {
@@ -169,8 +168,6 @@ func TestLostResponseReconcilesOnlyExactOwnedReceipt(t *testing.T) {
 
 func TestDispatchFences(t *testing.T) {
 	for name, change := range map[string]func(*Job, *fakeClient){
-		"mode":              func(j *Job, _ *fakeClient) { j.Mode = "never" },
-		"unknown trigger":   func(j *Job, _ *fakeClient) { j.Mode = "auto" },
 		"actor":             func(j *Job, _ *fakeClient) { j.Actor = "other" },
 		"wrong reviewer":    func(j *Job, _ *fakeClient) { j.ReviewerConfig.Login = dialect.GreptileLogin },
 		"command injection": func(j *Job, _ *fakeClient) { j.ReviewerConfig.Command += "\nsecond command" },
@@ -183,10 +180,16 @@ func TestDispatchFences(t *testing.T) {
 		"draft":             func(_ *Job, f *fakeClient) { f.pull["isDraft"] = true },
 		"closed":            func(_ *Job, f *fakeClient) { f.pull["state"] = "CLOSED" },
 		"behind":            func(_ *Job, f *fakeClient) { f.pull["mergeStateStatus"] = "BEHIND" },
-		"skip marker":       func(_ *Job, f *fakeClient) { f.pull["body"] = "<!-- crq:skip-autoreview -->" },
-		"skip author":       func(_ *Job, f *fakeClient) { f.pull["author"] = data{"login": "dependabot", "__typename": "Bot"} },
+		"skip marker": func(j *Job, f *fakeClient) {
+			j.Skip = v3.Filters{SkipMarker: "<!-- crq:skip-autoreview -->"}.Excludes
+			f.pull["body"] = "<!-- crq:skip-autoreview -->"
+		},
+		"skip author": func(j *Job, f *fakeClient) {
+			j.Skip = v3.Filters{SkipAuthors: []string{"dependabot"}}.Excludes
+			f.pull["author"] = data{"login": "dependabot", "__typename": "Bot"}
+		},
 		"skip label": func(j *Job, f *fakeClient) {
-			j.SkipLabels = map[string]bool{"skip": true}
+			j.Skip = v3.Filters{SkipLabels: []string{"skip"}}.Excludes
 			f.pull["labels"] = page(data{"name": "Skip"})
 		},
 		"policy drift": func(j *Job, f *fakeClient) {
@@ -309,32 +312,6 @@ func TestConfirmationRequiresFreshEvidence(t *testing.T) {
 	}
 }
 
-func TestSelfHealRequiresBotActivityAndConfiguredGrace(t *testing.T) {
-	j, f := fixture("greptile")
-	j.Reviewer = "quality"
-	j.Mode = "selfheal"
-	prior := data{"fullDatabaseId": "37", "author": data{"login": dialect.NormalizeBotName(j.ReviewerConfig.Login), "__typename": "User"},
-		"state": "APPROVED", "submittedAt": j.StartedAt, "commit": data{"oid": strings.Repeat("c", 40)}}
-	f.pull["reviews"] = page(prior)
-	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
-		t.Fatalf("spoofed reviewer = %+v, %v", r, err)
-	}
-	prior["author"].(data)["__typename"] = "Bot"
-	j.Once = true
-	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
-		t.Fatalf("once = %+v, %v", r, err)
-	}
-	j.Once = false
-	j.SelfHealGrace = 30 * time.Minute
-	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || r.RetryAt == nil || !r.RetryAt.Equal(j.StartedAt.Add(j.SelfHealGrace)) || f.sends != 0 {
-		t.Fatalf("grace = %+v, %v", r, err)
-	}
-	j.SelfHealGrace = 0
-	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Posted || f.sends != 1 {
-		t.Fatalf("selfheal = %+v, %v", r, err)
-	}
-}
-
 func TestConfirmationPreservesOnlyLiveReviewerActivity(t *testing.T) {
 	j, f := fixture("codex")
 	at := j.StartedAt.Add(time.Minute)
@@ -366,7 +343,7 @@ func TestPriorRefusalCannotEndAnActiveReview(t *testing.T) {
 		{Result: "retry", Unbound: true, CommentID: 1, RefusedRun: &v3.RefusedRun{Head: strings.Repeat("e", 40), ID: "other"},
 			CommentCreatedAt: reset.Add(-2 * time.Minute), Observed: reset.Add(-time.Minute), RetryAt: &reset},
 	}}
-	if got := j.authorize(v, crq.Config{}, now); got.Status != Blocked {
+	if got := j.authorize(v, now); got.Status != Blocked {
 		t.Fatalf("the earlier head's refusal allowed a duplicate command: %+v", got)
 	}
 }
@@ -468,7 +445,6 @@ func TestCommandCooldownUsesBodyTime(t *testing.T) {
 
 func TestDispatchFreshCheckAndCooldown(t *testing.T) {
 	j, f := fixture("greptile")
-	j.Mode = "selfheal"
 	run := data{"__typename": "CheckRun", "id": "x", "name": j.ReviewerConfig.CheckName, "status": "IN_PROGRESS", "startedAt": j.StartedAt,
 		"checkSuite": data{"app": data{"slug": j.ReviewerConfig.AppSlug}, "commit": data{"oid": j.Head}}}
 	f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(run)}
@@ -582,7 +558,7 @@ func TestNewestAutomaticFailureCanSelfHeal(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j, f := fixture("greptile")
-			j.Mode, j.Once = "selfheal", tc.once
+			j.Once = tc.once
 			if tc.confirm {
 				j.ConfirmationAfter = j.StartedAt.Add(90 * time.Second)
 			}

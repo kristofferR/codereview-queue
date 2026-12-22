@@ -22,7 +22,6 @@ type reportPlan struct {
 	revision          uint64
 	previous          uint64
 	rerunsUnavailable bool
-	adjust            report.Adjust
 	auto              bool
 }
 
@@ -42,7 +41,7 @@ func (p reportPlan) current(s *v3.State, now time.Time, receipt uint64) error {
 	if !p.verified(s) || s.LastReport(p.live.Key()) != receipt {
 		return errStaleReport
 	}
-	next, err := report.Plan(s, p.live, now, p.adjust)
+	next, err := report.Plan(s, p.live, now)
 	if err != nil || !reflect.DeepEqual(next, p.proposal) {
 		return errStaleReport
 	}
@@ -63,7 +62,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 	if err != nil {
 		return reportPlan{}, nil, errors.New("could not verify the current PR, repository admin and complete issue comments")
 	}
-	p := reportPlan{live: live, revision: seq, adjust: c.holdDone, auto: auto}
+	p := reportPlan{live: live, revision: seq, auto: auto}
 	c.store.Read(func(s *v3.State) {
 		if !p.verified(s) || s.LastReport(target.Key()) > seq {
 			err = errStaleReport
@@ -71,7 +70,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 		}
 		p.previous = s.LastReport(target.Key())
 		p.live.SummaryID, p.live.Auto = s.ReportSummaryID(target.Key()), auto
-		p.proposal, err = report.Plan(s, p.live, time.Now().UTC(), p.adjust)
+		p.proposal, err = report.Plan(s, p.live, time.Now().UTC())
 	})
 	if err != nil {
 		return reportPlan{}, nil, err
@@ -164,7 +163,7 @@ func (c *control) processReport(ctx context.Context, q reportRequest) (reportVie
 			if s.Check(v3.Event{At: now, Version: v3.JournalVersion, Report: &a.ReportGrant}) != nil {
 				continue
 			}
-			opt := reportOption{ReportGrant: a.ReportGrant, Enabled: c.reports.allows(a.Repo, a.Kind), BotBody: a.BotBody}
+			opt := reportOption{ReportGrant: a.ReportGrant, BotBody: a.BotBody}
 			if a.Kind == report.Create || a.Kind == report.Update {
 				opt.Body = a.Body
 			}
@@ -175,9 +174,6 @@ func (c *control) processReport(ctx context.Context, q reportRequest) (reportVie
 }
 
 func (c *control) applyReport(ctx context.Context, client github.ReportClient, p reportPlan, a report.Action) (reportView, error) {
-	if !a.Auto && !c.reports.allows(a.Repo, a.Kind) { // the journal checks the standing permission
-		return reportView{}, errors.New("writer has not enabled this report action for the repository")
-	}
 	receipt, err := c.commit(func(s *v3.State, now time.Time) (v3.Event, error) {
 		if ctx.Err() != nil || p.current(s, now, p.previous) != nil {
 			return v3.Event{}, errStaleReport

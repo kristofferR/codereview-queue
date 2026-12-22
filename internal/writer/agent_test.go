@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -61,7 +62,6 @@ func newAgentWriter(t *testing.T, active bool, initial *v3.Event) *agentFixture 
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("CRQ_V3_AGENT_ID", "first")
-	t.Setenv("CRQ_V3_ROUTE_REPO", "")
 	fixtureGit(t, "init", "-qb", "feature")
 	fixtureGit(t, "remote", "add", "origin", "git@github.com:O/R.git")
 	head := agentCommit(t)
@@ -76,7 +76,7 @@ func newAgentWriter(t *testing.T, active bool, initial *v3.Event) *agentFixture 
 			}
 		}
 		if active {
-			c.active = &authority{client: new(branchGateway), scope: &v3.Import{Repos: []string{"o/r"}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+			c.active = &authority{client: new(branchGateway), owned: owns("o/r"), check: func(context.Context, v3.Target, bool) error { return nil }}
 		}
 		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
@@ -512,14 +512,14 @@ func TestAgentUnchangedDismissal(t *testing.T) {
 		t.Fatal("invalid selection partially dismissed feedback")
 	}
 	r := f.report("", dismiss...)
-	if r.Receipt != claim.Receipt || len(r.Dismissed) != 2 || len(r.Findings) != 0 || len(r.Resolutions) != 2 || r.Resolutions[1].Reason != "intentional behavior" {
+	if r.Receipt != claim.Receipt || len(dismissedIDs(r)) != 2 || len(r.Findings) != 0 || len(r.Resolutions) != 2 || r.Resolutions[1].Reason != "intentional behavior" {
 		t.Fatal("dismissal lost its receipt, findings or justification")
 	}
-	if retry := f.report("", dismiss...); retry.Sequence != r.Sequence || len(retry.Already) != 2 || len(retry.Dismissed) != 0 {
+	if retry := f.report("", dismiss...); retry.Sequence != r.Sequence || len(retry.Already) != 2 || len(dismissedIDs(retry)) != 0 {
 		t.Fatal("replaying a dismissal changed the round")
 	}
-	if r := f.report("wait", "next"); r.ConfirmationAfter.IsZero() {
-		t.Fatal("missing confirmation")
+	if r := f.report("wait", "next"); r.ConfirmationAfter.IsZero() || fmt.Sprint(r.Dismissed) != "2" { // a count, as in 2.x
+		t.Fatal("missing confirmation, or the count", r.Dismissed)
 	}
 	f.seed(f.findings("Feedback", "one"))
 	f.reject("assignment", "dismiss", "o/r", "1", "one", "--reason", "old request")
@@ -589,6 +589,12 @@ func (f *agentFixture) seed(e v3.Event) {
 	if err := f.c.write(func(*v3.State, time.Time) (v3.Event, error) { return e, nil }); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// dismissedIDs are what the answer to a dismissal lists. Other answers count.
+func dismissedIDs(r agentReport) []any {
+	ids, _ := r.Dismissed.([]any)
+	return ids
 }
 
 func (f *agentFixture) report(want string, args ...string) agentReport {
@@ -849,54 +855,27 @@ func TestAgentWaitWakesOnObservation(t *testing.T) {
 func TestAgentSeesStandingRefusal(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.snapshot(""))
-	f.c.noteDispatch("codex", errors.New("still refused"), time.Now().Add(-refusalPatience))
+	refuse := func() { f.c.noteDispatch("codex", errors.New("still refused"), time.Now().Add(-refusalPatience)) }
+	// The sender looks at what was just seeded, finds nothing to refuse and
+	// says so. After that it rests.
+	for range 100 {
+		refuse()
+		time.Sleep(5 * time.Millisecond)
+		f.c.refusedMu.Lock()
+		stands := len(f.c.refused) > 0
+		f.c.refusedMu.Unlock()
+		if stands {
+			break
+		}
+	}
 	if r := f.report("blocked", "next"); !strings.Contains(r.Reason, "codex cannot be asked: still refused") {
 		t.Fatalf("the agent kept waiting past a standing refusal: %+v", r)
 	}
 }
 
-// Requirements the journal cannot take yet hold done, never the push that
-// settles the receipt they are waiting for.
-func TestAgentPushesWhileRequirementsAreUnapplied(t *testing.T) {
-	f := newAgentFixture(t, true)
-	f.p.Merge, f.p.Reason = "fix", "CI failed: test"
-	f.p.Checks = []v3.Check{{Name: "test", State: "fail", ID: "345"}}
-	f.seed(f.snapshot("clean"))
-	f.report("fix", "next")
-	if err := os.WriteFile("local-change", []byte("fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	fixtureGit(t, "add", "local-change")
-	commit := agentCommit(t)
-	f.report("push", "next")
-	f.c.noteFollowed("o/r", errors.New("settle the open receipt first"))
-	// The failed check passes on a rerun, so nothing is left to fix.
-	f.p.Merge, f.p.Reason, f.p.Checks = "ready", "", nil
-	f.seed(f.snapshot("clean"))
-	f.report("push", "next")
-	f.p.Head = commit
-	fresh := f.snapshot("clean")
-	f.live.Store(&fresh)
-	r := f.report("wait", "next")
-	if r.Converged || r.Receipt != 0 || r.RecheckAfter == nil || !strings.Contains(r.Reason, "settle the open receipt first") {
-		t.Fatalf("done under requirements the journal does not have yet: %+v", r)
-	}
-	if r := f.report("", "feedback", "o/r", "1"); r.Converged || r.Status != "waiting" {
-		t.Fatalf("feedback converged under old requirements: %+v", r)
-	}
-	if s := cli(t, f.dir, "summary", "o/r", "1"); strings.Contains(s, "Ready to merge") || !strings.Contains(s, "**Not ready to merge yet.**") {
-		t.Fatalf("the summary reported done under old requirements: %s", s)
-	}
-	f.c.noteFollowed("o/r", nil)
-	f.report("done", "next")
-}
-
 func TestAgentBranchResolutionAndReviewQueue(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.snapshot(""))
-	t.Setenv("CRQ_V3_ROUTE_REPO", "o/other")
-	f.reject("target changed", "next")
-	t.Setenv("CRQ_V3_ROUTE_REPO", "o/r")
 	if got := cli(t, f.dir, "next", "codex"); !strings.Contains(got, `"reviewer":"codex"`) {
 		t.Fatalf("ordinary reviewer next was intercepted: %s", got)
 	}

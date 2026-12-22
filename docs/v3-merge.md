@@ -2,11 +2,10 @@
 
 The writer can merge a pull request as soon as its decision is `done`. This is
 off until you turn it on for a repository. Set `merge` in that repository's
-settings to `merge`, `squash` or `rebase`. The journal owns the setting, so a
-writer that still follows a transfer from v2 cannot merge anything.
+settings to `merge`, `squash` or `rebase`.
 
 ```sh
-crq-v3 repos add example/app --merge squash   # and `off` to stop
+crq repos add example/app --merge squash   # and `off` to stop
 ```
 
 Opting in is the whole permission. A merge into the default branch can start
@@ -37,8 +36,8 @@ merge the whole stack with gh stack merge`.
 - GitHub calls it clean. A blocked or failing pull request is never merged,
   including where an administrator could override that.
 
-The writer reads the pull request again before it reserves the merge. The
-gateway reads it once more right before sending. The request names the exact
+The writer reads the pull request again before it reserves the merge. It
+reads it once more right before sending. The request names the exact
 reviewed commit, tells GitHub not to bypass any rule and is sent once. If
 someone pushes in the meantime, GitHub cancels it.
 

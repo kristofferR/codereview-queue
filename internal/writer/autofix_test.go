@@ -37,10 +37,7 @@ func TestFixRecoveryThroughWriterRestart(t *testing.T) {
 	git("init", "-q")
 	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test: create a local fixture", "--allow-empty")
 	head := git("rev-parse", "HEAD")
-	host, err := os.Hostname()
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
 	// The fake CLI leaves an unacknowledged launch, then returns a question
 	// until the test records an actual interruption.
 	script := `#!/bin/sh
@@ -72,7 +69,6 @@ esac`
 	}}}
 	var reads atomic.Int32
 	c, stop := startWith(t, dir, func(c *control) {
-		c.fixHosts = map[string]string{"o/r": strings.ToLower(host)}
 		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}},
 			func(context.Context, []string, func(string, int)) error { return nil },
 			func(context.Context, string, int) error {
@@ -186,8 +182,7 @@ func testLaunchRefresh(t *testing.T, runner, want string) {
 		Observed: time.Now().UTC(), Findings: []v3.Finding{{ID: "thread:1", Title: "fix", Path: "main.go"}, {ID: "thread:2", Title: "other", Path: "check.go"}}}}}
 	dir := t.TempDir()
 	c, _ := startWith(t, dir, func(c *control) {
-		c.fixHosts = map[string]string{"o/r": "local"}
-		c.fixRunners = map[string]string{"o/r": runner}
+		c.host = "local"
 		scheduler, err := intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
 			func(context.Context, string, int) error {
@@ -245,7 +240,7 @@ func TestFixLaunchDisabledByDefault(t *testing.T) {
 	start(t, dir)
 	for _, op := range []string{"claim", "start"} {
 		body := fmt.Sprintf(`{"repo":"o/r","pr":1,"head":"a","host":"test","action":"%s","runner":"t3"}`, op)
-		if err := run(t.Context(), []string{"--dir", dir, "work", body}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "not enabled") {
+		if err := run(t.Context(), []string{"--dir", dir, "work", body}, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "is off") {
 			t.Fatal(err)
 		}
 	}

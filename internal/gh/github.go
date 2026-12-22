@@ -252,11 +252,6 @@ func (g *GitHub) cacheGET(url string, resp *http.Response, gitObject bool, crede
 	return resp, nil
 }
 
-// LookupToken resolves a GitHub token from the environment or the gh CLI, for
-// callers outside this package that need the same credential — git, which does
-// not read GITHUB_TOKEN or gh's store by itself.
-func LookupToken(ctx context.Context) string { return lookupToken(ctx) }
-
 // lookupToken resolves a GitHub token from the environment or the gh CLI. gh can
 // hand back a freshly-rotated OAuth token, which is why send re-runs this on a 401.
 func lookupToken(ctx context.Context) string {
@@ -336,10 +331,10 @@ func NewGitHubViaServer(serverURL, token string) (*GitHub, error) {
 	raw := strings.TrimSpace(serverURL)
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("CRQ_SERVER_URL must be an http(s) server URL, got %q", serverURL)
+		return nil, errors.New("CRQ_SERVER_URL must be an http(s) address without a user, a query or a fragment")
 	}
 	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
-		return nil, fmt.Errorf("CRQ_SERVER_URL must use https for a non-loopback server, got %q", serverURL)
+		return nil, errors.New("CRQ_SERVER_URL must use https unless it is on this machine")
 	}
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -388,47 +383,6 @@ func (g *GitHub) EnableGETCoalescing() { g.coalesceGETs = true }
 // can only do that if it is told. Holding the request instead kept a client
 // waiting on a server that answered an hour later, or never.
 func (g *GitHub) LimitThrottleWait(d time.Duration) { g.maxThrottleWait = d }
-
-// ProbeServer verifies that the configured crq control plane is healthy and,
-// when requested, accepts the writes a daemon needs. It performs no GitHub API
-// operation, so installers can validate their future transport without
-// spending quota or mutating shared state.
-func ProbeServer(ctx context.Context, serverURL, token string, requireWrite bool) error {
-	g, err := NewGitHubViaServer(serverURL, token)
-	if err != nil {
-		return err
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	healthURL := strings.TrimSuffix(g.gatewayURL, "/api/github") + "/api/gateway/health"
-	if requireWrite {
-		healthURL += "?write=1"
-	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
-	if err != nil {
-		return err
-	}
-	g.decorate(req)
-	resp, err := g.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("crq serve health check failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var health struct {
-		OK    bool   `json:"ok"`
-		Error string `json:"error"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&health); err != nil {
-		return fmt.Errorf("crq serve returned an invalid health response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK || !health.OK {
-		if health.Error == "" {
-			health.Error = resp.Status
-		}
-		return errors.New(health.Error)
-	}
-	return nil
-}
 
 func (g *GitHub) request(ctx context.Context, method, path string, in, out any) error {
 	body, err := marshalBody(in)
@@ -661,25 +615,6 @@ func IsThrottled(err error) bool {
 	return errors.As(err, &rl)
 }
 
-// IsRecoverableRead reports a failure local to one resource that a bounded
-// multi-PR preview can count as unexamined while continuing. Authentication,
-// permission, validation and state errors are deliberately excluded.
-func IsRecoverableRead(err error) bool {
-	// Wraps a net.Error, but it is not local to one resource: nothing can be read.
-	if IsServerUnreachable(err) {
-		return false
-	}
-	if errors.Is(err, ErrNotFound) {
-		return true
-	}
-	var api *APIError
-	if errors.As(err, &api) {
-		return api.Status == http.StatusNotFound || api.Status >= 500
-	}
-	var network net.Error
-	return errors.As(err, &network)
-}
-
 // IsUpstreamFailure reports that GitHub, or the gateway answering for it, failed
 // the request with a 5xx. It is a statement about that moment, not about the
 // resource or the caller: the same request is expected to work shortly, so a
@@ -690,24 +625,6 @@ func IsUpstreamFailure(err error) bool {
 	}
 	var api *APIError
 	return errors.As(err, &api) && api.Status >= 500
-}
-
-// ThrottleWait returns how long to wait before retrying a rate-limited error.
-// The bool is true when err is a rate limit; the duration is 0 when GitHub gave
-// no reset hint (the caller should apply its own default backoff).
-func ThrottleWait(err error) (time.Duration, bool) {
-	var rl *RateLimitError
-	if !errors.As(err, &rl) {
-		return 0, false
-	}
-	if rl.Until.IsZero() {
-		return 0, true
-	}
-	d := time.Until(rl.Until)
-	if d < 0 {
-		d = 0
-	}
-	return d, true
 }
 
 // rateLimitFrom classifies a 403/429 response as a GitHub primary or secondary
@@ -1256,13 +1173,6 @@ func nextPage(link string) string {
 func repoPath(repo string) string {
 	owner, name, _ := strings.Cut(repo, "/")
 	return url.PathEscape(owner) + "/" + url.PathEscape(name)
-}
-
-func addQuery(path string, values url.Values) string {
-	if strings.Contains(path, "?") {
-		return path + "&" + values.Encode()
-	}
-	return path + "?" + values.Encode()
 }
 
 type Issue struct {

@@ -85,7 +85,7 @@ func (f fixer) updateStack(ctx context.Context, d v3.Decision, r *fixResult) err
 	// An interrupted Git response is not a reason to push again. The
 	// writer must verify the exact remote pair even after reported success.
 	r.Phase = "needs_recovery"
-	r.Next = fmt.Sprintf("crq-v3 propagate %s %d --confirm %s", f.repo, r.PR, q.Confirm)
+	r.Next = fmt.Sprintf("crq propagate %s %d --confirm %s", f.repo, r.PR, q.Confirm)
 	out, err := q.call(ctx, f.dir)
 	if err != nil || out.Receipt != r.Receipt {
 		return errors.Join(sendErr, err, errors.New("stack publication unconfirmed, inspect the original grant"))

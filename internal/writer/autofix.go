@@ -8,9 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -29,7 +27,7 @@ type coordinator struct {
 
 func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
 	if len(args) < 3 {
-		return errors.New("usage: crq-v3 autofix REPO PR --head SHA --source PATH --provider NAME --model NAME, or --resume RECEIPT")
+		return errors.New("usage: crq autofix REPO PR --head SHA --source PATH --provider NAME --model NAME, or --resume RECEIPT")
 	}
 	repo, pr, err := parseTarget(args[0], args[1])
 	if err != nil {
@@ -70,11 +68,10 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		action != "" && (*head != "" || *source != "" || *retry || *prompt != "" || *runner != "" || m != (autofix.Model{})) {
 		return errors.New("do not combine launch arguments and receipt commands")
 	}
-	host, err := os.Hostname()
+	host, err := localHost()
 	if err != nil {
 		return err
 	}
-	host = strings.ToLower(host)
 	c := coordinator{socket: filepath.Join(dir, "control.sock")}
 	var d v3.Decision
 	if action == "" {

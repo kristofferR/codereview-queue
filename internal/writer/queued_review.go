@@ -40,7 +40,7 @@ func reviewTicket(ctx context.Context, dir string, in reviewerIntent) (reviewerT
 }
 
 func queuedReview(ctx context.Context, dir string, args []string, out io.Writer, worker subscriptionReview) error {
-	usage := errors.New("usage: crq-v3 review NAME REPO PR --source PATH --head SHA --id KEY [--check | --digest SHA256]")
+	usage := errors.New("usage: crq review NAME REPO PR --source PATH --head SHA --id KEY [--check | --digest SHA256]")
 	if len(args) < 3 {
 		return usage
 	}
@@ -159,7 +159,7 @@ func deliverReview(ctx context.Context, dir string, report v3.Event, out io.Writ
 	// if the writer committed the event before losing its response.
 	file := filepath.Join(dir, fmt.Sprintf("review-%d.json", report.Review.Handoff))
 	if saveErr := reserveFix(file, report); saveErr != nil {
-		return errors.Join(err, saveErr, errors.New("save the review event from stdout and submit it with crq-v3 event"), printJSON(out, report))
+		return errors.Join(err, saveErr, errors.New("save the review event from stdout and submit it with crq event"), printJSON(out, report))
 	}
 	return fmt.Errorf("review acknowledgement missing, submit the saved event %q to the same writer: %w", file, err)
 }

@@ -106,9 +106,6 @@ func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
 		entry := fixerRepoReadiness{
 			fixerHostRepo: host[i], Eligible: len(q.launch), Resumable: len(q.resume), Occupied: q.occupied,
 		}
-		if f.propagate && !view.Propagation[f.repo] {
-			entry.Problems = append(entry.Problems, "new stack updates require the writer's --allow-propagation permission for this repository")
-		}
 		if err := checkFixerLock(f.lockPath()); err != nil {
 			entry.Problems = append(entry.Problems, err.Error())
 		}

@@ -102,8 +102,6 @@ func TestAgentInspectionWithoutOwnership(t *testing.T) {
 	}
 	f.reject("needs REPO PR", "status", "--agent", "--line")
 	f.reject("unknown", "why", "--agent", "o/r", "1", "--receipt", "2")
-	t.Setenv("CRQ_V3_ROUTE_REPO", "another/repo")
-	f.reject("agent target changed", "why", "--agent")
 }
 
 func TestAgentInspectionMovedStackParent(t *testing.T) {
@@ -204,7 +202,6 @@ func TestAgentInspectionOmitsPrivateReasons(t *testing.T) {
 }
 
 func TestAgentInspectionRejectsUnexpectedReplies(t *testing.T) {
-	t.Setenv("CRQ_V3_ROUTE_REPO", "")
 	for _, body := range []string{
 		`{"pull":{"repo":"o/r","pr":1},"action":"done","fix_evidence":[{"body":"PRIVATE"}]}`,
 		`{"repo":"o/other","pr":1,"action":"done","checked_at":"2026-12-10T12:30:00Z"}`,

@@ -51,7 +51,7 @@ func (c *control) tidyRequests(ctx context.Context) {
 	c.tidyNext[key] = now.Add(time.Minute)
 	if err := c.tidyPull(ctx, client, spent); err != nil && ctx.Err() == nil {
 		c.tidyNext[key] = now.Add(tidyRetry)
-		fmt.Fprintf(os.Stderr, "crq-v3: tidying %s: %v\n", key, err)
+		fmt.Fprintf(os.Stderr, "crq: tidying %s: %v\n", key, err)
 	}
 }
 

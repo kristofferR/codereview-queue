@@ -1,6 +1,6 @@
 # Isolated validation for automatic fixes
 
-Use a Linux validation profile when a [v3 fixer](v3-rollout.md#unattended-fixes)
+Use a Linux validation profile when a [fixer](v3-fixer-fleet.md)
 runs repository tests before pushing a commit. Codex publication requires this
 profile. T3 also accepts a trusted operator executable for compatibility.
 An executable runs with the operator's filesystem access and must provide its
@@ -60,7 +60,7 @@ installation. The operator controls the host tools and their updates. The
 profile digest pins the JSON, leaving the installed tools under that trust
 boundary.
 
-On Linux, `crq-v3 fixer --fleet "$config" --check-host` verifies the
+On Linux, `crq fixer --fleet "$config" --check-host` verifies the
 profile and probes an empty sandbox before a repository has a writer.
 Compare the reported `validator_sha256` with `sha256sum "$profile"`.
 Then exercise the [actual checks](#try-the-profile-offline) against the
@@ -359,7 +359,7 @@ commit in a trusted local clone or mirror. Repeat this with a known
 failing commit to make sure the checks catch the relevant regression.
 
 ```sh
-crq-v3 validate example/app "$LOCAL_REPO" "$FULL_COMMIT_SHA" /absolute/path/example-app.json
+crq validate example/app "$LOCAL_REPO" "$FULL_COMMIT_SHA" /absolute/path/example-app.json
 ```
 
 The command exports the exact commit to a private directory and runs
@@ -383,7 +383,7 @@ clean environment and fresh `HOME=/tmp/home`. Host home directories, credentials
 the control socket and network interfaces outside the namespace are absent.
 The process has no effective capabilities and cannot create another user
 namespace. This boundary covers the validator. Worker access is a separate
-[deployment decision](v3-rollout.md#unattended-fixes).
+[deployment decision](v3-fixer-fleet.md#what-a-push-needs).
 
 Use offline tests. Include required dependencies in the candidate, trusted
 toolchain or pinned archive. A test that needs downloads, a host cache, the Git history or
@@ -412,6 +412,6 @@ check cannot detect secrets embedded in ordinary source files.
 
 The writer independently checks the PR, policy and ownership before issuing
 a single-use push grant. A failed, expired or ambiguous attempt retains
-the local work. Inspect `crq-v3 status OWNER/REPO PR` and follow the
+the local work. Inspect `crq status OWNER/REPO PR` and follow the
 [receipt recovery instructions](v3.md#opt-in-t3-fixes) before any manual
 retry. Changing the profile never authorizes a second push.

@@ -9,17 +9,10 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
-
-func aliasPilotReviewer(p v3.Policy, from, to string) {
-	p.Reviewers[to] = p.Reviewers[from]
-	delete(p.Reviewers, from)
-	rule := p.Rules[0].Reviewers
-	rule[to] = rule[from]
-	delete(rule, from)
-}
 
 type reactionPilot struct {
 	*pilotGateway
@@ -41,14 +34,9 @@ func (g *reactionPilot) ListCommentReactions(_ context.Context, _ string, id int
 
 func TestSilentRetryRequiresCompleteReactionCheck(t *testing.T) {
 	ctx := t.Context()
-	_, gw, policy := pilotFleet(t)
-	policy.Rules[0].Scope.Repo = "o/r"
 	window := v3.Duration(3 * time.Hour)
-	policy.Rules[0].Deadline = &window
-	delete(policy.Rules[0].Reviewers, "coderabbit")
-	m := v3.Import{SHA256: strings.Repeat("a", 64), Repos: []string{"o/r"}, Policy: policy,
-		Primary: "coderabbit", WriterHost: "host", FenceID: "pilot"}
-	client := &reactionPilot{pilotGateway: gw, login: policy.Reviewers["codex"].Login}
+	policy := v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "base", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}, Deadline: &window}}}
+	client := &reactionPilot{pilotGateway: new(pilotGateway), login: policy.Reviewers["codex"].Login}
 	start := time.Now().UTC().Add(-31 * time.Minute)
 	p, reviews, err := github.Observe(ctx, client, policy, "o/r", 1, start)
 	if err != nil {
@@ -58,24 +46,27 @@ func TestSilentRetryRequiresCompleteReactionCheck(t *testing.T) {
 	type reactionRead struct{ ack, unreadable int64 }
 	for _, final := range []reactionRead{{501, 0}, {502, 0}, {502, 501}} {
 		dir := filepath.Join(t.TempDir(), "pilot")
+		newNative(t, dir, start, nil, func(p *v3.Policy) { *p = policy })
 		log, err := journal.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
+		var first uint64
+		log.Read(func(s *v3.State) { first = s.Seq + 2 }) // the pull request, then the request
 		retry := start.Add(15 * time.Minute)
 		for _, event := range []v3.Event{
-			{At: start, Import: &m}, {At: start, Pull: &p, Snapshot: true, Reviews: reviews},
+			{At: start, Pull: &p, Snapshot: true, Reviews: reviews},
 			{At: start, Reserve: &req},
-			{At: start, Delivery: &v3.Delivery{Handoff: 3, Status: "posted", CommentID: 501, CreatedAt: start, Actor: "operator"}},
+			{At: start, Delivery: &v3.Delivery{Handoff: first, Status: "posted", CommentID: 501, CreatedAt: start, Actor: "operator"}},
 			{At: retry, Reserve: &req},
-			{At: retry, Delivery: &v3.Delivery{Handoff: 5, Status: "posted", CommentID: 502, CreatedAt: retry, Actor: "operator"}},
+			{At: retry, Delivery: &v3.Delivery{Handoff: first + 2, Status: "posted", CommentID: 502, CreatedAt: retry, Actor: "operator"}},
 		} {
 			if err := log.Apply(event); err != nil {
 				t.Fatal(err)
 			}
 		}
 		c := newControl(log)
-		c.active = &authority{scope: &m, client: client}
+		c.active = &authority{owned: owns("o/r"), client: client}
 		check := func(s *v3.State) {
 			t.Helper()
 			d, err := s.Why("o/r", 1, time.Now())
@@ -108,45 +99,6 @@ func TestSilentRetryRequiresCompleteReactionCheck(t *testing.T) {
 	}
 }
 
-func TestCutoverValidatesDispatchIdentityBeforeTransfer(t *testing.T) {
-	ctx := t.Context()
-	for name, change := range map[string]func(*v3.Reviewer){
-		"bare login":      func(r *v3.Reviewer) { r.Login = strings.TrimSuffix(r.Login, "[bot]") },
-		"wrong command":   func(r *v3.Reviewer) { r.Command = "unconfigured command" },
-		"missing command": func(r *v3.Reviewer) { r.Command = "" },
-		"wrong check":     func(r *v3.Reviewer) { r.AppSlug, r.CheckName = "other", "review" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			f, _, p := pilotFleet(t)
-			aliasPilotReviewer(p, "codex", "assistant")
-			cfg := p.Reviewers["assistant"]
-			change(&cfg)
-			p.Reviewers["assistant"] = cfg
-			if _, err := f.take(ctx, filepath.Join(t.TempDir(), "pilot"), false, p, "", []string{"o/r"}, false); err == nil || !strings.Contains(err.Error(), "o/r needs") {
-				t.Fatalf("expected reviewer validation before transfer: %v", err)
-			}
-			if st, err := f.load(ctx); err != nil || !f.service.EnrollmentIn(st, "o/r").Enabled {
-				t.Fatalf("refusal disturbed v2 ownership: %v", err)
-			}
-		})
-	}
-	f, _, p := pilotFleet(t)
-	aliasPilotReviewer(p, "coderabbit", "subscription")
-	repos := []string{"o/other"}
-	if _, err := f.take(ctx, t.TempDir(), true, p, "", repos, false); err == nil {
-		t.Fatal("metered alias bypassed the account grant")
-	}
-	if _, err := f.take(ctx, t.TempDir(), true, p, "", repos, true); err != nil {
-		t.Fatalf("valid metered alias: %v", err)
-	}
-	cfg := p.Reviewers["subscription"]
-	cfg.Slots = 2
-	p.Reviewers["subscription"] = cfg
-	if _, err := f.take(ctx, t.TempDir(), true, p, "", repos, true); err == nil {
-		t.Fatal("metered alias bypassed slot enforcement")
-	}
-}
-
 type throttledPilot struct {
 	*pilotGateway
 	reset time.Time
@@ -160,28 +112,22 @@ func (g *throttledPilot) PostIssueCommentOnce(context.Context, string, int, stri
 
 func TestDispatchThrottleSurvivesRestart(t *testing.T) {
 	ctx, dir := t.Context(), filepath.Join(t.TempDir(), "pilot")
-	f, gw, p := pilotFleet(t)
-	aliasPilotReviewer(p, "codex", "assistant")
-	cfg := p.Reviewers["assistant"]
-	cfg.Login = strings.ToUpper(cfg.Login)
-	p.Reviewers["assistant"] = cfg
-	client := &throttledPilot{pilotGateway: gw, reset: time.Now().UTC().Add(3 * time.Minute)}
-	f.client = client
-	if _, err := f.take(ctx, dir, false, p, "", []string{"o/r"}, false); err != nil {
-		t.Fatal(err)
-	}
+	client := &throttledPilot{pilotGateway: new(pilotGateway), reset: time.Now().UTC().Add(3 * time.Minute)}
+	var cfg v3.Reviewer
+	newNative(t, dir, time.Now().UTC(), nil, func(p *v3.Policy) { // the same reviewer under another name
+		cfg = p.Reviewers["codex"]
+		cfg.Login = strings.ToUpper(cfg.Login)
+		delete(p.Reviewers, "codex")
+		p.Reviewers["assistant"] = cfg
+		p.Rules[0].Reviewers = map[string]v3.Selection{"assistant": {Mode: "required"}}
+	})
 	store, err := journal.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	var scope v3.Import
-	store.Read(func(s *v3.State) { scope = *s.Imported })
 	c := newControl(store)
-	c.active, err = f.bind(ctx, &scope)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c.actNatively(&authority{client: client})
 	if err := c.observe(ctx, client, "o/r", 1); err != nil {
 		t.Fatal(err)
 	}

@@ -64,6 +64,9 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	rules := map[string][]v3.Rule{}
 	for _, src := range sources {
 		m := src.State.Imported
+		if src.State.Native() {
+			return nil, fmt.Errorf("%s already keeps its own settings and needs no move. Stop its crq-v3 and use it as it is: crq serve install --journal DIR, and CRQ_DIR=DIR in the settings file", src.Name)
+		}
 		if m == nil || m.FenceID == "" {
 			return nil, fmt.Errorf("%s was not transferred from 2.x", src.Name)
 		}

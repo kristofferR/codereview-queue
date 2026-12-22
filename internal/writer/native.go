@@ -2,21 +2,16 @@ package writer
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
-	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
@@ -24,93 +19,18 @@ import (
 // A native writer needs nothing but its own journal. The journal says what
 // it may do, so its authority is read there right before every action.
 
-const ownerFile = "owner.json"
-
-// claimDirectory binds a native journal to this machine and path. A copy must
-// never act on GitHub beside the original. A used journal without its claim
-// is a copy too. takeOver says a person knows the original is gone.
-func claimDirectory(dir string, used, takeOver bool) error {
-	path := filepath.Join(dir, ownerFile)
-	const advice = "If the original is gone, start it once with --take-over"
-	var owner struct {
-		Nonce string `json:"nonce"`
-		ID    string `json:"id"`
-	}
-	data, err := os.ReadFile(path)
-	switch {
-	case takeOver || errors.Is(err, os.ErrNotExist) && !used:
-	case errors.Is(err, os.ErrNotExist):
-		return errors.New("this journal was used before, but not from here. " + advice)
-	case err != nil:
-		return err
-	default:
-		if err := v3.Decode(data, &owner); err != nil {
-			return fmt.Errorf("read %s: %w", path, err)
-		}
-		if id, _, err := ownershipID(dir, owner.Nonce); err != nil || id != owner.ID {
-			return errors.New("this journal belongs to another machine or directory. " + advice)
-		}
-		return nil
-	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
-	}
-	owner.Nonce = fmt.Sprintf("%x", nonce)
-	if owner.ID, _, err = ownershipID(dir, owner.Nonce); err != nil {
-		return err
-	}
-	if data, err = json.Marshal(owner); err != nil {
-		return err
-	}
-	if takeOver {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return saveOnce(dir, ownerFile, data)
-}
-
-func (c *control) activateNative(ctx context.Context, dir string, takeOver bool, connect gatewayFunc) error {
+func (c *control) activateNative(ctx context.Context, dir string, takeOver bool, client *gh.GitHub) error {
 	var used bool
 	c.store.Read(func(s *v3.State) { used = s.Native() })
 	if err := claimDirectory(dir, used, takeOver); err != nil {
 		return err
 	}
-	client, cfg, err := connect("crq-v3")
-	if err != nil {
-		return err
-	}
-	if cfg.DryRun {
-		return errors.New("an active writer is unavailable in dry-run mode")
-	}
-	if err := client.CheckCommentGateway(ctx); err != nil {
+	if err := client.CheckWrites(); err != nil {
 		return err
 	}
 	c.actNatively(&authority{client: client})
 	c.owners = client
 	return nil
-}
-
-func exclusion(f v3.Filters) func(author, body string, labels []string) string {
-	cfg := crq.Config{SkipAuthors: map[string]bool{}, SkipLabels: map[string]bool{}, SkipMarker: f.SkipMarker}
-	for _, name := range f.SkipAuthors {
-		cfg.SkipAuthors[dialect.NormalizeBotName(name)] = true
-	}
-	for _, name := range f.SkipLabels {
-		cfg.SkipLabels[name] = true
-	}
-	return cfg.ReviewExclusion
-}
-
-// inactive reports a permission for a repository the journal no longer
-// reviews. Removing one must not keep the writer from starting.
-func (c *control) inactive(repo, flag string) bool {
-	if c.owners == nil || !v3.ValidRepo(repo) || c.active.owns(repo) {
-		return false
-	}
-	fmt.Fprintf(os.Stderr, "crq-v3: %s names %s, which this journal does not review\n", flag, repo)
-	return true
 }
 
 // actNatively fills in an authority that asks the journal every time.
@@ -130,7 +50,7 @@ func (c *control) actNatively(a *authority) {
 	a.skip = func(author, body string, labels []string) string {
 		var f v3.Filters
 		c.store.Read(func(s *v3.State) { f = s.Filters() })
-		return exclusion(f)(author, body, labels)
+		return f.Excludes(author, body, labels)
 	}
 	a.check = func(ctx context.Context, t v3.Target, autofix bool) (err error) {
 		c.store.Read(func(s *v3.State) {
@@ -144,11 +64,10 @@ func (c *control) actNatively(a *authority) {
 		})
 		return errors.Join(err, ctx.Err())
 	}
-	a.reviewer = func(ctx context.Context, cmd v3.Command) (trigger, error) {
+	a.reviewer = func(ctx context.Context, cmd v3.Command) error {
 		if err := a.check(ctx, cmd.Target, false); err != nil {
-			return trigger{}, err
+			return err
 		}
-		var t trigger
 		var err error
 		c.store.Read(func(s *v3.State) {
 			r := s.Policy.Reviewers[cmd.Reviewer]
@@ -158,11 +77,9 @@ func (c *control) actNatively(a *authority) {
 			}
 			if s.AccountOut(cmd.Reviewer, cmd.Repo) {
 				err = errors.New("the reviewer's account is out")
-				return
 			}
-			t.mode = "always" // the engine already waited for a self-start
 		})
-		return t, err
+		return err
 	}
 	c.active = a
 }
@@ -204,6 +121,9 @@ type reviewerView struct {
 	Rules    []v3.Rule              `json:"rules"`
 	Out      []v3.Outage            `json:"accounts_out,omitempty"`
 	Known    map[string]v3.Reviewer `json:"known"`
+	// Until is when a reviewer that reported a cooldown can be asked again.
+	Until  map[string]time.Time `json:"until,omitempty"`
+	Owners []string             `json:"owners,omitempty"`
 }
 
 // repoPatch adds or removes a repository, or changes only the settings it
@@ -291,7 +211,7 @@ type accountChange struct {
 func (c *control) settingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/repos", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) {
-			return repoList{Repos: s.Repos(), Owners: s.Owners(), Removed: s.RemovedRepos()}, nil
+			return repoList{Repos: append([]v3.RepoSettings{}, s.Repos()...), Owners: s.Owners(), Removed: s.RemovedRepos()}, nil
 		})
 	})
 	mux.HandleFunc("PUT /api/repos", func(w http.ResponseWriter, r *http.Request) {
@@ -299,7 +219,7 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 		if !decodeRequest(w, r, &in) {
 			return
 		}
-		err := c.setRepo(in)
+		err := c.setRepos(in)
 		if err == nil && strings.HasSuffix(in.Repo, "/*") && !in.Removed {
 			select { // look for its repositories now, not at the next round
 			case c.adopt <- struct{}{}:
@@ -328,6 +248,13 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 			view := reviewerView{Repo: repo, Selected: s.Policy.Choices(v3.Pull{Target: v3.Target{Repo: repo}}, now), Known: s.Policy.Reviewers}
 			for _, key := range slices.Sorted(maps.Keys(s.Outages())) {
 				view.Out = append(view.Out, s.Outages()[key])
+			}
+			view.Until = maps.Clone(s.Until)
+			maps.DeleteFunc(view.Until, func(_ string, until time.Time) bool { return !until.After(now) })
+			for _, r := range s.Repos() {
+				if owner, _, _ := strings.Cut(r.Repo, "/"); !slices.Contains(view.Owners, owner) {
+					view.Owners = append(view.Owners, owner)
+				}
 			}
 			for _, rule := range s.Policy.Rules {
 				if len(rule.Reviewers) > 0 && (repo == "" || rule.Scope.Repo == "" || rule.Scope.Repo == repo) {
@@ -392,9 +319,38 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 	})
 }
 
-func (c *control) setRepo(in repoPatch) error {
+// setRepos changes one repository, or the named options of everything that is
+// reviewed. One that refuses does not keep the others from changing.
+func (c *control) setRepos(in repoPatch) error {
+	if in.Repo != "*" {
+		return c.setRepo(in, false)
+	}
+	if in.Removed || in == (repoPatch{Repo: "*"}) {
+		return errors.New("* changes the options you name, on every repository there is. Add or remove one by its name")
+	}
+	var names []string
+	c.store.Read(func(s *v3.State) {
+		for _, r := range append(s.Repos(), s.Owners()...) {
+			names = append(names, r.Repo)
+		}
+	})
+	var refused error
+	for _, in.Repo = range names {
+		if err := c.setRepo(in, true); err != nil {
+			refused = errors.Join(refused, fmt.Errorf("%s: %w", in.Repo, err))
+		}
+	}
+	return refused
+}
+
+// setRepo changes one repository. With existing it neither adds one nor
+// brings back one that was removed meanwhile.
+func (c *control) setRepo(in repoPatch, existing bool) error {
 	return c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		cur, known := s.RepoSettings(in.Repo)
+		if existing && (!known || cur.Removed) {
+			return v3.Event{}, errUnchanged
+		}
 		set := in.apply(cur)
 		if known && cur == set {
 			return v3.Event{}, errUnchanged
@@ -408,13 +364,7 @@ func (c *control) setRepo(in repoPatch) error {
 
 // setting journals one change and applies it to everything already running.
 func (c *control) setting(change func(*v3.State, time.Time) (v3.Event, error)) error {
-	err := c.whenSent(func(s *v3.State, now time.Time) (v3.Event, error) {
-		if c.reload == nil && s.Imported == nil {
-			// Otherwise the journal would act for whoever starts it next.
-			return v3.Event{}, errors.New("start this writer with serve --own first")
-		}
-		return change(s, now)
-	})
+	err := c.whenSent(change)
 	if errors.Is(err, errUnchanged) {
 		return nil
 	}

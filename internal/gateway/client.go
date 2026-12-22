@@ -16,16 +16,14 @@ type Client struct {
 	endpoint  *url.URL
 	token     string
 	transport *http.Transport
-	// agentOnly uses the older route, which only carries the agent protocol.
-	agentOnly bool
 }
 
-func NewClient(endpoint, token string, agentOnly bool) (*Client, error) {
+func NewClient(endpoint, token string) (*Client, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || token == "" {
 		return nil, errors.New("another machine's crq needs an HTTPS CRQ_SERVER_URL and its CRQ_SERVER_TOKEN")
 	}
-	return &Client{endpoint: u, token: token, agentOnly: agentOnly, transport: &http.Transport{
+	return &Client{endpoint: u, token: token, transport: &http.Transport{
 		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 3 * time.Minute,
 	}}, nil
 }
@@ -33,17 +31,8 @@ func NewClient(endpoint, token string, agentOnly bool) (*Client, error) {
 func (c *Client) CloseIdleConnections() { c.transport.CloseIdleConnections() }
 
 func (c *Client) RoundTrip(req *http.Request) (*http.Response, error) {
-	path, marker := strings.TrimPrefix(req.URL.Path, "/api"), "X-CRQ-Writer"
-	if c.agentOnly {
-		marker = "X-CRQ-Agent"
-		if !agentRoute(req.Method, path) {
-			return nil, errors.New("agent gateway does not support this operation")
-		}
-	} else {
-		path = "/writer" + path
-	}
 	dst := *c.endpoint
-	dst.Path = strings.TrimRight(dst.Path, "/") + "/api/gateway" + path
+	dst.Path = strings.TrimRight(dst.Path, "/") + "/api/gateway/writer" + strings.TrimPrefix(req.URL.Path, "/api")
 	dst.RawQuery = req.URL.RawQuery
 	out := req.Clone(req.Context())
 	out.Host, out.URL = dst.Host, &dst
@@ -53,11 +42,7 @@ func (c *Client) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.agentOnly && req.Method == http.MethodGet && path == "/agent/wait" &&
-		resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get(marker) == "restarting" {
-		return resp, nil
-	}
-	if resp.Header.Get(marker) != "1" || resp.StatusCode >= 300 && resp.StatusCode < 400 {
+	if resp.Header.Get("X-CRQ-Writer") != "1" || resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		resp.Body.Close()
 		if req.Method == http.MethodGet && resp.StatusCode >= 502 && resp.StatusCode <= 504 {
 			// A proxy in front of a server that is restarting. A wait attaches

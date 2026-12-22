@@ -9,13 +9,10 @@ or merges a PR. The next layer must wait for its own fresh review.
 ## Opt in
 
 Leave propagation off for repositories that require linear history, signed
-commits or approval before a deployment. Review both the writer permissions
-and the PR list before enabling pushes.
+commits or approval before a deployment. Review the PR list before enabling
+pushes.
 
-1. On the active writer, include the repository in `--allow-autofix` and
-   `--allow-propagation`. For example, add `--allow-autofix example/app@buildhost:codex`
-   and `--allow-propagation example/app` to the existing writer arguments.
-   Each flag takes a comma-separated list.
+1. Allow fixes in the repository, with `crq repos add example/app --autofix`.
 2. Set `CRQ_V3_GIT_NAME` and `CRQ_V3_GIT_EMAIL` on the fixer host. Use the
    operator's GitHub username and GitHub noreply address. The same host
    and runner that published the parent must handle the child.
@@ -41,18 +38,16 @@ and the PR list before enabling pushes.
 Run these checks before starting the fixer. Both commands are read-only.
 
 ```sh
-crq-v3 --dir "$pilot" fixer --fleet "$config" --check
-crq-v3 --dir "$pilot" propagate example/app 42
+crq fixer --fleet "$config" --check
+crq propagate example/app 42
 ```
 
 The second command shows the most recent grant and any current plan.
 Its `outcome` is `pending`, `confirmed` or `disposed`. A plan
-with `enabled: false` lacks writer permission. If the pair is ineligible,
+with `enabled: false` may not be used, because fixing is off in that repository. If the pair is ineligible,
 the command explains why, in `plan_error` when there is a prior outcome.
 A plan does not guarantee that Git or the
-validator will accept the update. If the writer withdraws propagation
-permission, `--check` flags the mismatch. Ordinary fixes and confirmation
-of earlier pushes can continue.
+validator will accept the update.
 
 ## When a child qualifies
 
@@ -95,7 +90,7 @@ If the exact commit appears, the fixer can retry confirmation once on a
 later scan. To ask the writer to verify it directly, use the printed digest.
 
 ```sh
-crq-v3 --dir "$pilot" propagate example/app 42 --confirm "$digest"
+crq propagate example/app 42 --confirm "$digest"
 ```
 
 If confirmation succeeded but the reply was lost, repeating this command
@@ -107,7 +102,7 @@ and verify that the coordinator and Git have stopped. After `publish_until`
 invalidated the cached snapshots.
 
 ```sh
-crq-v3 --dir "$pilot" propagate example/app 42 --dispose "$digest" --reason "$verified_outcome"
+crq propagate example/app 42 --dispose "$digest" --reason "$verified_outcome"
 ```
 
 A disposition releases the reservation and leaves further propagation from

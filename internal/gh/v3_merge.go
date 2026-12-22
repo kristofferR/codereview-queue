@@ -13,24 +13,24 @@ import (
 
 // MergeOperation asks GitHub to merge one exact commit into one branch.
 type MergeOperation struct {
-	Repo   string `json:"repo"`
-	PR     int    `json:"pr"`
-	Head   string `json:"head"`
-	Base   string `json:"base"`
-	Method string `json:"method"`
+	Repo   string
+	PR     int
+	Head   string
+	Base   string
+	Method string
 }
 
 // MergeReceipt identifies the merge GitHub accepted. It runs in the
 // background, so acceptance does not say the pull request is merged.
 type MergeReceipt struct {
-	Request string `json:"request"`
+	Request string
 }
 
 // MergeRefusal proves GitHub did not accept the merge. Reason is always our
 // own wording, because GitHub's can quote names from the repository.
 type MergeRefusal struct {
-	Reason  string    `json:"reason"`
-	RetryAt time.Time `json:"retry_at,omitzero"`
+	Reason  string
+	RetryAt time.Time
 }
 
 func (e *MergeRefusal) Error() string { return e.Reason }
@@ -44,70 +44,6 @@ func (op MergeOperation) Valid() bool {
 	return validReportRepo(op.Repo) && op.PR > 0 && reportHead.MatchString(op.Head) &&
 		strings.TrimSpace(op.Base) != "" && len(op.Base) <= 255 &&
 		(op.Method == "merge" || op.Method == "squash" || op.Method == "rebase")
-}
-
-func (g *GitHub) mergeGateway(ctx context.Context, method string, payload []byte) (ForwardResponse, error) {
-	if g.gatewayURL == "" || g.gatewayToken == "" {
-		return ForwardResponse{}, &MergeRefusal{Reason: "merges need the authenticated crq gateway"}
-	}
-	timeout := 5 * time.Second
-	if method == http.MethodPost {
-		timeout = 95 * time.Second // let the gateway's own requests finish first
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	return g.once(ctx, method, strings.TrimSuffix(g.gatewayURL, "/api/github")+"/api/gateway/merge", payload, "")
-}
-
-// CheckMergeGateway verifies, without merging, that this client can send a
-// merge once, as CheckCommentGateway does for comments.
-func (g *GitHub) CheckMergeGateway(ctx context.Context) error {
-	if g.gatewayURL == "" {
-		return g.CheckCommentGateway(ctx)
-	}
-	r, err := g.mergeGateway(ctx, http.MethodGet, nil)
-	if err != nil {
-		return err
-	}
-	if r.Status != http.StatusNoContent || r.Header.Get("X-CRQ-Merge-Once") != "1" {
-		return errors.New("expected an authenticated merge gateway")
-	}
-	return nil
-}
-
-// MergeOnce sends one merge request, through the gateway if this client has
-// no GitHub credential. Only a MergeRefusal proves GitHub did not accept it.
-// After any other error it may still merge.
-func (g *GitHub) MergeOnce(ctx context.Context, op MergeOperation) (MergeReceipt, error) {
-	if g.gatewayURL == "" {
-		return g.ForwardMergeOnce(ctx, op)
-	}
-	if !op.Valid() {
-		return MergeReceipt{}, &MergeRefusal{Reason: "invalid merge request"}
-	}
-	body, err := json.Marshal(op)
-	if err != nil {
-		return MergeReceipt{}, err
-	}
-	r, err := g.mergeGateway(ctx, http.MethodPost, body)
-	if refusal, ok := err.(*MergeRefusal); ok {
-		return MergeReceipt{}, refusal
-	}
-	if err != nil {
-		return MergeReceipt{}, errors.Join(ErrMergeUnconfirmed, err)
-	}
-	if r.Header.Get("X-CRQ-Merge-Once") == "1" {
-		var refusal MergeRefusal
-		var receipt MergeReceipt
-		switch outcome := r.Header.Values("X-CRQ-Merge-Outcome"); {
-		case len(outcome) != 1:
-		case outcome[0] == "refused" && r.Status == http.StatusConflict && reportProof(r.Body, &refusal) && refusal.Reason != "":
-			return MergeReceipt{}, &refusal
-		case outcome[0] == "accepted" && r.Status == http.StatusOK && reportProof(r.Body, &receipt) && mergeRequest.MatchString(receipt.Request):
-			return receipt, nil
-		}
-	}
-	return MergeReceipt{}, ErrMergeUnconfirmed
 }
 
 const mergeQuery = `query MergeWitness($owner:String!, $name:String!, $pr:Int!) {
@@ -177,9 +113,11 @@ func (g *GitHub) mergePreflight(ctx context.Context, op MergeOperation) error {
 	return nil
 }
 
-// ForwardMergeOnce is the gateway half of MergeOnce. It asks GitHub never to
-// bypass a rule and never to use a merge queue, and it never repeats a request.
-func (g *GitHub) ForwardMergeOnce(ctx context.Context, op MergeOperation) (MergeReceipt, error) {
+// MergeOnce sends one merge request. It asks GitHub never to bypass a rule and
+// never to use a merge queue, and it never repeats a request. Only a
+// MergeRefusal proves GitHub did not accept it. After any other error it may
+// still merge.
+func (g *GitHub) MergeOnce(ctx context.Context, op MergeOperation) (MergeReceipt, error) {
 	credential := g.authToken()
 	if g.gatewayURL != "" || credential == "" || !op.Valid() {
 		return MergeReceipt{}, &MergeRefusal{Reason: "invalid merge request"}

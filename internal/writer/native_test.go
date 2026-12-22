@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
@@ -150,6 +150,32 @@ func TestNativeSettings(t *testing.T) {
 		t.Fatal("a label rule was stored as the repository's reviewers")
 	}
 
+	// One command for an option everywhere, which adds and removes nothing.
+	cli(t, dir, "repos", "add", "me/*", "--autofix")
+	cli(t, dir, "repos", "add", "*", "--keep-requests")
+	c.store.Read(func(s *v3.State) {
+		if r, o := s.Repos(), s.Owners(); len(r) != 1 || !r[0].KeepRequests || r[0].Autofix || len(o) != 1 || !o[0].KeepRequests || !o[0].Autofix {
+			t.Errorf("repositories %+v, owners %+v", r, o)
+		}
+	})
+	// One that was removed while the others change stays removed.
+	cli(t, dir, "repos", "add", "o/gone")
+	cli(t, dir, "repos", "remove", "o/gone", "--reason", "done")
+	on := true
+	if err := c.setRepo(repoPatch{Repo: "o/gone", Commands: &on}, true); err != nil {
+		t.Fatal(err)
+	}
+	c.store.Read(func(s *v3.State) {
+		if s.Owns("o/gone") {
+			t.Error("a removed repository came back")
+		}
+	})
+	for _, args := range [][]string{{"repos", "add", "*"}, {"repos", "remove", "*", "--reason", "all"}} {
+		if err := run(t.Context(), append([]string{"--dir", dir}, args...), nil, io.Discard); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+
 	cli(t, dir, "reviewers", "edit", "cubic", "--cents", "40", "--slots", "2", "--self-start", "10m")
 	cli(t, dir, "reviewers", "edit", "sol", "--model", "gpt", "--effort", "high")
 	cli(t, dir, "reviewers", "lift", "greptile", "--reason", "no credits")
@@ -243,10 +269,9 @@ func TestTransferredJournalCannotOwnItself(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = serve(t.Context(), dir, []string{"--own"}, func(string) (*gh.GitHub, crq.Config, error) {
-		t.Fatal("connected to GitHub")
-		return nil, crq.Config{}, nil
-	})
+	var o Options
+	o.Register(flag.NewFlagSet("", flag.ContinueOnError))
+	_, err = Open(t.Context(), dir, o, nil) // it must not come as far as GitHub
 	if err == nil || !strings.Contains(err.Error(), "run crq migrate") {
 		t.Fatal(err)
 	}
@@ -441,21 +466,13 @@ func TestReviewerListKeepsItsDeadline(t *testing.T) {
 	})
 }
 
-// The journal would otherwise act for whoever starts it with --own next.
-func TestOnlyAClaimedWriterTakesSettings(t *testing.T) {
+// Settings have commands that check them. They cannot come in as events.
+func TestEventsCannotChangeSettings(t *testing.T) {
 	dir := t.TempDir()
 	start(t, dir)
-	if err := run(t.Context(), []string{"--dir", dir, "reviewers", "set", "*", "--must-answer", "codex"}, strings.NewReader(""), io.Discard); err == nil || !strings.Contains(err.Error(), "serve --own") {
+	in := strings.NewReader(`{"rename":{"from":"o/r","to":"o/new"}}`)
+	if err := run(t.Context(), []string{"--dir", dir, "event", "-"}, in, io.Discard); err == nil || !strings.Contains(err.Error(), "event accepts") {
 		t.Fatal(err)
-	}
-	for want, args := range map[string][]string{
-		"serve --own":   {"repos", "add", "o/r"},
-		"event accepts": {"event", "-"},
-	} {
-		in := strings.NewReader(`{"rename":{"from":"o/r","to":"o/new"}}`)
-		if err := run(t.Context(), append([]string{"--dir", dir}, args...), in, io.Discard); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("%v: expected %q, got %v", args, want, err)
-		}
 	}
 }
 

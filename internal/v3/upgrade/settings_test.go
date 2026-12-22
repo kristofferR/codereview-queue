@@ -1,62 +1,43 @@
 package upgrade
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
-	"github.com/kristofferR/codereview-queue/internal/engine"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
-// asked are the bots 2.x sends a command to anywhere it still reviews.
-func asked(service *crq.Service, st crq.State, owners []string) map[string]bool {
-	out := map[string]bool{}
-	for _, repo := range append(slices.Collect(maps.Keys(st.Repos)), "") {
-		view := service.EnrollmentIn(st, repo)
-		if owner, _, _ := strings.Cut(repo, "/"); repo != "" && (!view.Enabled || view.Source == "scope" && !contains(owners, owner)) {
-			continue
-		}
-		for _, r := range service.ConfigIn(st, repo).Reviewers {
-			if r.Trigger != engine.TriggerNever {
-				out[bot(r.Login)] = true
-			}
-		}
-	}
-	return out
-}
-
-// want is what 2.x itself resolves for a repository, in native terms. An
-// optional bot is left out where only the native journal would ask it.
-func want(cfg crq.Config, s *Settings, asked map[string]bool) map[string]v3.Selection {
-	out := map[string]v3.Selection{}
-	has := func(list []string, login string) bool {
-		return slices.ContainsFunc(list, func(v string) bool { return bot(v) == bot(login) })
-	}
-	for _, r := range cfg.Reviewers {
-		if !r.Required && !r.Metered() && r.Trigger == engine.TriggerNever && asked[bot(r.Login)] {
-			continue
-		}
-		sel := v3.Selection{Mode: "optional", Once: has(cfg.OnceBots, r.Login)}
-		if r.Required {
-			sel.Mode, sel.MustAnswer = "required", true
-		}
-		if !r.Metered() && has(cfg.BlockWhenOut, r.Login) {
-			sel.IfOut = "block"
-		}
-		for name, known := range s.Reviewers {
-			if bot(known.Login) == bot(r.Login) {
-				out[name] = sel
-			}
-		}
-	}
-	return out
+// recorded is one 2.x installation and what 2.2.0 itself made of it.
+type recorded struct {
+	Host    map[string]string `json:"host"`
+	State   json.RawMessage   `json:"state"`
+	Scope   []string          `json:"scope"`
+	Answers []struct {
+		Repo     string        `json:"repo"` // empty for the defaults
+		Reviewed bool          `json:"reviewed"`
+		ByOwner  bool          `json:"by_owner"`
+		Autofix  bool          `json:"autofix"`
+		Rounds   int           `json:"rounds"`
+		Interval time.Duration `json:"interval"`
+		Lease    time.Duration `json:"lease"`
+		Bots     []struct {
+			Login        string        `json:"login"`
+			Trigger      string        `json:"trigger"`
+			Command      string        `json:"command"`
+			Required     bool          `json:"required"`
+			Metered      bool          `json:"metered"`
+			Once         bool          `json:"once"`
+			BlockWhenOut bool          `json:"block_when_out"`
+			Grace        time.Duration `json:"grace"`
+		} `json:"bots"`
+	} `json:"answers"`
 }
 
 // got is what the migrated rules select for repo.
@@ -71,183 +52,110 @@ func got(s *Settings, repo string) map[string]v3.Selection {
 	return out
 }
 
-func compare(t *testing.T, host map[string]string, state []byte, repos []string) *Settings {
-	t.Helper()
-	st, err := readV2(state)
+// 2.x resolves who reviews from four layers. The migration has its own
+// smaller copy of that, held against answers 2.x gave while it existed.
+func TestSettingsMatchV2(t *testing.T) {
+	data, err := os.ReadFile("testdata/v2-settings.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := readSettings(host, st)
-	if err != nil {
-		t.Fatal(err)
+	for i, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		t.Run(fmt.Sprint(i+1), func(t *testing.T) {
+			var r recorded
+			if err := json.Unmarshal(line, &r); err != nil {
+				t.Fatal(err)
+			}
+			st, err := readV2(r.State)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := readSettings(r.Host, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, s)
+		})
 	}
-	cfg, err := crq.BuildConfig(host)
-	if err != nil {
-		t.Fatal(err)
+}
+
+func (r recorded) check(t *testing.T, s *Settings) {
+	// 2.x never looks at a repository that is off, nor at one whose owner it
+	// only covers in theory.
+	active := func(i int) bool {
+		a := r.Answers[i]
+		owner, _, _ := strings.Cut(a.Repo, "/")
+		return a.Repo == "" || a.Reviewed && (!a.ByOwner || contains(s.Owners, owner))
 	}
-	var old crq.State
-	if err := json.Unmarshal(state, &old); err != nil {
-		t.Fatal(err)
+	asks := map[string]bool{}
+	for i, a := range r.Answers {
+		for _, b := range a.Bots {
+			asks[bot(b.Login)] = asks[bot(b.Login)] || active(i) && b.Trigger != "never"
+		}
 	}
-	service := crq.NewService(cfg, nil, nil, nil)
-	asks := asked(service, old, s.Owners)
-	for _, repo := range append([]string{""}, repos...) {
-		resolved := service.ConfigIn(old, repo)
-		if repo != "" {
-			// Whether it is reviewed at all comes first.
-			view := service.EnrollmentIn(old, repo)
-			owner, _, _ := strings.Cut(repo, "/")
-			var now *v3.RepoSettings
-			for _, r := range s.Repos {
-				if r.Repo == repo {
-					now = &r
+	byBot := map[string]string{}
+	for name, known := range s.Reviewers {
+		byBot[bot(known.Login)] = name
+	}
+	for i, a := range r.Answers {
+		owner, _, _ := strings.Cut(a.Repo, "/")
+		at := slices.IndexFunc(s.Repos, func(now v3.RepoSettings) bool { return now.Repo == a.Repo })
+		covered := contains(s.Owners, owner)
+		switch {
+		case a.Repo == "":
+		case a.Reviewed != (at >= 0 || a.ByOwner) || a.ByOwner && slices.Contains(r.Scope, owner) != covered:
+			t.Fatalf("%s: 2.x reviews it: %t, migrated %v and owners %v", a.Repo, a.Reviewed, s.Repos, s.Owners)
+		case at >= 0 && s.Repos[at].Autofix != a.Autofix || at < 0 && covered && a.Reviewed && s.AutofixDefault != a.Autofix:
+			t.Fatalf("%s: autofix changed", a.Repo)
+		case !a.Reviewed && covered && s.Excluded[a.Repo] == "":
+			t.Fatalf("%s is reviewed through its owner now", a.Repo)
+		}
+		if !active(i) {
+			continue
+		}
+		want, now := map[string]v3.Selection{}, got(s, a.Repo)
+		for _, b := range a.Bots {
+			known := s.Reviewers[byBot[bot(b.Login)]]
+			if b.Metered {
+				if known.Command != b.Command || known.Slots != 1 || known.Interval != v3.Duration(a.Interval) || known.Lease != v3.Duration(a.Lease) {
+					t.Fatalf("metered reviewer changed: %+v, 2.x %+v", known, b)
+				}
+			} else if !b.Required && b.Trigger == "never" && asks[bot(b.Login)] {
+				continue // only 3.0 would ask it here, so it has to be off
+			} else {
+				command := b.Command
+				if !asks[bot(b.Login)] {
+					command = ""
+				}
+				// One answer serves every repository, so a bot may get more time
+				// to start by itself than 2.x gave it here.
+				if known.Command != command || command != "" && b.Trigger == "selfheal" && known.SelfStart != v3.Duration(max(b.Grace, time.Second)) {
+					t.Fatalf("%q: 2.x asks %+v, migrated %+v", a.Repo, b, known)
 				}
 			}
-			if byOwner := view.Enabled && view.Source == "scope"; view.Enabled != (now != nil || byOwner) || byOwner && slices.Contains(cfg.Scope, owner) != contains(s.Owners, owner) {
-				t.Fatalf("%s: 2.x reviews it: %t (%s), migrated: %+v and owners %v", repo, view.Enabled, view.Source, now, s.Owners)
+			sel := v3.Selection{Mode: "optional", Once: b.Once}
+			if b.Required {
+				sel.Mode, sel.MustAnswer = "required", true
 			}
-			if autofix := old.AutofixEnabled(repo); now != nil && now.Autofix != autofix || now == nil && contains(s.Owners, owner) && view.Enabled && s.AutofixDefault != autofix {
-				t.Fatalf("%s: autofix changed", repo)
+			if !b.Metered && b.BlockWhenOut {
+				sel.IfOut = "block"
 			}
-			if !view.Enabled && contains(s.Owners, owner) && s.Excluded[repo] == "" {
-				t.Fatalf("%s is reviewed through its owner now", repo)
-			}
-			if !view.Enabled || view.Source == "scope" && !contains(s.Owners, owner) {
-				continue // 2.x never looks there
-			}
+			want[byBot[bot(b.Login)]] = sel
 		}
-		if w, g := want(resolved, s, asks), got(s, repo); !maps.Equal(w, g) {
-			t.Fatalf("%q: 2.x runs %+v, migrated %+v\nhost %v\nstate %s", repo, w, g, host, state)
+		if !maps.Equal(want, now) {
+			t.Fatalf("%q: 2.x runs %+v, migrated %+v", a.Repo, want, now)
 		}
 		limit := s.Default.MaxReviewRounds
 		for _, rule := range s.Rules {
-			if rule.Scope.Repo == repo && rule.MaxReviewRounds != nil {
+			if rule.Scope.Repo == a.Repo && rule.MaxReviewRounds != nil {
 				limit = rule.MaxReviewRounds
 			}
 		}
-		if *limit != resolved.MaxReviewRounds {
-			t.Fatalf("%q: %d reviewed heads, migrated %d", repo, resolved.MaxReviewRounds, *limit)
-		}
-		if primary, on := resolved.Primary(); on {
-			for _, r := range s.Reviewers {
-				if bot(r.Login) == bot(primary.Login) && (r.Command != primary.Command || r.Slots != 1 ||
-					r.Interval != v3.Duration(resolved.MinInterval) || r.Lease != v3.Duration(resolved.InflightTimeout)) {
-					t.Fatalf("metered reviewer changed: %+v, 2.x %+v", r, primary)
-				}
-			}
-		}
-		for _, r := range resolved.Reviewers {
-			for name, now := range s.Reviewers {
-				if r.Metered() || bot(now.Login) != bot(r.Login) {
-					continue
-				}
-				if _, here := got(s, repo)[name]; !here {
-					continue
-				}
-				// One answer has to serve every repository, so a bot may get
-				// more time to start by itself than 2.x gave it here.
-				command := r.Command
-				if !asks[bot(r.Login)] {
-					command = ""
-				}
-				if now.Command != command || command != "" && r.Trigger == engine.TriggerSelfHeal && now.SelfStart != max(v3.Duration(r.SelfHealGrace), v3.Duration(time.Second)) {
-					t.Fatalf("%q: 2.x asks %s with %q (%s), migrated %+v", repo, name, r.Command, r.Trigger, now)
-				}
-			}
+		if *limit != a.Rounds {
+			t.Fatalf("%q: %d reviewed heads, migrated %d", a.Repo, a.Rounds, *limit)
 		}
 	}
-	policy := v3.Policy{Reviewers: s.Reviewers, Rules: append([]v3.Rule{s.Default}, s.Rules...)}
-	if err := policy.Validate(); err != nil {
+	if err := (v3.Policy{Reviewers: s.Reviewers, Rules: append([]v3.Rule{s.Default}, s.Rules...)}).Validate(); err != nil {
 		t.Fatal(err)
-	}
-	return s
-}
-
-// 2.x resolves who reviews from four layers. The migration has its own
-// smaller copy of that, so hold it against the original.
-func TestSettingsMatchV2(t *testing.T) {
-	rng := rand.New(rand.NewPCG(3, 0))
-	pick := func(from ...string) []string {
-		out := []string{}
-		for _, v := range from {
-			if rng.IntN(2) == 0 {
-				out = append(out, v)
-			}
-		}
-		return out
-	}
-	maybe := func(host map[string]string, key string, values ...string) {
-		if rng.IntN(3) == 0 {
-			host[key] = values[rng.IntN(len(values))]
-		}
-	}
-	co := []string{"chatgpt-codex-connector[bot]", "cursor[bot]", "macroscopeapp[bot]", "greptile-apps[bot]"}
-	repos := []string{"o/a", "o/b", "o/c", "p/d"}
-	override := func() map[string]any {
-		ov := map[string]any{"cobots": pick(co...), "set_cobots": rng.IntN(2) == 0,
-			"required": pick(append([]string{"coderabbitai[bot]", "acme-review[bot]"}, co...)...), "set_required": rng.IntN(2) == 0,
-			"once": pick(co...), "set_once": rng.IntN(3) == 0, "block_when_out": pick(co...), "primary_off": rng.IntN(3) == 0}
-		return ov
-	}
-	for i := range 3000 {
-		host := map[string]string{"CRQ_REPO": "o/state"}
-		maybe(host, "CRQ_BOT", "coderabbitai[bot]", "greptile-apps[bot]")
-		maybe(host, "CRQ_COBOT_GREPTILE_TRIGGER", "selfheal", "always")
-		maybe(host, "CRQ_COBOT_MACROSCOPE_GRACE", "0s", "3m")
-		maybe(host, "CRQ_COBOTS", "", "codex", "codex,bugbot", "greptile")
-		maybe(host, "CRQ_REQUIRED_BOTS", "coderabbitai[bot]", "coderabbitai[bot],chatgpt-codex-connector[bot]", "acme-review[bot]")
-		maybe(host, "CRQ_COBOT_CODEX_REQUIRED", "true", "false")
-		maybe(host, "CRQ_COBOT_BUGBOT_TRIGGER", "never", "always", "selfheal")
-		maybe(host, "CRQ_COBOT_CODEX_CMD", "@codex please review", "")
-		maybe(host, "CRQ_CODEX_CMD", "@codex legacy")
-		maybe(host, "CRQ_REVIEW_ONCE", "", "greptile,codex", "cursor[bot]")
-		maybe(host, "CRQ_MIN_INTERVAL", "2m", "0s")
-		maybe(host, "CRQ_MAX_REVIEW_ROUNDS", "4", "0")
-		maybe(host, "CRQ_REPOS", "o/a,o/b", "O/A,p/d")
-		maybe(host, "CRQ_EXCLUDE", "o/a", "o/c,p/d")
-		fleet := override()
-		delete(fleet, "primary_off")
-		delete(fleet, "once")
-		delete(fleet, "set_once")
-		delete(fleet, "block_when_out")
-		if rng.IntN(2) == 0 {
-			fleet["env"] = map[string]string{"CRQ_REVIEW_ONCE": "codex", "CRQ_MIN_INTERVAL": "45s"}
-		}
-		if rng.IntN(3) == 0 {
-			fleet["min_interval"] = "3m0s"
-		}
-		if rng.IntN(3) == 0 {
-			fleet["autofix_default"] = rng.IntN(2) == 0
-		}
-		state := map[string]any{"v": 7, "rev": i, "rounds": map[string]any{}, "account": map[string]any{}, "fleet": fleet}
-		own, enrolled, solver, autofix, missing := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
-		for _, repo := range repos {
-			if rng.IntN(2) == 0 {
-				own[repo] = override()
-			}
-			if rng.IntN(3) == 0 {
-				enrolled[repo] = map[string]any{"enabled": rng.IntN(2) == 0}
-			}
-			if rng.IntN(4) == 0 {
-				solver[repo] = map[string]any{"max_review_rounds": rng.IntN(12)}
-			}
-			if rng.IntN(4) == 0 {
-				autofix[repo] = map[string]any{"enabled": rng.IntN(2) == 0}
-			}
-			if rng.IntN(8) == 0 {
-				missing[repo] = map[string]any{}
-			}
-		}
-		state["missing_repos"] = missing
-		state["repos"], state["enrolled"], state["repo_solver"], state["repo_autofix"] = own, enrolled, solver, autofix
-		data, err := json.Marshal(state)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Run(fmt.Sprint(i), func(t *testing.T) { compare(t, host, data, repos) })
-		if t.Failed() {
-			return
-		}
 	}
 }
 

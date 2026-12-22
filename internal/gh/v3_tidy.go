@@ -2,7 +2,6 @@ package gh
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,11 +13,11 @@ import (
 // CommentDeletion names one review request by everything that identifies it.
 // A comment that differs in any of it is somebody's words and stays.
 type CommentDeletion struct {
-	Repo      string `json:"repo"`
-	PR        int    `json:"pr"`
-	CommentID int64  `json:"comment_id"`
-	Author    string `json:"author"`
-	Body      string `json:"body"`
+	Repo      string
+	PR        int
+	CommentID int64
+	Author    string
+	Body      string
 }
 
 var requestBody = regexp.MustCompile(`^[^\r\n]+\n\n<!-- crq:v3-review [0-9a-f]{40}(?:[0-9a-f]{24})? [a-z0-9-]+ [1-9][0-9]* [0-9]+ -->$`)
@@ -30,41 +29,10 @@ func (d CommentDeletion) Valid() bool {
 		validCommentBody(d.Body) && requestBody.MatchString(d.Body)
 }
 
-// DeleteRequestOnce sends one deletion, through the gateway if this client has
-// no GitHub credential. Only a CommentRefusal proves the comment is still there.
+// DeleteRequestOnce sends one deletion. It reads the comment right before and
+// refuses unless it is exactly the one named. Only a CommentRefusal proves the
+// comment is still there.
 func (g *GitHub) DeleteRequestOnce(ctx context.Context, d CommentDeletion) error {
-	if g.gatewayURL == "" {
-		return g.ForwardDeleteRequestOnce(ctx, d)
-	}
-	payload, err := json.Marshal(d)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 65*time.Second) // the gateway makes two requests
-	defer cancel()
-	r, err := g.once(ctx, http.MethodDelete, strings.TrimSuffix(g.gatewayURL, "/api/github")+"/api/gateway/comment", payload, "")
-	if err != nil {
-		return err
-	}
-	if r.Header.Get("X-CRQ-Comment-Once") != "1" {
-		if r.Status == http.StatusMethodNotAllowed || r.Status == http.StatusNotFound {
-			return &CommentRefusal{Status: http.StatusNotFound, Local: true} // an older gateway has no such route
-		}
-		return fmt.Errorf("unexpected comment gateway (HTTP %d)", r.Status)
-	}
-	if r.Status == http.StatusNoContent {
-		return nil
-	}
-	var refusal CommentRefusal
-	if r.Header.Get("X-CRQ-Comment-Outcome") == "refused" && reportProof(r.Body, &refusal) && refusal.Status == r.Status && refusal.Valid() {
-		return &refusal
-	}
-	return errors.New("could not confirm the deletion")
-}
-
-// ForwardDeleteRequestOnce is the gateway half. It reads the comment right
-// before deleting it and refuses unless it is exactly the one named.
-func (g *GitHub) ForwardDeleteRequestOnce(ctx context.Context, d CommentDeletion) error {
 	credential := g.authToken()
 	if g.gatewayURL != "" || credential == "" || !d.Valid() {
 		return &CommentRefusal{Status: http.StatusBadRequest, Local: true}

@@ -37,7 +37,7 @@ func TestFixerOwnsOneLoopPerRepo(t *testing.T) {
 	// The first scan is disabled. The loop retains its reservation across
 	// scans, even when another process requests just one batch.
 	var first fixResult
-	if err := json.NewDecoder(reader).Decode(&first); err != nil || !strings.Contains(first.Problem, "not enabled") {
+	if err := json.NewDecoder(reader).Decode(&first); err != nil || !strings.Contains(first.Problem, "does not review") {
 		t.Fatal(first, err)
 	}
 	once := func() error { return fixerCommand(t.Context(), dir, append(args, "--once"), io.Discard) }
@@ -48,16 +48,16 @@ func TestFixerOwnsOneLoopPerRepo(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatal("loop did not stop", err)
 	}
-	if err := once(); err == nil || !strings.Contains(err.Error(), "not enabled") {
+	if err := once(); err == nil || !strings.Contains(err.Error(), "does not review") {
 		t.Fatal("reservation survived coordinator shutdown", err)
 	}
 }
 
 func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 	f := fixer{dir: t.TempDir(), repo: "o/r", host: "local", prs: map[int]bool{2: true, 3: true}}
-	fleet := fixerFleet{repos: []fixer{f}, concurrency: 2, single: true}
+	fleet := fixerFleet{repos: []fixer{f}, concurrency: 2}
 	selectJobs := func(jobs ...v3.Decision) fixBatch {
-		return fleet.selectJobs(snapshot{Jobs: jobs, PolicyRevision: 1, FixHosts: map[string]string{f.repo: f.host}}, nil)
+		return fleet.selectJobs(snapshot{Jobs: jobs, PolicyRevision: 1, Host: f.host, Active: []string{f.repo}, Fixes: []string{f.repo}}, nil)
 	}
 	job := func(pr int) v3.Decision {
 		p := v3.Pull{Target: v3.Target{Repo: f.repo, PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: f.repo, ManagedHead: true,
@@ -253,9 +253,8 @@ test %t = false
 	}
 	writer := func(active bool) (*control, func()) {
 		return startWith(t, dir, func(c *control) {
-			c.fixHosts = map[string]string{p.Repo: strings.ToLower(host)}
 			if active {
-				c.active = &authority{scope: &v3.Import{Repos: []string{p.Repo}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+				c.active = &authority{owned: owns(p.Repo), check: func(context.Context, v3.Target, bool) error { return nil }}
 			}
 			c.intake, err = intake.New(intake.Config{Repos: []string{p.Repo}, WebhookPerHour: 360000},
 				func(context.Context, []string, func(string, int)) error { return nil },
@@ -299,7 +298,7 @@ test %t = false
 		}
 		return result
 	}
-	once("active writer")
+	once("does not review")
 	stop()
 	c, stop = writer(true)
 	if err := c.intake.Refresh(t.Context(), p.Repo, p.PR); err != nil {

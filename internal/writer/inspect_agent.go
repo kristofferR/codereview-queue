@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,7 +68,7 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	if err != nil {
 		return agentInspection{}, err
 	}
-	c.dispatchStatus(&d)
+	c.dispatchStatus(s, &d)
 	p := d.Pull
 	v := agentInspection{
 		Advice: v3.Advice{AdvisoryLabels: d.AdvisoryLabels, DecisionPacket: d.DecisionPacket},
@@ -199,9 +198,6 @@ func inspectAgentCommand(ctx context.Context, link http.RoundTripper, cmd string
 	} else {
 		q.Set("pr", strconv.Itoa(o.PR))
 	}
-	if pinned := os.Getenv("CRQ_V3_ROUTE_REPO"); pinned != "" && pinned != o.Repo {
-		return errors.New("agent target changed since writer selection, rerun crq")
-	}
 	q.Set("repo", o.Repo)
 	v, err := agentRequest[agentInspection](ctx, link, "/api/agent/inspect?"+q.Encode(), nil)
 	if err != nil {
@@ -209,7 +205,7 @@ func inspectAgentCommand(ctx context.Context, link http.RoundTripper, cmd string
 	}
 	if v.Repo != o.Repo && !slices.Contains(v.Formerly, o.Repo) || v.PR < 1 || o.PR != 0 && v.PR != o.PR || o.PR == 0 && v.Branch != q.Get("branch") ||
 		v.Action == "" || v.CheckedAt.IsZero() {
-		return errors.New("missing or mismatched v3 inspection, check the writer version and target")
+		return errors.New("unexpected answer, check that crq serve is this version")
 	}
 	v.clearClosedGates() // The client can be upgraded before the writer.
 	if !line {

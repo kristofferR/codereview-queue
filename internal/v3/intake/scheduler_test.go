@@ -225,8 +225,56 @@ func TestWebhookRetriesFailedInvalidation(t *testing.T) {
 	}
 }
 
+// A restart waits for nothing it can read right away, and still keeps to its
+// budget in every hour.
+func TestFirstRoundIsReadAtOnce(t *testing.T) {
+	if s := scheduler(t); s.polls.ahead != s.config.PollPerHour/2 || s.hooks.ahead != 0 {
+		t.Fatalf("a start may read %d ahead, and %d on demand", s.polls.ahead, s.hooks.ahead)
+	}
+	begun := time.Now()
+	for _, backlog := range []time.Duration{0, 4 * time.Minute, 59 * time.Minute, 2 * time.Hour} {
+		s := scheduler(t)
+		s.polls = newQueue(120)
+		s.polls.ahead = 60
+		var reads []time.Time
+		s.discovered(t.Context(), "acme/repo", 1) // one at the start, and then always more after the backlog
+		for now := begun; now.Before(begun.Add(4 * time.Hour)); {
+			if now.Sub(begun) >= backlog {
+				s.discovered(t.Context(), "acme/repo", 1)
+			}
+			next, _, _, wait := s.next(now)
+			if next.pr != 0 {
+				reads = append(reads, now)
+			} else if wait < 0 {
+				now = begun.Add(max(backlog, now.Sub(begun)+time.Second))
+			} else {
+				now = now.Add(wait)
+			}
+		}
+		atOnce := 0
+		for i, from := range reads {
+			if from.Equal(begun) {
+				atOnce++
+			}
+			n := 0
+			for _, at := range reads[i:] {
+				if at.Before(from.Add(time.Hour)) {
+					n++
+				}
+			}
+			if n > 121 { // both ends of the hour
+				t.Fatalf("backlog after %s: %d reads in the hour from %s", backlog, n, from.Sub(begun))
+			}
+		}
+		if backlog == 0 && atOnce < 60 {
+			t.Fatalf("only %d reads at once", atOnce)
+		}
+	}
+}
+
 func TestPendingPollPromotedWithoutSpendingPollBudget(t *testing.T) {
 	s := scheduler(t)
+	s.polls = newQueue(120)
 	for i := 1; i <= 3; i++ {
 		s.discovered(t.Context(), "acme/repo", i)
 	}

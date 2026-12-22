@@ -15,61 +15,8 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
-	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/report"
 )
-
-type reportPermissions struct {
-	summaries, cleanup, reruns map[string]bool
-}
-
-func (p reportPermissions) allows(repo, kind string) bool {
-	switch kind {
-	case report.Create, report.Update:
-		return p.summaries[repo]
-	case report.Minimize, report.Delete:
-		return p.cleanup[repo]
-	case report.Rerun:
-		return p.reruns[repo]
-	}
-	return false
-}
-
-func (c *control) configureReports(ctx context.Context, summaries, cleanup, reruns string) error {
-	var permissions reportPermissions
-	for _, flag := range []struct {
-		name, value string
-		dest        *map[string]bool
-	}{
-		{"--allow-reports", summaries, &permissions.summaries},
-		{"--allow-cleanup", cleanup, &permissions.cleanup},
-		{"--allow-reruns", reruns, &permissions.reruns},
-	} {
-		if flag.value == "" {
-			continue
-		}
-		repos := map[string]bool{}
-		for _, name := range strings.Split(flag.value, ",") {
-			repo := strings.ToLower(strings.TrimSpace(name))
-			if c.inactive(repo, flag.name) {
-				continue
-			}
-			if !v3.ValidRepo(repo) || repos[repo] || !c.agentEnabled(repo) {
-				return fmt.Errorf("%s needs a list of distinct watched repositories owned by this active writer", flag.name)
-			}
-			repos[repo] = true
-		}
-		*flag.dest = repos
-	}
-	if len(permissions.summaries)+len(permissions.cleanup)+len(permissions.reruns) > 0 {
-		client, ok := c.active.client.(github.ReportClient)
-		if !ok || c.active.check == nil || client.CheckReportGateway(ctx) != nil {
-			return errors.New("report permissions require the authenticated single-attempt report gateway")
-		}
-	}
-	c.reports = permissions
-	return nil
-}
 
 type reportRequest struct {
 	Repo    string `json:"repo"`
@@ -80,7 +27,6 @@ type reportRequest struct {
 
 type reportOption struct {
 	v3.ReportGrant
-	Enabled bool   `json:"enabled"`
 	Body    string `json:"body,omitempty"`
 	BotBody string `json:"bot_body,omitempty"`
 }
@@ -117,7 +63,7 @@ func (q reportRequest) validate() error {
 }
 
 func reportCommand(ctx context.Context, dir string, args []string, out io.Writer) error {
-	usage := errors.New("usage: crq-v3 report REPO PR [--apply DIGEST | --confirm DIGEST]")
+	usage := errors.New("usage: crq report REPO PR [--apply DIGEST | --confirm DIGEST]")
 	if len(args) < 2 || len(args)%2 != 0 {
 		return usage
 	}

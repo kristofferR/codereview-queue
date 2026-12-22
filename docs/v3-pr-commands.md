@@ -20,17 +20,13 @@ Commands are off by default. Turn them on for a repository, or for each one
 that [`owner/*`](v3-settings.md#repositories) adds. It takes effect at once.
 
 ```sh
-crq-v3 repos add example/app --commands     # `=false` to turn them off
-crq-v3 repos add 'example/*' --commands
+crq repos add example/app --commands     # `=false` to turn them off
+crq repos add 'example/*' --commands
 ```
 
-A journal transferred from v2 has no settings of its own, so commands stay off
-there until it has been migrated.
+`crq repos add '*' --commands` turns them on for every repository there is.
 
-The writer also needs a `crq serve` gateway with the reaction route. Until
-that is updated, commands wait and the writer logs why.
-
-Commands come out of the read the writer already does of every pull request.
+Commands come out of the read crq already does of every pull request.
 They run right after a webhook delivery, or at the next `--sweep` without one.
 
 ## Who and what counts
@@ -51,7 +47,7 @@ They run right after a webhook delivery, or at the next `--sweep` without one.
 
 ## What a command cannot do
 
-A command only triggers things the writer already does. Budgets, quota,
+A command only triggers things crq already does. Budgets, quota,
 pacing, required reviewers and the merge gate all still apply. Commands never
 push code or run anything on the host.
 
@@ -62,17 +58,17 @@ push code or run anything on the host.
   As with any request, the pull request waits while the comment that asks is
   being posted or looked up.
 - A reviewer that only starts by itself cannot be asked again.
-- `resume` lifts any ordinary hold, including one set with `crq-v3 hold`. It
+- `resume` lifts any ordinary hold, including one set with `crq hold`. It
   cannot lift a hold placed after the comment was written, or the one that
   waits for [`reconcile-v2`](v3-account.md). A finished pull request can then
   merge automatically where that is turned on.
 - `stop` cannot stop an automatic merge that has already been sent to GitHub.
 - The text after `stop` is never stored or passed on. The hold links to the
   comment, so agents that read hold reasons do not read it.
-- `explain` leaves out the operator's hold reason and any problem on the
-  writer's host. Use `crq-v3 why` there for the full answer.
+- `explain` leaves out the operator's hold reason and any problem on
+  crq's own machine. Use `crq why` for the full answer.
 
 The journal records the comment and its effect together, before crq answers.
 The reaction and the reply are then sent once each. If a response is lost,
 the answer can be missing, but it never appears twice. `explain` or
-`crq-v3 why` shows whether the command took effect.
+`crq why` shows whether the command took effect.

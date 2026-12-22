@@ -7,7 +7,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
+	"github.com/kristofferR/codereview-queue/internal/config"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
@@ -17,16 +17,15 @@ import (
 
 // gatewayFunc opens a GitHub client under a caller's name, so the process
 // that owns the gateway can hand out its own.
-type gatewayFunc func(caller string) (*gh.GitHub, crq.Config, error)
+type gatewayFunc func(caller string) (*gh.GitHub, config.Config, error)
 
-// gatewayClient reaches the configured crq gateway. Ordinary shadow
-// observation needs no access to the v2 state repository.
-func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
-	cfg, err := crq.LoadGatewayConfig()
+// gatewayClient reaches the configured crq serve.
+func gatewayClient(caller string) (*gh.GitHub, config.Config, error) {
+	cfg, err := config.Load()
 	if err != nil {
 		return nil, cfg, err
 	}
-	client, err := crq.NewGatewayClient()
+	client, err := gh.NewGitHubViaServer(cfg.ServerURL, cfg.ServerToken)
 	if err != nil {
 		return nil, cfg, err
 	}
@@ -34,26 +33,7 @@ func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
 	return client, cfg, nil
 }
 
-// intakeClient gives up on a throttle early, because the scheduler has its own
-// queue. Other reads of a separate writer wait one out.
-func intakeClient(caller string) (*gh.GitHub, crq.Config, error) {
-	client, cfg, err := gatewayClient(caller)
-	if err == nil {
-		client.LimitThrottleWait(5 * time.Second)
-	}
-	return client, cfg, err
-}
-
-func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFunc) error {
-	caller := "crq-v3-shadow"
-	if active {
-		caller = "crq-v3"
-	}
-	client, cfg, err := connect(caller)
-	if err != nil {
-		return err
-	}
-	c.shadowSkip = cfg.ReviewExclusion
+func (c *control) startIntake(opts intake.Config, client *gh.GitHub) error {
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
 		defer quota()
@@ -116,6 +96,7 @@ func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFu
 		return c.observe(ctx, client, repo, pr)
 	}
 	opts.Invalidate = c.invalidateHints
+	var err error
 	c.intake, err = intake.New(opts, discover, observe)
 	return err
 }
@@ -169,18 +150,12 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	var pending []v3.Command
 	var original, retry v3.Command
 	var filters v3.Filters
-	skip := c.shadowSkip
-	if c.active != nil {
-		skip = c.active.skip
-	}
 	key := v3.Key(repo, pr)
 	started := time.Now().UTC()
 	c.store.Read(func(s *v3.State) {
 		// Policies are replaced as immutable values by the journal.
 		policy, policyRev = s.Policy, s.PolicyRevision
-		if filters = s.Filters(); s.Native() {
-			skip = exclusion(filters)
-		}
+		filters = s.Filters()
 		if job := s.Jobs[key]; job != nil {
 			jobRev = job.Revision
 			pending = s.PendingCommands(key)
@@ -195,7 +170,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	failed := func(err error) error {
 		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
 	}
-	opts := github.ObservationOptions{Repo: func(id int64) error { return c.checkID(repo, id) }, Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
+	opts := github.ObservationOptions{Repo: func(id int64) error { return c.checkID(repo, id) }, Skip: filters.Excludes, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
 		return
 	}}
@@ -243,8 +218,5 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		return failed(err)
 	}
 	c.offerPRCommands(repo, pr, comments)
-	if c.active != nil && c.active.fleet != nil {
-		c.noteAccounts(ctx, policy, pull, reviews)
-	}
 	return nil
 }

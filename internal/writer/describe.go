@@ -25,7 +25,7 @@ type describer struct {
 // describeCommand has a model describe the current commit of one PR for its
 // report. The writer drops the text as soon as the PR moves on.
 func describeCommand(ctx context.Context, dir string, args []string, out io.Writer, worker describer) error {
-	usage := errors.New("usage: crq-v3 describe REPO PR --source PATH --head SHA (--check | --model NAME [--effort LEVEL])")
+	usage := errors.New("usage: crq describe REPO PR --source PATH --head SHA (--check | --model NAME [--effort LEVEL])")
 	if len(args) < 2 {
 		return usage
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 type mergeClient interface {
-	CheckMergeGateway(context.Context) error
+	CheckWrites() error
 	MergeOnce(context.Context, gh.MergeOperation) (gh.MergeReceipt, error)
 	ReadAsyncMerge(ctx context.Context, repo string, pr int, request string) (gh.AsyncMerge, error)
 }
@@ -45,7 +45,7 @@ func (c *control) mergeReady(ctx context.Context) {
 	}
 	report := func(m v3.Merge, err error) {
 		if err != nil && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "crq-v3: merging %s: %v\n", m.Key(), err)
+			fmt.Fprintf(os.Stderr, "crq: merging %s: %v\n", m.Key(), err)
 		}
 	}
 	var pending []v3.MergeRecord
@@ -72,7 +72,7 @@ func (c *control) mergeReady(ctx context.Context) {
 func (c *control) mergeOne(parent context.Context, client mergeClient, m v3.Merge) error {
 	ctx, cancel := context.WithTimeout(parent, mergeBudget)
 	defer cancel()
-	if err := client.CheckMergeGateway(ctx); err != nil {
+	if err := client.CheckWrites(); err != nil {
 		return err
 	}
 	verified, err := c.verifyStack(ctx, m.Target, false, nil)
@@ -160,7 +160,7 @@ func (c *control) settleMerge(parent context.Context, client mergeClient, m v3.M
 			m.Status, m.Commit = v3.MergeMerged, result.Details.SHA
 			return c.recordMerge(m)
 		case result.Status == "failed":
-			fmt.Fprintf(os.Stderr, "crq-v3: GitHub did not merge %s: %q\n", m.Key(), result.Details.Message)
+			fmt.Fprintf(os.Stderr, "crq: GitHub did not merge %s: %q\n", m.Key(), result.Details.Message)
 			m.Status, m.Reason = v3.MergeBlocked, "GitHub could not merge this commit"
 			return c.recordMerge(m)
 		}

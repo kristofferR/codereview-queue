@@ -53,7 +53,7 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 		return err
 	}
 	if fs.NArg() != 0 || path == "" || *hostOnly && (*check || *once) {
-		return errors.New("usage: crq-v3 fixer --fleet /absolute/file.json [--once | --check | --check-host]")
+		return errors.New("usage: crq fixer --fleet /absolute/file.json [--once | --check | --check-host]")
 	}
 	if !*hostOnly && dir == "" {
 		return errWriterDir

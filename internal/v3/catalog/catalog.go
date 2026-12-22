@@ -5,6 +5,7 @@ package catalog
 import (
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,7 +29,14 @@ func Reviewers() map[string]v3.Reviewer {
 			r.OSS = &v3.Eligibility{}
 		case dialect.CubicLogin, dialect.SourceryLogin:
 			r.OSS = &v3.Eligibility{}
-		case dialect.GreptileLogin, dialect.MacroscopeLogin:
+		case dialect.CodzeeLogin:
+			// 30 reviewed PRs a month per public repository, 60 per account.
+			r.OSS = &v3.Eligibility{}
+		case dialect.QodoOSSLogin:
+			// Another repository's stars can also qualify an organization.
+			// Discovery sees one repository, so it never suggests those.
+			r.OSS = &v3.Eligibility{Stars: 200}
+		case dialect.GreptileLogin, dialect.MacroscopeLogin, dialect.GitarLogin:
 			r.OSS = &v3.Eligibility{Approval: true}
 		}
 		out[source.Name] = r
@@ -61,6 +69,9 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 		Request:  v3.Request{Target: target, Reviewer: name},
 		Observed: at,
 		Body:     c.Body, URL: c.URL, CommentID: c.ID,
+	}
+	if got := dialect.V3CommentReview(login, c.Body); got.Head != "" {
+		return published(r, c.CreatedAt, got)
 	}
 	if title := dialect.V3UnboundFinding(login, c.Body); title != "" {
 		if c.ID <= 0 {
@@ -119,6 +130,70 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 	return r, true
 }
 
+// published adapts a review that names its exact commit in an issue comment.
+func published(r v3.Review, created time.Time, got dialect.CommentReview) (v3.Review, bool) {
+	if got.Result == "" || got.Head != r.Head || r.CommentID <= 0 || created.IsZero() || got.Completed.After(r.Observed) {
+		return v3.Review{}, false
+	}
+	// An edit never proves another run. A dated summary keeps the date of its
+	// run, rounded down, so that run can look older than a request but never
+	// newer. A comment created in the same minute published the run itself.
+	r.Observed = created
+	if !got.Completed.IsZero() && !created.Truncate(time.Minute).Equal(got.Completed) {
+		r.Observed = got.Completed
+	}
+	r.Result = got.Result
+	if r.Result != "findings" {
+		// Like a submission, each dated run stands alone. An ID would date
+		// it by the first such verdict in this comment.
+		r.CommentID = 0
+		return r, true
+	}
+	for _, f := range got.Findings {
+		hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", f.Path, f.Line, f.Title)))
+		r.Findings = append(r.Findings, v3.Finding{
+			ID: fmt.Sprintf("comment:%d:%x", r.CommentID, hash[:12]), Title: f.Title, URL: r.URL, Head: r.Head, Path: f.Path, Line: f.Line,
+		})
+	}
+	return r, true
+}
+
+// Unique drops a finding listed in a summary comment if the same run also
+// opened a thread for it. Resolving the thread then settles it once. Threads
+// always follow their summary, so an older one belongs to an earlier run. A
+// title listed twice for a file is ambiguous, so both findings stay.
+func Unique(reviews []v3.Review) []v3.Review {
+	type key struct{ path, title string }
+	id := func(f v3.Finding) key { return key{f.Path, strings.ToLower(f.Title)} }
+	out := make([]v3.Review, 0, len(reviews))
+	for _, r := range reviews {
+		if r.CommentID != 0 && !r.Unbound && r.Result == "findings" {
+			listed, opened := map[key]int{}, map[key]bool{}
+			for _, f := range r.Findings {
+				listed[id(f)]++
+			}
+			for _, t := range reviews {
+				if t.Reviewer != r.Reviewer || t.Unbound || t.Observed.Before(r.Observed) {
+					continue
+				}
+				for _, f := range t.Findings {
+					if strings.HasPrefix(f.ID, "thread:") {
+						opened[id(f)] = true
+					}
+				}
+			}
+			r.Findings = slices.DeleteFunc(slices.Clone(r.Findings), func(f v3.Finding) bool {
+				return f.Path != "" && listed[id(f)] == 1 && opened[id(f)]
+			})
+			if len(r.Findings) == 0 {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // CheckOwner returns the reviewer configured to supply evidence through
 // this exact app and check name. Some reviewer statuses only suppress CI.
 func CheckOwner(policy v3.Policy, run gh.CheckRun) string {
@@ -138,6 +213,9 @@ func ReviewerCheck(policy v3.Policy, run gh.CheckRun) bool {
 	}
 	// Restrict the name-only exception to legacy statuses. An unrelated
 	// app can use the same display name for an ordinary CI check.
+	if _, enabled := ByLogin(policy, dialect.CodzeeLogin); enabled && run.App.Slug == "" && run.Name == dialect.CodzeeStatus {
+		return true
+	}
 	_, enabled := ByLogin(policy, dialect.CodeRabbitLogin)
 	return enabled && (run.App.Slug == "" && dialect.IsCodeRabbitCheck("", run.Name) ||
 		dialect.IsCodeRabbitCheck(run.App.Slug, ""))

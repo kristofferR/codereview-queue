@@ -42,8 +42,14 @@ func V3Sources() []ReviewSource {
 		{"coderabbit", CodeRabbitLogin, "@coderabbitai review", "", ""},
 		{"cubic", CubicLogin, "@cubic-dev-ai review this PR", "cubic-dev-ai", "cubic · AI code reviewer"},
 		{"sourcery", SourceryLogin, "@sourcery-ai review", "sourcery-ai", "Sourcery review"},
+		{"qodo", QodoLogin, "/qodo-review", "", ""},
+		{"qodo-oss", QodoOSSLogin, "/qodo-review", "", ""},
+		{"codzee", CodzeeLogin, "@codzee review", "codzee-app", codzeeCheckName},
 		// GitHub requests Copilot through its reviewers API, never a PR comment.
 		{"copilot", CopilotLogin, "", "", ""},
+		// These state no clean verdict that a request could wait for.
+		{"gitar", GitarLogin, "", "gitar-bot", gitarCheckName},
+		{"panto", PantoLogin, "", "", ""},
 	}
 	checks := map[string]string{
 		BugbotLogin: bugbotCheckName, GreptileLogin: greptileCheckName, MacroscopeLogin: macroscopeCorrectnessCheck,
@@ -107,6 +113,9 @@ var freePlanFooter = regexp.MustCompile(`^(?:---\n+)?>` +
 // V3Notice describes a reply that cannot be tied to a particular head.
 // It is safe to explain the recovery, never to infer a new review from it.
 func V3Notice(login, body string) string {
+	if text, _ := vendorNotice(login, body); text != "" {
+		return text
+	}
 	if login == CodeRabbitLogin {
 		switch failedCommandReason(strings.ToLower(body)) {
 		case "no files to review":
@@ -143,6 +152,9 @@ func V3Notice(login, body string) string {
 // at all: out of credits, usage limit, billing. Unlike a cooldown with a
 // known end, it stands until the reviewer answers again.
 func V3AccountOut(login, body string) bool {
+	if _, out := vendorNotice(login, body); out {
+		return true
+	}
 	co, ok := CoReviewerByName(login)
 	return ok && login == co.Login && co.ClassifyComment != nil && co.ClassifyComment(body).Kind == EvCoUnable
 }
@@ -447,6 +459,9 @@ func V3Check(login, name, title, summary, status, conclusion string) CheckVerdic
 		}
 		return verdict
 	}
+	if login == CodzeeLogin {
+		return classifyCodzeeCheck(title, status, conclusion)
+	}
 	if !strings.EqualFold(status, "completed") {
 		return CheckInProgress
 	}
@@ -463,7 +478,7 @@ func V3Check(login, name, title, summary, status, conclusion string) CheckVerdic
 		// Success excludes blocking security issues only. This same check
 		// passes on reviews that found ordinary bugs.
 		return CheckDone
-	case CodeRabbitLogin, CodexBotLogin, CopilotLogin:
+	case CodeRabbitLogin, CodexBotLogin, CopilotLogin, QodoLogin, QodoOSSLogin, GitarLogin, PantoLogin:
 		return CheckDone
 	}
 	return CheckDoneClean

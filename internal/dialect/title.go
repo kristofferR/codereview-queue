@@ -206,6 +206,16 @@ func ReviewTitleFor(bot, body string) string {
 			return title
 		}
 		return ThreadTitle(true, body)
+	case "gitar-bot":
+		if title := gitarTitle(body); title != "" {
+			return title
+		}
+		return ThreadTitle(true, body)
+	case "qodo-code-review", "qodo-free-for-open-source-projects":
+		if title := qodoInlineTitle(body); title != "" {
+			return title
+		}
+		return ThreadTitle(true, body)
 	default:
 		return ThreadTitle(true, body)
 	}

@@ -128,6 +128,8 @@ func TestGoldenClassification(t *testing.T) {
 		// must stay actionable (a substring match dropped four real findings).
 		{file: "coderabbit/thread-ack-also-applies.md", nonActionable: true},
 		{file: "coderabbit/finding-with-also-applies-trailer.md"},
+		// An ordinary finding, headed by an icon and labels instead of a title.
+		{file: "coderabbit/thread-icon-labels.md"},
 		{file: "codex/clean-summary-legacy.md", codexClean: true, noAction: true, nonActionable: true, author: "chatgpt-codex-connector[bot]", wantKind: EvCoClean},
 		{file: "codex/clean-summary-tada.md", codexClean: true, noAction: true, nonActionable: true, reviewedSHA: "4d9e8bca82", author: "chatgpt-codex-connector[bot]", wantKind: EvCoClean},
 		{file: "codex/review-summary-running.md", codexSummary: true, nonActionable: true, inProgressSHA: "15d9ec9", author: CodexBotLogin, wantKind: EvCoInProgress},

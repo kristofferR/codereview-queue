@@ -1,0 +1,15 @@
+{
+  "head_sha": "aeadfe18390cb0ca74f545c272456b32d7ea5c2d",
+  "app": {
+    "slug": "codzee-app"
+  },
+  "name": "Codzee review",
+  "started_at": "2026-11-27T20:09:49Z",
+  "completed_at": "2026-11-27T20:11:50Z",
+  "status": "completed",
+  "conclusion": "neutral",
+  "output": {
+    "title": "Review incomplete — Codzee could not finish analyzing this PR",
+    "summary": "Superseded by a newer push — Codzee reviews the latest commit instead."
+  }
+}

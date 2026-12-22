@@ -237,6 +237,13 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	summaries := make([]string, len(s.comments.Nodes))
 	for i, c := range s.comments.Nodes {
 		summaries[i] = dialect.V3ReviewedCommit(c.Author.botLogin(), c.Body)
+		got := dialect.V3CommentReview(c.Author.botLogin(), c.Body)
+		if got.Result == "clean" || got.Result == "findings" {
+			summaries[i] = cmp.Or(summaries[i], got.Head)
+		}
+		if id, err := c.FullDatabaseID.Int64(); err == nil && got.Complete && got.Head == p.Head {
+			p.Summaries = append(p.Summaries, id)
+		}
 		if objectID.MatchString(summaries[i]) {
 			known[summaries[i]] = true
 		}
@@ -272,14 +279,15 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 				}
 				result.Observed = written
 			}
-			// A clean review can leave only an editable summary. Rebuild the
+			// A review can leave only an editable summary. Rebuild the
 			// once-per-PR witness from the still-visible full commit each time.
-			if result.Result == "clean" && target.Head != p.Head {
+			if !result.Unbound && target.Head != p.Head {
 				if result.DatedSummary {
 					p.PriorSummaries = append(p.PriorSummaries, result.Summary())
 				} else {
 					// Edits to a legacy summary cannot prove another run.
-					prior(result.Reviewer, target.Head, c.CreatedAt)
+					// Without a creation time, the summary dates its own run.
+					prior(result.Reviewer, target.Head, cmp.Or(result.CommentCreatedAt, result.Observed))
 				}
 				continue
 			}
@@ -359,6 +367,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			Findings: []v3.Finding{finding},
 		})
 	}
+	reviews = catalog.Unique(reviews)
 	for _, r := range reviews {
 		if r.Observed.IsZero() || r.Observed.After(now) {
 			return v3.Pull{}, nil, fmt.Errorf("invalid observation time for %s", r.Reviewer)

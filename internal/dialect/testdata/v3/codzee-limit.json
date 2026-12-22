@@ -1,0 +1,15 @@
+{
+  "head_sha": "9487957ba06567f1ff083f5a1437bc7e63887bc6",
+  "app": {
+    "slug": "codzee-app"
+  },
+  "name": "Codzee review",
+  "started_at": "2026-12-21T00:35:01Z",
+  "completed_at": "2026-12-21T00:35:01Z",
+  "status": "completed",
+  "conclusion": "neutral",
+  "output": {
+    "title": "Not reviewed: plan limit reached",
+    "summary": "This pull request is beyond what this organization's Codzee plan covers, so it was not reviewed. An admin can upgrade at https://www.codzee.io/dashboard/billing."
+  }
+}

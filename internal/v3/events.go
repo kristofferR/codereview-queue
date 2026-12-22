@@ -517,6 +517,7 @@ type State struct {
 	policyBase uint64               // last change to rules for every repository
 	repoPolicy map[string]uint64    // and for one
 	answered   map[string]time.Time // newest answer per account
+	noticed    map[string]time.Time // and newest notice that it cannot review
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -528,7 +529,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -888,6 +889,9 @@ func (s *State) Check(e Event) error {
 		want := e.Request
 		if s.fenced() || s.Native() && !s.Policy.Reviewers[want.Reviewer].local() {
 			return fmt.Errorf("an active writer asks its GitHub reviewers itself")
+		}
+		if s.Native() && e.ReviewBase == "" {
+			return fmt.Errorf("a model review needs a request id and the comparison base it will read")
 		}
 		next := s.Next(want.Reviewer, e.At)
 		if next == nil || next.Request != *want {

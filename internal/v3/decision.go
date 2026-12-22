@@ -176,6 +176,18 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		if first != nil && !s.ahead(j, first.Target) {
 			continue
 		}
+		if s.Native() {
+			// As for a command, a reviewer still owed an answer can work
+			// while another one's findings wait for a fix.
+			if owner := s.workOwner(j.Pull); owner != nil && (owner.Runner != "manual" || owner.Target != j.Pull.Target) {
+				continue
+			}
+			if d := s.reviewDecision(j, now, used); d.Action != "review" && d.Action != "fix" || !d.ready(name) {
+				continue
+			}
+			first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}
+			continue
+		}
 		d := s.decide(j, now, used)
 		if d.Action != "review" {
 			continue
@@ -188,6 +200,10 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		}
 	}
 	return first
+}
+
+func (d Decision) ready(name string) bool {
+	return slices.ContainsFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Name == name && r.Status == "ready" })
 }
 
 func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decision {
@@ -789,6 +805,21 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	for _, rule := range e.budgets {
 		if cfg.EstimateCents == nil || *cfg.EstimateCents > *rule.BudgetCents-s.Usage[rule.ID] {
 			status.Status, status.Reason = "budget", "unknown or excessive cost under "+rule.ID
+			return
+		}
+	}
+	if wait := time.Duration(cfg.SelfStart); s.Native() && wait > 0 && status.RequestedAt.IsZero() {
+		round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
+		from := round.Started
+		for _, at := range []time.Time{round.ConfirmationAfter, round.returned[name]} {
+			if at.After(from) {
+				from = at
+			}
+		}
+		if until := from.Add(wait); now.Before(until) {
+			status.Status, status.Window, status.RetryAfter = "cooldown", "time to start by itself", until
+			status.Reason = "asked at " + until.UTC().Format(time.RFC3339) + " unless it starts by itself"
+			d.recheck(until, now)
 			return
 		}
 	}

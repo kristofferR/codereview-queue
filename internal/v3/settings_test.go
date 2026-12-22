@@ -237,9 +237,14 @@ func TestJournalKeepsReviewerAccounts(t *testing.T) {
 func TestLocalModelsReviewOnALiveWriter(t *testing.T) {
 	j, p := nativeJournal(t)
 	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"local": gate}}))
-	ask := func(name string) Event { return Event{Request: &Request{p.Target, name}, RequestID: name + "-1"} }
+	ask := func(name string) Event {
+		return Event{Request: &Request{p.Target, name}, RequestID: name + "-1", ReviewBase: p.BaseHead}
+	}
+	unpinned := ask("local")
+	unpinned.ReviewBase = ""
+	j.refuses(unpinned, "comparison base")
 	answer := Review{Request: Request{p.Target, "local"}, Result: "clean", Observed: j.s.Now}
-	j.refuses(ask("codex"), "itself")
+	j.refuses(Event{Request: &Request{p.Target, "codex"}}, "itself")
 	j.refuses(Event{Review: &answer}, "authenticated")
 	j.record(ask("local"))
 	answer.Handoff, answer.Observed = j.s.Seq, j.s.Now
@@ -251,6 +256,97 @@ func TestLocalModelsReviewOnALiveWriter(t *testing.T) {
 		if d, _ := s.Why("o/r", 1, s.Now); reviewer(d, "local").Status != "clean" || reviewer(d, "codex").Status != "ready" {
 			t.Fatal("the local review did not count", d.Reviewers)
 		}
+	}
+}
+
+// The order in which pull requests happen to be read cannot decide.
+func TestAccountStatusIgnoresReadingOrder(t *testing.T) {
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	for _, order := range [][]int{{10, 30, -20}, {10, -20, 30}, {30, 10, -20}, {30, -20, 10}, {-20, 10, 30}, {-20, 30, 10}} {
+		j, p := nativeJournal(t)
+		j.at = time.Hour
+		for i, m := range order {
+			pull := p
+			pull.PR = i + 1
+			r := Review{Request: Request{pull.Target, "cubic"}, Unbound: true, Result: "notice", Notice: "out of credits", AccountOut: true, Observed: at(max(m, -m))}
+			if m < 0 {
+				r = Review{Request: r.Request, Result: "clean", Observed: r.Observed}
+			}
+			j.record(Event{Pull: &pull, Snapshot: true, Reviews: []Review{r}})
+		}
+		if j.s.outage("cubic", "o/r") == nil {
+			t.Fatalf("reading in the order %v lost the newest notice", order)
+		}
+	}
+}
+
+func TestManualVerdictsNeverReachALiveWriter(t *testing.T) {
+	_, p := nativeJournal(t)
+	j := &journal{t: t, s: New()}
+	policy := Policy{Reviewers: map[string]Reviewer{"codex": {Login: "codex[bot]", Command: "@codex review"}}, Rules: []Rule{{ID: "all", Reviewers: map[string]Selection{"codex": gate}}}}
+	j.record(Event{Policy: &policy}, Event{Pull: &p}, Event{Review: &Review{Request: Request{p.Target, "codex"}, Result: "clean", Observed: base}})
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r"}}, "start a new journal")
+}
+
+func TestRoundWaitsForItsFirstStage(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate, "codex": last}}))
+	until := j.s.Now.Add(time.Hour)
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "rabbit"}, Unbound: true, Result: "retry", Observed: j.s.Now, RetryAt: &until, Notice: "limit"}}})
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	d := why(t, j.s, next.Target, until.Add(29*time.Minute), "review")
+	if reviewer(d, "rabbit").Status != "ready" || d.Deadline == nil || !d.Deadline.Equal(until.Add(30*time.Minute)) {
+		t.Fatal("a later stage spent the window of a reviewer nobody could ask", d.Deadline, d.Reviewers)
+	}
+}
+
+func TestReviewerMayStartByItself(t *testing.T) {
+	j, p := nativeJournal(t)
+	cubic := j.s.Policy.Reviewers["cubic"]
+	cubic.SelfStart = Duration(10 * time.Minute)
+	j.record(Event{ReviewerEdit: &ReviewerEdit{Name: "cubic", Set: cubic}},
+		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}}))
+	due := j.s.Jobs[p.Key()].Rounds[p.Head].Started.Add(10 * time.Minute)
+	for _, s := range j.both() {
+		if s.NextCommand("cubic", due.Add(-time.Second)) != nil || s.NextCommand("cubic", due) == nil {
+			t.Fatal("a reviewer that starts by itself is not given its time, or never asked")
+		}
+	}
+}
+
+func TestSettingsWaitForWorkInProgress(t *testing.T) {
+	j, p := nativeJournal(t)
+	req := Request{p.Target, "codex"}
+	j.record(Event{Reserve: &req})
+	id := j.s.Seq
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true, Reason: "gone"}}, "settle unconfirmed")
+	j.record(Event{Repo: &RepoSettings{Repo: "o/three"}})
+	if j.s.CanDeliver(id, j.s.Now) != nil {
+		t.Fatal("another repository stopped this request")
+	}
+	// A pull request a new filter may exclude has to be read again first.
+	j.record(Event{Filters: &Filters{SkipLabels: []string{"wip"}}})
+	if j.s.CanDeliver(id, j.s.Now) == nil {
+		t.Fatal("sent a request that a new filter may exclude")
+	}
+}
+
+func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "local": last}}))
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "findings", Observed: base, Findings: []Finding{{ID: "review:1", Title: "bug", Head: p.Head}}}}})
+	if d := why(t, j.s, p.Target, j.s.Now, "fix"); reviewer(d, "local").Status != "ready" || j.s.Next("local", j.s.Now) == nil {
+		t.Fatal("the model reviewer shows ready but cannot be given the work", d.Reviewers)
+	}
+	j.record(Event{Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "mac", Runner: "manual"}})
+	if j.s.Next("local", j.s.Now) == nil {
+		t.Fatal("a person fixing the same pull request stopped the review")
 	}
 }
 

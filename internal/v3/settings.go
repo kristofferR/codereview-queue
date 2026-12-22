@@ -139,7 +139,7 @@ func (s *State) checkSettings(e Event) error {
 	if e.Version < 21 {
 		return errors.New("settings in the journal require version 21 or later")
 	}
-	if s.fenced() || s.legacy {
+	if s.fenced() {
 		return errors.New("this journal follows its transfer from v2, migrate it before changing settings here")
 	}
 	switch {
@@ -151,9 +151,14 @@ func (s *State) checkSettings(e Event) error {
 		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && r.Autofix {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
+		if !s.Native() && len(s.Jobs) > 0 {
+			// Those jobs hold verdicts somebody typed in.
+			return errors.New("start a new journal, this one was used without GitHub's own evidence")
+		}
 		if _, known := s.repos[r.Repo]; r.Removed && !known {
 			return fmt.Errorf("%s is not in the queue", r.Repo)
 		}
+		return s.checkSettled(r.Repo)
 	case e.ReviewerEdit != nil:
 		p := s.withReviewer(*e.ReviewerEdit)
 		if err := s.validatePolicy(p); err != nil {
@@ -192,6 +197,11 @@ func (s *State) acceptSettings(e Event) {
 		s.repolicy("")
 	case e.Filters != nil:
 		s.filters = *e.Filters
+		// Whether a pull request is excluded was decided when it was read.
+		for _, j := range s.Jobs {
+			j.Revision, j.Unverified = s.Seq, true
+			s.activate(j)
+		}
 	}
 }
 
@@ -331,18 +341,20 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 
 // nativeStart is when the first required reviewer can be asked. A round
 // does not spend its response window waiting for an allowance.
+// Later stages do not count, because nobody asks them yet.
 func (s *State) nativeStart(j *Job, at time.Time, e effective) time.Time {
 	var first time.Time
+	stage := -1
 	for name, sel := range e.reviewers {
-		if sel.Mode != "required" || s.outage(name, j.Pull.Repo) != nil {
+		if sel.Mode != "required" || s.outage(name, j.Pull.Repo) != nil || stage >= 0 && sel.Stage > stage {
 			continue
 		}
 		until := s.availableAt(name)
 		if until.Before(at) {
 			until = at
 		}
-		if first.IsZero() || until.Before(first) {
-			first = until
+		if first.IsZero() || sel.Stage < stage || until.Before(first) {
+			first, stage = until, sel.Stage
 		}
 	}
 	if first.IsZero() {
@@ -362,12 +374,11 @@ func (s *State) noteAccounts(p Pull, reviews []Review) {
 			s.answered[key] = at
 		}
 	}
-	notices := map[string]time.Time{}
 	for _, r := range reviews {
 		switch {
 		case r.AccountOut:
-			if r.Observed.After(notices[r.Reviewer]) {
-				notices[r.Reviewer] = r.Observed
+			if key := outageKey(r.Reviewer, owner); r.Observed.After(s.noticed[key]) {
+				s.noticed[key] = r.Observed
 			}
 		case !r.Unbound && (r.Result == "clean" || r.Result == "findings"):
 			answer(r.Reviewer, r.Observed)
@@ -381,13 +392,13 @@ func (s *State) noteAccounts(p Pull, reviews []Review) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(s.Policy.Reviewers)) {
 		key := outageKey(name, owner)
-		if at := notices[name]; at.After(s.answered[key]) && at.After(s.returns[key]) {
-			if _, out := s.outages[key]; !out {
-				s.acceptOutage(Outage{Reviewer: name, Owner: owner, Since: at, Evidence: p.Key()})
-			}
-		}
-		if cur, out := s.outages[key]; out && s.answered[key].After(cur.Since) {
-			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Back: s.answered[key]})
+		cur, out := s.outages[key]
+		notice, answer := s.noticed[key], s.answered[key]
+		switch {
+		case !out && notice.After(answer) && notice.After(s.returns[key]):
+			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Since: notice, Evidence: p.Key()})
+		case out && answer.After(cur.Since) && answer.After(notice):
+			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Back: answer})
 		}
 	}
 }

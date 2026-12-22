@@ -394,6 +394,15 @@ func (v *staged) again(minute int) {
 	v.record(Event{PRCommand: c})
 }
 
+// until lets time pass without a record.
+func (v *staged) until(minute int, want string) {
+	v.t.Helper()
+	d, _ := v.s.Why(v.p.Repo, v.p.PR, base.Add(time.Duration(minute)*time.Minute))
+	if r := reviewer(d, "greptile"); r.Status != want {
+		v.t.Fatalf("minute %d: greptile is %s, want %s (deadline %v)", minute, r.Status, want, r.Deadline)
+	}
+}
+
 func (v *staged) greptile(want string) {
 	v.t.Helper()
 	for _, s := range append(v.both(), restored(v.t, v.s)) {
@@ -476,4 +485,71 @@ func TestNamedReReviewKeepsLaterStageClocks(t *testing.T) {
 	v.see(55, "greptile", "clean")
 	v.greptile("clean")
 	checkTrace(t, v.log.Bytes(), 0, int(v.s.Seq))
+}
+
+// An earlier reviewer can lose its answer without anyone asking, when its
+// check runs again on the same commit. The stage it opened stays open since
+// then, until the later reviewer itself starts over.
+func TestStageStaysOpenWhenAnEarlierReviewerRunsAgain(t *testing.T) {
+	for _, action := range []TimeoutAction{TimeoutHalt, TimeoutSkip} {
+		ended := map[TimeoutAction]string{TimeoutHalt: "timed_out", TimeoutSkip: "skipped"}[action]
+		start := func() *staged {
+			v := newStaged(t, "cubic")
+			window := Duration(30 * time.Minute)
+			v.record(set(Rule{ID: "greptile", Scope: Scope{Repo: "o/r"}, Deadline: &window, DeadlineFor: "greptile", OnTimeout: action}))
+			v.see(11, "codex", "clean")
+			v.see(15, "cubic", "clean") // opens greptile's stage until 45
+			v.ask(25, "greptile")
+			return v
+		}
+		for _, again := range []string{"cubic", "codex"} { // codex would be skipped at 30, which is later than its answer
+			v := start()
+			v.see(43, again, "running")
+			v.greptile("requested")
+			v.until(44, "requested")
+			v.until(46, ended)
+			v.see(50, again, "clean")
+			v.greptile(ended)
+			checkTrace(t, v.log.Bytes(), 0, int(v.s.Seq))
+		}
+
+		// A rule that no longer requires cubic does not move the window either.
+		v := start()
+		v.at = 40 * time.Minute
+		v.record(set(Rule{ID: "optional", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": {Mode: "optional"}}}))
+		v.until(44, "requested")
+		v.until(46, ended)
+
+		// Its own re-review, a confirmation and a new commit all start over.
+		v = start()
+		v.see(30, "greptile", "clean")
+		c := command(v.journal, v.p, 41, CommandReReview)
+		c.Reviewer = "greptile"
+		v.at = 50 * time.Minute
+		c.CreatedAt = base.Add(v.at)
+		v.record(Event{PRCommand: c})
+		v.until(79, "ready")
+		v.until(81, ended)
+		v.see(55, "cubic", "running") // before greptile could be asked
+		v.until(81, "waiting")
+
+		v = start()
+		v.see(30, "greptile", "clean")
+		v.at = 50 * time.Minute
+		all := command(v.journal, v.p, 41, CommandReReview)
+		all.CreatedAt = base.Add(v.at)
+		v.record(Event{PRCommand: all})
+		v.reviews = nil
+		v.see(60, "codex", "clean")
+		v.see(65, "cubic", "clean")
+		v.until(94, "ready")
+		v.until(96, ended)
+
+		v.p.Head = strings.Repeat("e", 40)
+		v.reviews = nil
+		v.see(100, "codex", "clean")
+		v.see(105, "cubic", "clean")
+		v.until(134, "ready")
+		v.until(136, ended)
+	}
 }

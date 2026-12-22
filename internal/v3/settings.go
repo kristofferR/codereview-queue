@@ -737,19 +737,40 @@ func (s *State) stageOpened(j *Job, e effective, stage int, except string) time.
 	return opened
 }
 
-// keepStages holds on to when each stage opened before only is asked again.
-// Its new answer must neither cut short nor extend a window that is already
-// running. A reviewer that has not begun, or whose stage is still closed,
-// gets its window when the stage opens.
-func (s *State) keepStages(j *Job, only string) {
+// keepStages remembers, before e changes anything, when the stage opened for
+// every reviewer whose window is running. An earlier reviewer can lose the
+// answer that opened it, by running again or being asked again, and a rule can
+// stop requiring it. None of that may cut short or extend a window that has
+// begun. A reviewer that has not begun gets its window when its stage opens.
+func (s *State) keepStages(e Event) {
+	if j := s.Jobs[s.about(e)]; j != nil {
+		s.keepStage(j)
+	} else if e.RuleEdit != nil || e.Outage != nil {
+		for _, j := range s.Jobs {
+			s.keepStage(j)
+		}
+	}
+}
+
+func (s *State) keepStage(j *Job) {
 	r, e := j.Rounds[j.Pull.Head], s.Policy.resolve(j.Pull, s.Now)
+	staged := false
+	for _, sel := range e.reviewers {
+		staged = staged || sel.Mode != "off" && len(e.stages(sel.Stage)) > 0
+	}
+	if !staged {
+		return
+	}
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, s.Now)
-	r.opened = map[string]time.Time{}
 	for _, status := range s.reviewDecision(j, s.Now, s.occupied(s.Now)).Reviewers {
 		a := r.attempts[status.Name]
-		if status.Name != only && status.Deadline != nil && (!a.requested.IsZero() || a.current.result != "") {
-			r.opened[status.Name] = s.stageOpened(j, e, status.Stage, summaryOnly)
+		if _, kept := r.opened[status.Name]; kept || status.Deadline == nil || a.requested.IsZero() && a.current.result == "" {
+			continue
 		}
+		if r.opened == nil {
+			r.opened = map[string]time.Time{}
+		}
+		r.opened[status.Name] = s.stageOpened(j, e, status.Stage, summaryOnly)
 	}
 }
 

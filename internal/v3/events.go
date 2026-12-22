@@ -234,8 +234,8 @@ type Round struct {
 	// returned is when one reviewer's response window started over: its
 	// account came back before it answered, or it was asked for a re-review.
 	returned map[string]time.Time
-	// opened is when the stage opened for each reviewer that had begun its
-	// window before an earlier one was asked for a re-review.
+	// opened is when the stage opened for each reviewer that has begun its
+	// window in this pass. See keepStages.
 	opened map[string]time.Time
 }
 
@@ -248,7 +248,9 @@ func (r *Round) confirmedAfter(name string) time.Time {
 	return r.ConfirmationAfter
 }
 
+// restart gives one reviewer a whole new window.
 func (r *Round) restart(name string, at time.Time) {
+	delete(r.opened, name)
 	if r.returned == nil {
 		r.returned = map[string]time.Time{}
 	}
@@ -1018,6 +1020,9 @@ func (s *State) Accept(e Event) uint64 {
 		return s.Seq
 	}
 	s.Now, s.Seq, s.version = e.At, s.Seq+1, e.Version
+	if s.Native() {
+		s.keepStages(e)
+	}
 	switch {
 	case e.Import != nil:
 		s.acceptImport(e.Import)
@@ -1367,12 +1372,9 @@ func (s *State) confirm(j *Job, only string) {
 	if r.legacyPass != nil {
 		r.legacyPass.save(r)
 	}
-	if only != "" {
-		s.keepStages(j, only) // as they were before anything below changes
-	}
 	r.ConfirmationAfter, r.confirmationSeq, r.confirmOnly = s.Now, s.Seq, only
 	if only == "" {
-		r.Started = time.Time{}
+		r.Started, r.opened = time.Time{}, nil
 	} else {
 		r.restart(only, s.Now)
 	}

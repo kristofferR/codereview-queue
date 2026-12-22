@@ -17,6 +17,7 @@ import (
 
 type Store struct {
 	mu    sync.RWMutex
+	dir   string
 	file  *os.File
 	state *v3.State
 	err   error
@@ -33,7 +34,7 @@ func Open(dir string) (*Store, error) {
 		file.Close()
 		return nil, fmt.Errorf("recover %s: %w", file.Name(), err)
 	}
-	return &Store{file: file, state: state}, nil
+	return &Store{dir: dir, file: file, state: state}, nil
 }
 
 func restore(file *os.File) (*v3.State, error) {
@@ -63,6 +64,11 @@ func restore(file *os.File) (*v3.State, error) {
 			return nil, errors.New("oversized journal tail")
 		}
 		if err := v3.Decode(tail, &v3.Event{}); errors.Is(err, io.ErrUnexpectedEOF) {
+			// A snapshot is only moved into place complete. Dropping a
+			// damaged one would forget every receipt it stands for.
+			if bytes.Contains(tail[:min(len(tail), 128)], []byte(`"restore":`)) {
+				return nil, errors.New("damaged snapshot, restore a backup")
+			}
 			end -= int64(len(tail))
 		}
 	}
@@ -146,6 +152,9 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 	var record v3.Event
 	if err := v3.Decode(data, &record); err != nil {
 		return 0, err
+	}
+	if record.Restore != nil {
+		return 0, errors.New("a snapshot only starts a journal")
 	}
 	if err := s.state.Check(record); err != nil {
 		return 0, err

@@ -1,39 +1,16 @@
-# Settings in the journal
+# Settings
 
-A writer started with `--own` keeps its settings in its own journal. It
-needs no v2 state. A writer transferred from v2 keeps following that
-transfer and refuses these commands until it is migrated.
-
-```sh
-crq-v3 --dir "$dir" serve --own --listen 127.0.0.1:7788
-```
-
-The first start ties the journal to this machine and directory. A copy
-elsewhere cannot act on GitHub. If you move the journal and the original is
-gone, start it once with `--take-over`.
-
-## From another machine
-
-`crq serve --journal "$dir"` runs the writer and the gateway in one process.
-On another machine, set `CRQ_SERVER_URL` to its HTTPS address and
-`CRQ_SERVER_TOKEN` to its token. `--server` then sends a command there:
-
-```sh
-crq-v3 --server repos
-crq-v3 --server hold example/app 12 --reason "waiting for the design"
-crq-v3 --server next example/app 12
-```
-
-Whoever has the token can change every repository's settings. Raw events, local
-fixes, reports and journal repair only work on the machine crq runs on.
+Everything crq decides by is in the journal of the `crq serve` that runs it.
+The commands below change it from any machine, and take effect at once. What
+is different per machine, such as tokens, is in `~/.config/crq/env`.
 
 ## Repositories
 
 ```sh
-crq-v3 repos                               # what is reviewed, and what was removed
-crq-v3 repos add example/app               # takes effect at once
-crq-v3 repos add example/app --autofix     # and may be fixed unattended
-crq-v3 repos remove example/app --reason "archived"
+crq repos                               # what is reviewed, and what was removed
+crq repos add example/app               # takes effect at once
+crq repos add example/app --autofix     # and may be fixed unattended
+crq repos remove example/app --reason "archived"
 ```
 
 `repos add` on a repository that is already there changes only what you name.
@@ -46,6 +23,9 @@ crq-v3 repos remove example/app --reason "archived"
 | `--commands`, `--commands=false` | let people with write access post [`/crq` commands](v3-pr-commands.md) |
 | `--auto-report`, `--auto-report=false` | keep one [report comment](v3-reports.md#keep-it-up-to-date) on each pull request up to date |
 | `--auto-cleanup`, `--auto-cleanup=false` | [fold finished bot comments](v3-reports.md#fold-away-finished-bot-comments) into that report |
+
+`crq repos add '*' --keep-requests` changes that option on every repository
+and owner there already is.
 
 Removing a repository keeps its history and stops new requests. Adding it
 again picks up where it left off.
@@ -62,22 +42,26 @@ its owner. If you already added the new name, its own settings win.
 ## Reviewers
 
 ```sh
-crq-v3 reviewers set '*' --must-answer codex               # everywhere
-crq-v3 reviewers set example/app --must-answer codex,cubic # instead, here
-crq-v3 reviewers clear example/app                         # back to everywhere
-crq-v3 reviewers example/app                               # the result, and why
+crq reviewers set '*' --must-answer codex               # everywhere
+crq reviewers set example/app --must-answer codex,cubic # instead, here
+crq reviewers clear example/app                         # back to everywhere
+crq reviewers example/app                               # the result, and why
 ```
 
 `reviewers set` is the complete list for that repository. Use rules for
 anything narrower. They add to the list or change it.
 
 ```sh
-crq-v3 rule set risky example/app --prs 12,14 --must-answer greptile
-crq-v3 rule set docs '*' --label docs --skip coderabbit
-crq-v3 rule set turns example/app --must-answer codex --stage 1
+crq rule set risky example/app --prs 12,14 --must-answer greptile
+crq rule set docs '*' --label docs --skip coderabbit
+crq rule set turns example/app --must-answer codex --stage 1
 ```
 
 The last rule asks Codex once the reviewers at stage 0 have finished.
+
+`--once codex` accepts one answer per pull request instead of one per commit.
+`--block-when-out codex` waits for a reviewer whose account cannot review. crq
+otherwise goes on without it.
 
 Each reviewer has its own `--deadline`. With `--on-timeout skip` or `halt` it
 limits the whole wait from the start of the reviewer's stage. The queue and any
@@ -121,16 +105,16 @@ A notice that a reviewer cannot review marks its account out for every
 repository of that owner. Any later answer brings it back.
 
 ```sh
-crq-v3 reviewers lift greptile --reason "no credits"
-crq-v3 reviewers restore greptile
+crq reviewers lift greptile --reason "no credits"
+crq reviewers restore greptile
 ```
 
 ## One pull request
 
 ```sh
-crq-v3 hold example/app 12 --reason "waiting for the design"   # until unhold, across pushes
-crq-v3 unhold example/app 12
-crq-v3 prioritize example/app 12                               # before the others
+crq hold example/app 12 --reason "waiting for the design"   # until unhold, across pushes
+crq unhold example/app 12
+crq prioritize example/app 12                               # before the others
 ```
 
 Add the commit after the number to refuse the change if the pull request has
@@ -141,14 +125,14 @@ first, and only in repositories you administer. Both take the `thread_id` of a
 finding.
 
 ```sh
-crq-v3 resolve "$thread"
-crq-v3 decline "$thread" --reason "This path is unreachable"   # --keep-open to leave it open
+crq resolve "$thread"
+crq decline "$thread" --reason "This path is unreachable"   # --keep-open to leave it open
 ```
 
 ## Filters
 
 ```sh
-crq-v3 filters set --skip-authors 'dependabot[bot]' --skip-labels wip --skip-marker '<!-- skip-review -->'
+crq filters set --skip-authors 'dependabot[bot]' --skip-labels wip --skip-marker '<!-- skip-review -->'
 ```
 
 This replaces all filters. Every pull request is read again before anything

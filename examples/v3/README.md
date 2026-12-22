@@ -10,7 +10,7 @@ The fixtures use fictitious repos, heads and reviewer names.
 The [audit replays](../../internal/v3/testdata/audit) check the decision
 after each event, including the first response after a handoff or push.
 Run `go test ./internal/v3 -run TestAuditHistories` or inspect one trace
-with `./crq-v3 replay internal/v3/testdata/audit/parent-moved.jsonl --why example/app 2`.
+with `crq replay internal/v3/testdata/audit/parent-moved.jsonl --why example/app 2`.
 That legacy trace has no verified stack root, so the child waits throughout.
 The [stack test](../../internal/v3/audit_test.go) starts with a verified
 chain, then moves the parent and checks each descendant until it catches up.
@@ -21,13 +21,13 @@ Replay a prefix to see the decision an agent would have received then.
 For example, these six lines end at a deadline.
 
 ```sh
-head -n 6 examples/v3/late.jsonl | ./crq-v3 replay - | jq '.jobs[0].action'
+head -n 6 examples/v3/late.jsonl | crq replay - | jq '.jobs[0].action'
 ```
 
 To see a PR's history in one pass, stream decisions as JSON Lines.
 
 ```sh
-./crq-v3 replay examples/v3/receipts.jsonl --why example/app 1 | jq -c '[.sequence,.pull.head,.action]'
+crq replay examples/v3/receipts.jsonl --why example/app 1 | jq -c '[.sequence,.pull.head,.action]'
 ```
 
 | Trace | Expected behavior |
@@ -41,10 +41,5 @@ The [engine tests](../../internal/v3/decision_test.go) check decisions at
 the intermediate records, including when waiting clients can detach.
 [Bot fixtures](../../internal/dialect/testdata/v3/README.md) exercise the
 language that produces those events. The journal tests cover interrupted
-writes and competing workers. Coverage is by incident class. Individual
-transcripts and v2 exit codes have only partial coverage.
+writes and competing workers. Coverage is by incident class.
 
-For a cutover exercise, [export.json](export.json) and
-[baseline.json](baseline.json) model an operator hold and a repo that
-requires only Codex. The candidate must retain that gate and report the
-hold before enabling any work.

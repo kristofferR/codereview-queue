@@ -8,7 +8,7 @@ of the proposed model input. It works without a queue writer or login.
 ```sh
 base="$(git rev-parse 'origin/main^{commit}')"
 head="$(git rev-parse 'HEAD^{commit}')"
-crq-v3 review --source . --base "$base" --head "$head" --check
+crq review --source . --base "$base" --head "$head" --check
 ```
 
 **Inspect the files before sending.** Running with `--model` sends the
@@ -22,7 +22,7 @@ configure an isolated login. A reviewer never writes a commit, so omit
 the two Git identity variables. Choose a model on that subscription.
 
 ```sh
-crq-v3 review --source . --base "$base" --head "$head" \
+crq review --source . --base "$base" --head "$head" \
   --model "$MODEL" --effort high
 ```
 
@@ -50,23 +50,18 @@ events, consumes no queue budget and leaves the checkout untouched.
 
 ## Review one queued PR
 
-Use the named form with a standalone v3 writer. It can review manually
-recorded PRs and watched same-repository branches. It is unavailable on
-writers that took ownership from v2. Only a reviewer configured with a
-Codex subscription model and no bot login or trigger can run this way.
+The named form answers for a pull request in the queue, on the machine `crq
+serve` runs on. Only a reviewer configured with a Codex subscription model and
+no bot login or trigger can run this way.
 
-For a fresh test writer, the following policy sets one slot and a budget
-for one launch. The seven cents are an example estimate. `policy` replaces
-the writer's entire policy. Use a clone whose `origin` matches the example
-repository or substitute the actual slug throughout. For a watched PR,
-skip the `event` command and use the PR number and full head from `why`.
+This adds one with a single slot, and a budget of one launch for one
+repository. The seven cents are an example estimate.
 
 ```sh
-crq-v3 policy '{"reviewers":{"audit":{"model":"gpt-6.2-sol","effort":"high","slots":1,"estimate_cents":7}},"rules":[{"id":"example","scope":{"repo":"example/app"},"reviewers":{"audit":{"mode":"required"}},"budget_cents":7,"deadline":"10m"}]}'
-crq-v3 event "$(jq -nc --arg h "$head" --arg b "$base" \
-  '{pull:{repo:"example/app",pr:12,head:$h,base_head:$b,merge:"ready"}}')"
+crq reviewers edit audit --model gpt-6.2-sol --effort high --slots 1 --cents 7
+crq rule set audit example/app --require audit --budget-cents 7 --deadline 10m
 id="audit-12-$head"
-preview="$(crq-v3 review audit example/app 12 --source . --head "$head" --id "$id" --check)"
+preview="$(crq review audit example/app 12 --source . --head "$head" --id "$id" --check)"
 printf '%s\n' "$preview" | jq .
 ```
 
@@ -77,13 +72,13 @@ and policy revision, including the cost estimate.
 
 ```sh
 digest="$(printf '%s\n' "$preview" | jq -er .scope.digest)"
-crq-v3 review audit example/app 12 --source . --head "$head" --id "$id" --digest "$digest"
-crq-v3 why example/app 12
+crq review audit example/app 12 --source . --head "$head" --id "$id" --digest "$digest"
+crq why example/app 12
 ```
 
 The client checks local source and provider setup before taking a slot.
 The writer refreshes watched PRs and their parents, checks the base, head,
-policy, queue order and budget, then records the handoff. The worker has
+policy, queue order and budget, then records the request. The worker has
 at most 15 minutes or the remaining review window, whichever is shorter.
 An interrupted model call spends the estimate and reports `unavailable`.
 If the base changes under an unchanged head, the old model verdict and
@@ -97,7 +92,7 @@ Only the writer decides whether the PR is ready.
 **Recovery**. Reuse the same ID after a lost reply. A replay returns the
 original receipt without launching again. Check `status` for pending
 reviews. If delivery fails, submit the saved private report to the same
-writer with `crq-v3 --dir "$dir" event "$dir/review-$handoff.json"`.
+writer with `crq event "$dir/review-$handoff.json"`.
 An identical submission is safe to repeat. If the client died before it
 saved a report, confirm the worker has stopped before reporting
 `unavailable` through `event` with the original repository, PR, head,

@@ -7,7 +7,6 @@ REPO="${CRQ_INSTALL_REPO:-kristofferR/codereview-queue}"
 REF="${CRQ_INSTALL_REF:-main}"
 BIN_DIR="${CRQ_BIN_DIR:-$HOME/.local/bin}"
 NAME="crq"
-install_v3="${CRQ_INSTALL_V3:-0}"
 SKILL_NAME="codereview-queue"
 SKILL_DEST="${CRQ_SKILL_DIR:-${CODEX_HOME:-$HOME/.codex}/skills/$SKILL_NAME}"
 
@@ -26,6 +25,19 @@ install_binary() {
   cp "$src" "$staged"
   chmod 0755 "$staged"
   mv -f "$staged" "$dest"
+}
+
+# finish says what comes next. 2.x kept its queue on GitHub, and 3.0 keeps it in
+# a journal, so an installation that has one moves it over once.
+finish() {
+  install_skill
+  if [ ! -e "${CRQ_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crq/journal}" ] \
+    && grep -qs '^\(export \)\{0,1\}CRQ_REPO=' "${CRQ_CONFIG:-$HOME/.config/crq/env}"; then
+    say "this machine has a 2.x installation. Run 'crq migrate' to see what moves, and read"
+    say "https://github.com/$REPO/blob/main/docs/upgrade.md before you go on"
+  else
+    say "next: 'crq serve install' on the machine that is always on, then 'crq repos add OWNER/REPO'"
+  fi
 }
 
 mkdir -p "$BIN_DIR"
@@ -140,15 +152,14 @@ install_skill() {
 
 asset="crq_${os}_${arch}.tar.gz"
 release_url="https://github.com/${REPO}/releases/latest/download/${asset}"
-if [ "$install_v3" != 1 ] && [ -z "${CRQ_INSTALL_REF:-}" ] && [ -z "${CRQ_INSTALL_SOURCE_DIR:-}" ]; then
+if [ -z "${CRQ_INSTALL_REF:-}" ] && [ -z "${CRQ_INSTALL_SOURCE_DIR:-}" ]; then
   say "trying release asset $release_url"
   if download "$release_url" "$rel/crq.tgz" 2>/dev/null \
     && tar -xzf "$rel/crq.tgz" -C "$rel" 2>/dev/null \
     && [ -f "$rel/crq" ]; then
     install_binary "$rel/crq" "$BIN_DIR/$NAME"
     say "installed to $BIN_DIR/$NAME"
-    install_skill
-    say "run 'crq help' for the agent loop contract; Codex can also use the installed skill"
+    finish
     exit 0
   fi
   say "release asset unavailable or unusable; falling back to source build"
@@ -163,16 +174,9 @@ ensure_source_dir
 
 say "building crq"
 ( cd "$src_dir" && go build -trimpath -ldflags "-s -w" -o "$tmp/crq" ./cmd/crq )
-if [ "$install_v3" = 1 ]; then
-  # Use matching builds for the gateway, agent router and private writer.
-  ( cd "$src_dir" && go build -trimpath -ldflags "-s -w" -o "$tmp/crq-v3" ./cmd/crq-v3 )
-  install_binary "$tmp/crq-v3" "$BIN_DIR/crq-v3"
-  say "installed to $BIN_DIR/crq-v3"
-fi
 install_binary "$tmp/crq" "$BIN_DIR/$NAME"
 say "installed to $BIN_DIR/$NAME"
-install_skill
-say "run 'crq help' for the agent loop contract; Codex can also use the installed skill"
+finish
 
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;

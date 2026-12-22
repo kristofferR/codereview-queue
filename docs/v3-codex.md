@@ -27,12 +27,10 @@ rules, hooks and MCP configuration out of this directory. Configure your
 public GitHub username and noreply address on the coordinator. Keep login
 material out of the fleet file, prompt and checkout.
 
-An operator must allow the exact repository, host and runner on the writer,
-for example `--allow-autofix example/app@buildhost:codex`. An allowlist
-entry without the suffix permits T3 only. The repository must also permit
-fixes. Start with a [fleet configuration](v3-fixer-fleet.md) limited to one
+The repository has to permit fixes, with `crq repos add example/app --autofix`,
+and the fixer's configuration names this runner. Start with a [fleet configuration](v3-fixer-fleet.md) limited to one
 PR, one worker and no publishing. Run `fixer --fleet "$config" --check`
-against the private writer first. The check includes the CLI version,
+first. The check includes the CLI version,
 offline sandbox probe and local subscription login status. It cannot prove
 the model is available or the subscription has quota.
 
@@ -43,7 +41,7 @@ model name with one available on the dedicated subscription. This command
 can send private source and review evidence to the provider.
 
 ```sh
-crq-v3 --dir "$pilot" autofix example/app 12 --head "$HEAD_SHA" \
+crq autofix example/app 12 --head "$HEAD_SHA" \
   --source "$LOCAL_REPO" --runner codex --provider codex \
   --model "$MODEL" --effort medium
 ```

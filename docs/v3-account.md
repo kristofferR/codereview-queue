@@ -1,66 +1,19 @@
-# Handing off the metered reviewer
+# Limited accounts
 
-Follow the [rollout procedure](v3-rollout.md) for host readiness, private
-directories and the baseline policy. Each active writer owns one fixed list
-of repositories. Independent writers can run at the same time when their
-lists are disjoint. Choose one of the following ways to share the account.
+Some reviewers share one limit across your whole account. CodeRabbit is the
+usual one: one review at a time, a pause between them and an hourly allowance.
+crq asks such a reviewer for one pull request at a time, in the order of the
+queue, and waits out the limits it reports. `crq reviewers edit NAME` changes
+the `--slots`, `--interval` and `--lease` it uses.
 
-## Gradual transfer
-
-Use `--shared-primary` while v2 still needs to send primary requests. Use a
-fresh private directory for each writer. Keep the earlier writer running
-when adding a second, disjoint group. Repeat the exact arguments from the
-check when taking ownership.
-
-```sh
-crq-v3 --dir "$metered" cutover check --repos "$repos" --shared-primary --carry-queue "$baseline"
-crq-v3 --dir "$metered" cutover take --repos "$repos" --shared-primary --carry-queue "$baseline"
-crq-v3 --dir "$metered" cutover rollback-check
-```
-
-V3 records a local receipt before asking v2 for the account slot. The
-grant names one request and survives a crash. The writer rechecks the
-grant immediately before sending. Once it has recorded the outcome, it
-returns the account and preserves pacing, cooldowns and the in-flight
-window. A lost reply counts once. Restart the original writer to recover
-the matching comment without posting again. An unanswered request can
-outlive its slot. It still blocks rollback.
-
-`--carry-queue` freezes unsent queued and retry rounds in v2 and imports
-their ordering and eligibility times. Operator holds stay in place.
-Outstanding writes, reviews and fix claims must finish first. A stopped
-writer's rollback removes only unchanged transfer holds.
-
-For an unwatched repository, include it in both `--repos` and
-`--new-repos`. This requires GitHub administrator access. A disabled or
-excluded repository cannot use this path. Unattended fixes stay off, and
-rollback restores the original unwatched state.
-
-## Exclusive transfer
-
-Return all shared grants before an exclusive takeover. Keep the private
-directories and their journals for recovery.
-
-For example, leave an existing primary-off pilot on its original grant.
-Put the remaining repositories that need the primary together in one list.
-Check that list with the same flags and policy you intend to use for takeover.
-
-```sh
-crq-v3 --dir "$metered" cutover check --repos "$repos" --metered "$baseline"
-crq-v3 --dir "$metered" cutover take --repos "$repos" --metered "$baseline"
-```
-
-The account grant blocks v2 primary requests across the fleet, including
-manual requests outside the list. It carries forward prior spend, the
-last fire and account cooldown. V2's seven-day forecast remains advisory.
-An older journal that already recorded a binding allowance keeps that
-allowance. A separate primary-off writer can start or roll back without
-moving the grant. Omit `--metered` for both of its commands.
+An account that is out of credits, at its usage limit or unable to bill is
+[taken out of the queue](v3.md#reviewer-accounts-that-run-out) until it works
+again.
 
 ## Private repositories on a summary-only plan
 
-On a transferred private repository, a verified primary bot's generated
-Free-plan footer can leave review to the required co-reviewers, as in v2.
+On a private repository, CodeRabbit's Free plan only writes a summary. Its own
+footer says so, and then leaves the review to the other required reviewers.
 At least one must require an answer on every head. The effective primary
 status becomes `summary_only` and its mode becomes optional for that
 snapshot. It supplies no answer and spends no quota. The saved policy
@@ -74,8 +27,7 @@ An automatic-review skip on its own never permits this exception.
 
 ## Reused review summaries
 
-CodeRabbit can start and finish a review between observations, including
-before the first read after a transfer. When a clean summary reuses a
+CodeRabbit can start and finish a review between two reads. When a clean summary reuses a
 comment older than the request or confirmation, the writer can recover
 the start from the comment's complete edit history. The previous revision
 must introduce a new run for this exact commit in a later second than
@@ -93,7 +45,7 @@ the answer.
 
 ## Refused reviews
 
-An account warning pauses the reviewer across the fleet. A short quota
+An account warning pauses the reviewer everywhere. A short quota
 reply uses the reported delay plus one minute, or an hour if it gives no
 delay. The window starts when the bot wrote or edited the reply. A later
 reaction cannot restart it. A skipped incremental review or a reply that
@@ -128,57 +80,30 @@ follows the failure directly and the preceding revision supplies the commit.
 This retires the attempt and preserves its charge without creating an answer
 or an account cooldown.
 
-## Before takeover
+## Requests 2.x may have sent
 
-A pending v2 write can still reach GitHub even after its lease ends.
-Inspect the exact ID reported by the check with
-`crq debug recover-v2-write "$write_id"`. Follow the
-[v2 recovery steps](v3-rollout.md) only after confirming the sender has
-stopped and verifying the outcome. Repeat the check before taking ownership.
-
-## After takeover
-
-An imported PR can have historical trigger comments with no reliable
-timestamp or head. The writer holds that PR. Read the IDs and reviewer
-names over the active writer's private socket.
+A pull request that came from 2.x can have a request nobody is sure about, with
+no reliable time or commit. The migration lists it under `to_verify` and keeps
+it on hold.
 
 ```sh
-crq-v3 --dir "$metered" reconcile-v2 "$repo" "$pr"
+crq reconcile-v2 "$repo" "$pr"
 ```
 
-Compare each comment ID with the original GitHub conversation, reviewer
-activity and the private frozen export. Verify that each request has
-finished or was canceled. A missing comment or elapsed deadline alone
-does not establish that. Keep the evidence privately. Use the exact head
-and every listed ID, comma-separated, then record how you checked them.
+Compare each comment ID with the conversation on GitHub and make sure that the
+request has finished or was canceled. A missing comment or an old one alone
+does not show that. Then record how you checked, with the exact commit and
+every listed ID:
 
 ```sh
-crq-v3 --dir "$metered" reconcile-v2 "$repo" "$pr" "$head" --ids "$ids" --reason "$evidence"
+crq reconcile-v2 "$repo" "$pr" "$head" --ids "$ids" --reason "$evidence"
+crq unhold "$repo" "$pr"
 ```
 
-The command rechecks the live grant and GitHub snapshot. On older
-journals, `needs_receipt_refresh` means an undated command may have hidden
-an earlier review. Reconciliation removes the synthetic cutoff and reads
-GitHub again with the hold in place. If a review is still active or a read
-fails, inspect the PR again before retrying.
+Without a list of IDs, leave `--ids` out. If the output includes
+`cancel_prior`, GitHub still shows a run on an earlier commit as active. Verify
+that each one was canceled, then add `--cancel-prior "$digest"` with that exact
+value.
 
-A head change can leave an old GitHub check marked as running even after
-its cancellation. If the output includes `cancel_prior`, verify **each**
-listed prior run was canceled, then include `--cancel-prior "$digest"` with
-that exact value and record how you verified the cancellations in the reason.
-A live check on the current head or an outstanding v3 receipt must settle
-first. Changes to the listed runs invalidate the digest.
-
-Success records a SHA-256 digest of the verification request and leaves
-the PR held. It grants no review verdict. If `held_in_v2` is true,
-inspect the separate operator or budget hold in the frozen export.
-Only after that restriction has been cleared should the operator run
-`crq-v3 --dir "$metered" unhold "$repo" "$pr" "$head"`.
-
-## Returning ownership
-
-Drain the writer, stop it and keep its directory on the original host.
-Run `crq-v3 --dir "$metered" cutover rollback-check` before
-`crq-v3 --dir "$metered" cutover rollback`. The stopped journal provides
-the delivery IDs and new spend. Restoring v2 preserves later cooldowns,
-prior charges and unrelated grants. Never clear an enrollment marker by hand.
+This gives no review verdict. If a review is still active or a read fails, look
+at the pull request again before retrying.

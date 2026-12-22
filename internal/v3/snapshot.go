@@ -78,6 +78,7 @@ type SnapshotReport struct {
 	ReportRecord
 	// Restored says its sender is gone, so only a confirmation settles it.
 	Restored bool `json:"restored,omitzero"`
+	Fence    bool `json:"fence,omitzero"`
 }
 
 type SnapshotJob struct {
@@ -254,7 +255,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 		n.Commands = append(n.Commands, SnapshotCommand{c, c.budgets})
 	}
 	for _, r := range s.reports {
-		n.Reports = append(n.Reports, SnapshotReport{r, r.restored})
+		n.Reports = append(n.Reports, SnapshotReport{r, r.restored, r.fence})
 	}
 	for _, key := range s.Keys() {
 		j, err := s.snapshotJob(s.Jobs[key])
@@ -693,7 +694,7 @@ func (n *Snapshot) state() *State {
 		s.latestCommand[c.Request] = c.Handoff
 	}
 	for i, r := range n.Reports {
-		r.ReportRecord.restored = r.Restored
+		r.ReportRecord.restored, r.ReportRecord.fence = r.Restored, r.Fence
 		s.reports = append(s.reports, r.ReportRecord)
 		s.Jobs[r.Grant.Key()].lastReport = i + 1
 	}

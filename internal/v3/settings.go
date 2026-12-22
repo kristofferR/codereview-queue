@@ -41,6 +41,8 @@ type RepoSettings struct {
 	// Commands lets people with write access post /crq commands on its pull
 	// requests.
 	Commands bool `json:"commands,omitempty"`
+	// AutoReport keeps one report comment per pull request up to date.
+	AutoReport bool `json:"auto_report,omitempty"`
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -236,7 +238,7 @@ func (s *State) checkSettings(e Event) error {
 		if !ValidRepo(r.Repo) && !r.everything() {
 			return errors.New("use a lowercase owner/repo or owner/*")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests) {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests || r.AutoReport) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
 		if r.Merge != "" && !ValidMergeMethod(r.Merge) {
@@ -577,7 +579,7 @@ func (s *State) checkSettled(repo string) error {
 		if w := j.Work; w != nil && !w.Acknowledged && w.Runner != "manual" {
 			return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
 		}
-		if s.PendingReport(key) != nil {
+		if s.reportFence(key) != nil {
 			return fmt.Errorf("settle the report on %s before changing policy", key)
 		}
 		if j.merging() {

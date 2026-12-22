@@ -1,6 +1,7 @@
 package report
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ type Snapshot struct {
 	Comments  []Comment `json:"comments"`
 	SummaryID int64     `json:"summary_id,omitempty"` // prior receipt, when known
 	Change    *Change   `json:"change,omitempty"`     // absent when GitHub could not list it
+	Closed    bool      `json:"closed,omitempty"`
 	// Offline snapshots support proposals only. The GitHub reader supplies
 	// the authenticated viewer and actor types for operational previews.
 	Verified bool `json:"-"`
@@ -37,6 +39,7 @@ type Proposal struct {
 	Action      string          `json:"action"` // create, update, unchanged or unavailable
 	SummaryID   int64           `json:"summary_id,omitempty"`
 	Body        string          `json:"body"`
+	View        string          `json:"-"` // see v3.ReportGrant
 	Cleanup     []Cleanup       `json:"cleanup,omitempty"`
 	RetryChecks []v3.RetryCheck `json:"retry_checks,omitempty"`
 	RestackOnto *v3.Target      `json:"restack_onto,omitempty"`
@@ -46,6 +49,10 @@ type Cleanup struct {
 	CommentID int64  `json:"comment_id"`
 	Action    string `json:"action"` // minimize or delete
 }
+
+// ErrSummary means that someone else changed crq's comment. It stays as they
+// left it.
+var ErrSummary = errors.New("crq's comment was edited, hidden or removed")
 
 // OwnedSummary fails closed on a hidden, altered, missing or ambiguous
 // marker. A marker quoted by a different account never claims ownership.
@@ -65,12 +72,12 @@ func (live Snapshot) OwnedSummary() (Comment, error) {
 		}
 		_, _, ok := summary.Parse(live.Key(), c.Body)
 		if !ok || c.Minimized || live.Verified && !c.Owner || found.ID != 0 {
-			return Comment{}, fmt.Errorf("summary was edited, hidden, unowned or more than one matches")
+			return Comment{}, fmt.Errorf("%w, or more than one matches", ErrSummary)
 		}
 		found = c
 	}
 	if live.SummaryID != 0 && live.SummaryID != found.ID {
-		return Comment{}, fmt.Errorf("recorded summary %d is missing or no longer matches", live.SummaryID)
+		return Comment{}, fmt.Errorf("%w, comment %d no longer matches", ErrSummary, live.SummaryID)
 	}
 	return found, nil
 }
@@ -85,8 +92,9 @@ func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal
 	if d.Pull.ObservationOnly {
 		return Proposal{}, fmt.Errorf("no changes proposed without repository admin permission")
 	}
-	if d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || d.Hold != "" || d.Pull.Target != live.Target {
-		return Proposal{}, fmt.Errorf("need a verified, eligible open head")
+	job := s.Jobs[live.Key()]
+	if job.Unverified || d.Pull.Target != live.Target || d.Pull.Closed != live.Closed {
+		return Proposal{}, fmt.Errorf("need a verified head that matches GitHub")
 	}
 	// An edited or missing archive prevents every comment action. A
 	// workflow rerun has its own witnesses and needs no comment access.
@@ -107,6 +115,9 @@ func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal
 	if !ok {
 		return withoutComments(fmt.Errorf("published archive is unreadable"))
 	}
+	if owned.ID == 0 && (d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "") {
+		return withoutComments(fmt.Errorf("a new report needs an eligible open pull request"))
+	}
 	// The journal can lag behind an edited or deleted comment. Only archive
 	// and clean up what is on GitHub right now.
 	candidates, fold := v3.CleanupCandidates(d, s.Jobs[live.Key()], s.Policy), map[int64]v3.CleanupCandidate{}
@@ -117,8 +128,8 @@ func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal
 			fold[c.ID] = candidate
 		}
 	}
-	body := render(s, d, live.Change, archived, fold)
-	p := Proposal{Target: live.Target, Action: Create, Body: body, RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
+	body := render(s, d, live, archived, fold)
+	p := Proposal{Target: live.Target, Action: Create, Body: body, View: BodyDigest(preview(s, d)), RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
 	if owned.ID != 0 {
 		p.Action, p.SummaryID = Update, owned.ID
 	}

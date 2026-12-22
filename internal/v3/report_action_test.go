@@ -56,8 +56,8 @@ func TestLostReportStaysReservedAcrossRestartAndPush(t *testing.T) {
 	if err := s.CanReport(g.Digest, s.Now); err != nil {
 		t.Fatal(err)
 	}
-	if !s.HasPendingReports() || s.PendingReport(p.Key()) == nil || s.NextCommand("bot", s.Now) != nil || strings.Contains(log.String(), "private summary") {
-		t.Fatal("expected a body-free reservation fencing the next command")
+	if !s.HasPendingReports() || s.PendingReport(p.Key()) == nil || strings.Contains(log.String(), "private summary") {
+		t.Fatal("expected a body-free reservation")
 	}
 	blocked := ReportOutcome{Receipt: receipt, Digest: g.Digest, Status: "blocked", Reason: "not sent"}
 	checkLost := func(view *State) {
@@ -243,10 +243,15 @@ func TestReportCleanupProtectsLiveEvidence(t *testing.T) {
 	}
 }
 
-func TestReportRequiresActiveVerifiedIdlePull(t *testing.T) {
+func TestReportRequiresActiveVerifiedPull(t *testing.T) {
+	// A summary describes any state of a verified PR. Everything else also
+	// needs the PR to be open and idle.
+	describes := map[string]string{"closed": "update", "draft": "update", "skipped": "update", "held": "create", "command": "create", "running": "create", "work": "create"}
 	for _, test := range []string{"shadow", "closed", "draft", "skipped", "observe only", "held", "stale", "wrong head", "command", "running", "work"} {
 		t.Run(test, func(t *testing.T) {
 			m, p := dispatchFixture()
+			m.Policy.Rules[0].RetryChecks = []CheckRef{{AppSlug: "github-actions", Name: "build"}}
+			p.Merge, p.Checks = "fix", []Check{{AppSlug: "github-actions", Name: "build", State: "fail", ID: "CR_1"}}
 			s := New()
 			var reviews []Review
 			switch test {
@@ -280,10 +285,91 @@ func TestReportRequiresActiveVerifiedIdlePull(t *testing.T) {
 			case "work":
 				apply(t, s, Event{Version: JournalVersion, Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "host", Runner: "manual"}})
 			}
-			g := approvedReport(s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("A")})
-			if s.Check(Event{Version: JournalVersion, At: s.Now, Report: &g}) == nil {
-				t.Fatal("allowed an ineligible action")
+			for _, g := range []ReportGrant{
+				{Kind: "create", BodyDigest: reportHash("A")},
+				{Kind: "update", SummaryID: 7, PreviousDigest: reportHash("A"), BodyDigest: reportHash("B")},
+				{Kind: "rerun", Rule: "gate", CheckName: "build", CheckID: "CR_1", RunID: 8, JobID: 13, Attempt: 2},
+			} {
+				g.Target, g.Actor = p.Target, "owner"
+				g = approvedReport(s, g)
+				want := g.Kind == "create" && describes[test] == "create" || g.Kind == "update" && describes[test] != ""
+				if err := s.Check(Event{Version: JournalVersion, At: s.Now, Report: &g}); (err == nil) != want {
+					t.Errorf("%s allowed %t, %v", g.Kind, !want, err)
+				}
 			}
 		})
+	}
+}
+
+func TestAutomaticReportsNeedStandingPermission(t *testing.T) {
+	j, p := nativeJournal(t)
+	auto := func() ReportGrant {
+		return approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("A"), View: reportHash("view"), Auto: true})
+	}
+	g := auto()
+	j.refuses(Event{Report: &g}, "automatic reports are off")
+	j.refuses(Event{Repo: &RepoSettings{Repo: p.Repo, Removed: true, Reason: "gone", AutoReport: true}}, "nothing else")
+	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true}})
+	if j.s.Check(Event{Version: 20, At: j.s.Now, Report: &g}) == nil {
+		t.Fatal("an older journal version admitted an automatic report")
+	}
+	j.record(Event{Report: &g})
+	receipt := j.s.ReportReceipt(g.Digest)
+	limit := 3
+	rule := Rule{ID: "rounds", Scope: Scope{Repo: p.Repo}, MaxReviewRounds: &limit}
+	for _, s := range j.both() {
+		if last, ok := s.LastSummary(p.Key()); !ok || last.Receipt != receipt || !last.Pending() || last.Grant.View != g.View {
+			t.Fatal("lost the attempt")
+		}
+		// A view of the reviews holds nothing back while its outcome is open.
+		if s.NextCommand("codex", s.Now) == nil {
+			t.Fatal("a pending summary blocked the next review")
+		}
+		if err := s.Check(Event{Version: JournalVersion, At: s.Now, RuleEdit: &RuleEdit{ID: rule.ID, Set: &rule}}); err != nil {
+			t.Fatalf("a pending summary blocked a rule edit: %v", err)
+		}
+	}
+	next := auto()
+	j.refuses(Event{Report: &next}, "pending report")
+
+	// Only a long wait turns an unseen effect into proof that it never came.
+	j.record(Event{Reported: &ReportOutcome{Receipt: receipt, Digest: g.Digest, Status: "uncertain", Reason: "connection lost"}})
+	lapsed := Event{Version: JournalVersion, Reported: &ReportOutcome{Receipt: receipt, Digest: g.Digest, Status: "blocked", Reason: "no effect"}}
+	for _, s := range j.both() {
+		for early, want := range map[time.Duration]bool{time.Second: false, 0: true} {
+			lapsed.At = s.ReportReservedAt(g.Digest).Add(ReportLapse - early)
+			if err := s.Check(lapsed); (err == nil) != want {
+				t.Fatalf("released %s early: %v", early, err)
+			}
+		}
+	}
+	j.at += ReportLapse
+	j.record(lapsed)
+	next = auto()
+	if next.Digest == g.Digest {
+		t.Fatal("a proven failure needs a fresh reservation")
+	}
+	j.record(Event{Report: &next})
+	if err := j.s.CanReport(next.Digest, j.s.Now); err != nil {
+		t.Fatal(err)
+	}
+	// Turning it off stops a reserved write that was not sent yet.
+	j.record(Event{Repo: &RepoSettings{Repo: p.Repo}})
+	if j.s.CanReport(next.Digest, j.s.Now) == nil || j.s.AutoReports(p.Repo) {
+		t.Fatal("still publishing after the permission was withdrawn")
+	}
+}
+
+func TestEarlierReportsStillHoldBackReviews(t *testing.T) {
+	m, p := dispatchFixture()
+	for _, version := range []uint8{20, 21} {
+		s := New()
+		apply(t, s, Event{Version: version, At: base, Import: &m})
+		apply(t, s, Event{Version: version, Pull: &p, Snapshot: true})
+		g := approvedReport(s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("A")})
+		apply(t, s, Event{Version: version, Report: &g})
+		if held := s.NextCommand("bot", s.Now) == nil; held != (version == 20) {
+			t.Errorf("version %d held back a review: %t", version, held)
+		}
 	}
 }

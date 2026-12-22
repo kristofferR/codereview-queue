@@ -154,6 +154,42 @@ func TestSameLineMeansTheSameProblemOnlyOnOneCommit(t *testing.T) {
 	}
 }
 
+func TestReportFollowsAPullRequestToTheEnd(t *testing.T) {
+	s := fixture(t)
+	live := Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true, Comments: []Comment{{ID: 5, Author: "owner", Owner: true}}}
+	live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now)
+	for _, test := range []struct {
+		pull v3.Pull
+		edit func(*Snapshot)
+		want string
+	}{
+		{v3.Pull{Draft: true}, func(*Snapshot) {}, "**Draft.**"},
+		{v3.Pull{SkipReason: "private text"}, func(*Snapshot) {}, "**Not reviewed.**"},
+		{v3.Pull{Closed: true}, func(l *Snapshot) { l.Closed = true }, "**Closed.**\n"},
+		{v3.Pull{Closed: true, Merged: true}, func(l *Snapshot) { l.Closed = true }, "**Merged.**\n"},
+	} {
+		test.pull.Target = target
+		record(t, s, v3.Event{Version: v3.JournalVersion, Pull: &test.pull})
+		now := live
+		test.edit(&now)
+		p, err := Plan(s, now, s.Now)
+		if err != nil || p.Action != Update || p.SummaryID != 5 || !strings.Contains(p.Body, test.want) || strings.Contains(p.Body, "private text") {
+			t.Errorf("want %q, got %s, %v", test.want, p.Action, err)
+		}
+		if view, err := View(s, target.Repo, target.PR, s.Now); err != nil || p.View != view {
+			t.Error("the plan and the journal disagree about the view", err)
+		}
+		now.Comments = nil
+		if p, err := Plan(s, now, s.Now); err == nil {
+			t.Errorf("offered a new report on an ineligible PR: %s", p.Action)
+		}
+		now.Comments, now.Closed = live.Comments, !now.Closed
+		if _, err := Plan(s, now, s.Now); err == nil {
+			t.Error("the journal has not seen this PR open or close yet")
+		}
+	}
+}
+
 func TestReportExplainsMissingReviewers(t *testing.T) {
 	for _, test := range []struct {
 		edit func(*v3.Decision)
@@ -345,8 +381,9 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 			{Name: "Build", AppSlug: "trusted", ID: "good", State: "pass"},
 		}}
 	record(t, s, v3.Event{Pull: &child})
-	if _, err := Plan(s, live, s.Now); err == nil {
-		t.Fatal("unknown parent was treated as the root")
+	const waits = "- Waiting for the pull request below this one in the stack\n"
+	if p, err := Plan(s, live, s.Now); err != nil || len(p.RetryChecks) != 0 || !strings.Contains(p.Body, waits) {
+		t.Fatal("unknown parent was treated as the root", err)
 	}
 	parent := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 14, Head: child.BaseHead}, Branch: "parent", Stack: "5", BaseBranch: "main", DefaultBranch: "main", BaseHead: "root"}
 	record(t, s, v3.Event{Pull: &parent})
@@ -359,7 +396,7 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 	parent.Head = "stale"
 	record(t, s, v3.Event{Pull: &parent})
 	plan, err = Plan(s, live, s.Now)
-	if err == nil || plan.RestackOnto != nil || len(plan.RetryChecks) != 0 {
+	if err != nil || plan.RestackOnto != nil || len(plan.RetryChecks) != 0 || !strings.Contains(plan.Body, waits) {
 		t.Fatal("stale parent or check was proposed")
 	}
 	parent.Head = child.BaseHead

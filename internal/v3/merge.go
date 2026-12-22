@@ -207,7 +207,7 @@ func (s *State) mergeable(j *Job, m Merge, now time.Time) (time.Time, error) {
 	if w := s.workOwner(p); w != nil {
 		return never("%s holds an open fix claim", w.Host)
 	}
-	if s.busyCommand(p.Target) || j.HasImportedRuns() || s.PendingReport(p.Key()) != nil {
+	if s.busyCommand(p.Target) || j.HasImportedRuns() || s.reportFence(p.Key()) != nil {
 		return never("another action on this pull request is not settled")
 	}
 	d := s.evaluate(j, now, s.occupied(now))

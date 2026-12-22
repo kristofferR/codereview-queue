@@ -115,7 +115,7 @@ func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 		if b.PR != p.PR && b.Branch == p.Branch && !b.Closed || b.PR != q.PR && b.Branch == q.Branch && !b.Closed {
 			return empty, errors.New("more than one open PR uses a stack branch")
 		}
-		if b.Stack == p.Stack && (j.Unverified || j.Hold != "" || j.HasImportedRuns() || s.PendingReport(b.Key()) != nil) {
+		if b.Stack == p.Stack && (j.Unverified || j.Hold != "" || j.HasImportedRuns() || s.reportFence(b.Key()) != nil) {
 			return empty, errors.New("stack needs verification or settlement before publication")
 		}
 	}

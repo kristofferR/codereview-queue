@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -51,6 +52,16 @@ func (g *testReportWriter) GraphQL(ctx context.Context, q string, vars map[strin
 	return g.pilotGateway.GraphQL(ctx, q, vars, out)
 }
 
+// comment expects the caller to hold mu.
+func (g *testReportWriter) comment(id int64) map[string]any {
+	for _, c := range g.replies {
+		if c["fullDatabaseId"] == strconv.FormatInt(id, 10) {
+			return c
+		}
+	}
+	return map[string]any{}
+}
+
 func (g *testReportWriter) ApplyReportOnce(ctx context.Context, op gh.ReportOperation) (gh.ReportReceipt, error) {
 	if g.calls.Add(1) == 1 && g.sending != nil {
 		close(g.sending)
@@ -73,9 +84,9 @@ func (g *testReportWriter) ApplyReportOnce(ctx context.Context, op gh.ReportOper
 		g.replies = append(g.replies, map[string]any{"fullDatabaseId": "711", "body": op.SummaryBody, "viewerDidAuthor": true, "isMinimized": false,
 			"author": map[string]string{"login": "operator", "__typename": "User"}})
 	case report.Update:
-		g.replies[1]["body"] = op.SummaryBody
+		g.comment(op.SummaryID)["body"] = op.SummaryBody
 	case report.Minimize:
-		g.replies[0]["isMinimized"] = true
+		g.comment(op.CommentID)["isMinimized"] = true
 	case report.Rerun:
 		g.runAttempt.Add(1)
 	default:

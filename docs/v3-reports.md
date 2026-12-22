@@ -37,6 +37,40 @@ exceed GitHub's comment size is left out whole, and the report says so.
 `crq-v3 summary REPO PR` prints the report from the journal alone, without the
 change summary.
 
+## Keep it up to date
+
+Turn it on once per repository, or for all of an owner's at once:
+
+```sh
+crq-v3 --dir "$dir" repos add example/app --auto-report
+```
+
+The repository keeps its other [settings](v3-settings.md). From then on the
+active writer creates the report on each open pull request it reviews and edits
+it when something changes: a new commit, an answer, a finding, a check, a hold,
+a missed deadline or the merge. It is off by default, and only a journal that
+owns its settings has it.
+
+* A report changes at most once every two minutes, and never when its text
+  would stay the same. The writer decides that from its journal, without
+  reading GitHub. Editing a comment sends no notification.
+* Drafts and pull requests with reviews turned off get no new report. A report
+  that already exists keeps following its pull request there, and says so once
+  it is merged or closed.
+* The writer only ever edits its own comment, and only when the comment still
+  has exactly the text it published last. If somebody edits, hides or deletes
+  it, the writer leaves that pull request alone. GitHub has no conditional
+  edit, so a change made in the same second as the writer's can still be lost.
+* Every write is reserved in the journal first and sent once. After a lost
+  answer the writer reads the comment to find out what happened. If a complete
+  read does not show the change 15 minutes after the attempt, the attempt counts
+  as failed and the writer starts over from what GitHub shows by then.
+* Failures are retried after two minutes, then twice as long each time, up to an
+  hour. A report never holds back a review, a fix or a settings change.
+
+`--auto-report=false` stops it at once. Comments already on GitHub stay as they
+are. So do those from before a repository was renamed.
+
 ## Apply one action
 
 Use `crq-v3 --dir "$dir" report REPO PR` on the active writer's host. A

@@ -12,7 +12,8 @@ A test fails until it is.
 Only replay can recover an old handoff under unversioned admission rules.
 `github` and `intake` observe through the configured gateway,
 `catalog` maps authenticated evidence through `internal/dialect`, and
-`report` only proposes changes. The [replay fixtures](examples/v3) cover
+`report` only proposes changes. With a repository's `auto_report` setting the
+writer publishes that proposal itself, through the same reserved single send. The [replay fixtures](examples/v3) cover
 quota retry, job recovery and stale evidence without sharing fleet data.
 Explicit T3 fixes use `internal/v3/autofix` and a private detached checkout.
 The writer records ownership before launch. A lost heartbeat requires recovery,

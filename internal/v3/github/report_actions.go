@@ -44,7 +44,7 @@ func commentActions(live report.Snapshot, p report.Proposal) ([]report.Action, e
 	base := report.Action{ReportGrant: v3.ReportGrant{Target: live.Target, Actor: live.Actor, SummaryID: p.SummaryID}, Body: p.Body}
 	switch p.Action {
 	case report.Create, report.Update:
-		base.Kind, base.PreviousBody = p.Action, owned.Body
+		base.Kind, base.PreviousBody, base.View = p.Action, owned.Body, p.View
 		actions = append(actions, base)
 	case report.Unchanged:
 		if owned.ID == 0 || owned.Body != p.Body {
@@ -163,8 +163,8 @@ func ApplyReport(ctx context.Context, client ReportClient, a report.Action, auth
 		JobID: receipt.JobID, RunID: receipt.RunID, Attempt: receipt.Attempt}, nil
 }
 
-// ConfirmReport is read-only. Absence of a newly created comment or of a
-// rerun is never proof of failure. An ambiguous result stays reserved.
+// ConfirmReport is read-only. An effect that a complete read does not show is
+// absent. That alone proves nothing, since the write may still be under way.
 func ConfirmReport(ctx context.Context, client ReportClient, a report.Action) (report.Result, error) {
 	unknown := report.Result{Status: report.Uncertain, Reason: "report outcome unconfirmed, keep the reservation"}
 	if !a.ValidReceipt() || a != a.Receipt() && a != a.Seal() {
@@ -190,20 +190,23 @@ func ConfirmReport(ctx context.Context, client ReportClient, a report.Action) (r
 	if err != nil || !strings.EqualFold(live.Actor, a.Actor) {
 		return unknown, err
 	}
+	// From here on the read is complete. What it does not show has not
+	// happened, or somebody has changed it since.
+	absent := report.Result{Status: report.Absent, Reason: unknown.Reason}
 	live.SummaryID = a.SummaryID
 	owned, err := live.OwnedSummary()
 	if err != nil || !owned.Owner || report.BodyDigest(owned.Body) != a.BodyDigest {
-		return unknown, err
+		return absent, err
 	}
 	if a.Kind == report.Minimize || a.Kind == report.Delete {
 		i := slices.IndexFunc(live.Comments, func(c report.Comment) bool { return c.ID == a.CommentID })
 		if a.Kind == report.Delete {
 			if i >= 0 {
-				return unknown, nil
+				return absent, nil
 			}
 		} else if i < 0 || !live.Comments[i].Bot || !live.Comments[i].Minimized ||
 			!strings.EqualFold(live.Comments[i].Author, a.BotLogin) || report.BodyDigest(live.Comments[i].Body) != a.BotDigest {
-			return unknown, nil
+			return absent, nil
 		}
 	}
 	return report.Result{Status: report.Confirmed, SummaryID: owned.ID, CommentID: a.CommentID}, nil

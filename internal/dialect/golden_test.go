@@ -510,6 +510,18 @@ func TestCodeRabbitLayoutFindings(t *testing.T) {
 	}
 }
 
+func TestCodeRabbitLayoutIgnoresQuotedReviews(t *testing.T) {
+	const layout = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n"
+	for _, file := range []string{"coderabbit/findings-layout-architecture.md", "coderabbit/findings-layout-outside-diff.md"} {
+		quoted := "\n````markdown\n" + readGolden(t, file) + "\n````\n"
+		for name, body := range map[string]string{"another review": "See this example." + quoted, "the same layout": layout + quoted} {
+			if got := layoutFindings(body, ReviewMeta{}); len(got) != 0 {
+				t.Errorf("%s: %s: read %d findings from a code block", file, name, len(got))
+			}
+		}
+	}
+}
+
 func TestSubmittedCheckCounterBindsToTheReviewedCommit(t *testing.T) {
 	body := readGolden(t, "coderabbit/pre-merge-failed-counter.md")
 	meta := ReviewMeta{CommitID: "3651b29576b628c2f57da5b7cfc42419c36b00cd"}

@@ -3,6 +3,7 @@ package dialect
 import (
 	"html"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -594,7 +595,7 @@ func ParseCodeRabbitSubmittedFindings(raw string, review ReviewMeta) []Finding {
 }
 
 const (
-	findingsLayout      = "<!-- actionable-findings-layout:v1 -->"
+	findingsLayout      = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n"
 	architectureHeading = "#### Architecture Findings"
 )
 
@@ -610,9 +611,12 @@ var (
 // findings are about the whole change and have no location. An inline comment
 // can carry an architecture row too, as context. That one belongs to its thread.
 func layoutFindings(body string, review ReviewMeta) []Finding {
-	if !strings.Contains(body, "\n"+findingsLayout+"\n") {
+	if !strings.HasPrefix(body, findingsLayout) {
 		return nil
 	}
+	// A suggested fix or a prompt can quote the layout itself.
+	var fence detailFence
+	body = strings.Join(slices.DeleteFunc(strings.Split(body, "\n"), fence.consume), "\n")
 	var out []Finding
 	add := func(title, severity, path string, line int, text string) {
 		plain := func(s string) string {

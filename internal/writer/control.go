@@ -430,6 +430,7 @@ func (c *control) local() http.Handler {
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
+			event.Repo != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return

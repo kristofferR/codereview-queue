@@ -141,9 +141,9 @@ type Review struct {
 	Findings       []Finding  `json:"findings,omitempty"`
 	Body           string     `json:"body,omitempty"`
 	URL            string     `json:"url,omitempty"`
-	// AccountOut marks a check run saying the reviewer's account cannot
-	// review at all, such as a billing failure. It stops counting once the
-	// account is back.
+	// AccountOut marks a check run or notice saying the reviewer's account
+	// cannot review at all, such as a billing failure. It stops counting once
+	// the account is back.
 	AccountOut bool `json:"account_out,omitempty"`
 }
 
@@ -161,7 +161,11 @@ type Event struct {
 	Policy   *Policy   `json:"policy,omitempty"`
 	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
 	Outage   *Outage   `json:"outage,omitempty"`
-	Pull     *Pull     `json:"pull,omitempty"`
+	// These three belong to a native journal.
+	Repo         *RepoSettings `json:"repo,omitempty"`
+	ReviewerEdit *ReviewerEdit `json:"reviewer_edit,omitempty"`
+	Filters      *Filters      `json:"filters,omitempty"`
+	Pull         *Pull         `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
 	Reviews []Review    `json:"reviews,omitempty"`
@@ -434,7 +438,7 @@ func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
-	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
+	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.live() {
 		e.Reviews, e.Snapshot = reviews, true
 	}
 	return e, true
@@ -484,7 +488,10 @@ func (j *Job) resolvedBetweenReads(e Event) (settled, ambiguous bool) {
 // State is a projection. Only accepted events change it. The journal is the
 // durable archive, including superseded heads and the original review bodies.
 type State struct {
-	Imported       *Import
+	Imported *Import
+	// Prior is what earlier installations did on each pull request. Only a
+	// snapshot sets it.
+	Prior          map[string]ImportedJob
 	weeklyFires    []time.Time
 	Policy         Policy
 	PolicyRevision uint64
@@ -505,6 +512,15 @@ type State struct {
 	returns        map[string]time.Time // when each account last came back
 	fleetRules     map[string]bool      // rule IDs accepted as fleet rules, from version 19
 
+	repos      map[string]RepoSettings // nil until the journal owns its settings
+	filters    Filters
+	policyBase uint64               // last change to rules for every repository
+	repoPolicy map[string]uint64    // and for one
+	answered   map[string]time.Time // newest answer per account
+	noticed    map[string]time.Time // and newest notice that it cannot review
+	busy       map[string][]span    // when each reviewer could not be asked, oldest first
+	limits     map[string][]span    // each allowance limit, from when it was reported
+
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
 }
@@ -515,7 +531,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, returns: map[string]time.Time{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, limits: map[string][]span{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -549,8 +565,8 @@ func (s *State) validatePolicy(p Policy) error {
 }
 
 func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
-	if r.AccountOut && (version < 20 || !snapshot || r.Result != "unavailable") {
-		return fmt.Errorf("an account failure needs an observed check run and journal version 20 or later")
+	if r.AccountOut && (version < 20 || !snapshot || r.Result != "unavailable" && (version < 21 || r.Result != "notice")) {
+		return fmt.Errorf("an account failure needs an observed check run or notice and journal version 20 or later")
 	}
 	if r.SummaryOnly && (!snapshot || r.Result != "notice" || r.CommentID <= 0) {
 		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
@@ -672,7 +688,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("unsupported journal version %d", e.Version)
 	}
 	if e.ReviewBase != "" {
-		if e.Version < 12 || e.Request == nil || e.RequestID == "" || s.Imported != nil {
+		if e.Version < 12 || e.Request == nil || e.RequestID == "" || s.Imported != nil && !s.Native() {
 			return fmt.Errorf("a comparison base requires a standalone, identified model handoff at journal version 12 or later")
 		}
 		j, cfg := s.Jobs[e.Request.Key()], s.Policy.Reviewers[e.Request.Reviewer]
@@ -704,6 +720,7 @@ func (s *State) Check(e Event) error {
 	}
 	n := 0
 	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
+		e.Repo != nil, e.ReviewerEdit != nil, e.Filters != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -766,6 +783,8 @@ func (s *State) Check(e Event) error {
 		}
 	case e.Outage != nil:
 		return s.checkOutage(*e.Outage, e.Version, e.At)
+	case e.Repo != nil || e.ReviewerEdit != nil || e.Filters != nil:
+		return s.checkSettings(e)
 	case e.RuleEdit != nil:
 		if e.RuleEdit.Set != nil {
 			if err := e.RuleEdit.Set.checkVersion(e.Version); err != nil {
@@ -777,8 +796,11 @@ func (s *State) Check(e Event) error {
 		}
 		return s.checkRuleEdit(*e.RuleEdit, e.At, e.Version)
 	case e.Policy != nil:
-		if s.Imported != nil && s.Imported.FenceID != "" {
+		if s.fenced() {
 			return fmt.Errorf("the active baseline is bound to the transfer, use rule set or rule remove")
+		}
+		if s.Native() {
+			return fmt.Errorf("an active writer changes one rule or reviewer at a time")
 		}
 		return s.validatePolicy(*e.Policy)
 	case e.Invalidate != nil:
@@ -792,8 +814,8 @@ func (s *State) Check(e Event) error {
 		}
 	case e.Pull != nil:
 		p := e.Pull
-		if s.Imported != nil && s.Imported.FenceID != "" && (!e.Snapshot || !s.Imported.Contains(p.Repo)) {
-			return fmt.Errorf("a fenced writer requires an in-scope GitHub snapshot")
+		if s.live() && (!e.Snapshot || !s.Owns(p.Repo)) {
+			return fmt.Errorf("an active writer requires an in-scope GitHub snapshot")
 		}
 		if !ValidRepo(p.Repo) || p.PR <= 0 || !nameRE.MatchString(p.Head) || p.Stars < 0 ||
 			p.BaseHead != "" && !nameRE.MatchString(p.BaseHead) {
@@ -866,16 +888,19 @@ func (s *State) Check(e Event) error {
 			return fmt.Errorf("priority requires the current open head")
 		}
 	case e.Request != nil:
-		if s.Imported != nil && s.Imported.FenceID != "" {
-			return fmt.Errorf("a fenced writer owns reviewer dispatch")
-		}
 		want := e.Request
+		if s.fenced() || s.Native() && !s.Policy.Reviewers[want.Reviewer].local() {
+			return fmt.Errorf("an active writer asks its GitHub reviewers itself")
+		}
+		if s.Native() && e.ReviewBase == "" {
+			return fmt.Errorf("a model review needs a request id and the comparison base it will read")
+		}
 		next := s.Next(want.Reviewer, e.At)
 		if next == nil || next.Request != *want {
 			return fmt.Errorf("request is no longer eligible or another PR is ahead of it")
 		}
 	case e.Review != nil:
-		if s.Imported != nil && s.Imported.FenceID != "" {
+		if s.fenced() || s.Native() && (e.Review.Handoff == 0 || !s.Policy.Reviewers[e.Review.Reviewer].local()) {
 			return fmt.Errorf("live reviews require an authenticated GitHub observation")
 		}
 		return s.validateReview(*e.Review, e.At, nil, false, e.Version)
@@ -960,6 +985,10 @@ func (s *State) Accept(e Event) uint64 {
 		s.activate(j)
 	case e.Outage != nil:
 		s.acceptOutage(*e.Outage)
+	case e.Repo != nil || e.ReviewerEdit != nil || e.Filters != nil:
+		s.acceptSettings(e)
+	case e.RuleEdit != nil && s.Native():
+		s.acceptRule(*e.RuleEdit)
 	case e.Policy != nil || e.RuleEdit != nil:
 		if e.RuleEdit != nil {
 			s.Policy = s.Policy.edited(*e.RuleEdit)
@@ -1092,7 +1121,7 @@ func (s *State) Accept(e Event) uint64 {
 			// A legacy undated request can mask a running check. Keep
 			// each head's last authenticated set until reconciliation.
 			round.importRuns = nil
-			if s.Imported != nil && s.Imported.Jobs[p.Key()].Uncertain && j.Hold == ImportedCommandHold {
+			if s.prior(p.Key()).Uncertain && j.Hold == ImportedCommandHold {
 				for _, review := range e.Reviews {
 					if review.Result == "running" && !review.Unbound {
 						round.importRuns = append(round.importRuns, importedRun(review))
@@ -1129,6 +1158,9 @@ func (s *State) Accept(e Event) uint64 {
 				round.legacyPass = legacyPass
 			}
 			s.confirm(j)
+		}
+		if s.Native() && e.Snapshot {
+			s.noteAccounts(p, e.Reviews)
 		}
 	case e.Prioritize != nil:
 		s.Jobs[e.Prioritize.Key()].Rounds[e.Prioritize.Head].Priority = s.Seq
@@ -1173,18 +1205,23 @@ func (s *State) Accept(e Event) uint64 {
 		j.Rounds[e.Resolve.Head].legacyPass = nil
 		s.confirm(j)
 	}
+	if s.Native() {
+		s.noteBusy()
+	}
 	return s.Seq
 }
 
 // Finite handoffs keep their lease. A temporary exemption only reserves
 // capacity until the first applicable deadline after the exemption ends.
 func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
-	round := j.Rounds[j.Pull.Head]
+	if s.Native() {
+		return s.nativeLease(name, s.Now, e.windowFor(name).duration)
+	}
 	finite := e.windowFor(name).duration > 0
 	for at := s.Now; ; {
 		var until time.Time
 		if w := e.windowFor(name); w.duration > 0 {
-			until = s.reviewDeadline(round, name, w.duration)
+			until = s.reviewDeadline(j, e, name, "")
 			if until.Before(at) {
 				until = at
 			}

@@ -176,6 +176,18 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		if first != nil && !s.ahead(j, first.Target) {
 			continue
 		}
+		if s.Native() {
+			// As for a command, a reviewer still owed an answer can work
+			// while another one's findings wait for a fix.
+			if !s.mayAsk(j) {
+				continue
+			}
+			if d := s.reviewDecision(j, now, used); d.Action != "review" && d.Action != "fix" || !d.ready(name) {
+				continue
+			}
+			first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}
+			continue
+		}
 		d := s.decide(j, now, used)
 		if d.Action != "review" {
 			continue
@@ -188,6 +200,10 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		}
 	}
 	return first
+}
+
+func (d Decision) ready(name string) bool {
+	return slices.ContainsFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Name == name && r.Status == "ready" })
 }
 
 func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decision {
@@ -223,7 +239,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	p.ChangedPaths = nil
 	r := j.Rounds[p.Head]
 	e := s.Policy.resolve(p, now)
-	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
+	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyFor(p.Repo), Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
 		ConfirmationAfter: r.ConfirmationAfter, OnePass: e.onePass, Resolutions: j.Resolutions,
 		ReviewedHeads: j.ReviewedHeads,
 		DeadlineRule:  e.window.rule, MatchedRules: e.matched, RecheckAt: e.expires,
@@ -254,7 +270,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	}
 	if !r.Started.IsZero() && !r.Started.After(now) {
 		d.StartedAt = r.Started
-		if e.window.duration > 0 {
+		if e.window.duration > 0 && !s.Native() {
 			end := r.Started.Add(time.Duration(e.window.duration))
 			d.Deadline = &end
 		}
@@ -296,7 +312,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		return cmp.Or(cmp.Compare(a.Stage, b.Stage), cmp.Compare(a.Name, b.Name))
 	})
 
-	var required, pending, ready, expired, hard, denied, skipped bool
+	var required, pending, ready, expired, owed, refused, hard, denied, skipped bool
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
 	waive, outBlocked := s.waivers(j, d.Reviewers, summaryOnly)
 	var waived []string
@@ -306,6 +322,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		status := &d.Reviewers[i]
 		a := r.attempts[status.Name]
 		review := a.current
+		behind := pendingStage >= 0 && pendingStage < status.Stage
 		if s.legacy && review.result == "running" && !review.observed.After(r.ConfirmationAfter) {
 			review = verdict{} // the previous writer dropped activity at confirmation
 		}
@@ -325,8 +342,14 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 		if w.duration == 0 {
 			deadline, status.NoDeadline = nil, true
+		} else if s.Native() && !d.StartedAt.IsZero() {
+			deadline = nil // it has none while it waits for an earlier stage
+			if !behind || !a.requested.IsZero() {
+				end := s.reviewDeadline(j, e, status.Name, summaryOnly)
+				deadline, status.Deadline = &end, &end
+			}
 		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "" || !r.returned[status.Name].IsZero()) {
-			if end := s.reviewDeadline(r, status.Name, w.duration); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
+			if end := s.reviewDeadline(j, e, status.Name, ""); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}
 		}
@@ -388,7 +411,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			if needs && review.result == "" && (pendingStage < 0 || pendingStage == status.Stage) {
 				s.checkSilence(j, &d, status, e, now, used[status.Name])
 			}
-		case pendingStage >= 0 && pendingStage < status.Stage:
+		case behind:
 			status.Status, status.Reason = "waiting", "earlier stage has not cleared"
 		default:
 			s.admit(&d, status, e, now, used[status.Name])
@@ -397,6 +420,18 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 		if needs {
 			pending = true
+			switch {
+			case !s.Native() || status.Status == "timed_out":
+			case status.Status == "unavailable" || status.Status == "budget":
+				refused = refused || status.MustAnswer
+			case behind && expired: // a stage that timed out never clears
+				hard = hard || status.MustAnswer
+			default:
+				owed = true
+			}
+			if s.Native() && deadline != nil && (d.Deadline == nil || deadline.After(*d.Deadline)) {
+				d.Deadline = deadline // the round lasts as long as its last window
+			}
 			if deadline != nil {
 				d.recheck(*deadline, now)
 			}
@@ -440,11 +475,13 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 	case !required:
 		d.Action, d.Reason = "blocked", "no required reviewer selected"
-	case hard:
+	case refused:
+		d.Action, d.Reason = "blocked", "a mandatory reviewer is unavailable or over budget"
+	case hard && !owed: // one reviewer's window says nothing about another's
 		d.Action, d.Reason = "blocked", "a mandatory reviewer missed the deadline"
 	case outBlocked != "" && denied:
 		d.Action, d.Reason = "blocked", "a required reviewer's account is out"+outBlocked
-	case expired:
+	case expired && !owed:
 		d.Action, d.Reason = "advance", "deadline elapsed with missing reviews"
 	case denied:
 		d.Action, d.Reason = "blocked", "a required reviewer is unavailable or over budget"
@@ -529,11 +566,18 @@ func (s *State) waivers(j *Job, reviewers []ReviewerStatus, summaryOnly string) 
 // Preserve v2's plan exception only when a mandatory current-head review
 // still gates this private PR. The policy and the primary's answer stay intact.
 func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name string, waived bool) {
-	m := s.Imported
-	if m == nil || m.FenceID == "" || j.Pull.Public || !m.Contains(j.Pull.Repo) {
+	if j.Pull.Public || !s.Owns(j.Pull.Repo) {
 		return "", false
 	}
-	name = m.Primary
+	if s.Native() {
+		i := slices.IndexFunc(j.observed, func(r Review) bool { return r.SummaryOnly })
+		if i < 0 {
+			return "", false
+		}
+		name = j.observed[i].Reviewer
+	} else {
+		name = s.Imported.Primary
+	}
 	mode := e.reviewers[name].Mode
 	if mode != "required" && mode != "optional" || !slices.ContainsFunc(j.observed, func(r Review) bool { return r.Reviewer == name && r.SummaryOnly }) {
 		return "", false
@@ -550,7 +594,10 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	// A later rule can require an extra answer, but cannot turn it into
 	// permission to waive the original review.
 	round := j.Rounds[j.Pull.Head]
-	standIns := m.Policy.resolve(j.Pull, now).reviewers
+	standIns := e.reviewers
+	if !s.Native() {
+		standIns = s.Imported.Policy.resolve(j.Pull, now).reviewers
+	}
 	if i := s.fleetRule(j.Pull.Repo); i >= 0 {
 		standIns = s.Policy.Rules[i].Reviewers // the fleet record owns requirements now
 	}
@@ -561,7 +608,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		// Until the stand-in is actually skipped, keep its stage open.
 		// A real answer still qualifies after a skip deadline.
 		if w := e.windowFor(other); w.action == TimeoutSkip && !round.Started.IsZero() &&
-			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w.duration)) {
+			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(j, e, other, name)) {
 			continue
 		}
 		return name, mode == "required"
@@ -779,6 +826,14 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 	for _, rule := range e.budgets {
 		if cfg.EstimateCents == nil || *cfg.EstimateCents > *rule.BudgetCents-s.Usage[rule.ID] {
 			status.Status, status.Reason = "budget", "unknown or excessive cost under "+rule.ID
+			return
+		}
+	}
+	if s.Native() && cfg.SelfStart > 0 && status.RequestedAt.IsZero() {
+		if until := s.askAfter(s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head], name); now.Before(until) {
+			status.Status, status.Window, status.RetryAfter = "cooldown", "time to start by itself", until
+			status.Reason = "asked at " + until.UTC().Format(time.RFC3339) + " unless it starts by itself"
+			d.recheck(until, now)
 			return
 		}
 	}

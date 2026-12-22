@@ -154,7 +154,7 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 			return d, nil
 		}
 		if w.Stack != p.Stack || w.BaseHead != p.BaseHead || w.Branch != p.Branch ||
-			w.BaseBranch != p.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+			w.BaseBranch != p.BaseBranch || w.PolicyRevision != s.PolicyFor(p.Repo) {
 			d.Action, d.Reason = "blocked", "stack, branch or policy changed since the manual claim, reconcile the receipt"
 			return d, nil
 		}

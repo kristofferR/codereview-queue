@@ -94,7 +94,7 @@ func (s *State) RetryForCheck(req Request, at time.Time) (Command, bool) {
 	}
 	j := s.Jobs[req.Key()]
 	if j.Pull.Target != req.Target || j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" ||
-		!j.Rounds[req.Head].ConfirmationAfter.Equal(last.ConfirmationAfter) || s.commands[last.RetryOf].hasActivity(j) {
+		!j.Rounds[req.Head].confirmedAfter(req.Reviewer).Equal(last.ConfirmationAfter) || s.commands[last.RetryOf].hasActivity(j) {
 		return Command{}, false
 	}
 	e := s.Policy.resolve(j.Pull, at)
@@ -119,7 +119,7 @@ func (s *State) checkSilence(j *Job, d *Decision, r *ReviewerStatus, e effective
 	c, ok := s.commands[r.Handoff]
 	if !ok || c.Unconfirmed() || s.pending[r.Handoff] != c.Request || s.metered(c.Reviewer) ||
 		d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || j.Hold != "" ||
-		c.Request != (Request{d.Pull.Target, r.Name}) || !c.ConfirmationAfter.Equal(d.ConfirmationAfter) {
+		c.Request != (Request{d.Pull.Target, r.Name}) || !c.ConfirmationAfter.Equal(j.Rounds[d.Pull.Head].confirmedAfter(r.Name)) {
 		return
 	}
 	window := dialect.V3AckWindow(c.ReviewerConfig.Login)
@@ -183,7 +183,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 	c, ok := s.commands[s.latestCommand[req]]
 	if !ok || c.Outcome == nil || c.Outcome.Status != "blocked" ||
 		c.JobRevision != j.Revision || s.Native() && c.PolicyRevision != s.PolicyFor(req.Repo) ||
-		j.Rounds[req.Head].ConfirmationAfter.After(c.ConfirmationAfter) {
+		j.Rounds[req.Head].confirmedAfter(name).After(c.ConfirmationAfter) {
 		return nil
 	}
 	if retry := c.Outcome.RetryAt; retry != nil && !now.Before(*retry) {
@@ -207,7 +207,8 @@ func (s *State) mayAsk(j *Job) bool {
 }
 
 // A required stage may still need dispatch while another reviewer's
-// findings await a fix. Optional commands never start a round by themselves.
+// findings await a fix. Optional commands never start a round by themselves,
+// unless a person asked for that one reviewer again.
 func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetry bool) *Command {
 	cfg := s.Policy.Reviewers[name]
 	if !s.live() || cfg.Command == "" || now.Before(s.availableAt(name)) {
@@ -232,7 +233,8 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 			continue
 		}
 		d := s.reviewDecision(j, now, used)
-		if d.Unverified || d.Action != "review" && d.Action != "fix" && !(allowRetry && d.Action == "wait") {
+		named := j.Rounds[p.Head].confirmOnly == name
+		if d.Unverified || !named && d.Action != "review" && d.Action != "fix" && !(allowRetry && d.Action == "wait") {
 			continue
 		}
 		var need, once, eligible bool
@@ -256,13 +258,13 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 				deadline = r.Due(d.Deadline)
 			}
 		}
-		if !eligible || !need {
+		if !eligible || !need && !named {
 			continue
 		}
 		a := j.Rounds[p.Head].attempts[name]
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
 			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyFor(p.Repo), StartedAt: start, After: s.prior(p.Key()).AfterCommand(name, a.current.observed),
-			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: s.takesPart(j, name), budgets: d.Budgets}
+			ConfirmationAfter: j.Rounds[p.Head].confirmedAfter(name), Deadline: deadline, Once: once, SeenActive: s.takesPart(j, name), budgets: d.Budgets}
 		if retryOf != 0 {
 			first.RetryOf, first.After = retryOf, a.requested
 		}

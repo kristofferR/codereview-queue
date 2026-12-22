@@ -27,7 +27,9 @@ merge the whole stack with gh stack merge`.
 - At least one required reviewer reviewed this exact commit. Once-per-PR
   answers to earlier commits are not enough on their own.
 - No optional reviewer is still working. A running or requested review holds
-  the merge for up to 30 minutes, also after the round's own deadline.
+  the merge for up to 30 minutes, also after the round's own deadline. One
+  asked for by name with [`/crq re-review`](v3-pr-commands.md) holds it from
+  the moment of the comment.
 - The pull request goes into the default branch from a branch in the same
   repository. It is not a draft, held, excluded or part of a stack, and no
   other open pull request builds on its branch.

@@ -29,6 +29,8 @@ type Snapshot struct {
 	Policy         Policy          `json:"policy"`
 	PolicyRevision uint64          `json:"policy_revision,omitzero"`
 	FleetRules     map[string]bool `json:"fleet_rules,omitzero"`
+	// PRCommands are the comments that were used up, so none runs twice.
+	PRCommands map[int64]time.Time `json:"pr_commands,omitzero"`
 	// Repos is nil until the journal owns its settings.
 	Repos          map[string]RepoSettings   `json:"repos,omitzero"`
 	Filters        Filters                   `json:"filters,omitzero"`
@@ -81,6 +83,7 @@ type SnapshotReport struct {
 type SnapshotJob struct {
 	Pull          Pull                          `json:"pull"`
 	Hold          string                        `json:"hold,omitzero"`
+	HeldAt        time.Time                     `json:"held_at,omitzero"`
 	V2Repaired    bool                          `json:"v2_repaired,omitzero"`
 	Merge         *MergeRecord                  `json:"merge,omitzero"`
 	Propagated    map[string]bool               `json:"propagated,omitzero"`
@@ -147,6 +150,7 @@ type SnapshotRound struct {
 	Priority          uint64                     `json:"priority,omitzero"`
 	ConfirmationAfter time.Time                  `json:"confirmation_after,omitzero"`
 	ConfirmationSeq   uint64                     `json:"confirmation_seq,omitzero"`
+	ConfirmOnly       string                     `json:"confirm_only,omitzero"`
 	LegacyPass        *SnapshotPass              `json:"legacy_pass,omitzero"`
 	ConfirmPending    bool                       `json:"confirm_pending,omitzero"`
 	RepeatedDismissal bool                       `json:"repeated_dismissal,omitzero"`
@@ -154,6 +158,7 @@ type SnapshotRound struct {
 	Attempts          map[string]SnapshotAttempt `json:"attempts,omitzero"`
 	ImportRuns        []ImportedRun              `json:"import_runs,omitzero"`
 	Returned          map[string]time.Time       `json:"returned,omitzero"`
+	Opened            map[string]time.Time       `json:"opened,omitzero"`
 }
 
 type SnapshotAttempt struct {
@@ -231,7 +236,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 	}
 	n := &Snapshot{
 		Version: JournalVersion, Now: s.Now, Seq: s.Seq, Imported: s.Imported,
-		Policy: s.Policy, PolicyRevision: s.PolicyRevision, FleetRules: s.fleetRules,
+		Policy: s.Policy, PolicyRevision: s.PolicyRevision, FleetRules: s.fleetRules, PRCommands: s.prCommands,
 		WeeklyFires: s.weeklyFires, Usage: s.Usage, Until: s.Until, Last: s.Last,
 		CommentRetryAt: s.commentRetryAt, Outages: s.outages, Returns: s.returns, Receipts: s.receipts,
 		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy,
@@ -267,7 +272,7 @@ func compareRequests(a, b Request) int {
 
 func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 	n := SnapshotJob{
-		Pull: j.Pull, Hold: j.Hold, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
+		Pull: j.Pull, Hold: j.Hold, HeldAt: j.heldAt, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
 		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
 		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
 		History: j.History, Resolutions: j.Resolutions, Threads: j.threads, Reopened: j.reopened,
@@ -359,8 +364,8 @@ func restoreSpans(in map[string][]SnapshotSpan) map[string][]span {
 func snapshotRound(r *Round) SnapshotRound {
 	n := SnapshotRound{
 		Started: r.Started, Sequence: r.Sequence, Priority: r.Priority, ConfirmationAfter: r.ConfirmationAfter,
-		ConfirmationSeq: r.confirmationSeq, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
-		Reviewed: r.reviewed, Attempts: convert(r.attempts, snapshotAttempt), ImportRuns: r.importRuns, Returned: r.returned,
+		ConfirmationSeq: r.confirmationSeq, ConfirmOnly: r.confirmOnly, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
+		Reviewed: r.reviewed, Attempts: convert(r.attempts, snapshotAttempt), ImportRuns: r.importRuns, Returned: r.returned, Opened: r.opened,
 	}
 	if w := r.early; w != nil {
 		n.Early = &SnapshotEarly{Primary: w.primary, Retry: w.retry, Pauses: convert(w.pauses, func(in []reviewPause) []SnapshotPause {
@@ -661,6 +666,7 @@ func (n *Snapshot) state() *State {
 	keep(&s.answered, n.Answered)
 	keep(&s.noticed, n.Noticed)
 	keep(&s.fleetRules, n.FleetRules)
+	keep(&s.prCommands, n.PRCommands)
 	keep(&s.Usage, n.Usage)
 	keep(&s.Until, n.Until)
 	keep(&s.Last, n.Last)
@@ -716,7 +722,7 @@ func keep[M ~map[K]V, K comparable, V any](dst *M, src M) {
 
 func (n *SnapshotJob) job() *Job {
 	j := &Job{
-		Pull: n.Pull, Hold: n.Hold, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
+		Pull: n.Pull, Hold: n.Hold, heldAt: n.HeldAt, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
 		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
 		History: n.History, Resolutions: n.Resolutions, reopened: n.Reopened,
@@ -762,8 +768,8 @@ func (n *SnapshotJob) job() *Job {
 func (n SnapshotRound) round() *Round {
 	r := &Round{
 		Started: n.Started, Sequence: n.Sequence, Priority: n.Priority, ConfirmationAfter: n.ConfirmationAfter,
-		confirmationSeq: n.ConfirmationSeq, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
-		reviewed: n.Reviewed, attempts: map[string]attempt{}, importRuns: n.ImportRuns, returned: n.Returned,
+		confirmationSeq: n.ConfirmationSeq, confirmOnly: n.ConfirmOnly, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
+		reviewed: n.Reviewed, attempts: map[string]attempt{}, importRuns: n.ImportRuns, returned: n.Returned, opened: n.Opened,
 	}
 	keep(&r.attempts, convert(n.Attempts, SnapshotAttempt.attempt))
 	if w := n.Early; w != nil {

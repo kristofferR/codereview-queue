@@ -55,7 +55,7 @@ func (e *CommentRefusal) Valid() bool {
 // The ordinary gateway can retry a POST after losing its reply. Reviewer
 // commands have no GitHub idempotency key, so both hops must send only once.
 // Older gateways do not expose this route.
-func (g *GitHub) commentGateway(ctx context.Context, method string, payload []byte, want int) (ForwardResponse, error) {
+func (g *GitHub) commentGateway(ctx context.Context, method, route string, payload []byte, want int) (ForwardResponse, error) {
 	if g.gatewayURL == "" {
 		return ForwardResponse{}, errors.New("reviewer comments require the crq gateway")
 	}
@@ -66,7 +66,7 @@ func (g *GitHub) commentGateway(ctx context.Context, method string, payload []by
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	address := strings.TrimSuffix(g.gatewayURL, "/api/github") + "/api/gateway/comment"
+	address := strings.TrimSuffix(g.gatewayURL, "/api/github") + "/api/gateway/" + route
 	r, err := g.once(ctx, method, address, payload, "")
 	if err != nil {
 		return ForwardResponse{}, err
@@ -88,7 +88,7 @@ func (g *GitHub) commentGateway(ctx context.Context, method string, payload []by
 
 // CheckCommentGateway verifies the authenticated route without posting.
 func (g *GitHub) CheckCommentGateway(ctx context.Context) error {
-	_, err := g.commentGateway(ctx, http.MethodGet, nil, http.StatusNoContent)
+	_, err := g.commentGateway(ctx, http.MethodGet, "comment", nil, http.StatusNoContent)
 	return err
 }
 
@@ -99,7 +99,7 @@ func (g *GitHub) PostIssueCommentOnce(ctx context.Context, repo string, pr int, 
 	if err != nil {
 		return IssueComment{}, err
 	}
-	r, err := g.commentGateway(ctx, http.MethodPost, payload, http.StatusCreated)
+	r, err := g.commentGateway(ctx, http.MethodPost, "comment", payload, http.StatusCreated)
 	if err != nil {
 		return IssueComment{}, err
 	}

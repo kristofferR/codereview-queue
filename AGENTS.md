@@ -30,6 +30,9 @@ resend it. Preserve the entire stopped writer directory for rollback.
 request again before it asks GitHub once for one exact commit.
 The writer deletes its own [answered requests](docs/v3-tidy.md). Dispatch
 reads a deleted request from the journal as if its comment were still there.
+[Commands in pull request comments](docs/v3-pr-commands.md) are untrusted
+input: `internal/v3/prcommand` reads only the first line, GitHub says who
+may act, and one journal record uses up the comment and applies the effect.
 Only explicitly shared agent routes can use the authenticated HTTPS
 gateway from another host. Keep administrative and worker operations local.
 

@@ -55,6 +55,8 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/gateway/comment", s.handleCommentOnce)
 	mux.HandleFunc("POST /api/gateway/comment", s.handleCommentOnce)
 	mux.HandleFunc("DELETE /api/gateway/comment", s.handleDeleteRequest)
+	mux.HandleFunc("GET /api/gateway/reaction", s.handleReactionOnce)
+	mux.HandleFunc("POST /api/gateway/reaction", s.handleReactionOnce)
 	mux.HandleFunc("GET /api/gateway/report", s.handleReportOnce)
 	mux.HandleFunc("POST /api/gateway/report", s.handleReportOnce)
 	mux.HandleFunc("GET /api/gateway/merge", s.handleMergeOnce)

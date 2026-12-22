@@ -597,7 +597,7 @@ func (s *State) plannedDeadline(r *Round, name string, window Duration) time.Tim
 	a := r.attempts[name]
 	start := a.requested
 	for _, u := range a.updates {
-		if at := cmp.Or(u.since, u.at); u.after(r.ConfirmationAfter) && (start.IsZero() || at.Before(start)) {
+		if at := cmp.Or(u.since, u.at); u.after(r.confirmedAfter(name)) && (start.IsZero() || at.Before(start)) {
 			start = at
 		}
 	}
@@ -651,7 +651,7 @@ func (s *State) importDenied(d *Decision, r *ReviewerStatus, e effective, now ti
 	var until time.Time
 	if sameImportedHead(j.Head, d.Pull.Head) {
 		round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
-		if j.Finalized && !round.ConfirmationAfter.After(j.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
+		if j.Finalized && !round.confirmedAfter(r.Name).After(j.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
 			if prev := m.Policy.resolve(d.Pull, now).reviewers[r.Name]; prev.Mode != "" && prev.Mode != "off" {
 				r.Status, r.Reason = "observing", "v2 round closed, verify surviving evidence before requesting another"
 				return true

@@ -183,7 +183,8 @@ func (s *State) Next(name string, now time.Time) *Offer {
 			if !s.mayAsk(j) {
 				continue
 			}
-			if d := s.reviewDecision(j, now, used); d.Action != "review" && d.Action != "fix" || !d.ready(name) {
+			named := round.confirmOnly == name
+			if d := s.reviewDecision(j, now, used); d.Unverified || !named && d.Action != "review" && d.Action != "fix" || !d.ready(name) {
 				continue
 			}
 			first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}
@@ -348,7 +349,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			deadline, status.NoDeadline = nil, true
 		} else if s.Native() && !d.StartedAt.IsZero() {
 			deadline = nil // it has none while it waits for an earlier stage
-			if !behind || !a.requested.IsZero() {
+			if _, kept := r.opened[status.Name]; !behind || kept || !a.requested.IsZero() {
 				end := s.reviewDeadline(j, e, status.Name, summaryOnly)
 				deadline, status.Deadline = &end, &end
 			}
@@ -357,7 +358,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 				deadline, status.Deadline = &end, &end
 			}
 		}
-		if status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
+		if status.Once && r.confirmedAfter(status.Name).IsZero() && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
 			if prior := s.priorAnswer(j, status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
 				status.AnsweredHead, status.ObservedAt = prior.Head, prior.Observed
@@ -541,7 +542,7 @@ func (s *State) waivers(j *Job, reviewers []ReviewerStatus, summaryOnly string) 
 		a := r.attempts[status.Name]
 		o := s.outage(status.Name, j.Pull.Repo)
 		if o == nil || reviewEvidence(a.current) ||
-			status.Once && r.confirmationSeq == 0 && a.requested.IsZero() && s.priorAnswer(j, status.Name).Head != "" {
+			status.Once && r.confirmedAfter(status.Name).IsZero() && a.requested.IsZero() && s.priorAnswer(j, status.Name).Head != "" {
 			continue
 		}
 		if status.IfOut == "block" && required {
@@ -670,7 +671,7 @@ func (s *State) SummaryAllowed(key string, c ReviewSummary, after time.Time) boo
 		// Apply the old command and confirmation without creating a round.
 		r = s.newRound(j, c.Head)
 	}
-	if !u.after(r.ConfirmationAfter) || !u.after(r.attempts[c.Reviewer].requested) {
+	if !u.after(r.confirmedAfter(c.Reviewer)) || !u.after(r.attempts[c.Reviewer].requested) {
 		return false
 	}
 	if c.Head != j.Pull.Head {

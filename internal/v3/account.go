@@ -162,10 +162,7 @@ func (s *State) askAgain(j *Job, reviewer string, since, back time.Time) {
 		!s.reviewDeadline(j, e, reviewer, "").After(since) {
 		return // its time had run out before the account did
 	}
-	if round.returned == nil {
-		round.returned = map[string]time.Time{}
-	}
-	round.returned[reviewer] = s.Now
+	round.restart(reviewer, s.Now)
 	// A refused request waits for the pull request to change. This is one.
 	j.Revision = s.Seq
 	s.retireUnanswered(j, reviewer, back)

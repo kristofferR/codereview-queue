@@ -387,21 +387,23 @@ func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
 	c, stop := startNative(t, dir, new(nativeGateway))
 	defer stop()
 	for _, step := range []struct{ args, want string }{
-		{"add o/r --autofix", "true  false"},
-		{"add o/r --merge squash", "true squash false"},
-		{"add o/r --keep-requests", "true squash true"},
-		{"add o/r", "true squash true"},
-		{"add o/r --autofix=false", "false squash true"},
-		{"add o/r --merge off", "false  true"},
-		{"add o/r --merge rebase", "false rebase true"},
-		{"add o/r --keep-requests=false", "false rebase false"},
-		{"add o/r --keep-requests", "false rebase true"},
-		{"remove o/r --reason later", "false  false"},
-		{"add o/r", "false  false"}, // starts over after a removal
+		{"add o/r --autofix", "true  false false"},
+		{"add o/r --merge squash", "true squash false false"},
+		{"add o/r --keep-requests", "true squash true false"},
+		{"add o/r", "true squash true false"},
+		{"add o/r --commands", "true squash true true"},
+		{"add o/r --autofix=false", "false squash true true"},
+		{"add o/r --merge off", "false  true true"},
+		{"add o/r --merge rebase", "false rebase true true"},
+		{"add o/r --keep-requests=false", "false rebase false true"},
+		{"add o/r --commands=false", "false rebase false false"},
+		{"add o/r --keep-requests --commands", "false rebase true true"},
+		{"remove o/r --reason later", "false  false false"},
+		{"add o/r", "false  false false"}, // starts over after a removal
 	} {
 		cli(t, dir, append([]string{"repos"}, strings.Fields(step.args)...)...)
 		c.store.Read(func(s *v3.State) {
-			if r, _ := s.RepoSettings("o/r"); fmt.Sprintf("%t %s %t", r.Autofix, r.Merge, r.KeepRequests) != step.want {
+			if r, _ := s.RepoSettings("o/r"); fmt.Sprintf("%t %s %t %t", r.Autofix, r.Merge, r.KeepRequests, r.Commands) != step.want {
 				t.Fatalf("repos %s: got %+v", step.args, r)
 			}
 		})

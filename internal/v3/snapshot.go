@@ -46,7 +46,6 @@ type Snapshot struct {
 	Answered       map[string]time.Time      `json:"answered,omitzero"`
 	Noticed        map[string]time.Time      `json:"noticed,omitzero"`
 	Busy           map[string][]SnapshotSpan `json:"busy,omitzero"`
-	Limits         map[string][]SnapshotSpan `json:"limits,omitzero"`
 	InFlight       []SnapshotLease           `json:"in_flight,omitzero"`
 	Pending        []PendingReview           `json:"pending,omitzero"`
 	Receipts       map[string]Receipt        `json:"receipts,omitzero"`
@@ -237,7 +236,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 		CommentRetryAt: s.commentRetryAt, Outages: s.outages, Returns: s.returns, Receipts: s.receipts,
 		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy,
 		Prior: s.Prior, Renames: s.renames, Answered: s.answered, Noticed: s.noticed,
-		Busy: snapshotSpans(s.busy), Limits: snapshotSpans(s.limits),
+		Busy: snapshotSpans(s.busy),
 	}
 	for req, until := range s.inFlight {
 		n.InFlight = append(n.InFlight, SnapshotLease{req, until})
@@ -659,7 +658,6 @@ func (n *Snapshot) state() *State {
 	}
 	keep(&s.repoPolicy, n.RepoPolicy)
 	keep(&s.busy, restoreSpans(n.Busy))
-	keep(&s.limits, restoreSpans(n.Limits))
 	keep(&s.answered, n.Answered)
 	keep(&s.noticed, n.Noticed)
 	keep(&s.fleetRules, n.FleetRules)

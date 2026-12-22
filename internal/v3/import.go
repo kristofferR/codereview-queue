@@ -517,9 +517,6 @@ func (s *State) extendCooldown(name string, until time.Time) {
 		return
 	}
 	s.Until[name] = until
-	if s.Native() {
-		s.limits[name] = append(s.trimmed(s.limits[name]), span{s.Now, until})
-	}
 	if name != s.v2Primary() {
 		return
 	}

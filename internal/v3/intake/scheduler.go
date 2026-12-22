@@ -217,6 +217,7 @@ func (s *Scheduler) SetRepos(names []string) error {
 	for repo := range s.status.Repositories {
 		if !w.allowed[repo] {
 			delete(s.status.Repositories, repo)
+			signal(s.space) // discovery may be waiting to queue one of its pull requests
 		}
 	}
 	for _, q := range []*queue{&s.hooks, &s.polls} {
@@ -474,7 +475,7 @@ func (s *Scheduler) discovered(ctx context.Context, repo string, pr int) {
 	}
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		ok := s.enqueue(t, false)
+		ok := !s.Watches(t.repo) || s.enqueue(t, false) // it may be removed while this waits
 		s.mu.Unlock()
 		if ok {
 			return

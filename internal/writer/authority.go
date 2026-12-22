@@ -121,6 +121,10 @@ func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, ma
 	}
 	c.store.Read(func(s *v3.State) {
 		j := s.Jobs[t.Key()]
+		if j == nil { // the repository was renamed in the meantime
+			stale = true
+			return
+		}
 		current, changed := s.StackParents(j.Pull)
 		stale = changed || j.Unverified || revision != s.PolicyRevision
 		if !stale && !slices.Equal(current, parents) {

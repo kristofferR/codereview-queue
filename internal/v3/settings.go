@@ -300,11 +300,6 @@ func (s *State) acceptSettings(e Event) {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
 			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
-			for name, until := range s.Until {
-				if until.After(s.Now) {
-					s.limits[name] = []span{{s.Now, until}}
-				}
-			}
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
 		delete(s.renames, e.Repo.Repo) // the name is in use again
@@ -383,7 +378,7 @@ func (s *State) rename(from, to string) {
 // moveJobs gives every pull request its new name, with claims, holds, history,
 // requests and reports. It goes through the snapshot, which holds everything
 // a restart needs, so nothing can be left behind for whatever takes the old
-// name. A pull request already read under the new name keeps that record.
+// name.
 func (s *State) moveJobs(from, to string) {
 	n, err := s.renamedJobs(from, to)
 	if err != nil {
@@ -404,13 +399,37 @@ func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	known, gone := map[string]bool{}, map[string]bool{}
-	for _, j := range n.Jobs {
-		known[j.Pull.Key()] = true
+	// A pull request may have been read under both names. Keep the record
+	// somebody relies on. Otherwise keep the new one if a reviewer was asked
+	// there, and the one with the older history if not.
+	asked, used, known, gone := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, c := range n.Commands {
+		asked[c.Key()] = true
+	}
+	for _, p := range n.Pending {
+		used[p.Key()] = true
+	}
+	for _, l := range n.InFlight {
+		if l.Until.IsZero() || l.Until.After(n.Now) {
+			used[l.Key()] = true
+		}
 	}
 	for _, j := range n.Jobs {
-		if j.Pull.Repo == from && known[Key(to, j.Pull.PR)] {
-			gone[j.Pull.Key()] = true
+		known[j.Pull.Key()] = true
+		if j.Hold != "" || j.Work != nil && !j.Work.Acknowledged {
+			used[j.Pull.Key()] = true
+		}
+	}
+	for _, j := range n.Jobs {
+		old, now := j.Pull.Key(), Key(to, j.Pull.PR)
+		switch {
+		case j.Pull.Repo != from || !known[now]:
+		case used[old] && used[now]:
+			return nil, fmt.Errorf("%s and %s are the same pull request and both are in use, settle one of them first", old, now)
+		case used[now] || !used[old] && asked[now]:
+			gone[old] = true
+		default:
+			gone[now] = true
 		}
 	}
 	n.drop(gone)
@@ -459,7 +478,8 @@ func renameRefs(v reflect.Value, from, to string) {
 		}
 	case reflect.Struct:
 		for i := range v.NumField() {
-			if v.Type().Field(i).IsExported() {
+			// A branch can have any name, also that of its repository.
+			if f := v.Type().Field(i); f.IsExported() && !strings.HasSuffix(f.Name, "Branch") && f.Name != "StackBase" {
 				renameRefs(v.Field(i), from, to)
 			}
 		}
@@ -671,14 +691,15 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 }
 
 // nativeDeadline ends a reviewer's response window. A rule that says what
-// happens then limits the whole wait, so the queue counts. Any other window
-// is the reviewer's time to answer: it runs from the request, and before that
-// from when the reviewer's stage opened, standing still while the reviewer
-// cannot be asked. Nothing that happens after it ended can open it again.
+// happens then limits the whole wait from the start of the reviewer's stage,
+// whatever keeps crq from asking. Any other window is the reviewer's time to
+// answer: it runs from the request, and before that from when the stage
+// opened, standing still while the reviewer cannot be asked. Nothing that
+// happens after it ended can open it again.
 func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened time.Time) time.Time {
 	window := w.duration
 	if w.action != "" {
-		return s.limitAt(name, latest(opened, s.askAfter(r, name))).Add(time.Duration(window))
+		return latest(r.Started, opened, r.ConfirmationAfter, r.returned[name]).Add(time.Duration(window))
 	}
 	a := r.attempts[name]
 	from := latest(r.Started, r.returned[name], a.requested)
@@ -738,16 +759,6 @@ func (e effective) stages(before int) []int {
 	}
 	slices.Sort(out)
 	return out
-}
-
-// limitAt is when name's allowance let crq ask again, as reported by then.
-// Later limits do not move a deadline that began before them.
-func (s *State) limitAt(name string, at time.Time) time.Time {
-	limits := s.limits[name]
-	if i := sort.Search(len(limits), func(i int) bool { return limits[i].from.After(at) }); i > 0 {
-		return latest(at, limits[i-1].to)
-	}
-	return at
 }
 
 // askAfter is when a reviewer that may start by itself has had its chance.

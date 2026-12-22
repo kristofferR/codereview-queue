@@ -160,6 +160,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	var pending []v3.Command
 	var original, retry v3.Command
 	var filters v3.Filters
+	var id int64
 	skip := c.shadowSkip
 	if c.active != nil {
 		skip = c.active.skip
@@ -171,6 +172,8 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 		policy, policyRev = s.Policy, s.PolicyRevision
 		if filters = s.Filters(); s.Native() {
 			skip = exclusion(filters)
+			set, _ := s.RepoSettings(repo)
+			id = set.ID
 		}
 		if job := s.Jobs[key]; job != nil {
 			jobRev = job.Revision
@@ -186,7 +189,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	failed := func(err error) error {
 		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
 	}
-	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
+	opts := github.ObservationOptions{RepoID: id, Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
 		return
 	}}

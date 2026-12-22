@@ -383,7 +383,7 @@ func (s *State) rename(from, to string) {
 // moveJobs gives every pull request its new name, with claims, holds, history,
 // requests and reports. It goes through the snapshot, which holds everything
 // a restart needs, so nothing can be left behind for whatever takes the old
-// name. A pull request already read under the new name keeps that record.
+// name.
 func (s *State) moveJobs(from, to string) {
 	n, err := s.renamedJobs(from, to)
 	if err != nil {
@@ -404,13 +404,28 @@ func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	known, gone := map[string]bool{}, map[string]bool{}
-	for _, j := range n.Jobs {
-		known[j.Pull.Key()] = true
+	// A pull request may have been read under both names. Keep the record
+	// somebody relies on, or else the one with the history.
+	used, known, gone := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, c := range n.Commands {
+		used[c.Key()] = true
 	}
 	for _, j := range n.Jobs {
-		if j.Pull.Repo == from && known[Key(to, j.Pull.PR)] {
-			gone[j.Pull.Key()] = true
+		known[j.Pull.Key()] = true
+		if j.Hold != "" || j.Work != nil && !j.Work.Acknowledged {
+			used[j.Pull.Key()] = true
+		}
+	}
+	for _, j := range n.Jobs {
+		old, now := j.Pull.Key(), Key(to, j.Pull.PR)
+		switch {
+		case j.Pull.Repo != from || !known[now]:
+		case used[old] && used[now]:
+			return nil, fmt.Errorf("%s and %s are the same pull request and both are in use, settle one of them first", old, now)
+		case used[now]:
+			gone[old] = true
+		default:
+			gone[now] = true
 		}
 	}
 	n.drop(gone)
@@ -459,7 +474,8 @@ func renameRefs(v reflect.Value, from, to string) {
 		}
 	case reflect.Struct:
 		for i := range v.NumField() {
-			if v.Type().Field(i).IsExported() {
+			// A branch can have any name, also that of its repository.
+			if f := v.Type().Field(i); f.IsExported() && !strings.HasSuffix(f.Name, "Branch") {
 				renameRefs(v.Field(i), from, to)
 			}
 		}

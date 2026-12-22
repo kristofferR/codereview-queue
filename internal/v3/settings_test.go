@@ -871,6 +871,37 @@ func TestRenameKeepsWhatWasSpent(t *testing.T) {
 	}
 }
 
+// One pull request was read under both names before the rename was noticed.
+func TestRenameKeepsTheRecordInUse(t *testing.T) {
+	for _, tc := range []struct{ old, now, want string }{
+		{"", "", ""}, {"old", "", "old"}, {"", "new", "new"}, {"old", "new", "refused"},
+	} {
+		j, p := nativeJournal(t)
+		p.Branch = "o/r" // a branch may be called anything
+		now := p
+		now.Repo, now.HeadRepo = "o/new", "o/new"
+		j.record(Event{Repo: &RepoSettings{Repo: "o/new"}}, Event{Pull: &p, Snapshot: true}, Event{Pull: &now, Snapshot: true})
+		if tc.old != "" {
+			j.record(Event{Hold: &Hold{Target: p.Target, Reason: tc.old}})
+		}
+		if tc.now != "" {
+			j.record(Event{Hold: &Hold{Target: now.Target, Reason: tc.now}})
+		}
+		rename := Event{Rename: &Rename{From: "o/r", To: "o/new"}}
+		if tc.want == "refused" {
+			j.refuses(rename, "both are in use")
+			continue
+		}
+		j.record(rename)
+		for _, s := range j.both() {
+			job := s.Jobs[now.Key()]
+			if job == nil || job.Hold != tc.want || job.Pull.Branch != "o/r" || s.Jobs[p.Key()] != nil {
+				t.Fatalf("holds %q and %q: got %+v", tc.old, tc.now, job)
+			}
+		}
+	}
+}
+
 func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
 	j, p := nativeJournal(t)
 	last := gate

@@ -24,6 +24,8 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 }
 
 type ObservationOptions struct {
+	// RepoID is the repository this name should be. Zero accepts any.
+	RepoID        int64
 	Skip          func(author, body string, labels []string) string
 	Pending       []v3.Command
 	SummaryTiming func(v3.Review) (cutoff, recovered time.Time)
@@ -45,6 +47,9 @@ func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo st
 	s, err := read(ctx, client, repo, pr, needsStack, withFiles)
 	if err != nil {
 		return v3.Pull{}, nil, err
+	}
+	if opts.RepoID != 0 && s.repository.DatabaseID != 0 && s.repository.DatabaseID != opts.RepoID {
+		return v3.Pull{}, nil, fmt.Errorf("another repository has the name %s now", repo)
 	}
 	p, reviews, err := s.observe(repo, policy, now, opts.Skip)
 	if err == nil && s.paths != nil && !p.Draft && !p.Closed && p.SkipReason == "" && slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
@@ -517,6 +522,8 @@ func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, boo
 		return "blocked", "the pull request is a draft", true
 	case s.reviewDecision == "CHANGES_REQUESTED" || s.reviewDecision == "REVIEW_REQUIRED":
 		return "blocked", "GitHub requires reviewer approval", true
+	case s.MergeStateStatus == "BLOCKED" && g.Wait != "" && len(g.Failed) == 0:
+		return "wait", g.Wait, true // a required check may only be late
 	case s.MergeStateStatus == "BLOCKED":
 		return "blocked", "branch protection still blocks merging", true
 	case s.reviewDecision != "" && s.reviewDecision != "APPROVED":

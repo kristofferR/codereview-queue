@@ -349,6 +349,9 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 		ack(w, c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
 			rule := v3.Rule{ID: v3.ReviewersRuleID(in.Repo), Scope: v3.Scope{Repo: in.Repo}}
 			if i := slices.IndexFunc(s.Policy.Rules, func(r v3.Rule) bool { return r.ID == rule.ID }); i >= 0 {
+				if !sameJSON(s.Policy.Rules[i].Scope, rule.Scope) {
+					return v3.Event{}, fmt.Errorf("rule %s covers something else, remove it first", rule.ID)
+				}
 				rule = s.Policy.Rules[i] // a deadline someone put on it stays
 			}
 			rule.Reviewers, rule.Only = in.Reviewers, true
@@ -359,7 +362,7 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 		repo := strings.ToLower(r.URL.Query().Get("repo"))
 		id := v3.ReviewersRuleID(repo)
 		ack(w, c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			if !s.Native() {
+			if !s.Native() && s.Imported != nil {
 				return v3.Event{}, errors.New("this writer follows the fleet record, use crq reviewers")
 			}
 			i := slices.IndexFunc(s.Policy.Rules, func(r v3.Rule) bool { return r.ID == id && r.Only })

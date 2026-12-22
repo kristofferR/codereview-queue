@@ -474,7 +474,7 @@ func (s *Scheduler) discovered(ctx context.Context, repo string, pr int) {
 	}
 	for ctx.Err() == nil {
 		s.mu.Lock()
-		ok := s.enqueue(t, false)
+		ok := !s.Watches(t.repo) || s.enqueue(t, false) // it may be removed while this waits
 		s.mu.Unlock()
 		if ok {
 			return

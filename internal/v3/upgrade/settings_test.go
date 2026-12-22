@@ -102,7 +102,7 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 			if byOwner := view.Enabled && view.Source == "scope"; view.Enabled != (now != nil || byOwner) || byOwner && slices.Contains(cfg.Scope, owner) != contains(s.Owners, owner) {
 				t.Fatalf("%s: 2.x reviews it: %t (%s), migrated: %+v and owners %v", repo, view.Enabled, view.Source, now, s.Owners)
 			}
-			if now != nil && now.Autofix != old.AutofixEnabled(repo) {
+			if autofix := old.AutofixEnabled(repo); now != nil && now.Autofix != autofix || now == nil && contains(s.Owners, owner) && view.Enabled && s.AutofixDefault != autofix {
 				t.Fatalf("%s: autofix changed", repo)
 			}
 			if !view.Enabled && contains(s.Owners, owner) && s.Excluded[repo] == "" {

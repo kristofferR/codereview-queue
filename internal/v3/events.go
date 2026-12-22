@@ -192,6 +192,7 @@ type Event struct {
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
 	Merge       *Merge         `json:"merge,omitempty"`
+	ChangeText  *ChangeText    `json:"change_text,omitempty"`
 	RequestID   string         `json:"request_id,omitempty"`
 	ReviewBase  string         `json:"review_base,omitempty"`
 	Review      *Review        `json:"review,omitempty"`
@@ -400,6 +401,7 @@ type Job struct {
 	v2Repaired    bool
 	lastReport    int             // one-based index into the writer's report history
 	merge         *MergeRecord    // the latest automatic merge
+	changeText    *ChangeText     // see Described
 	propagated    map[string]bool // a rewind cannot rearm either tip of a spent grant
 	childGrant    *Work           // still reserved if a new observation removes the stack
 	lastStack     *Work           // inspect the last grant even after a new fix starts
@@ -755,7 +757,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
+	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
@@ -807,6 +809,8 @@ func (s *State) Check(e Event) error {
 		return s.checkReported(*e.Reported, e.At, e.Version)
 	case e.Merge != nil:
 		return s.checkMerge(*e.Merge, e.At, e.Version)
+	case e.ChangeText != nil:
+		return s.checkChangeText(*e.ChangeText, e.Version)
 	case e.Propagation != nil:
 		if e.Version < 8 {
 			return fmt.Errorf("stack propagation requires journal version 8 or later")
@@ -1040,6 +1044,8 @@ func (s *State) Accept(e Event) uint64 {
 		s.acceptReported(*e.Reported)
 	case e.Merge != nil:
 		s.acceptMerge(*e.Merge)
+	case e.ChangeText != nil:
+		s.Jobs[e.ChangeText.Key()].changeText = e.ChangeText
 	case e.Propagation != nil:
 		s.acceptPropagation(*e.Propagation)
 	case e.Work != nil:
@@ -1304,6 +1310,8 @@ func (s *State) about(e Event) string {
 		return s.reportRecord(e.Reported.Digest).Grant.Key()
 	case e.Merge != nil:
 		return e.Merge.Key()
+	case e.ChangeText != nil:
+		return e.ChangeText.Key()
 	case e.Review != nil:
 		return e.Review.Key()
 	case e.Resolve != nil:

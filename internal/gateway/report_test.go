@@ -37,7 +37,6 @@ func reportOp(action string) gh.ReportOperation {
 		op.CheckID, op.CheckName, op.JobID, op.RunID, op.Attempt = "CR_17", "build / linux", 19, 20, 2
 		return op
 	}
-	note, _ := summary.Note("Example Model")
 	header := fmt.Sprintf("## Review status · [`%s`](https://github.com/o/r/commit/%s)\n", op.Head[:12], op.Head)
 	if action != "create" {
 		op.SummaryID = 31
@@ -49,7 +48,7 @@ func reportOp(action string) gh.ReportOperation {
 		op.CommentID, op.BotLogin, op.BotBody = 32, "review[bot]", "Keep @user and <code> intact"
 		header += "<pre><code>" + summary.Archived(op.BotBody) + "</code></pre>\n"
 	}
-	op.SummaryBody = summary.Stamp("o/r#7", note, header+"Review complete.")
+	op.SummaryBody = summary.Stamp("o/r#7", "", header+"Review complete.")
 	return op
 }
 
@@ -350,7 +349,7 @@ func TestReportGatewayRequiresExplicitAuthenticationAndOneIntent(t *testing.T) {
 			case "trailing":
 				body = append(bytes.Clone(good), '1')
 			case "edited":
-				body = bytes.Replace(good, []byte("Example Model"), []byte("Different"), 1)
+				body = bytes.Replace(good, []byte("Review complete."), []byte("Different text."), 1)
 			case "wrong head":
 				body = bytes.Replace(good, []byte(strings.Repeat("a", 40)), []byte(strings.Repeat("b", 40)), 1)
 			case "wrong repo":

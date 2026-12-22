@@ -18,6 +18,9 @@ const (
 	noteEnd   = " responding on behalf of Kristoffer**\n\n"
 )
 
+// Described introduces the only text in a report that a model wrote.
+const Described = "Written by the model named above, from the diff alone:"
+
 var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,79}$`)
 
 // Note attributes text that a model wrote. A comment without any has none.

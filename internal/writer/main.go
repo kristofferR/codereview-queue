@@ -75,6 +75,8 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
                                Inspect or settle a stack update from the local fixer
   report REPO PR [--apply DIGEST | --confirm DIGEST]
                                Preview, authorize or reconcile one report action
+  describe REPO PR --source PATH --head SHA (--check | --model NAME [--effort LEVEL])
+                               Have a tool-free Codex model describe the change for the PR report
   autofix REPO PR --head SHA --source PATH [--runner t3|codex] --provider NAME --model NAME
                                Start a local fix with an optional --effort or --prompt FILE
   autofix REPO PR --resume N   Reattach to receipt N, including pending questions
@@ -320,6 +322,9 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 	}
 	if cmd == "autofix" {
 		return fixCommand(ctx, *dir, args, in, out)
+	}
+	if cmd == "describe" {
+		return describeCommand(ctx, *dir, args, out, describer{autofix.CheckCodexReview, autofix.DescribeInput.Describe})
 	}
 	if cmd == "report" {
 		return reportCommand(ctx, *dir, args, out)

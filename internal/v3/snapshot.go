@@ -103,6 +103,7 @@ type SnapshotJob struct {
 	History       []Review                      `json:"history,omitzero"`
 	Observed      []SnapshotSeen                `json:"observed,omitzero"`
 	Resolutions   []Resolution                  `json:"resolutions,omitzero"`
+	ChangeText    *ChangeText                   `json:"change_text,omitzero"`
 	Rounds        map[string]SnapshotRound      `json:"rounds,omitzero"`
 	Open          []Finding                     `json:"open,omitzero"`
 	Settled       []SnapshotSettled             `json:"settled,omitzero"`
@@ -276,7 +277,7 @@ func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 		Pull: j.Pull, Hold: j.Hold, HeldAt: j.heldAt, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
 		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
 		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
-		History: j.History, Resolutions: j.Resolutions, Threads: j.threads, Reopened: j.reopened,
+		History: j.History, Resolutions: j.Resolutions, ChangeText: j.changeText, Threads: j.threads, Reopened: j.reopened,
 	}
 	if j.lastStack != nil {
 		if n.WorkIsStack = j.lastStack == j.Work; !n.WorkIsStack {
@@ -726,7 +727,7 @@ func (n *SnapshotJob) job() *Job {
 		Pull: n.Pull, Hold: n.Hold, heldAt: n.HeldAt, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
 		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
-		History: n.History, Resolutions: n.Resolutions, reopened: n.Reopened,
+		History: n.History, Resolutions: n.Resolutions, changeText: n.ChangeText, reopened: n.Reopened,
 		Rounds: map[string]*Round{}, open: map[findingKey]Finding{}, settled: map[findingKey]time.Time{},
 		threads: map[string]bool{}, seen: map[evidenceKey][]int{},
 	}

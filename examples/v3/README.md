@@ -14,7 +14,7 @@ with `./crq-v3 replay internal/v3/testdata/audit/parent-moved.jsonl --why exampl
 That legacy trace has no verified stack root, so the child waits throughout.
 The [stack test](../../internal/v3/audit_test.go) starts with a verified
 chain, then moves the parent and checks each descendant until it catches up.
-[Worker recovery](../../cmd/crq-v3/autofix_test.go) uses
+[Worker recovery](../../internal/writer/autofix_test.go) uses
 a temporary Git repository, private writer and simulated T3 command.
 
 Replay a prefix to see the decision an agent would have received then.

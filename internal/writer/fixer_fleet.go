@@ -1,0 +1,247 @@
+package writer
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
+)
+
+type fixerFleet struct {
+	repos         []fixer
+	concurrency   int
+	interval      time.Duration
+	single, once  bool
+	cursor        int
+	inputMismatch map[string]fixResult
+}
+
+func (fleet *fixerFleet) overview(ctx context.Context) (snapshot, error) {
+	var buf bytes.Buffer
+	socket := filepath.Join(fleet.repos[0].dir, "control.sock")
+	if err := request(ctx, socket, "GET", "/api/overview", nil, &buf); err != nil {
+		return snapshot{}, err
+	}
+	var view snapshot
+	err := json.Unmarshal(buf.Bytes(), &view)
+	return view, err
+}
+
+// One view supplies both the eligibility checks and the occupancy count.
+// Count existing workers even if an administrator just disabled new starts.
+func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fixCandidates {
+	jobs := make(map[string][]v3.Decision, len(fleet.repos))
+	for _, f := range fleet.repos {
+		jobs[f.repo] = nil
+	}
+	for _, d := range view.Jobs {
+		if _, allowed := jobs[d.Pull.Repo]; allowed {
+			if !view.Propagation[d.Pull.Repo] {
+				d.StackPlan = nil
+			}
+			jobs[d.Pull.Repo] = append(jobs[d.Pull.Repo], d)
+		}
+	}
+	queues := make([]fixCandidates, len(fleet.repos))
+	for i, f := range fleet.repos {
+		q := f.candidates(jobs[f.repo], view.PolicyRevision, active)
+		// A pinned input mismatch cannot change until the commit or the
+		// fixer's configured profile changes. Leave the slot for other PRs.
+		q.launch = slices.DeleteFunc(q.launch, func(d v3.Decision) bool {
+			prior := fleet.inputMismatch[d.Pull.Key()]
+			if prior.skippedHead == "" || prior.skippedHead != d.Pull.Head || f.propagate && d.StackPlan != nil {
+				return false
+			}
+			q.problems = append(q.problems, prior)
+			return true
+		})
+		var problem string
+		switch {
+		case view.FixHosts[f.repo] != f.host || cmp.Or(view.FixRunners[f.repo], "t3") != f.Runner():
+			problem = fmt.Sprintf("the writer has not enabled this repository on this fixer host and runner, check --allow-autofix %s@%s:%s", f.repo, f.host, f.Runner())
+		case !fleet.single && !slices.Contains(view.Active, f.repo):
+			problem = "automatic fixes need an active writer for this repository, check the cutover and watch list"
+		}
+		if problem != "" {
+			q.resume, q.launch = nil, nil
+			q.problems = append(q.problems, fixResult{Repo: f.repo, Problem: problem})
+		}
+		queues[i] = q
+	}
+	return queues
+}
+
+type fixBatch struct {
+	jobs     []v3.Decision
+	problems []fixResult
+}
+
+// Advance after each pick, including across scans. Resuming a receipt
+// needs a local worker, but does not spend a second provider slot.
+func (fleet *fixerFleet) selectJobs(view snapshot, active map[string]bool) fixBatch {
+	queues := fleet.candidates(view, active)
+	var batch fixBatch
+	slots := fleet.concurrency - len(active)
+	spare := slots
+	for _, q := range queues {
+		spare -= q.occupied
+		batch.problems = append(batch.problems, q.problems...)
+	}
+	for len(batch.jobs) < slots {
+		picked := false
+		for range queues {
+			q := &queues[fleet.cursor]
+			fleet.cursor = (fleet.cursor + 1) % len(queues)
+			switch {
+			case len(q.resume) > 0:
+				batch.jobs = append(batch.jobs, q.resume[0])
+				q.resume = q.resume[1:]
+			case spare > 0 && len(q.launch) > 0:
+				batch.jobs = append(batch.jobs, q.launch[0])
+				q.launch = q.launch[1:]
+				spare--
+			default:
+				continue
+			}
+			picked = true
+			break
+		}
+		if !picked {
+			break
+		}
+	}
+	return batch
+}
+
+// Both entry points hold the same per-repo locks for the entire run.
+// Acquire the whole allowlist before reading the queue or claiming work.
+func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
+	if _, err := autofix.Local(fleet.repos[0].dir, 1); err != nil {
+		return err
+	}
+	owners := make(map[string]fixer, len(fleet.repos))
+	for _, f := range fleet.repos {
+		lock, err := lockFixer(f.lockPath())
+		if err != nil {
+			return fmt.Errorf("%s: %w", f.repo, err)
+		}
+		defer lock.Close()
+		owners[f.repo] = f
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer cancel()
+	active := map[string]bool{}
+	results := make(chan fixResult, fleet.concurrency)
+	last := map[string]fixResult{}
+	fleet.inputMismatch = make(map[string]fixResult)
+	var failed error
+	report := func(r fixResult) error {
+		key := v3.Key(r.Repo, r.PR)
+		if last[key] == r {
+			return nil
+		}
+		last[key] = r
+		if fleet.once && r.Problem != "" {
+			if r.PR == 0 {
+				key = r.Repo
+			}
+			if r.Receipt != 0 {
+				key += fmt.Sprintf(" receipt %d", r.Receipt)
+			}
+			failed = errors.Join(failed, fmt.Errorf("%s: %s", key, r.Problem))
+		}
+		return json.NewEncoder(out).Encode(r)
+	}
+	tick := time.NewTimer(0)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			view, err := fleet.overview(ctx)
+			if err != nil {
+				if fleet.once {
+					return err
+				}
+				for _, f := range fleet.repos {
+					if err := report(fixResult{Repo: f.repo, Problem: err.Error()}); err != nil {
+						return err
+					}
+				}
+				tick.Reset(fleet.interval)
+				continue
+			}
+			batch := fleet.selectJobs(view, active)
+			for _, f := range fleet.repos {
+				if !slices.ContainsFunc(batch.problems, func(r fixResult) bool { return r.Repo == f.repo && r.PR == 0 }) {
+					delete(last, v3.Key(f.repo, 0))
+				}
+			}
+			for _, problem := range batch.problems {
+				if err := report(problem); err != nil {
+					return err
+				}
+			}
+			for _, d := range batch.jobs {
+				f := owners[d.Pull.Repo]
+				active[d.Pull.Key()] = true
+				workers.Go(func() {
+					r := fixResult{Repo: f.repo, PR: d.Pull.PR}
+					if err := f.runJob(ctx, d, &r); err != nil {
+						r.Problem = err.Error()
+					}
+					results <- r
+				})
+			}
+			if !fleet.once {
+				tick.Reset(fleet.interval)
+			} else if len(active) == 0 {
+				if failed != nil {
+					return failed
+				}
+				for _, f := range fleet.repos {
+					if err := report(fixResult{Repo: f.repo, Phase: "idle"}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+		case r := <-results:
+			delete(active, v3.Key(r.Repo, r.PR))
+			if r.skippedHead != "" {
+				// Subsequent diagnostics may replace the displayed message.
+				// They do not change the inputs already checked for this PR.
+				fleet.inputMismatch[v3.Key(r.Repo, r.PR)] = r
+			}
+			if err := report(r); err != nil {
+				return err
+			}
+			if fleet.once && len(active) == 0 {
+				return failed
+			}
+		}
+	}
+}
+
+func (f fixer) runJob(ctx context.Context, d v3.Decision, r *fixResult) error {
+	if f.propagate && (d.StackPlan != nil || d.Work != nil && !d.Work.Acknowledged && d.Work.Runner == "stack") {
+		return f.updateStack(ctx, d, r)
+	}
+	if err := f.beforeClaim(ctx, d); err != nil {
+		return err
+	}
+	return f.process(ctx, d, r)
+}

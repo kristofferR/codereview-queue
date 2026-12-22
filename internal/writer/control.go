@@ -32,6 +32,7 @@ type control struct {
 	reporting  sync.Map             // PR key while applying or reconciling an action
 	commands   prCommands
 	reportPace reportPace
+	missed     sync.Map // when GitHub last had no pull request for a branch
 	mu         sync.Mutex
 	changed    chan struct{}
 	// refused holds each reviewer's standing dispatch refusal. It is the

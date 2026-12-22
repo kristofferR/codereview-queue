@@ -25,7 +25,8 @@ type Change struct {
 //
 // The old writers learned of each other's requests from 2.x just before they
 // sent one. Their journals are told first, so that is not reported as a
-// change. The sources are not usable as journals afterwards.
+// change, and neither is waiting for a slot another one of them has. The
+// sources are not usable as journals afterwards.
 func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 	var changes []Change
 	note := func(pull, what string, before, now any) {
@@ -36,6 +37,15 @@ func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 	}
 	ready := map[v3.Request]bool{}
 	seen := map[string]bool{}
+	asked := map[string]map[string]bool{} // reviewer to the journals waiting for it
+	for _, src := range sources {
+		for _, r := range src.State.PendingReviews() {
+			if asked[r.Reviewer] == nil {
+				asked[r.Reviewer] = map[string]bool{}
+			}
+			asked[r.Reviewer][src.Name] = true
+		}
+	}
 	for _, src := range sources {
 		for name := range src.State.Policy.Reviewers {
 			later(src.State.Until, name, after.Until[name])
@@ -56,6 +66,21 @@ func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 			if err != nil {
 				note(key, "decision", old.Action, err)
 				continue
+			}
+			for i := range d.Reviewers {
+				r := &d.Reviewers[i]
+				j := slices.IndexFunc(old.Reviewers, func(was v3.ReviewerStatus) bool { return was.Name == r.Name && was.Status == "ready" })
+				others := len(asked[r.Name])
+				if asked[r.Name][src.Name] {
+					others--
+				}
+				if j < 0 || r.Status != "capacity" || others == 0 {
+					continue
+				}
+				*r = old.Reviewers[j]
+				if old.Action == "review" && d.Action == "wait" {
+					d.Action = old.Action
+				}
 			}
 			compareDecision(old, d, func(what string, before, now any) { note(key, what, before, now) })
 			// An agent holds this claim. It must get the same answer.

@@ -409,6 +409,17 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 		}
 		join(t, none(), a, b) // compares every decision
 	})
+	t.Run("a slot another journal has", func(t *testing.T) {
+		rabbit := func() v3.Rule { return v3.Rule{ID: "base", Reviewers: required("coderabbit")} }
+		a, b := newJournal(t, "o/a", nil, rabbit()), newJournal(t, "o/b", nil, rabbit())
+		a.now = at(20)
+		a.ask(a.see(1, 1), "coderabbit", 100)
+		b.see(1, 2)
+		_, after := join(t, none(), a, b) // nothing may count as a change
+		if d, err := after.Why("o/b", 1, at(30)); err != nil || d.Reviewers[0].Status != "capacity" {
+			t.Fatalf("%+v, %v", d.Reviewers, err)
+		}
+	})
 	t.Run("a weekly allowance that is used up", func(t *testing.T) {
 		a := newJournal(t, "o/a", nil, v3.Rule{ID: "base", Reviewers: required("coderabbit")})
 		a.state.Imported.WeeklyLimit = ref(1)

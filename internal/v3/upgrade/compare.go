@@ -77,7 +77,7 @@ func Compare(sources []Source, after *v3.State, now time.Time) []Change {
 				if j < 0 || r.Status != "capacity" || others == 0 {
 					continue
 				}
-				*r = old.Reviewers[j]
+				r.Status = old.Reviewers[j].Status
 				if old.Action == "review" && d.Action == "wait" {
 					d.Action = old.Action
 				}

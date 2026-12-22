@@ -298,8 +298,8 @@ func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 	if len(s.Notes) != 1 || !strings.Contains(s.Notes[0], "codex is now off in repositories without") || s.Reviewers["bugbot"].SelfStart != v3.Duration(10*time.Minute) {
 		t.Errorf("notes %v, bugbot %+v", s.Notes, s.Reviewers["bugbot"])
 	}
-	if plan := selecting(t, s, "codex", "optional"); len(plan.Notes) != 1 || !strings.Contains(plan.Notes[0], "codex will now be asked under rule journal") {
-		t.Errorf("a journal's own rule: %v", plan.Notes)
+	if plan := selecting(t, s, "codex", "optional"); len(plan.Blockers) != 1 || !strings.Contains(plan.Blockers[0], "rule journal has codex as optional") {
+		t.Errorf("a journal's own rule: %v", plan.Blockers)
 	}
 	// What the fleet agreed on wins over this machine.
 	if s = read(map[string]string{"CRQ_REPO": "o/state"}, object{"env": object{"CRQ_BOT": "cursor[bot]"}}); s.Primary != "bugbot" {

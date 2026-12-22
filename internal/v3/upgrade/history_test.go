@@ -203,12 +203,13 @@ func TestHistoryReadsTheMeteredSlot(t *testing.T) {
 func TestHistoryWaitsForRunningWork(t *testing.T) {
 	alive := object{"host": "box", "heartbeat": at(55)}
 	for name, st := range map[string]object{
-		"a fix session":               {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": alive})}},
-		"one that already pushed":     {"archive": []object{round(1, "abandoned", object{"dispatch": alive})}},
-		"one without a round":         {"dispatches": object{"o/r#1": alive}},
-		"an agent between two calls":  {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
-		"an agent where nobody looks": {"work_claims": object{"p/o/r#1": object{}, "p/unlisted#1": object{"by": "o/r#1", "expires_at": at(90)}}},
-		"a comment sent elsewhere":    {"v2_pending_writes": object{"o/r#1": object{"repo": "p/other", "pr": 3}, "old": object{"repo": "p/other", "pr": 4, "merged": true}}},
+		"a fix session":                {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": alive})}},
+		"one that already pushed":      {"archive": []object{round(1, "abandoned", object{"dispatch": alive})}},
+		"one without a round":          {"dispatches": object{"o/r#1": alive}},
+		"an agent between two calls":   {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
+		"an agent where nobody looks":  {"work_claims": object{"p/o/r#1": object{}, "p/unlisted#1": object{"by": "o/r#1", "expires_at": at(90)}}},
+		"a comment sent elsewhere":     {"v2_pending_writes": object{"o/r#1": object{"repo": "p/other", "pr": 3}, "moved": object{"repo": "o/moved", "pr": 4}}},
+		"one on a merged pull request": {"v2_pending_writes": object{"w": object{"repo": "o/r", "pr": 1, "merged": true}}},
 	} {
 		h, err := history(t, st)
 		if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#1") {

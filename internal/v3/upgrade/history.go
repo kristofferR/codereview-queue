@@ -272,9 +272,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(st.PendingWrites)) {
 		w := st.PendingWrites[id]
-		if key := v3.Key(strings.ToLower(w.Repo), w.PR); w.Merged {
-			continue
-		} else if selected(key) {
+		if key := v3.Key(strings.ToLower(w.Repo), w.PR); selected(key) && !w.Merged {
 			uncertain(key)
 		} else if ours(key) {
 			// Nobody would verify it, and it may be using the shared account.

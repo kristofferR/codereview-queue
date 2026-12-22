@@ -152,7 +152,11 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	plan.Applied = true
 	record, err := json.MarshalIndent(plan, "", "  ")
 	if err == nil {
-		err = os.WriteFile(filepath.Join(o.Into, "migrated.json"), append(record, '\n'), 0600)
+		var f *os.File
+		if f, err = os.OpenFile(filepath.Join(o.Into, "migrated.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
+			_, err = f.Write(append(record, '\n'))
+			err = errors.Join(err, f.Close())
+		}
 	}
 	return plan, errors.Join(err, store.Close())
 }
@@ -173,7 +177,7 @@ func (p *Plan) reviewers(snap *v3.Snapshot, set *Settings) {
 				p.Blockers = append(p.Blockers, fmt.Sprintf("3.0 cannot ask %s with %q, set its command back to the default first", name, r.Command))
 			}
 			if mode == "optional" && slices.Contains(set.Quiet, name) {
-				p.Notes = append(p.Notes, fmt.Sprintf("%s will now be asked under rule %s, where it is optional. 2.x never did that", name, rule.ID))
+				p.Blockers = append(p.Blockers, fmt.Sprintf("rule %s has %s as optional. 2.x never asks it there and 3.0 would, so require it or leave it out first", rule.ID, name))
 			}
 		}
 	}

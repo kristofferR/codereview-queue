@@ -12,8 +12,9 @@ const MaxRecordSize = 16 << 20
 // that has no review running. Version 19 follows the fleet record: reviewer
 // account outages, and a fleet rule that alone selects reviewers on a
 // transferred repository. Version 20 records when an account came back, and
-// which check runs reported an account that could not review.
-const JournalVersion = 20
+// which check runs reported an account that could not review. Version 21 can
+// own its settings: repositories, reviewers, filters and account status.
+const JournalVersion = 21
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

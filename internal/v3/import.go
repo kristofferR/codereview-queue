@@ -214,11 +214,11 @@ func (s *State) acceptImport(m *Import) {
 const ImportedCommandHold = "verify outstanding v2 commands before releasing"
 
 func (s *State) importJob(j *Job, p Pull) {
-	if s.Imported == nil {
+	if s.Imported == nil && s.Prior == nil {
 		return
 	}
 	j.Unverified = true
-	old := s.Imported.Jobs[p.Key()]
+	old := s.prior(p.Key())
 	j.ReviewedHeads = len(old.ReviewedHeads)
 	if old.Hold {
 		j.Hold = "preserved v2 hold, inspect the frozen export before releasing"
@@ -257,10 +257,10 @@ receipts:
 
 func (s *State) newRound(j *Job, head string) *Round {
 	r := &Round{Sequence: s.Seq, attempts: map[string]attempt{}}
-	if s.Imported == nil {
+	if s.Imported == nil && s.Prior == nil {
 		return r
 	}
-	old := s.Imported.Jobs[j.Pull.Key()]
+	old := s.prior(j.Pull.Key())
 	r.reviewed = old.reviewed(head, j.Rounds)
 	current := sameImportedHead(old.Head, head)
 	if current && !old.ConfirmationAfter.IsZero() {
@@ -270,7 +270,7 @@ func (s *State) newRound(j *Job, head string) *Round {
 	if !j.v2Repaired {
 		fallback = s.Now
 	}
-	r.importRequests(old, head, s.Imported.Primary, fallback)
+	r.importRequests(old, head, s.v2Primary(), fallback)
 	for name, a := range r.attempts {
 		if !a.requested.After(s.AccountBack(name, j.Pull.Repo)) {
 			delete(r.attempts, name) // asked while the account could not review
@@ -299,10 +299,10 @@ func (r *Round) importRequests(old ImportedJob, head, primary string, fallback t
 // Only an explicit reconciliation may replace that cutoff, and only with
 // the latest dated v2 request. A v3 handoff always owns its own clock.
 func (s *State) v2RequestRepair(j *Job, head string) map[string]time.Time {
-	old := s.Imported.Jobs[j.Pull.Key()]
+	old := s.prior(j.Pull.Key())
 	r := j.Rounds[head]
 	dated := Round{ConfirmationAfter: r.ConfirmationAfter, attempts: map[string]attempt{}}
-	dated.importRequests(old, head, s.Imported.Primary, time.Time{})
+	dated.importRequests(old, head, s.v2Primary(), time.Time{})
 	repair := map[string]time.Time{}
 	for _, c := range old.Commands {
 		if !c.At.IsZero() || !sameImportedHead(c.Head, head) {
@@ -318,7 +318,7 @@ func (s *State) v2RequestRepair(j *Job, head string) map[string]time.Time {
 
 func (s *State) NeedsV2Refresh(key string) bool {
 	j := s.Jobs[key]
-	return j != nil && s.Imported != nil && s.Imported.Jobs[key].Uncertain && len(s.v2RequestRepair(j, j.Pull.Head)) > 0
+	return j != nil && s.prior(key).Uncertain && len(s.v2RequestRepair(j, j.Pull.Head)) > 0
 }
 
 // ImportedRun identifies an observed GitHub run without retaining the body.
@@ -385,8 +385,8 @@ func (s *State) V2Cancellation(key string) ([]ImportedRun, string, error) {
 }
 
 func (s *State) checkV2Reconciliation(j *Job, h *Hold) error {
-	if !h.ReconciledV2 || h.Release || !j.VerifiedHead() || j.Hold != ImportedCommandHold || s.Imported == nil ||
-		s.Imported.FenceID == "" || !s.Imported.Jobs[h.Key()].Uncertain {
+	if !h.ReconciledV2 || h.Release || !j.VerifiedHead() || j.Hold != ImportedCommandHold ||
+		!s.live() || !s.prior(h.Key()).Uncertain {
 		return errors.New("reconciliation needs a verified import with an outstanding command hold")
 	}
 	if s.NeedsV2Refresh(h.Key()) != (strings.TrimSpace(h.Reason) == ImportedCommandHold) {
@@ -442,8 +442,8 @@ func (s *State) ahead(j *Job, selected Target) bool {
 	if a.Priority != b.Priority {
 		return a.Priority > b.Priority
 	}
-	if s.Imported != nil {
-		x, y := s.Imported.Jobs[p.Key()], s.Imported.Jobs[selected.Key()]
+	if s.Imported != nil || s.Prior != nil {
+		x, y := s.prior(p.Key()), s.prior(selected.Key())
 		first := x.Queued && sameImportedHead(x.Head, p.Head)
 		next := y.Queued && sameImportedHead(y.Head, selected.Head)
 		if first != next {
@@ -461,6 +461,9 @@ const fireWindow = 7 * 24 * time.Hour
 // A v2 retry can be farther away than the v3 response deadline. Start
 // the clock when the first required reviewer actually becomes eligible.
 func (s *State) importStart(j *Job, at time.Time, e effective) (time.Time, *earlyReview) {
+	if s.Native() {
+		return s.nativeStart(j, at, e), nil
+	}
 	m := s.Imported
 	if m == nil || !m.Contains(j.Pull.Repo) {
 		return at, nil
@@ -621,6 +624,9 @@ func (s *State) noteImportedFire(req Request) {
 }
 
 func (s *State) importDenied(d *Decision, r *ReviewerStatus, e effective, now time.Time) bool {
+	if s.Native() {
+		return s.nativeDenied(d, r, now)
+	}
 	m := s.Imported
 	if m == nil {
 		return false

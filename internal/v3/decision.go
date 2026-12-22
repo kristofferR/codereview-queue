@@ -223,7 +223,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	p.ChangedPaths = nil
 	r := j.Rounds[p.Head]
 	e := s.Policy.resolve(p, now)
-	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
+	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyFor(p.Repo), Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
 		ConfirmationAfter: r.ConfirmationAfter, OnePass: e.onePass, Resolutions: j.Resolutions,
 		ReviewedHeads: j.ReviewedHeads,
 		DeadlineRule:  e.window.rule, MatchedRules: e.matched, RecheckAt: e.expires,
@@ -529,11 +529,18 @@ func (s *State) waivers(j *Job, reviewers []ReviewerStatus, summaryOnly string) 
 // Preserve v2's plan exception only when a mandatory current-head review
 // still gates this private PR. The policy and the primary's answer stay intact.
 func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name string, waived bool) {
-	m := s.Imported
-	if m == nil || m.FenceID == "" || j.Pull.Public || !m.Contains(j.Pull.Repo) {
+	if j.Pull.Public || !s.Owns(j.Pull.Repo) {
 		return "", false
 	}
-	name = m.Primary
+	if s.Native() {
+		i := slices.IndexFunc(j.observed, func(r Review) bool { return r.SummaryOnly })
+		if i < 0 {
+			return "", false
+		}
+		name = j.observed[i].Reviewer
+	} else {
+		name = s.Imported.Primary
+	}
 	mode := e.reviewers[name].Mode
 	if mode != "required" && mode != "optional" || !slices.ContainsFunc(j.observed, func(r Review) bool { return r.Reviewer == name && r.SummaryOnly }) {
 		return "", false
@@ -550,7 +557,10 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 	// A later rule can require an extra answer, but cannot turn it into
 	// permission to waive the original review.
 	round := j.Rounds[j.Pull.Head]
-	standIns := m.Policy.resolve(j.Pull, now).reviewers
+	standIns := e.reviewers
+	if !s.Native() {
+		standIns = s.Imported.Policy.resolve(j.Pull, now).reviewers
+	}
 	if i := s.fleetRule(j.Pull.Repo); i >= 0 {
 		standIns = s.Policy.Rules[i].Reviewers // the fleet record owns requirements now
 	}

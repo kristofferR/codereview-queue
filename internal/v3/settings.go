@@ -1,0 +1,400 @@
+package v3
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/dialect"
+)
+
+// A native journal owns its settings: which repositories it reviews, who
+// reviews them and which accounts can. A journal transferred from v2 keeps
+// following that transfer instead.
+
+// RepoSettings is one repository. An event replaces the whole record.
+type RepoSettings struct {
+	Repo string `json:"repo"`
+	// Removed keeps the repository's history but asks for nothing more.
+	Removed bool   `json:"removed,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	// Autofix lets a worker the writer permits fix it unattended.
+	Autofix bool `json:"autofix,omitempty"`
+}
+
+// ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
+// fixed, because old evidence belongs to that identity.
+type ReviewerEdit struct {
+	Name string   `json:"name"`
+	Set  Reviewer `json:"set"`
+}
+
+// Filters keep a pull request out of review wherever it is.
+type Filters struct {
+	SkipAuthors []string `json:"skip_authors,omitempty"`
+	SkipLabels  []string `json:"skip_labels,omitempty"`
+	SkipMarker  string   `json:"skip_marker,omitempty"`
+}
+
+// Native reports whether the journal owns its settings.
+func (s *State) Native() bool { return s.repos != nil }
+
+func (s *State) fenced() bool { return s.Imported != nil && s.Imported.FenceID != "" }
+
+// live writers act on GitHub, so only GitHub's own evidence may change them.
+func (s *State) live() bool { return s.Native() || s.fenced() }
+
+// Owns reports whether this writer may act on repo.
+func (s *State) Owns(repo string) bool {
+	if s.Native() {
+		r, known := s.repos[repo]
+		return known && !r.Removed
+	}
+	return s.fenced() && s.Imported.Contains(repo)
+}
+
+// Repos lists the repositories this writer reviews.
+func (s *State) Repos() []RepoSettings {
+	var out []RepoSettings
+	if !s.Native() {
+		if s.fenced() {
+			for _, repo := range s.Imported.Repos {
+				out = append(out, RepoSettings{Repo: repo, Autofix: s.mayAutofix(repo)})
+			}
+		}
+		return out
+	}
+	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
+		if r := s.repos[repo]; !r.Removed {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// RepoSettings returns repo's record, including a removed one.
+func (s *State) RepoSettings(repo string) (RepoSettings, bool) {
+	r, known := s.repos[repo]
+	return r, known
+}
+
+// Filters returns the exclusions this journal owns.
+func (s *State) Filters() Filters { return s.filters }
+
+func (s *State) mayAutofix(repo string) bool {
+	if s.Native() {
+		return s.Owns(repo) && s.repos[repo].Autofix
+	}
+	return s.Owns(repo) && !slices.Contains(s.Imported.AutofixDisabled, repo)
+}
+
+// prior is what an earlier installation did on this pull request.
+func (s *State) prior(key string) ImportedJob {
+	if j, ok := s.Prior[key]; ok || s.Imported == nil {
+		return j
+	}
+	return s.Imported.Jobs[key]
+}
+
+// v2Primary is the reviewer whose old retries belong to v2's own queue.
+func (s *State) v2Primary() string {
+	if s.Imported == nil {
+		return ""
+	}
+	return s.Imported.Primary
+}
+
+// metered reports a reviewer whose requests share a limited allowance.
+func (s *State) metered(name string) bool {
+	if s.Native() {
+		return s.Policy.Reviewers[name].Slots > 0
+	}
+	return s.Imported != nil && name == s.Imported.Primary
+}
+
+// slotLease is how long a sent command keeps a limited reviewer's slot.
+func (s *State) slotLease(name string) time.Duration {
+	if s.Native() {
+		return time.Duration(s.Policy.Reviewers[name].Lease)
+	}
+	if s.metered(name) {
+		return time.Duration(s.Imported.InflightTimeout)
+	}
+	return 0
+}
+
+// PolicyFor is the revision of the rules that can affect repo. Changing
+// one repository never disturbs work in another.
+func (s *State) PolicyFor(repo string) uint64 {
+	if !s.Native() {
+		return s.PolicyRevision
+	}
+	return max(s.policyBase, s.repoPolicy[repo])
+}
+
+func (s *State) checkSettings(e Event) error {
+	if e.Version < 21 {
+		return errors.New("settings in the journal require version 21 or later")
+	}
+	if s.fenced() || s.legacy {
+		return errors.New("this journal follows its transfer from v2, migrate it before changing settings here")
+	}
+	switch {
+	case e.Repo != nil:
+		r := e.Repo
+		if !ValidRepo(r.Repo) {
+			return errors.New("use a lowercase owner/repo")
+		}
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && r.Autofix {
+			return errors.New("removing a repository needs a reason and nothing else")
+		}
+		if _, known := s.repos[r.Repo]; r.Removed && !known {
+			return fmt.Errorf("%s is not in the queue", r.Repo)
+		}
+	case e.ReviewerEdit != nil:
+		p := s.withReviewer(*e.ReviewerEdit)
+		if err := s.validatePolicy(p); err != nil {
+			return err
+		}
+		return s.checkSettled("")
+	case e.Filters != nil:
+		for _, list := range [][]string{e.Filters.SkipAuthors, e.Filters.SkipLabels} {
+			for i, v := range list {
+				if strings.TrimSpace(v) != v || v == "" || v != strings.ToLower(v) || slices.Contains(list[:i], v) {
+					return errors.New("filters need distinct, lowercase, non-empty names")
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *State) acceptSettings(e Event) {
+	switch {
+	case e.Repo != nil:
+		if !s.Native() {
+			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
+			s.Policy.Rules = slices.Clone(s.Policy.Rules)
+			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return a.Scope.tier() - b.Scope.tier() })
+		}
+		s.repos[e.Repo.Repo] = *e.Repo
+		for _, j := range s.Jobs {
+			if j.Pull.Repo == e.Repo.Repo {
+				j.Revision = s.Seq
+				s.activate(j)
+			}
+		}
+	case e.ReviewerEdit != nil:
+		s.Policy = s.withReviewer(*e.ReviewerEdit)
+		s.repolicy("")
+	case e.Filters != nil:
+		s.filters = *e.Filters
+	}
+}
+
+func (s *State) withReviewer(e ReviewerEdit) Policy {
+	p := s.Policy
+	p.Reviewers = maps.Clone(p.Reviewers)
+	if p.Reviewers == nil {
+		p.Reviewers = map[string]Reviewer{}
+	}
+	p.Reviewers[e.Name] = e.Set
+	return p
+}
+
+// repolicy records that the rules for repo changed, or for every repository.
+func (s *State) repolicy(repo string) {
+	s.PolicyRevision = s.Seq
+	if s.Native() {
+		if repo == "" {
+			s.policyBase = s.Seq
+		} else {
+			s.repoPolicy[repo] = s.Seq
+		}
+	}
+	for _, j := range s.Jobs {
+		if s.Native() && repo != "" && j.Pull.Repo != repo {
+			continue
+		}
+		if s.Native() && j.Work != nil && !j.Work.Acknowledged && j.Work.Runner == "manual" {
+			// Its owner asks again before pushing, under the new rules.
+			j.Work.PolicyRevision = s.PolicyFor(j.Pull.Repo)
+		}
+		s.activate(j)
+	}
+}
+
+// checkSettled refuses a policy change under work that cannot notice it:
+// an unattended fix, a pending report or a request being sent. An empty
+// repo covers all of them.
+func (s *State) checkSettled(repo string) error {
+	for _, key := range s.Keys() {
+		j := s.Jobs[key]
+		if repo != "" && j.Pull.Repo != repo {
+			continue
+		}
+		if w := j.Work; w != nil && !w.Acknowledged && w.Runner != "manual" {
+			return fmt.Errorf("settle work receipt %d on %s before changing policy", w.Receipt, key)
+		}
+		if s.PendingReport(key) != nil {
+			return fmt.Errorf("settle the report on %s before changing policy", key)
+		}
+	}
+	for id, req := range s.pending {
+		if c, ok := s.commands[id]; ok && c.Unconfirmed() && (repo == "" || req.Repo == repo) {
+			return errors.New("settle unconfirmed review dispatch before changing policy")
+		}
+	}
+	return nil
+}
+
+// tier orders rules from the widest scope to the narrowest. A rule for one
+// pull request beats one for its label, which beats its repository's, no
+// matter which was added last.
+func (s Scope) tier() int {
+	switch {
+	case len(s.PRs) > 0:
+		return 3
+	case s.Stack != "" || s.Label != "" || s.Branch != "" || s.Author != "":
+		return 2
+	case s.Repo != "":
+		return 1
+	}
+	return 0
+}
+
+// place applies an edit to a native policy. A rule keeps its position
+// unless its scope moves it to another tier.
+func (p Policy) place(edit RuleEdit) Policy {
+	i := p.ruleIndex(edit.ID)
+	if edit.Set == nil || i >= 0 && p.Rules[i].Scope.tier() == edit.Set.Scope.tier() {
+		return p.edited(edit)
+	}
+	if i >= 0 {
+		p = p.edited(RuleEdit{ID: edit.ID})
+	}
+	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return r.Scope.tier() > edit.Set.Scope.tier() })
+	if at < 0 {
+		at = len(p.Rules)
+	}
+	p.Rules = slices.Insert(slices.Clone(p.Rules), at, *edit.Set)
+	return p
+}
+
+// ruleRepos are the repositories an edit can affect, including the one a
+// moved rule leaves. An empty name means all of them.
+func (s *State) ruleRepos(edit RuleEdit) map[string]bool {
+	repos := map[string]bool{}
+	if i := s.Policy.ruleIndex(edit.ID); i >= 0 {
+		repos[s.Policy.Rules[i].Scope.Repo] = true
+	}
+	if edit.Set != nil {
+		repos[edit.Set.Scope.Repo] = true
+	}
+	return repos
+}
+
+func (s *State) acceptRule(edit RuleEdit) {
+	repos := s.ruleRepos(edit)
+	s.Policy = s.Policy.place(edit)
+	for _, repo := range slices.Sorted(maps.Keys(repos)) {
+		s.repolicy(repo)
+	}
+}
+
+// nativeDenied applies what an earlier installation left on this head.
+func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool {
+	if !s.Owns(d.Pull.Repo) {
+		r.Status, r.Reason = "observing", "the repository was removed from the queue"
+		return true
+	}
+	old := s.prior(d.Pull.Key())
+	if !sameImportedHead(old.Head, d.Pull.Head) {
+		return false
+	}
+	round := s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head]
+	if old.Finalized && !round.ConfirmationAfter.After(old.ConfirmationAfter) && round.attempts[r.Name].current.result != "retry" {
+		r.Status, r.Reason = "observing", "this commit was finished before the migration, verify the old review before requesting another"
+		return true
+	}
+	if old.RetryAt.After(now) && s.metered(r.Name) {
+		r.Status, r.RetryAfter, r.Window = "cooldown", old.RetryAt, "retry from before the migration"
+		r.Reason = r.Window + ", recheck at " + old.RetryAt.UTC().Format(time.RFC3339)
+		d.recheck(old.RetryAt, now)
+		return true
+	}
+	return false
+}
+
+// nativeStart is when the first required reviewer can be asked. A round
+// does not spend its response window waiting for an allowance.
+func (s *State) nativeStart(j *Job, at time.Time, e effective) time.Time {
+	var first time.Time
+	for name, sel := range e.reviewers {
+		if sel.Mode != "required" || s.outage(name, j.Pull.Repo) != nil {
+			continue
+		}
+		until := s.availableAt(name)
+		if until.Before(at) {
+			until = at
+		}
+		if first.IsZero() || until.Before(first) {
+			first = until
+		}
+	}
+	if first.IsZero() {
+		return at
+	}
+	return first
+}
+
+// noteAccounts keeps a native journal's record of which reviewer accounts
+// can review, from what each pull request shows. Observations arrive in any
+// order, so only the times GitHub reports decide.
+func (s *State) noteAccounts(p Pull, reviews []Review) {
+	owner := repoOwner(p.Repo)
+	answer := func(name string, at time.Time) {
+		key := outageKey(name, owner)
+		if at.After(s.answered[key]) {
+			s.answered[key] = at
+		}
+	}
+	notices := map[string]time.Time{}
+	for _, r := range reviews {
+		switch {
+		case r.AccountOut:
+			if r.Observed.After(notices[r.Reviewer]) {
+				notices[r.Reviewer] = r.Observed
+			}
+		case !r.Unbound && (r.Result == "clean" || r.Result == "findings"):
+			answer(r.Reviewer, r.Observed)
+		}
+	}
+	for name, w := range p.Prior {
+		answer(name, w.Observed)
+	}
+	for _, c := range p.PriorSummaries {
+		answer(c.Reviewer, c.Completed)
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Policy.Reviewers)) {
+		key := outageKey(name, owner)
+		if at := notices[name]; at.After(s.answered[key]) && at.After(s.returns[key]) {
+			if _, out := s.outages[key]; !out {
+				s.acceptOutage(Outage{Reviewer: name, Owner: owner, Since: at, Evidence: p.Key()})
+			}
+		}
+		if cur, out := s.outages[key]; out && s.answered[key].After(cur.Since) {
+			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Back: s.answered[key]})
+		}
+	}
+}
+
+func unableMeans(login string) string {
+	if co, ok := dialect.CoReviewerByName(strings.ToLower(login)); ok && co.UnableMeans != "" {
+		return co.UnableMeans
+	}
+	return "account cannot review"
+}

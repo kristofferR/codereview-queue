@@ -43,6 +43,17 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 	case r != nil && r.Expires != nil && !r.Expires.After(at):
 		return errors.New("rule already expired")
 	}
+	if s.Native() {
+		if err := s.Policy.place(edit).Validate(); err != nil {
+			return err
+		}
+		for repo := range s.ruleRepos(edit) {
+			if err := s.checkSettled(repo); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if err := s.Policy.edited(edit).Validate(); err != nil {
 		return err
 	}

@@ -193,7 +193,7 @@ func (g ReportGrant) ValidReceipt() bool {
 func (s *State) reserveReport(g ReportGrant) {
 	j := s.Jobs[g.Key()]
 	s.reports = append(s.reports, ReportRecord{Receipt: s.Seq, Grant: g, ReservedAt: s.Now,
-		JobRevision: j.Revision, PolicyRevision: s.PolicyRevision})
+		JobRevision: j.Revision, PolicyRevision: s.PolicyFor(j.Pull.Repo)})
 	j.lastReport = len(s.reports)
 }
 
@@ -241,7 +241,7 @@ func (s *State) checkReported(o ReportOutcome) error {
 // by reading the original effect, never by sending again.
 func (s *State) CanReport(digest string, now time.Time) error {
 	r := s.reportRecord(digest)
-	if r == nil || r.restored || r.Outcome != nil || now.Before(s.Now) || r.PolicyRevision != s.PolicyRevision {
+	if r == nil || r.restored || r.Outcome != nil || now.Before(s.Now) || r.PolicyRevision != s.PolicyFor(r.Grant.Repo) {
 		return errors.New("no live report reservation")
 	}
 	if j := s.Jobs[r.Grant.Key()]; j == nil || j.Revision != r.JobRevision {
@@ -254,7 +254,7 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 	if !g.ValidReceipt() {
 		return errors.New("invalid report approval")
 	}
-	if s.Imported == nil || s.Imported.FenceID == "" || !s.Imported.Contains(g.Repo) {
+	if !s.Owns(g.Repo) {
 		return errors.New("report requires an active in-scope writer")
 	}
 	key := g.Key()

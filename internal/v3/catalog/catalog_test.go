@@ -423,7 +423,7 @@ func TestNoticesExplainRecoveryWithoutAuthorizingAnotherHandoff(t *testing.T) {
 			at := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 			record := func(e v3.Event) uint64 {
 				at = at.Add(time.Second)
-				e.At = at
+				e.At, e.Version = at, v3.JournalVersion
 				seq, err := s.Apply(e)
 				if err != nil {
 					t.Fatal(err)

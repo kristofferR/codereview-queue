@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 )
@@ -220,8 +219,8 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string, version
 		return errors.New("fix unavailable, " + d.Reason)
 	}
 	if AutomatedRunner(runner) {
-		if s.Imported != nil && s.Imported.FenceID != "" {
-			if slices.Contains(s.Imported.AutofixDisabled, target.Repo) || !s.Imported.Contains(target.Repo) ||
+		if s.live() {
+			if !s.mayAutofix(target.Repo) ||
 				d.Pull.HeadRepo != target.Repo || d.Pull.Branch == "" || d.Pull.BaseBranch == "" ||
 				d.Pull.DefaultBranch == "" || !commitRE.MatchString(d.Pull.BaseHead) || s.busyCommand(target) {
 				return errors.New("autofix needs a verified and enabled repository, branch and base")
@@ -293,7 +292,7 @@ func (s *State) verifyPublish(e WorkEvent, now time.Time, version uint8) (Decisi
 	if j.Hold != "" || j.Unverified || p.Closed || p.Draft || p.ObservationOnly || !p.ManagedHead ||
 		p.HeadRepo != p.Repo || j.observedHead != p.Head || p.Branch == "" || p.BaseBranch == "" || p.DefaultBranch == "" ||
 		!commitRE.MatchString(p.BaseHead) || w.Branch != p.Branch || w.BaseBranch != p.BaseBranch ||
-		w.BaseHead != p.BaseHead || w.Stack != p.Stack || w.PolicyRevision != s.PolicyRevision ||
+		w.BaseHead != p.BaseHead || w.Stack != p.Stack || w.PolicyRevision != s.PolicyFor(p.Repo) ||
 		p.SkipReason != "" || p.ReviewBlocked || p.Behind {
 		return Decision{}, errors.New("ownership, policy or pull request changed before publication")
 	}
@@ -367,7 +366,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 		return errors.New("expected a new full commit SHA")
 	}
 	if e.Action == "begin_publish" {
-		if s.Imported == nil || s.Imported.FenceID == "" || !w.PublishUntil.IsZero() || w.Pushed {
+		if !s.live() || !w.PublishUntil.IsZero() || w.Pushed {
 			return errors.New("publication requires a fenced receipt with no previous push attempt")
 		}
 		_, err := s.verifyPublish(e, now, version)
@@ -393,7 +392,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 			return errors.New("launch needs a fresh worker claim and matching project")
 		}
 		if w.Stack != j.Pull.Stack || w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch ||
-			w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+			w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyFor(e.Repo) {
 			return errors.New("stack or base changed while preparing the checkout, or the branch or policy changed")
 		}
 		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner, version)
@@ -407,7 +406,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 				return err
 			}
 			if current, _ := j.manualInputs(); !w.assignment.covers(current) || w.Stack != j.Pull.Stack ||
-				w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch || w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyRevision {
+				w.BaseHead != j.Pull.BaseHead || w.Branch != j.Pull.Branch || w.BaseBranch != j.Pull.BaseBranch || w.PolicyRevision != s.PolicyFor(e.Repo) {
 				return errors.New("local worker assignment changed before execution")
 			}
 		}
@@ -447,7 +446,7 @@ func (s *State) acceptWork(e WorkEvent) {
 			attempts = j.Work.Attempts
 		}
 		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
-			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyRevision,
+			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyFor(j.Pull.Repo),
 			Phase: "claimed", Updated: s.Now, Attempts: attempts, lease: time.Duration(e.Lease)}
 		j.recordAssignment(e)
 		return

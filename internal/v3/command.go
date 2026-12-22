@@ -116,7 +116,7 @@ func (c Command) hasActivity(j *Job) bool {
 // A confirmed comment with no sign of work can earn one new reservation.
 func (s *State) checkSilence(j *Job, d *Decision, r *ReviewerStatus, e effective, now time.Time, used occupancy) {
 	c, ok := s.commands[r.Handoff]
-	if !ok || c.Unconfirmed() || s.pending[r.Handoff] != c.Request || c.Reviewer == s.Imported.Primary ||
+	if !ok || c.Unconfirmed() || s.pending[r.Handoff] != c.Request || s.metered(c.Reviewer) ||
 		d.Unverified || d.Pull.Closed || d.Pull.Draft || d.Pull.SkipReason != "" || j.Hold != "" ||
 		c.Request != (Request{d.Pull.Target, r.Name}) || !c.ConfirmationAfter.Equal(d.ConfirmationAfter) {
 		return
@@ -194,9 +194,11 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 // A required stage may still need dispatch while another reviewer's
 // findings await a fix. Optional commands never start a round by themselves.
 func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetry bool) *Command {
-	m := s.Imported
 	cfg := s.Policy.Reviewers[name]
-	if m == nil || m.FenceID == "" || cfg.Command == "" || name == m.Primary && m.PrimaryEpoch == 0 && !m.SharedPrimary || now.Before(s.availableAt(name)) {
+	if !s.live() || cfg.Command == "" || now.Before(s.availableAt(name)) {
+		return nil
+	}
+	if m := s.Imported; !s.Native() && name == m.Primary && m.PrimaryEpoch == 0 && !m.SharedPrimary {
 		return nil
 	}
 	// Policy keys are local aliases. Keep the receipt's GitHub login in
@@ -211,7 +213,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 	var first *Command
 	for _, j := range s.Jobs {
 		p := j.Pull
-		if !m.Contains(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
+		if !s.Owns(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
 			j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
 			j.Rounds[p.Head].repeatedDismissal || s.PendingReport(p.Key()) != nil || first != nil && !s.ahead(j, first.Target) {
 			continue
@@ -226,7 +228,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 		var need, once, eligible bool
 		var retryOf uint64
 		start, deadline := d.StartedAt, d.Deadline
-		if early := j.Rounds[p.Head].early; name == m.Primary && early != nil {
+		if early := j.Rounds[p.Head].early; early != nil && s.metered(name) {
 			start = early.primary
 		}
 		for _, r := range d.Reviewers {
@@ -248,7 +250,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 			continue
 		}
 		a := j.Rounds[p.Head].attempts[name]
-		active := slices.Contains(m.Jobs[p.Key()].KnownActive, name) || s.priorAnswer(j, name).Head != ""
+		active := slices.Contains(s.prior(p.Key()).KnownActive, name) || s.priorAnswer(j, name).Head != ""
 		if !active {
 			for _, r := range j.History {
 				if r.Reviewer == name && !r.Unbound && (r.Result == "clean" || r.Result == "findings" || r.Result == "running") {
@@ -258,7 +260,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 			}
 		}
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
-			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyRevision, StartedAt: start, After: m.Jobs[p.Key()].AfterCommand(name, a.current.observed),
+			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyFor(p.Repo), StartedAt: start, After: s.prior(p.Key()).AfterCommand(name, a.current.observed),
 			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: active, budgets: d.Budgets}
 		if retryOf != 0 {
 			first.RetryOf, first.After = retryOf, a.requested
@@ -275,7 +277,7 @@ func (s *State) NextCommand(name string, now time.Time) *Command {
 // Only the goroutine that created the reservation is allowed to send it.
 func (s *State) CanDeliver(id uint64, now time.Time) error {
 	c, ok := s.commands[id]
-	if !ok || c.Outcome != nil || c.PolicyRevision != s.PolicyRevision || s.Jobs[c.Key()].Revision != c.JobRevision {
+	if !ok || c.Outcome != nil || c.PolicyRevision != s.PolicyFor(c.Repo) || s.Jobs[c.Key()].Revision != c.JobRevision {
 		return errors.New("command reservation is no longer current")
 	}
 	next := s.nextCommand(c.Reviewer, now, id, true)
@@ -303,7 +305,7 @@ func (s *State) checkDelivery(r Delivery, now time.Time) error {
 			r.Reason != "" || r.RetryAt != nil {
 			return errors.New("delivery needs a fresh authenticated comment")
 		}
-		if s.Imported.Jobs[c.Key()].HasCommand(r.CommentID) {
+		if s.prior(c.Key()).HasCommand(r.CommentID) {
 			return errors.New("comment already recorded by v2")
 		}
 		for _, prior := range s.commands {
@@ -382,8 +384,8 @@ func (s *State) acceptDelivery(r *Delivery) {
 	}
 	// The metered slot guards a sent command, even after a push or close.
 	// Having a finite slot does not prove the request has finished.
-	if m := s.Imported; req.Reviewer == m.Primary && m.InflightTimeout > 0 {
-		until := r.CreatedAt.Add(time.Duration(m.InflightTimeout))
+	if lease := s.slotLease(req.Reviewer); lease > 0 {
+		until := r.CreatedAt.Add(lease)
 		if deadline.IsZero() || until.Before(deadline) {
 			deadline = until
 		}

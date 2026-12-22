@@ -54,7 +54,7 @@ type Propagation struct {
 func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 	var empty StackPlan
 	child := s.Jobs[t.Key()]
-	if s.Imported == nil || s.Imported.FenceID == "" || !s.Imported.Contains(t.Repo) || slices.Contains(s.Imported.AutofixDisabled, t.Repo) ||
+	if !s.mayAutofix(t.Repo) ||
 		child == nil || child.Pull.Target != t || !stackBranch(child) || !child.Pull.Behind || child.Pull.Merge != "fix" {
 		return empty, errors.New("propagation needs an enabled, verified child behind its native stack parent")
 	}
@@ -78,7 +78,7 @@ func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 	q, w := parent.Pull, parent.Work
 	if w == nil || s.workOwner(q) != nil || child.propagated[q.Head] || !w.Acknowledged || !w.Pushed || w.Dirty || w.CancelRequested || w.Phase != "finished" ||
 		w.PublishUntil.IsZero() || w.Commit != q.Head || w.Head == p.Head || w.Stack != p.Stack || w.Branch != q.Branch ||
-		w.BaseBranch != q.BaseBranch || w.BaseHead != q.BaseHead || w.PolicyRevision != s.PolicyRevision {
+		w.BaseBranch != q.BaseBranch || w.BaseHead != q.BaseHead || w.PolicyRevision != s.PolicyFor(w.Repo) {
 		return empty, errors.New("parent needs an acknowledged automatic publication on the exact branch and policy")
 	}
 	if p.RecordedBase != "" && p.RecordedBase != w.Head {
@@ -127,7 +127,7 @@ func (s *State) PlanStack(t Target, now time.Time) (StackPlan, error) {
 	return StackPlan{
 		Target: t, Branch: p.Branch, DefaultBranch: p.DefaultBranch, Stack: p.Stack, StackBase: p.StackBase,
 		Parent: q.Target, ParentBranch: q.Branch, Base: w.Head, MergedHead: merged, ParentReceipt: w.Receipt, Host: w.Host, Runner: runner,
-		Revision: child.Revision, ParentRevision: parent.Revision, PolicyRevision: s.PolicyRevision,
+		Revision: child.Revision, ParentRevision: parent.Revision, PolicyRevision: s.PolicyFor(t.Repo),
 	}, nil
 }
 
@@ -186,7 +186,7 @@ func (s *State) checkPropagation(e Propagation, now time.Time) error {
 	p := j.Pull
 	q := s.Jobs[e.Parent.Key()]
 	parents, stale := s.StackParents(p)
-	if !j.VerifiedHead() || stale || len(parents) == 0 || parents[0] != e.Parent || e.PolicyRevision != s.PolicyRevision ||
+	if !j.VerifiedHead() || stale || len(parents) == 0 || parents[0] != e.Parent || e.PolicyRevision != s.PolicyFor(e.Repo) ||
 		!j.Work.Pushed || !p.ManagedHead || p.Head != e.Commit || p.Branch != e.Branch || p.HeadRepo != p.Repo || p.BaseBranch != e.ParentBranch || p.BaseHead != e.Parent.Head ||
 		p.Stack != e.Stack || p.StackBase != e.StackBase || p.DefaultBranch != e.DefaultBranch || q == nil || !q.VerifiedHead() || q.Pull.Target != e.Parent ||
 		q.childGrant != j.Work || q.Work == nil || q.Work.Receipt != e.ParentReceipt || q.Pull.BaseBranch != q.Work.BaseBranch || q.Pull.BaseHead != q.Work.BaseHead ||
@@ -229,7 +229,7 @@ func (s *State) acceptPropagation(e Propagation) {
 	j.Work = &Work{
 		Target: e.Target, Host: e.Host, Receipt: s.Seq, Runner: "stack", Phase: "finished", Updated: s.Now,
 		Commit: e.Commit, Stack: e.Stack, BaseHead: e.Parent.Head, Branch: e.Branch, BaseBranch: e.ParentBranch,
-		PolicyRevision: s.PolicyRevision, PublishUntil: s.Now.Add(PublishLease), Propagation: &e.StackGrant,
+		PolicyRevision: s.PolicyFor(e.Repo), PublishUntil: s.Now.Add(PublishLease), Propagation: &e.StackGrant,
 	}
 	j.lastStack, parent.childGrant = j.Work, j.Work
 }

@@ -66,11 +66,7 @@ func (o Outage) status(login string) *AccountStatus {
 }
 
 func (o Outage) reason() string {
-	means := o.Means
-	if means == "" {
-		means = "account cannot review"
-	}
-	return means + " under " + o.Owner + " since " + o.Since.UTC().Format(time.RFC3339)
+	return o.Means + " under " + o.Owner + " since " + o.Since.UTC().Format(time.RFC3339)
 }
 
 func repoOwner(repo string) string {
@@ -83,6 +79,9 @@ func (s *State) Outages() map[string]Outage { return s.outages }
 
 func (s *State) outage(reviewer, repo string) *Outage {
 	if o, ok := s.outages[outageKey(reviewer, repoOwner(repo))]; ok {
+		if o.Means == "" {
+			o.Means = unableMeans(s.Policy.Reviewers[reviewer].Login)
+		}
 		return &o
 	}
 	return nil

@@ -1,7 +1,9 @@
 package dialect
 
 import (
+	"html"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -581,12 +583,68 @@ func ParseCodeRabbitSubmittedFindings(raw string, review ReviewMeta) []Finding {
 			out = append(out, f)
 		}
 	}
+	out = append(out, layoutFindings(body, review)...)
 	if title := preMergeFailure(raw, review.CommitID); title != "" {
 		out = append(out, Finding{
 			Bot: CodeRabbitLogin, Title: title, Body: raw,
 			ReviewID: review.ID, Commit: ShortOID(review.CommitID), URL: review.HTMLURL,
 			Source: "review_body", CreatedAt: review.SubmittedAt,
 		})
+	}
+	return out
+}
+
+const (
+	findingsLayout      = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- actionable-findings-layout:v1 -->\n"
+	architectureHeading = "#### Architecture Findings"
+)
+
+var (
+	layoutArchitectureRE = regexp.MustCompile(`(?s)<!-- actionable-architecture-row:start -->\s*<!-- severity:([a-z]+) -->\s*<div>(.*?)</div>\s*<!-- actionable-architecture-row:end -->`)
+	layoutOutsideRE      = regexp.MustCompile(`(?s)<li><div><strong>([^\n]+)</strong></div>\n<div><code>([^<\n]+)</code>, lines? <code>([0-9]+)[^<\n]*</code>([^\n]*)</div>\n(.*?)<!-- cr-comment:v1:[0-9a-f]+ --></li>`)
+	layoutTagRE          = regexp.MustCompile(`<[^<>]*>`)
+	firstSentenceRE      = regexp.MustCompile(`^.+?[.!?](?:\s|$)`)
+)
+
+// layoutFindings reads the findings CodeRabbit's current layout posts only in
+// the review body. Those outside the diff name their file. Architecture
+// findings are about the whole change and have no location. An inline comment
+// can carry an architecture row too, as context. That one belongs to its thread.
+func layoutFindings(body string, review ReviewMeta) []Finding {
+	if !strings.HasPrefix(body, findingsLayout) {
+		return nil
+	}
+	// A suggested fix or a prompt can quote the layout itself.
+	var fence detailFence
+	body = strings.Join(slices.DeleteFunc(strings.Split(body, "\n"), fence.consume), "\n")
+	var out []Finding
+	add := func(title, severity, path string, line int, text string) {
+		plain := func(s string) string {
+			s = strings.NewReplacer("<code>", "`", "</code>", "`").Replace(CompactReviewBody(s))
+			return strings.TrimSpace(html.UnescapeString(layoutTagRE.ReplaceAllString(s, "")))
+		}
+		if text = plain(text); text == "" {
+			return
+		}
+		// The row itself says this is a finding. Its prose may well mention a
+		// related case that is "already fixed".
+		out = append(out, Finding{
+			Bot: CodeRabbitLogin, Severity: FloorSeverity(SeverityOf(severity), SeverityMinor), Path: path, Line: line,
+			Title: TitleOf(firstNonEmpty(plain(title), firstSentenceRE.FindString(text), text)), Body: text,
+			ReviewID: review.ID, Commit: ShortOID(review.CommitID), URL: review.HTMLURL,
+			Source: "review_body", CreatedAt: review.SubmittedAt,
+		})
+	}
+	for _, m := range layoutOutsideRE.FindAllStringSubmatch(body, -1) {
+		line, _ := strconv.Atoi(m[3])
+		add(m[1], m[4], html.UnescapeString(m[2]), line, m[5])
+	}
+	_, section, _ := strings.Cut(body, "\n"+architectureHeading+"\n")
+	for _, end := range []string{"\n#### ", "\n---\n"} {
+		section, _, _ = strings.Cut(section, end)
+	}
+	for _, m := range layoutArchitectureRE.FindAllStringSubmatch(section, -1) {
+		add("", m[1], "", 0, m[2])
 	}
 	return out
 }

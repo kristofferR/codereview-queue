@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -48,8 +49,12 @@ func (c *control) steer(w http.ResponseWriter, r *http.Request, change func(*v3.
 			return errors.New("expected owner/repo and a positive PR number")
 		}
 		c.store.Read(func(s *v3.State) { in.Repo = s.CurrentRepo(in.Repo) })
-		// It may have been opened a moment ago.
-		if _, err := c.meet(ctx, in.Repo, in.PR, ""); err != nil {
+		if in.Head != "" && c.agentEnabled(in.Repo) {
+			// Somebody looked at this commit. GitHub may already have the next.
+			if err := c.intake.RefreshOnce(ctx, in.Repo, in.PR); err != nil {
+				return fmt.Errorf("could not check that it is still at %s: %w", in.Head, err)
+			}
+		} else if _, err := c.meet(ctx, in.Repo, in.PR, ""); err != nil { // opened a moment ago
 			return err
 		}
 		return c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {

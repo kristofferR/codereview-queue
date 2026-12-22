@@ -24,7 +24,8 @@ func (h handlerLink) RoundTrip(r *http.Request) (*http.Response, error) {
 // journal's own machine stays there.
 func TestRemoteCommands(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "w")
-	c, stop := startNative(t, dir, new(nativeGateway))
+	gw := new(nativeGateway)
+	c, stop := startNative(t, dir, gw)
 	defer stop()
 	link := handlerLink{(&Writer{c: c}).Remote(t.Context())}
 	remote := func(args ...string) (string, error) {
@@ -55,6 +56,15 @@ func TestRemoteCommands(t *testing.T) {
 	}
 	if _, err := remote("unhold", "o/r", "1", strings.Repeat("c", 40)); err == nil || !strings.Contains(err.Error(), "is now at") {
 		t.Fatalf("lifted a hold on another commit: %v", err)
+	}
+	// The writer has not read the next commit yet when somebody holds this one.
+	var seen string
+	c.store.Read(func(s *v3.State) { seen = s.Jobs["o/r#1"].Pull.Head })
+	gw.mu.Lock()
+	gw.head = strings.Repeat("d", 40)
+	gw.mu.Unlock()
+	if _, err := remote("prioritize", "o/r", "1", seen); err == nil || !strings.Contains(err.Error(), "is now at ddd") {
+		t.Fatalf("GitHub moved on from the named commit: %v", err)
 	}
 	for _, args := range [][]string{
 		{"unhold", "o/r", "1"}, {"prioritize", "o/r", "1"}, {"feedback", "o/r", "1"}, {"why", "--agent", "o/r", "1"},

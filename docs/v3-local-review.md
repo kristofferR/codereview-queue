@@ -1,9 +1,10 @@
 # Review committed changes locally
 
-Use this for a small source change before opening a PR. Supply full commit
-IDs from a trusted local repository. The first command reads Git objects
-only. It prints the base, head, merge base, list of source paths and a digest
-of the proposed model input. It works without a queue writer or login.
+Use this for a change before opening a PR. Supply full commit IDs from a
+trusted local repository. The first command reads Git objects only. It prints
+the base, head and merge base, which files the model would see and which not,
+and a digest of the proposed model input. It works without a queue writer or
+login.
 
 ```sh
 base="$(git rev-parse 'origin/main^{commit}')"
@@ -11,11 +12,11 @@ head="$(git rev-parse 'HEAD^{commit}')"
 crq-v3 review --source . --base "$base" --head "$head" --check
 ```
 
-**Inspect the files before sending.** Running with `--model` sends the
-complete old and new contents of every changed file to the selected Codex
-subscription model, including lines outside the diff. Only use this for
-source you can share with that provider. Filename screening cannot detect
-credentials embedded in source.
+**Inspect the files before sending.** Running with `--model` sends the old and
+new contents of the changed files to the selected Codex subscription model,
+including lines outside the diff. Only use this for source you can share with
+that provider. The names that are left out are a precaution. They cannot detect
+credentials embedded in other files.
 
 Follow the [Linux Codex setup](v3-codex.md#prepare-the-linux-host) to
 configure an isolated login. A reviewer never writes a commit, so omit
@@ -32,18 +33,51 @@ stay out of the review. Use a complete clone with both commits already
 present. The coordinator performs no fetch and gives the model no access
 to the checkout or GitHub. It rejects a tool call or incomplete turn.
 
-The input must cover all changes. It accepts 1 to 32 regular UTF-8 source
-files within the [proposal path rules](../internal/v3/autofix/proposal.go).
-Binary data, symlinks, submodules, unsupported files and a prompt over
-256 KiB stop the run before it reaches a model. The limit includes both
-versions and JSON encoding. A rename counts as a removal and an addition.
+The model can read every UTF-8 text file: code, documents, configuration,
+workflows, scripts. Symlinks and submodules appear as Git shows them. A rename
+counts as a removal and an addition.
+
+The input is limited to 640 KiB, set by `MaxReviewInput` in
+[review_input.go](../internal/v3/autofix/review_input.go). That fits the
+smallest context of the subscription models. As long as there is room, the
+model gets the complete text of each file before and after. When there is not:
+
+1. The largest files become diffs, one at a time, with 40 lines around each
+   change. `as_diff` lists them.
+2. If that is not enough, the largest diffs keep 10 lines instead.
+3. What still does not fit is left out.
+
+If only the mode of a file changed, its text is sent as well while there is
+room.
+
+Nothing disappears silently. `not_shown` names each file that was left out with
+the reason, starting with those that rule out a clean result. The model gets
+the same list:
+
+| Reason | Can the result be `clean`? |
+| --- | --- |
+| Binary file | Yes |
+| Generated lockfile, for example `go.sum` or `bun.lock`, unless it is a symlink | Yes |
+| Changed from text to binary or back | No |
+| Name suggests secrets, for example `.env`, `.envrc`, `*.pem`, `.docker/config.json`, `*.tfstate` or `secrets.yaml` | No |
+| Text that is not UTF-8 | No |
+| Too large, also as a diff | No |
+
+Code, scripts and documents with `secret` or `credential` in the name are shown.
+If no file can be shown at all, the command stops before it reaches a model.
 
 Read `result` in the JSON output. A valid report can be `clean`,
 `findings` or `unavailable`. Clean and findings reports require the model
-to account for every file. The coordinator binds findings to paths and
-line numbers on the exact head. Line zero records an empty or removed file.
-A malformed result or process error fails the command. Never interpret
-`unavailable`, missing output or an error as approval.
+to account for every file it was shown. `clean` also requires that every text
+change was shown, at least as a diff. Otherwise the result is `unavailable`,
+and `body` says why. Findings count either way. `body` also lists what the
+model did not see.
+
+A finding must point at a line of the exact head that the model was shown.
+Line zero is for a file without any such line: an empty or removed one, or one
+where the model only learned that the mode changed. A malformed result or
+process error fails the command. Never interpret `unavailable`, missing output
+or an error as approval.
 
 This standalone command has a 15-minute time limit. It writes no journal
 events, consumes no queue budget and leaves the checkout untouched.
@@ -70,7 +104,8 @@ preview="$(crq-v3 review audit example/app 12 --source . --head "$head" --id "$i
 printf '%s\n' "$preview" | jq .
 ```
 
-Check the model and file list. The same source-sharing warning applies
+Check the model, the files and what is left out. An entry with `blocks_clean`
+means that the review can report findings but not pass. The same source-sharing warning applies
 here. The preview makes no reservation, provider call or GitHub request.
 Pass its digest to require exactly those input bytes, model, request ID
 and policy revision, including the cost estimate.

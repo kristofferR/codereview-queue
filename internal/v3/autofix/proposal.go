@@ -54,6 +54,10 @@ func sourcePath(name string) bool {
 			return false
 		}
 	}
+	return codeFile(name)
+}
+
+func codeFile(name string) bool {
 	switch strings.ToLower(path.Ext(name)) {
 	case ".go", ".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".java", ".kt", ".swift", ".m", ".mm",
 		".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", ".svelte", ".vue", ".html", ".css", ".scss",

@@ -228,7 +228,7 @@ func (s *State) acceptPropagation(e Propagation) {
 	}
 	j.propagated[e.Head], j.propagated[e.Parent.Head] = true, true
 	j.Work = &Work{
-		Target: e.Target, Host: e.Host, Receipt: s.Seq, Runner: "stack", Phase: "finished", Updated: s.Now,
+		Target: e.Target, Host: e.Host, Receipt: s.Seq, Runner: "stack", Phase: "finished", Updated: s.Now, Claimed: s.Now,
 		Commit: e.Commit, Stack: e.Stack, BaseHead: e.Parent.Head, Branch: e.Branch, BaseBranch: e.ParentBranch,
 		PolicyRevision: s.PolicyFor(e.Repo), PublishUntil: s.Now.Add(PublishLease), Propagation: &e.StackGrant,
 	}

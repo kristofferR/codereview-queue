@@ -204,6 +204,9 @@ var (
 	repoRE = regexp.MustCompile(`^[a-z0-9-]+/[a-z0-9_.-]+$`)
 )
 
+// ValidName reports whether s can name a reviewer, a rule or a machine.
+func ValidName(s string) bool { return nameRE.MatchString(s) }
+
 func ValidRepo(repo string) bool {
 	return repoRE.MatchString(repo) && !strings.HasSuffix(repo, "/.") && !strings.HasSuffix(repo, "/..")
 }

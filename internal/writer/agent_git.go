@@ -14,6 +14,7 @@ import (
 
 type agentCheckout struct {
 	repo, branch, head, host string
+	machine, agent           string // only for people
 	dirty, session           bool
 }
 
@@ -29,6 +30,13 @@ func agentLocal(ctx context.Context) (agentCheckout, error) {
 	}
 	session := cmp.Or(os.Getenv("CRQ_V3_AGENT_ID"), os.Getenv("T3CODE_THREAD_ID"), os.Getenv("CODEX_THREAD_ID"))
 	sum := sha256.Sum256([]byte(hostname + "\x00" + root + "\x00" + session))
+	l.machine, _ = localHost()
+	switch { // whichever runs this command inside the other's session
+	case os.Getenv("CLAUDECODE") != "":
+		l.agent = "Claude"
+	case os.Getenv("CODEX_THREAD_ID") != "":
+		l.agent = "Codex"
+	}
 	l.host, l.session = fmt.Sprintf("agent-%x", sum[:12]), session != ""
 	if l.repo, err = agent.Origin(ctx); err != nil {
 		return l, err

@@ -97,6 +97,8 @@ type SnapshotJob struct {
 	ReadTimed     bool                          `json:"read_timed,omitzero"`
 	ReviewedHeads int                           `json:"reviewed_heads,omitzero"`
 	Updated       time.Time                     `json:"updated,omitzero"`
+	GateSince     time.Time                     `json:"gate_since,omitzero"`
+	ReadySince    time.Time                     `json:"ready_since,omitzero"`
 	Changed       time.Time                     `json:"changed,omitzero"`
 	Revision      uint64                        `json:"revision,omitzero"`
 	Unverified    bool                          `json:"unverified,omitzero"`
@@ -276,7 +278,7 @@ func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 	n := SnapshotJob{
 		Pull: j.Pull, Hold: j.Hold, HeldAt: j.heldAt, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
 		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
-		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
+		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, GateSince: j.gateSince, ReadySince: j.readySince, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
 		History: j.History, Resolutions: j.Resolutions, ChangeText: j.changeText, Threads: j.threads, Reopened: j.reopened,
 	}
 	if j.lastStack != nil {
@@ -726,7 +728,7 @@ func (n *SnapshotJob) job() *Job {
 	j := &Job{
 		Pull: n.Pull, Hold: n.Hold, heldAt: n.HeldAt, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
-		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
+		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, gateSince: n.GateSince, readySince: n.ReadySince, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
 		History: n.History, Resolutions: n.Resolutions, changeText: n.ChangeText, reopened: n.Reopened,
 		Rounds: map[string]*Round{}, open: map[findingKey]Finding{}, settled: map[findingKey]time.Time{},
 		threads: map[string]bool{}, seen: map[evidenceKey][]int{},

@@ -106,6 +106,16 @@ func localHost() (string, error) {
 	return strings.ToLower(host), nil
 }
 
+// explain adds everything a person wants to know about a decision.
+func (c *control) explain(s *v3.State, d *v3.Decision, now time.Time) {
+	c.dispatchStatus(s, d)
+	c.noteMerge(s, d, now)
+	if d.Pull.PR != 0 && !d.Pull.Closed {
+		turn := s.Turn(*d, now)
+		d.Whose = &turn
+	}
+}
+
 // dispatchStatus adds what the journal does not know. Fixes are claimed over
 // the private socket, so they always run on this machine.
 func (c *control) dispatchStatus(s *v3.State, d *v3.Decision) {
@@ -141,7 +151,7 @@ func (c *control) showRefusals(d *v3.Decision) {
 			}
 			continue
 		}
-		d.Action, d.Reason = "blocked", r.Name+" cannot be asked: "+refused.err
+		d.Action, d.Reason, d.Blame = "blocked", r.Name+" cannot be asked: "+refused.err, v3.Blame{Reviewer: r.Name}
 	}
 }
 
@@ -195,8 +205,7 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	c.store.Read(func(s *v3.State) {
 		d, err = s.Why(repo, pr, time.Now().UTC())
-		c.dispatchStatus(s, &d)
-		c.noteMerge(s, &d, time.Now().UTC())
+		c.explain(s, &d, time.Now().UTC())
 	})
 	return d, err
 }
@@ -285,8 +294,7 @@ func (c *control) reads(mux *http.ServeMux) {
 			}
 			for i := range view.Jobs {
 				d := &view.Jobs[i]
-				c.dispatchStatus(s, d)
-				c.noteMerge(s, d, now)
+				c.explain(s, d, now)
 				if d.RestackOnto != nil {
 					if plan, err := s.PlanStack(d.Pull.Target, now); err == nil && plan.Host == c.host {
 						d.StackPlan = &plan

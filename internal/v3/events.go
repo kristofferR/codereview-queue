@@ -411,6 +411,8 @@ type Job struct {
 	readTimed     bool
 	ReviewedHeads int
 	Updated       time.Time
+	gateSince     time.Time // see noteGate
+	readySince    time.Time // when it was first ready to merge, while GitHub only looks again
 	changed       time.Time // last event of any kind, not only a new observation
 	Revision      uint64
 	Unverified    bool
@@ -1135,6 +1137,7 @@ func (s *State) Accept(e Event) uint64 {
 			}
 			j.observed = nil
 		}
+		j.noteGate(p, s.Now)
 		j.Pull, j.Revision, j.Updated = p, s.Seq, s.Now
 		if e.Snapshot || s.legacy {
 			// The first preview also cleared invalidation on metadata.

@@ -56,6 +56,9 @@ type agentIntent struct {
 	Reason         string    `json:"reason,omitempty"`
 	Dismiss        []string  `json:"dismiss,omitempty"`
 
+	// machine and agent come with the address. A writer that does not know
+	// them would refuse a field.
+	machine, agent     string
 	dismissed, already []string
 }
 
@@ -96,6 +99,7 @@ func (c *control) agentRoutes(mux *http.ServeMux) {
 		if !decodeRequest(w, r, &a) {
 			return
 		}
+		a.machine, a.agent = r.URL.Query().Get("machine"), r.URL.Query().Get("agent")
 		if !a.Release && !hmac.Equal([]byte(a.Proof), []byte(a.proof(key))) {
 			http.Error(w, "agent checkout needs fresh verification", http.StatusBadRequest)
 			return
@@ -458,6 +462,12 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 		}
 		e.Action, e.Runner, e.FixBase = "claim", "manual", a.LocalHead
 		e.Lease = v3.Duration(v3.ManualLease)
+		if v3.ValidName(a.machine) { // an odd hostname is no reason to refuse
+			e.Machine = a.machine
+		}
+		if v3.ValidName(a.agent) {
+			e.Agent = a.agent
+		}
 		return e, nil
 	}
 	if w == nil || w.Receipt != a.Receipt || w.Runner != "manual" || w.Host != a.Host || w.Acknowledged || w.Branch != a.Branch {

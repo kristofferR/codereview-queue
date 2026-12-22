@@ -667,6 +667,25 @@ func TestMandatoryReviewerOutlastsOthers(t *testing.T) {
 	})
 }
 
+func TestOptionalSelfStarterIsOnlyFollowedUp(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("cubic", func(r *Reviewer) { r.SelfStart = Duration(10 * time.Minute) })
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": {Mode: "optional"}}}))
+	later := j.s.Now.Add(20 * time.Minute)
+	if j.s.NextCommand("cubic", later) != nil {
+		t.Fatal("asked an optional reviewer that never took part")
+	}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "clean", Observed: j.s.Now}}})
+	pushed := p
+	pushed.Head = strings.Repeat("c", 40)
+	j.record(Event{Pull: &pushed, Snapshot: true})
+	for _, s := range j.both() {
+		if s.NextCommand("cubic", s.Now.Add(time.Minute)) != nil || s.NextCommand("cubic", s.Now.Add(11*time.Minute)) == nil {
+			t.Fatal("did not follow up on a reviewer that took part before")
+		}
+	}
+}
+
 func TestSelfStartIsNotPartOfTheWindow(t *testing.T) {
 	j, p := nativeJournal(t)
 	j.edit("codex", func(r *Reviewer) { r.SelfStart = Duration(time.Hour) })
@@ -698,10 +717,157 @@ func TestSettingsWaitForWorkInProgress(t *testing.T) {
 	if j.s.CanDeliver(id, j.s.Now) != nil {
 		t.Fatal("another repository stopped this request")
 	}
+	filters := Event{Filters: &Filters{SkipLabels: []string{"wip"}}}
+	j.refuses(filters, "settle unconfirmed")
+	j.refuses(Event{Outage: &Outage{Reviewer: "codex", Owner: "o", Since: j.s.Now, Manual: true, Means: "no credits"}}, "settle unconfirmed")
+	later := j.s.Now.Add(time.Hour)
+	j.record(Event{Delivery: &Delivery{Status: "blocked", Handoff: id, Reason: "try later", RetryAt: &later}}, filters)
 	// A pull request a new filter may exclude has to be read again first.
-	j.record(Event{Filters: &Filters{SkipLabels: []string{"wip"}}})
-	if j.s.CanDeliver(id, j.s.Now) == nil {
+	if j.s.NextCommand("codex", later.Add(time.Minute)) != nil {
 		t.Fatal("sent a request that a new filter may exclude")
+	}
+}
+
+func TestRenameMovesEverythingAtOnce(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(Event{Repo: &RepoSettings{Repo: "o/r", ID: 7, Autofix: true}},
+		set(Rule{ID: ReviewersRuleID("o/r"), Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Only: true}),
+		set(Rule{ID: ReviewersRuleID("o/new"), Scope: Scope{Repo: "o/new"}, Reviewers: map[string]Selection{"rabbit": gate}, Only: true}),
+		set(Rule{ID: "docs", Scope: Scope{Repo: "o/r", Label: "docs"}, OnePass: new(bool)}))
+	j.refuses(Event{Rename: &Rename{From: "o/none", To: "o/new"}}, "a repository in the queue")
+	id := RepoSettings{Repo: "o/two", ID: 8}
+	before := j.s.PolicyFor("o/two")
+	j.record(Event{Repo: &id}, Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	moved := p
+	moved.Repo, moved.HeadRepo = "o/new", "o/new"
+	j.record(Event{Pull: &moved, Snapshot: true})
+	for _, s := range j.both() {
+		if s.Owns("o/r") || !s.Owns("o/new") || s.RepoWithID(7) != "o/new" || !s.mayAutofix("o/new") || s.PolicyFor("o/two") != before {
+			t.Fatal("the rename lost settings or touched another repository", s.repos)
+		}
+		if s.Policy.ruleIndex(ReviewersRuleID("o/r")) >= 0 || s.Policy.Rules[s.Policy.ruleIndex("docs")].Scope.Repo != "o/new" {
+			t.Fatal("rules stayed behind", s.Policy.Rules)
+		}
+		// Its own list was there first.
+		if d := why(t, s, moved.Target, s.Now, "review"); modes(d) != "rabbit:required" {
+			t.Fatal("wrong reviewers under the new name", modes(d))
+		}
+		if s.NextCommand("cubic", s.Now) != nil {
+			t.Fatal("still asks about the old name")
+		}
+	}
+	if d := why(t, j.s, moved.Target, j.s.Now, "review"); d.Pull.Repo != "o/new" {
+		t.Fatal(d)
+	}
+	// What a person said about the new name wins, and the old one is free.
+	j.record(Event{Repo: &RepoSettings{Repo: "o/gone"}}, Event{Repo: &RepoSettings{Repo: "o/gone", Removed: true, Reason: "no"}},
+		Event{Rename: &Rename{From: "o/new", To: "o/gone"}})
+	for _, s := range j.both() {
+		if _, known := s.RepoSettings("o/new"); known || s.Owns("o/gone") || s.RepoWithID(7) != "o/gone" {
+			t.Fatal("a rename brought back a removed repository, or lost track of it", s.repos)
+		}
+	}
+}
+
+func TestFollowedOwnerSurvivesASnapshot(t *testing.T) {
+	j, _ := nativeJournal(t)
+	j.record(Event{Repo: &RepoSettings{Repo: "o/*", Autofix: true}})
+	for _, s := range j.both() {
+		if owners := s.Owners(); len(owners) != 1 || !owners[0].Autofix || len(s.Repos()) != 2 {
+			t.Fatal("lost a followed owner", owners, s.Repos())
+		}
+	}
+}
+
+func TestRenameCarriesPullRequests(t *testing.T) {
+	j, p := nativeJournal(t)
+	hour := Duration(time.Hour)
+	list := Rule{ID: ReviewersRuleID("o/r"), Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Only: true, Deadline: &hour}
+	j.record(set(list), set(Rule{ID: ReviewersRuleID("o/new"), Scope: Scope{Repo: "o/new"}, Reviewers: map[string]Selection{"codex": gate}, Only: true}))
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "clean", Observed: j.s.Now}}})
+	next, held := p, p
+	next.Head = strings.Repeat("c", 40)
+	held.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true}, Event{Pull: &held, Snapshot: true}, Event{Hold: &Hold{Target: held.Target, Reason: "waiting for a design"}})
+	j.ask(next, "cubic")
+	id := j.s.commands[j.s.latestCommand[Request{next.Target, "cubic"}]].Outcome.CommentID
+	j.record(Event{Rename: &Rename{From: "o/r", To: "o/mid"}}, Event{Rename: &Rename{From: "o/mid", To: "o/new"}},
+		set(Rule{ID: "both", Scope: Scope{Repo: "o/new"}, Reviewers: map[string]Selection{"cubic": gate}}))
+	next.Repo, next.HeadRepo, held.Repo, held.HeadRepo = "o/new", "o/new", "o/new", "o/new"
+	// Another repository takes the old name, with a pull request 2 of its own.
+	stranger := p
+	stranger.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true}, Event{Pull: &held, Snapshot: true}, Event{Repo: &RepoSettings{Repo: "o/r"}}, Event{Pull: &stranger, Snapshot: true})
+	for _, s := range j.both() {
+		if s.CurrentRepo("o/mid") != "o/new" || s.CurrentRepo("o/r") != "o/r" || s.CurrentRepo("o/new") != "o/new" {
+			t.Fatal("wrong current names", s.renames)
+		}
+		if d := why(t, s, stranger.Target, s.Now, "review"); d.Hold != "" || d.ReviewedHeads != 0 || s.prior(stranger.Key()).Head != "" {
+			t.Fatal("a new repository inherited another one's history", d.Hold, d.ReviewedHeads)
+		}
+		if d, _ := s.Why("o/new", 2, s.Now); d.Hold != "waiting for a design" {
+			t.Fatal("a rename lifted a hold", d.Action, d.Hold)
+		}
+		d := why(t, s, next.Target, s.Now, "review") // codex is still to be asked
+		if r := reviewer(d, "cubic"); r.Status != "requested" || d.ReviewedHeads != 1 || s.NextCommand("cubic", s.Now) != nil || !s.AlreadyPosted(next.Key(), id) {
+			t.Fatal("a rename forgot a request or a review", r.Status, d.ReviewedHeads)
+		}
+		if i := s.Policy.ruleIndex(ReviewersRuleID("o/new") + "-2"); i < 0 || s.Policy.Rules[i].Deadline == nil || s.Policy.Rules[i].Reviewers != nil {
+			t.Fatal("a rename dropped the deadline together with the replaced reviewers", s.Policy.Rules)
+		}
+		if s.Policy.ruleIndex(ReviewersRuleID("o/r")) >= 0 || s.Policy.ruleIndex(ReviewersRuleID("o/mid")) >= 0 {
+			t.Fatal("a former name still has a rule another repository would edit", s.Policy.Rules)
+		}
+	}
+}
+
+// Whoever is fixing a pull request keeps the claim, and what was published
+// about a merged one still has its job when the journal is trimmed.
+func TestRenameKeepsClaimsAndReports(t *testing.T) {
+	j, p := nativeJournal(t)
+	failing := p
+	failing.PR, failing.Merge, failing.Reason = 2, "fix", "CI failed"
+	clean := func(p Pull) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: base}}}
+	}
+	j.record(clean(p), clean(failing), Event{Work: &WorkEvent{Target: failing.Target, Action: "claim", Host: "mac", Runner: "manual"}})
+	receipt := j.s.Seq
+	g := approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("summary")})
+	j.record(Event{Report: &g})
+	j.record(Event{Reported: &ReportOutcome{Receipt: j.s.Seq, Digest: g.Digest, Status: "confirmed", SummaryID: 17}})
+	merged := p
+	merged.Closed, merged.Merged = true, true
+	j.record(clean(merged), Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	failing.Repo, failing.HeadRepo = "o/new", "o/new"
+	j.record(clean(failing))
+	for _, s := range j.both() {
+		if w := s.Jobs[failing.Key()].Work; w == nil || w.Receipt != receipt || w.Acknowledged || w.Repo != "o/new" || w.PolicyRevision != s.PolicyFor("o/new") {
+			t.Fatal("a rename took the work from whoever is doing it", w)
+		}
+		if s.ReportSummaryID("o/new#1") != 17 || s.ReportSummaryID("o/r#1") != 0 {
+			t.Fatal("a rename lost the published summary")
+		}
+		n, err := s.Snapshot()
+		if err != nil || n.Validate() != nil {
+			t.Fatal("the journal cannot be trimmed after a rename", err)
+		}
+	}
+}
+
+func TestRenameKeepsWhatWasSpent(t *testing.T) {
+	j, p := nativeJournal(t)
+	cents, limit := int64(60), int64(100)
+	j.edit("cubic", func(r *Reviewer) { r.EstimateCents = &cents })
+	j.record(set(Rule{ID: ReviewersRuleID("o/r"), Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Only: true, BudgetCents: &limit}))
+	j.ask(p, "cubic")
+	j.record(Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	next := p
+	next.Repo, next.HeadRepo, next.PR = "o/new", "o/new", 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	for _, s := range j.both() {
+		if s.Usage[ReviewersRuleID("o/new")] != 60 || s.NextCommand("cubic", s.Now) != nil {
+			t.Fatal("a rename gave the budget back", s.Usage)
+		}
 	}
 }
 

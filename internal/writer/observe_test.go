@@ -153,7 +153,7 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 	}
 	defer store.Close()
 	c := newControl(store)
-	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}}, false); err != nil {
+	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}}, false, gatewayClient); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.policy(v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "required", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}); err != nil {
@@ -249,7 +249,7 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := []byte("test")
-	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}, Secret: secret}, false); err != nil {
+	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}, Secret: secret}, false, gatewayClient); err != nil {
 		t.Fatal(err)
 	}
 	rule, err := parseRule([]string{"named", "o/r", "--prs", "1,2", "--require", "codex"})

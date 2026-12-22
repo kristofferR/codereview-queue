@@ -43,7 +43,7 @@ func (c *control) reviewerGrant(ctx context.Context, in reviewerIntent) (reviewe
 			ticket = reviewerTicket{Receipt: old, Pending: slices.Contains(s.PendingReviews(), v3.PendingReview{Request: old.Request, Handoff: old.Handoff})}
 			return v3.Event{}, errUnchanged
 		}
-		if s.Imported != nil || c.active != nil {
+		if !s.Native() && (s.Imported != nil || c.active != nil) {
 			return v3.Event{}, errors.New("model reviews require a standalone v3 policy")
 		}
 		cfg := s.Policy.Reviewers[in.Reviewer]

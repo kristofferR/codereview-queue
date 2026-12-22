@@ -51,6 +51,9 @@ func (c *control) configureReports(ctx context.Context, summaries, cleanup, reru
 		repos := map[string]bool{}
 		for _, name := range strings.Split(flag.value, ",") {
 			repo := strings.ToLower(strings.TrimSpace(name))
+			if c.inactive(repo, flag.name) {
+				continue
+			}
 			if !v3.ValidRepo(repo) || repos[repo] || !c.agentEnabled(repo) {
 				return fmt.Errorf("%s needs a list of distinct watched repositories owned by this active writer", flag.name)
 			}
@@ -58,7 +61,7 @@ func (c *control) configureReports(ctx context.Context, summaries, cleanup, reru
 		}
 		*flag.dest = repos
 	}
-	if summaries != "" || cleanup != "" || reruns != "" {
+	if len(permissions.summaries)+len(permissions.cleanup)+len(permissions.reruns) > 0 {
 		client, ok := c.active.client.(github.ReportClient)
 		if !ok || c.active.check == nil || client.CheckReportGateway(ctx) != nil {
 			return errors.New("report permissions require the authenticated single-attempt report gateway")

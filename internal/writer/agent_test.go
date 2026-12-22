@@ -653,6 +653,29 @@ func TestAgentClaimPushAndObserve(t *testing.T) {
 	f.report("done", "next", "o/r", "1", "--json")
 }
 
+// GitHub redirects the old name, so nobody has to change their remote.
+func TestAgentWorksInARenamedRepository(t *testing.T) {
+	f := newAgentWriter(t, true, nil)
+	fixtureGit(t, "remote", "set-url", "origin", "git@github.com:O/Old.git")
+	cli(t, f.dir, "status")
+	f.seed(v3.Event{Repo: &v3.RepoSettings{Repo: "o/old"}})
+	f.seed(v3.Event{RuleEdit: &v3.RuleEdit{ID: "review", Set: &v3.Rule{ID: "review", Scope: v3.Scope{Repo: "o/old"}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}})
+	f.seed(v3.Event{Rename: &v3.Rename{From: "o/old", To: "o/r"}})
+	f.p.Merge, f.p.Reason = "fix", "CI failed: test"
+	f.p.Checks = []v3.Check{{Name: "test", State: "fail", ID: "345"}}
+	f.seed(f.snapshot("clean"))
+	for _, args := range [][]string{{"next"}, {"next", "o/old", "1"}, {"next", "o/r", "1"}} {
+		if r := f.report("fix", args...); r.Receipt == 0 {
+			t.Fatal("no claim from a checkout with the old name", args, r.Reason)
+		}
+	}
+	for _, args := range [][]string{{"why", "o/old", "1"}, {"why", "O/Old", "1"}} {
+		if out := cli(t, f.dir, args...); !strings.Contains(out, "o/r") {
+			t.Fatal("inspection does not know the old name", args, out)
+		}
+	}
+}
+
 func TestAgentFollowUpReceipt(t *testing.T) {
 	f := newAgentFixture(t, true)
 	f.seed(f.findings("First review", "one"))

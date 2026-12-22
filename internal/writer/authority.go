@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
@@ -15,17 +15,36 @@ import (
 // may dispatch reviews, authorize an agent or publish a fix.
 type authority struct {
 	client   dispatch.Client
-	scope    *v3.Import
-	shared   *sharedAccount
 	check    func(context.Context, v3.Target, bool) error
-	reviewer func(context.Context, v3.Command) (crq.Reviewer, error)
-	skip     func(string, string, []string) string
-	// fleet reads and writes the fleet record this writer follows.
-	fleet *fleet
+	reviewer func(context.Context, v3.Command) (trigger, error)
+	skip     func(author, body string, labels []string) string
+	owned    func(repo string) bool // set by a native writer
+	// These follow a transfer from v2. A native writer has none of them.
+	scope  *v3.Import
+	shared *sharedAccount
+	fleet  *fleet
+}
+
+// trigger is how a reviewer may be asked right now.
+type trigger struct {
+	mode  string // always or selfheal
+	grace time.Duration
+}
+
+func (a *authority) owns(repo string) bool {
+	if a.owned != nil {
+		return a.owned(repo)
+	}
+	return a.scope.Contains(repo)
+}
+
+// sharesAccount reports a reviewer whose requests v2 may still compete for.
+func (a *authority) sharesAccount(name string) bool {
+	return a.scope != nil && a.scope.SharedPrimary && name == a.scope.Primary
 }
 
 func (c *control) agentEnabled(repo string) bool {
-	return c.active != nil && c.active.scope.Contains(repo) && c.intake != nil && c.intake.Watches(repo)
+	return c.active != nil && c.active.owns(repo) && c.intake != nil && c.intake.Watches(repo)
 }
 
 // Refresh each witnessed ancestor first, then the target itself.

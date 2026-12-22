@@ -31,22 +31,17 @@ type fleet struct {
 	store   crq.StateStore
 }
 
-func openFleet() (*fleet, error) {
+func openFleet(connect gatewayFunc) (*fleet, error) {
 	if strings.TrimSpace(os.Getenv("CRQ_STATE_GIT_FALLBACK")) == "1" {
 		return nil, errors.New("v3 handover requires the GitHub gateway for v2 state")
 	}
-	cfg, err := crq.LoadGatewayConfig()
+	client, cfg, err := connect("crq-v3")
 	if err != nil {
 		return nil, err
 	}
 	if cfg.DryRun {
 		return nil, errors.New("live ownership is unavailable in dry-run mode")
 	}
-	client, err := crq.NewGatewayClient()
-	if err != nil {
-		return nil, err
-	}
-	client.EnableRequestLog("crq-v3@" + cfg.Host)
 	store := crq.NewGitStateStore(cfg, client, nil)
 	return &fleet{client, crq.NewService(cfg, client, store, nil), store}, nil
 }
@@ -235,10 +230,10 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 		}
 		return nil
 	}
-	a.reviewer = func(ctx context.Context, cmd v3.Command) (crq.Reviewer, error) {
+	a.reviewer = func(ctx context.Context, cmd v3.Command) (trigger, error) {
 		st, err := fresh(ctx, cmd.Target)
 		if err != nil {
-			return crq.Reviewer{}, err
+			return trigger{}, err
 		}
 		for _, r := range f.service.ConfigIn(st, cmd.Repo).Reviewers {
 			if !strings.EqualFold(botLogin(r.Login), cmd.ReviewerConfig.Login) ||
@@ -252,19 +247,19 @@ func (f *fleet) bind(ctx context.Context, m *v3.Import) (*authority, error) {
 					err = crq.CheckV3Primary(st, cmd.Repo, m.FenceID, m.PrimaryEpoch, time.Now())
 				}
 				if err != nil {
-					return crq.Reviewer{}, err
+					return trigger{}, err
 				}
 				if until := st.Account.BlockedUntil; until != nil && time.Now().Before(*until) {
-					return crq.Reviewer{}, errors.New("v2 observed a newer account cooldown")
+					return trigger{}, errors.New("v2 observed a newer account cooldown")
 				}
 			} else if _, out := st.AccountOut(r.Login, cmd.Repo); out {
 				// The journal follows the fleet record every pass. Its
 				// latest word wins in between.
-				return crq.Reviewer{}, errors.New("the reviewer's account is out")
+				return trigger{}, errors.New("the reviewer's account is out")
 			}
-			return r, nil
+			return trigger{string(r.Trigger), r.SelfHealGrace}, nil
 		}
-		return crq.Reviewer{}, errors.New("reviewer is not enabled by the current fleet policy")
+		return trigger{}, errors.New("reviewer is not enabled by the current fleet policy")
 	}
 	return a, nil
 }

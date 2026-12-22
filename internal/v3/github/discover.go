@@ -19,6 +19,7 @@ type DiscoveryClient interface {
 }
 
 type Listing struct {
+	ID        int64
 	Open      int
 	RenamedTo string
 	Archived  bool
@@ -74,7 +75,7 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 	visited := map[int]bool{}
 	signals := page.Signals
 	total := page.OpenCount
-	var result Listing
+	result := Listing{ID: page.ID}
 	for {
 		if name := strings.ToLower(page.Name); !strings.EqualFold(page.Name, repo) && v3.ValidRepo(name) {
 			result.RenamedTo = name

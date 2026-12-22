@@ -93,6 +93,9 @@ func (c *control) configurePropagation(names string) error {
 	allowed := make(map[string]bool)
 	for _, name := range strings.Split(names, ",") {
 		repo := strings.ToLower(strings.TrimSpace(name))
+		if c.inactive(repo, "--allow-propagation") {
+			continue
+		}
 		if !v3.ValidRepo(repo) || allowed[repo] || !c.agentEnabled(repo) || c.fixHosts[repo] == "" || !v3.AutomatedRunner(c.runner(repo)) {
 			return errors.New("--allow-propagation needs distinct active repositories with --allow-autofix")
 		}

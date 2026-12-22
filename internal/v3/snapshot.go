@@ -35,6 +35,7 @@ type Snapshot struct {
 	PolicyBase     uint64                    `json:"policy_base,omitzero"`
 	RepoPolicy     map[string]uint64         `json:"repo_policy,omitzero"`
 	Prior          map[string]ImportedJob    `json:"prior,omitzero"`
+	Renames        map[string]string         `json:"renames,omitzero"`
 	WeeklyFires    []time.Time               `json:"weekly_fires,omitzero"`
 	Usage          map[string]int64          `json:"usage,omitzero"`
 	Until          map[string]time.Time      `json:"until,omitzero"`
@@ -235,7 +236,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 		WeeklyFires: s.weeklyFires, Usage: s.Usage, Until: s.Until, Last: s.Last,
 		CommentRetryAt: s.commentRetryAt, Outages: s.outages, Returns: s.returns, Receipts: s.receipts,
 		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy,
-		Prior: s.Prior, Answered: s.answered, Noticed: s.noticed,
+		Prior: s.Prior, Renames: s.renames, Answered: s.answered, Noticed: s.noticed,
 		Busy: snapshotSpans(s.busy), Limits: snapshotSpans(s.limits),
 	}
 	for req, until := range s.inFlight {
@@ -471,9 +472,15 @@ func (n *Snapshot) Trim() {
 		jobs = append(jobs, j)
 	}
 	n.Jobs = jobs
+	n.drop(gone)
+}
+
+// drop leaves out everything about some pull requests.
+func (n *Snapshot) drop(gone map[string]bool) {
 	if len(gone) == 0 {
 		return
 	}
+	n.Jobs = slices.DeleteFunc(slices.Clone(n.Jobs), func(j SnapshotJob) bool { return gone[j.Pull.Key()] })
 	n.InFlight = slices.DeleteFunc(slices.Clone(n.InFlight), func(l SnapshotLease) bool { return gone[l.Key()] })
 	n.Pending = slices.DeleteFunc(slices.Clone(n.Pending), func(p PendingReview) bool { return gone[p.Key()] })
 	n.Commands = slices.DeleteFunc(slices.Clone(n.Commands), func(c SnapshotCommand) bool { return gone[c.Key()] })
@@ -521,7 +528,7 @@ func (n *Snapshot) Validate() error {
 		}
 	}
 	for repo, r := range n.Repos {
-		if !ValidRepo(repo) || r.Repo != repo {
+		if !ValidRepo(repo) && !r.everything() || r.Repo != repo {
 			return fmt.Errorf("settings of %s are filed under %q", r.Repo, repo)
 		}
 	}
@@ -646,7 +653,7 @@ func (n *Snapshot) state() *State {
 	s := New()
 	s.version, s.Now, s.Seq, s.Imported = n.Version, n.Now, n.Seq, n.Imported
 	s.Policy, s.PolicyRevision, s.weeklyFires, s.commentRetryAt = n.Policy, n.PolicyRevision, n.WeeklyFires, n.CommentRetryAt
-	s.repos, s.filters, s.policyBase, s.Prior = n.Repos, n.Filters, n.PolicyBase, n.Prior
+	s.repos, s.filters, s.policyBase, s.Prior, s.renames = n.Repos, n.Filters, n.PolicyBase, n.Prior, n.Renames
 	if s.Native() {
 		s.repoPolicy = map[string]uint64{} // always made together
 	}

@@ -21,7 +21,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
 
-func serve(ctx context.Context, dir string, args []string) error {
+func serve(ctx context.Context, dir string, args []string, connect gatewayFunc) error {
 	fs := flag.NewFlagSet("crq-v3 serve", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", "", "optional loopback dashboard address, e.g. 127.0.0.1:7788")
@@ -29,6 +29,8 @@ func serve(ctx context.Context, dir string, args []string) error {
 	allowed := fs.String("allow-autofix", "", "permit a worker for watched owner/repo@host[:t3|codex] pairs")
 	propagate := fs.String("allow-propagation", "", "repositories allowed to propagate reviewed fixes up a native stack")
 	active := fs.String("active", "", "enable dispatch on the exact imported ownership ID")
+	own := fs.Bool("own", false, "act on the repositories and rules this journal itself holds")
+	takeOver := fs.Bool("take-over", false, "act with a moved or restored journal, once its original is gone")
 	allowReports := fs.String("allow-reports", "", "repositories allowed to publish summaries")
 	allowCleanup := fs.String("allow-cleanup", "", "repositories allowed to remove archived bot comments")
 	allowReruns := fs.String("allow-reruns", "", "repositories allowed to retry failed Actions jobs")
@@ -54,10 +56,35 @@ func serve(ctx context.Context, dir string, args []string) error {
 	}
 	defer store.Close()
 	c := newControl(store)
-	if *repos != "" {
-		opts.Repos = strings.Split(*repos, ",")
+	store.Read(func(s *v3.State) {
+		switch err = nil; {
+		case s.Native() && !*own:
+			err = errors.New("this journal holds its own repositories, start it with --own")
+		case *own && !s.Native() && s.Imported != nil:
+			// Its requests need v2's fence and its share of the allowance.
+			err = errors.New("this journal was transferred from 2.x, run crq migrate first")
+		}
+		for _, r := range s.Repos() {
+			if *own {
+				opts.Repos = append(opts.Repos, r.Repo)
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if *takeOver && !*own {
+		return errors.New("--take-over belongs to --own")
+	}
+	if *own && (*active != "" || *repos != "") {
+		return errors.New("--own takes its repositories from the journal, without --active or --watch")
+	}
+	if *repos != "" || *own {
+		if !*own {
+			opts.Repos = strings.Split(*repos, ",")
+		}
 		opts.Secret = []byte(os.Getenv("CRQ_V3_WEBHOOK_SECRET"))
-		if err := c.startIntake(opts, *active != ""); err != nil {
+		if err := c.startIntake(opts, *active != "" || *own, connect); err != nil {
 			return err
 		}
 	}
@@ -70,13 +97,21 @@ func serve(ctx context.Context, dir string, args []string) error {
 			if !named {
 				runner = "t3"
 			}
+			if *own && ok && c.intake != nil && !c.intake.Watches(repo) {
+				fmt.Fprintf(os.Stderr, "crq-v3: --allow-autofix names %s, which this journal does not review\n", repo)
+				continue
+			}
 			if !ok || host == "" || !v3.AutomatedRunner(runner) || c.intake == nil || !c.intake.Watches(repo) || c.fixHosts[repo] != "" {
 				return errors.New("--allow-autofix needs one owner/repo@host[:t3|codex] per permitted watched repository")
 			}
 			c.fixHosts[repo], c.fixRunners[repo] = host, runner
 		}
 	}
-	if err := c.activate(ctx, dir, *active, opts.Repos, openFleet); err != nil {
+	if *own {
+		if err := c.activateNative(ctx, dir, *takeOver, connect); err != nil {
+			return err
+		}
+	} else if err := c.activate(ctx, dir, *active, opts.Repos, func() (*fleet, error) { return openFleet(connect) }); err != nil {
 		return err
 	}
 	if err := c.configureReports(ctx, *allowReports, *allowCleanup, *allowReruns); err != nil {
@@ -155,6 +190,9 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	}); err != nil && !errors.Is(err, errUnchanged) {
 		return err
 	}
+	if err := c.learnReviewers(catalog.Reviewers()); err != nil {
+		return err
+	}
 	// A missing watch flag after a restart must not convert an old GitHub
 	// snapshot into authoritative manual input.
 	if err := c.invalidate(func(j *v3.Job) bool {
@@ -181,6 +219,9 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	}
 	if c.active != nil {
 		group.Go(func() { c.sendCommands(ctx) })
+	}
+	if c.owners != nil {
+		group.Go(func() { c.followRepos(ctx) })
 	}
 	var err error
 	select {

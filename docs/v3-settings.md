@@ -1,0 +1,115 @@
+# Settings in the journal
+
+A writer started with `--own` keeps its settings in its own journal. It
+needs no v2 state. A writer transferred from v2 keeps following that
+transfer and refuses these commands until it is migrated.
+
+```sh
+crq-v3 --dir "$dir" serve --own --listen 127.0.0.1:7788
+```
+
+The first start ties the journal to this machine and directory. A copy
+elsewhere cannot act on GitHub. If you move the journal and the original is
+gone, start it once with `--take-over`.
+
+## Repositories
+
+```sh
+crq-v3 repos                               # what is reviewed, and what was removed
+crq-v3 repos add example/app               # takes effect at once
+crq-v3 repos add example/app --autofix     # and may be fixed unattended
+crq-v3 repos remove example/app --reason "archived"
+```
+
+`repos add` on a repository that is already there changes only what you name.
+
+| Option | Meaning |
+| --- | --- |
+| `--autofix`, `--autofix=false` | let a permitted worker fix it unattended |
+| `--merge squash`, `merge`, `rebase` or `off` | [merge finished pull requests](v3-merge.md) by themselves |
+
+Removing a repository keeps its history and stops new requests. Adding it
+again picks up where it left off.
+
+`repos add 'example/*'` adds every repository of that owner that you
+administer and that is not archived. New ones follow within ten minutes. A
+repository you removed stays out, and `repos remove 'example/*'` only stops
+new ones from being added. `--autofix` applies to each one it adds.
+
+When GitHub reports a new name for a repository, its settings and rules move
+to that name. One you removed stays removed under its new name, if you follow
+its owner. If you already added the new name, its own settings win.
+
+## Reviewers
+
+```sh
+crq-v3 reviewers set '*' --must-answer codex               # everywhere
+crq-v3 reviewers set example/app --must-answer codex,cubic # instead, here
+crq-v3 reviewers clear example/app                         # back to everywhere
+crq-v3 reviewers example/app                               # the result, and why
+```
+
+`reviewers set` is the complete list for that repository. Use rules for
+anything narrower. They add to the list or change it.
+
+```sh
+crq-v3 rule set risky example/app --prs 12,14 --must-answer greptile
+crq-v3 rule set docs '*' --label docs --skip coderabbit
+crq-v3 rule set turns example/app --must-answer codex --stage 1
+```
+
+The last rule asks Codex once the reviewers at stage 0 have finished.
+
+Each reviewer has its own `--deadline`. With `--on-timeout skip` or `halt` it
+limits the whole wait, so time in the queue counts: "skip CodeRabbit after 3
+hours" means three hours. Without it, the deadline is the reviewer's time to
+answer. It runs from the request and stands still while the reviewer waits for
+its allowance or a free slot. No deadline starts before the reviewer's stage
+does. The round goes on until every required reviewer has answered or run out
+of time, and a stage that times out ends it for the later ones.
+
+When rules disagree, the narrower one wins, no matter which came last:
+
+1. the named pull requests
+2. an author, branch, label or stack in one repository
+3. the same in every repository
+4. one repository
+5. everywhere
+
+Of two rules in the same group, the one that names fewer pull requests or more
+of the other conditions wins.
+
+An edit only affects the repositories its rule covers. It waits there for an
+unattended fix, a report being published or a request being sent. Someone
+fixing a pull request by hand keeps their claim and asks `next` again before
+pushing.
+
+`reviewers edit` changes how a reviewer is asked. Who it is stays fixed.
+
+| Option | Meaning |
+| --- | --- |
+| `--cents` | price of one review, needed before a `--budget-cents` rule |
+| `--slots`, `--interval` | requests at a time, and the time between them |
+| `--lease` | how long an unanswered request keeps its slot, an hour unless set |
+| `--self-start` | time to let the bot begin by itself before asking it. An optional one is then only asked where it has already taken part |
+| `--command` | the comment that asks for a review |
+| `--model`, `--effort` | a [local reviewer](v3-local-review.md) that runs on your subscription |
+
+## Accounts
+
+A notice that a reviewer cannot review marks its account out for every
+repository of that owner. Any later answer brings it back.
+
+```sh
+crq-v3 reviewers lift greptile --reason "no credits"
+crq-v3 reviewers restore greptile
+```
+
+## Filters
+
+```sh
+crq-v3 filters set --skip-authors 'dependabot[bot]' --skip-labels wip --skip-marker '<!-- skip-review -->'
+```
+
+This replaces all filters. Every pull request is read again before anything
+more is requested.

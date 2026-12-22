@@ -5,6 +5,10 @@ off until you turn it on for a repository. Set `merge` in that repository's
 settings to `merge`, `squash` or `rebase`. The journal owns the setting, so a
 writer that still follows a transfer from v2 cannot merge anything.
 
+```sh
+crq-v3 repos add example/app --merge squash   # and `off` to stop
+```
+
 Opting in is the whole permission. A merge into the default branch can start
 a deployment, publish a release or close issues. crq does not look for that,
 so only name repositories where all of it may happen unattended.

@@ -554,3 +554,39 @@ func TestCoverageSeparatesListingFromIndividualReadHealth(t *testing.T) {
 		t.Fatal("recovery lost or mutated prior snapshot")
 	}
 }
+
+func TestDiscoveredGoesFirstEvenWhenFull(t *testing.T) {
+	s, err := New(Config{Repos: []string{"acme/repo"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	for pr := 1; pr <= maxPending; pr++ {
+		s.enqueue(target{"acme/repo", pr}, false)
+	}
+	s.mu.Unlock()
+	if !s.Discovered("acme/repo", 9999) || len(s.polls.pending) != maxPending || s.polls.items.Front().Value != (target{"acme/repo", 9999}) {
+		t.Fatal("a new pull request waits behind routine rereads")
+	}
+	if !s.Discovered("acme/repo", 5) || s.polls.items.Front().Value != (target{"acme/repo", 5}) || len(s.polls.pending) != maxPending {
+		t.Fatal("one that already waited did not move up")
+	}
+}
+
+func TestRemovedRepositoryIsNotReadAgain(t *testing.T) {
+	s, err := New(Config{Repos: []string{"acme/repo"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := target{"acme/repo", 1} // taken off the queue before the removal
+	if err := s.SetRepos(nil); err != nil {
+		t.Fatal(err)
+	}
+	s.recordRead(running, nil)
+	s.retry(running, true, false)
+	if len(s.hooks.pending) != 0 || len(s.Status().Repositories) != 0 {
+		t.Fatal("still reads a removed repository", len(s.hooks.pending), s.Status().Repositories)
+	}
+}

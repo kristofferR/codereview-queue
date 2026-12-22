@@ -16,7 +16,6 @@ import (
 // A single sender owns the interval between reserving and saving an
 // outcome. If it crashes, only a matching comment can finish the receipt.
 func (c *control) sendCommands(ctx context.Context) {
-	names := slices.Sorted(maps.Keys(c.active.scope.Policy.Reviewers))
 	nextRead := map[uint64]time.Time{}
 	for ctx.Err() == nil {
 		c.mu.Lock()
@@ -32,7 +31,13 @@ func (c *control) sendCommands(ctx context.Context) {
 		c.mergeReady(ctx)
 		now := time.Now().UTC()
 		var due []v3.Command
+		var names []string
 		c.store.Read(func(s *v3.State) {
+			reviewers := s.Policy.Reviewers
+			if c.active.scope != nil {
+				reviewers = c.active.scope.Policy.Reviewers
+			}
+			names = slices.Sorted(maps.Keys(reviewers))
 			for _, cmd := range s.Commands() {
 				if now.Before(nextRead[cmd.Handoff]) {
 					continue
@@ -61,7 +66,7 @@ func (c *control) sendCommands(ctx context.Context) {
 			}
 		}
 		for _, name := range names {
-			if syncErr != nil && name == c.active.scope.Primary {
+			if syncErr != nil && c.active.sharesAccount(name) {
 				continue
 			}
 			if ctx.Err() != nil {
@@ -93,7 +98,7 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	if a := c.active; a.scope.SharedPrimary && name == a.scope.Primary {
+	if a := c.active; a.sharesAccount(name) {
 		if a.shared == nil {
 			return errors.New("shared metered writer unavailable")
 		}
@@ -137,16 +142,12 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	if cmd.RetryOf != 0 {
 		original = new(v3.Command) // missing proof must fail closed
 	}
-	spent := map[int64]bool{}
 	c.store.Read(func(s *v3.State) {
 		p = s.Jobs[cmd.Key()].Pull
 		back = s.AccountBack(cmd.Reviewer, cmd.Repo)
 		for _, old := range s.Commands() {
 			if original != nil && old.Handoff == cmd.RetryOf {
 				*original = old
-			}
-			if old.Outcome != nil && old.Outcome.CommentID > 0 {
-				spent[old.Outcome.CommentID] = true
 			}
 		}
 	})
@@ -155,7 +156,10 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 		Receipt: cmd.Receipt, RetryOf: original, ReservedAt: cmd.ReservedAt, Expected: &p, BaseHead: p.BaseHead,
 		After: cmd.After, ConfirmationAfter: cmd.ConfirmationAfter, StartedAt: cmd.StartedAt,
 		AccountBack: back, SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
-		Spent: func(id int64) bool { return spent[id] || a.scope.Jobs[cmd.Key()].HasCommand(id) },
+		Spent: func(id int64) (spent bool) {
+			c.store.Read(func(s *v3.State) { spent = s.AlreadyPosted(cmd.Key(), id) })
+			return spent
+		},
 		SummaryAllowed: func(summary v3.ReviewSummary, after time.Time) bool {
 			var allowed bool
 			c.store.Read(func(s *v3.State) { allowed = s.SummaryAllowed(cmd.Key(), summary, after) })
@@ -164,7 +168,7 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	}
 	var result dispatch.Result
 	var err error
-	shared := a.scope.SharedPrimary && cmd.Reviewer == a.scope.Primary
+	shared := a.sharesAccount(cmd.Reviewer)
 	if shared && (a.shared == nil || a.shared.reload) {
 		return errors.New("shared metered writer unavailable")
 	}
@@ -188,7 +192,7 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 			err = checkErr
 			result = dispatch.Result{Status: dispatch.Blocked, Reason: "writer ownership or configured reviewer unavailable"}
 		} else {
-			job.Mode, job.SelfHealGrace = string(reviewer.Trigger), reviewer.SelfHealGrace
+			job.Mode, job.SelfHealGrace = reviewer.mode, reviewer.grace
 			result, err = dispatch.Execute(ctx, a.client, job, func() error {
 				current, err := a.reviewer(ctx, cmd)
 				if err != nil {

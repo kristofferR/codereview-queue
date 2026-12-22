@@ -94,7 +94,7 @@ func (s *Scheduler) Webhook() http.Handler {
 		}
 		repo := strings.ToLower(p.Repository.Name)
 		refs := p.targets(r.Header.Get("X-GitHub-Event"))
-		if !s.allowed[repo] || len(refs) == 0 {
+		if !s.Watches(repo) || len(refs) == 0 {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

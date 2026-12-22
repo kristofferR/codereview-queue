@@ -833,6 +833,11 @@ func (s *State) admit(d *Decision, status *ReviewerStatus, e effective, now time
 			return
 		}
 	}
+	if j := s.Jobs[d.Pull.Key()]; s.Native() && cfg.SelfStart > 0 && status.Mode == "optional" && !s.takesPart(j, name) {
+		// Nothing waits for it, and it may not be meant to review this one.
+		status.Status, status.Reason = "observing", "optional and starts by itself, asked only where it has taken part"
+		return
+	}
 	if s.Native() && cfg.SelfStart > 0 && status.RequestedAt.IsZero() {
 		if until := s.askAfter(s.Jobs[d.Pull.Key()].Rounds[d.Pull.Head], name); now.Before(until) {
 			status.Status, status.Window, status.RetryAfter = "cooldown", "time to start by itself", until

@@ -86,6 +86,20 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	if err != nil {
 		return err
 	}
+	// After a rename the checkout still has the old name in its remote.
+	checkout := func() (agentCheckout, error) {
+		l, err := agentLocal(ctx)
+		if slices.Contains(v.Formerly, l.repo) {
+			l.repo = v.Pull.Repo
+		}
+		return l, err
+	}
+	if slices.Contains(v.Formerly, q.Get("repo")) {
+		q.Set("repo", v.Pull.Repo)
+	}
+	if slices.Contains(v.Formerly, local.repo) {
+		local.repo = v.Pull.Repo
+	}
 	if v.Pull.Repo != q.Get("repo") || v.Pull.PR < 1 || o.PR != 0 && v.Pull.PR != o.PR || o.PR == 0 && v.Pull.Branch != local.branch {
 		return errors.New("writer reply did not match the requested pull request")
 	}
@@ -147,7 +161,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 				if err != nil {
 					return err
 				}
-				if again, err := agentLocal(ctx); err != nil || again != local {
+				if again, err := checkout(); err != nil || again != local {
 					return reportBlocked("checkout changed during verification, rerun next")
 				}
 			}
@@ -158,7 +172,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			if release || cmd == "dismiss" {
 				return printJSON(out, v.feedback())
 			}
-			if again, err := agentLocal(ctx); err != nil || again != local {
+			if again, err := checkout(); err != nil || again != local {
 				return reportBlocked("checkout changed during verification, rerun next")
 			}
 			// The GitHub refresh may have taken a while. Only release after
@@ -173,7 +187,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 				// A new review may have beaten the acknowledgement. Claim
 				// it through the normal verification path on the new head.
 				if v.Action == "fix" && v.Receipt == 0 && v.Work != nil && v.Work.Pushed && v.Work.Acknowledged {
-					if again, err := agentLocal(ctx); err != nil || again != local {
+					if again, err := checkout(); err != nil || again != local {
 						return reportBlocked("checkout changed after acknowledgement, rerun next without the old receipt")
 					}
 					continue
@@ -191,7 +205,10 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 		if err != nil {
 			return err
 		}
-		local, localErr = agentLocal(ctx)
+		if slices.Contains(v.Formerly, initial.repo) {
+			initial.repo = v.Pull.Repo
+		}
+		local, localErr = checkout()
 	}
 }
 

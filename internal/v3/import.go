@@ -38,7 +38,9 @@ type Import struct {
 }
 
 type ImportedJob struct {
-	Hold              bool              `json:"hold,omitempty"`
+	Hold bool `json:"hold,omitempty"`
+	// HoldReason is why. Imports before a snapshot left it in the v2 state.
+	HoldReason        string            `json:"hold_reason,omitempty"`
 	HoldSHA256        string            `json:"hold_sha256,omitempty"`
 	Uncertain         bool              `json:"uncertain,omitempty"`
 	ReviewedHeads     []string          `json:"reviewed_heads,omitempty"`
@@ -221,7 +223,7 @@ func (s *State) importJob(j *Job, p Pull) {
 	old := s.prior(p.Key())
 	j.ReviewedHeads = len(old.ReviewedHeads)
 	if old.Hold {
-		j.Hold = "preserved v2 hold, inspect the frozen export before releasing"
+		j.Hold = cmp.Or(old.HoldReason, "preserved v2 hold, inspect the frozen export before releasing")
 	}
 	if old.Uncertain {
 		j.Hold = ImportedCommandHold
@@ -518,7 +520,7 @@ func (s *State) extendCooldown(name string, until time.Time) {
 	if s.Native() {
 		s.limits[name] = append(s.trimmed(s.limits[name]), span{s.Now, until})
 	}
-	if s.Imported == nil || name != s.Imported.Primary {
+	if name != s.v2Primary() {
 		return
 	}
 	for _, j := range s.Jobs {
@@ -542,7 +544,7 @@ func (s *State) updateEarlyReview(j *Job, r *Round) {
 		return
 	}
 	_, waived := s.summaryOnlyPrimary(j, e, s.Now)
-	primary := s.Imported.Primary
+	primary := s.v2Primary()
 	gate := e.reviewers[primary]
 	for name, sel := range e.reviewers {
 		if name == primary || sel.Mode == "off" || e.windowFor(name).duration == 0 {
@@ -589,7 +591,7 @@ func (s *State) plannedDeadline(r *Round, name string, window Duration) time.Tim
 	if w == nil {
 		return end
 	}
-	if name == s.Imported.Primary {
+	if name == s.v2Primary() {
 		return w.primary.Add(time.Duration(window))
 	}
 	// A lost POST can be adopted after a pause ended. A completed check

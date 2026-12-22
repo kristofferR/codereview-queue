@@ -63,7 +63,8 @@ head's review separately.
 
 [Stack updates](v3-stacks.md),
 [comment cleanup and CI reruns](v3-reports.md) have separate permissions.
-PR merges remain operator decisions.
+PR merges remain operator decisions unless a repository opts in to
+[automatic merging](v3-merge.md).
 
 ## Scope of the rewrite
 

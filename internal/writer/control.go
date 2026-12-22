@@ -27,7 +27,8 @@ type control struct {
 	propagate  map[string]bool
 	active     *authority
 	reports    reportPermissions
-	reporting  sync.Map // PR key while applying or reconciling an action
+	mergeNext  map[string]time.Time // per PR, when the sender looks at its merge again
+	reporting  sync.Map             // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
 	// refused holds each reviewer's standing dispatch refusal. It is the
@@ -222,6 +223,7 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	c.store.Read(func(s *v3.State) {
 		d, err = s.Why(repo, pr, time.Now().UTC())
 		c.dispatchStatus(&d)
+		c.noteMerge(s, &d, time.Now().UTC())
 	})
 	return d, err
 }
@@ -308,6 +310,7 @@ func (c *control) reads(mux *http.ServeMux) {
 			for i := range view.Jobs {
 				d := &view.Jobs[i]
 				c.dispatchStatus(d)
+				c.noteMerge(s, d, now)
 				if c.propagate[d.Pull.Repo] && d.RestackOnto != nil {
 					if plan, err := s.PlanStack(d.Pull.Target, now); err == nil && plan.Host == d.AutofixHost && plan.Runner == d.AutofixRunner {
 						d.StackPlan = &plan
@@ -428,7 +431,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {

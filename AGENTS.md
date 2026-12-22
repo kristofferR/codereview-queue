@@ -25,6 +25,9 @@ import, agent routes and rollback. `internal/v3/dispatch` performs the final
 checks through the gateway and sends at most once per durable reservation.
 Recover an uncertain command by reading the authenticated receipt. Never
 resend it. Preserve the entire stopped writer directory for rollback.
+[Automatic merges](docs/v3-merge.md) are off until a repository opts in.
+`internal/v3/merge.go` holds every rule, and the gateway reads the pull
+request again before it asks GitHub once for one exact commit.
 Only explicitly shared agent routes can use the authenticated HTTPS
 gateway from another host. Keep administrative and worker operations local.
 

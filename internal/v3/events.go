@@ -189,6 +189,7 @@ type Event struct {
 	Delivery    *Delivery      `json:"delivery,omitempty"`
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
+	Merge       *Merge         `json:"merge,omitempty"`
 	RequestID   string         `json:"request_id,omitempty"`
 	ReviewBase  string         `json:"review_base,omitempty"`
 	Review      *Review        `json:"review,omitempty"`
@@ -372,6 +373,7 @@ type Job struct {
 	Hold          string
 	v2Repaired    bool
 	lastReport    int             // one-based index into the writer's report history
+	merge         *MergeRecord    // the latest automatic merge
 	propagated    map[string]bool // a rewind cannot rearm either tip of a spent grant
 	childGrant    *Work           // still reserved if a new observation removes the stack
 	lastStack     *Work           // inspect the last grant even after a new fix starts
@@ -725,7 +727,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
+	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Repo != nil, e.ReviewerEdit != nil, e.Filters != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
@@ -770,6 +772,8 @@ func (s *State) Check(e Event) error {
 		return s.checkReport(*e.Report, e.At, 0)
 	case e.Reported != nil:
 		return s.checkReported(*e.Reported)
+	case e.Merge != nil:
+		return s.checkMerge(*e.Merge, e.At, e.Version)
 	case e.Propagation != nil:
 		if e.Version < 8 {
 			return fmt.Errorf("stack propagation requires journal version 8 or later")
@@ -785,6 +789,9 @@ func (s *State) Check(e Event) error {
 		}
 		if owner := s.workOwner(j.Pull); owner != nil && owner.publishing(e.At) {
 			return fmt.Errorf("publication already in progress on %s, recheck after the push", owner.Key())
+		}
+		if j.merging() && !h.Release {
+			return fmt.Errorf("%s is already being merged automatically, a hold cannot stop it any more", j.Pull.Key())
 		}
 		if h.ReconciledV2 || h.CancelPrior != "" {
 			return s.checkV2Reconciliation(j, h)
@@ -991,6 +998,8 @@ func (s *State) Accept(e Event) uint64 {
 		s.reserveReport(*e.Report)
 	case e.Reported != nil:
 		s.acceptReported(*e.Reported)
+	case e.Merge != nil:
+		s.acceptMerge(*e.Merge)
 	case e.Propagation != nil:
 		s.acceptPropagation(*e.Propagation)
 	case e.Work != nil:
@@ -1249,6 +1258,8 @@ func (s *State) about(e Event) string {
 		return e.Report.Key()
 	case e.Reported != nil:
 		return s.reportRecord(e.Reported.Digest).Grant.Key()
+	case e.Merge != nil:
+		return e.Merge.Key()
 	case e.Review != nil:
 		return e.Review.Key()
 	case e.Resolve != nil:

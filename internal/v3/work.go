@@ -212,6 +212,9 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string, version
 	if s.PendingReport(target.Key()) != nil {
 		return errors.New("reconcile the outstanding report action before fixing this PR")
 	}
+	if j.mergedHead() {
+		return errors.New("this commit is being merged automatically")
+	}
 	if j.Pull.Target != target {
 		return errors.New("fix requires the current head")
 	}

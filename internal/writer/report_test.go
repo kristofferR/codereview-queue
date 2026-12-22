@@ -24,7 +24,6 @@ import (
 )
 
 const reportHead = "1234567890123456789012345678901234567890"
-const modelName = "Example Model Pro"
 const privateDiagnostic = "private diagnostic omitted from public reports"
 
 type testReportWriter struct {
@@ -199,8 +198,8 @@ func TestReportPermissions(t *testing.T) {
 	dir := t.TempDir()
 	g := new(testReportWriter)
 	c, stop := g.start(t, dir, "", "", "")
-	preview := reportChoice(t, reportCLI(t, dir, false, "--model", modelName), report.Create, false)
-	reportCLI(t, dir, true, "--model", modelName, "--apply", preview.Digest)
+	preview := reportChoice(t, reportCLI(t, dir, false), report.Create, false)
+	reportCLI(t, dir, true, "--apply", preview.Digest)
 	rec := httptest.NewRecorder()
 	c.web("local").ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "http://local/api/report", strings.NewReader("{}")))
 	if rec.Code == http.StatusOK || g.calls.Load() != 0 {
@@ -211,15 +210,9 @@ func TestReportPermissions(t *testing.T) {
 	}
 	stop()
 	_, stop = g.start(t, dir, "o/r", "", "")
-	without := reportChoice(t, reportCLI(t, dir, false), report.Create, false)
-	if !without.RequiresModel {
-		t.Fatal("missing attribution not flagged")
-	}
-	reportCLI(t, dir, true, "--apply", without.Digest)
-	reportCLI(t, dir, true, "--model", "example-model-pro")
-	reportCLI(t, dir, true, "--model", modelName, "--apply", preview.Digest, "--confirm", preview.Digest)
-	reportCLI(t, dir, true, "--model", "Example Model Fast", "--apply", preview.Digest)
-	approved := reportChoice(t, reportCLI(t, dir, false, "--model", modelName), report.Create, true)
+	reportCLI(t, dir, true, "--apply", preview.Digest, "--confirm", preview.Digest)
+	reportCLI(t, dir, true, "--model", "Example Model")
+	approved := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
 	payload, err := json.Marshal(v3.Event{Report: &approved.ReportGrant})
 	if err != nil {
 		t.Fatal(err)
@@ -227,10 +220,10 @@ func TestReportPermissions(t *testing.T) {
 	if err := run(t.Context(), []string{"--dir", dir, "event", string(payload)}, nil, io.Discard); err == nil {
 		t.Fatal("generic event endpoint bypassed report authorization")
 	}
-	if !strings.HasPrefix(approved.Body, "> [!NOTE]\n> 🤖 **"+modelName+" responding on behalf of Kristoffer**\n\n") || !strings.Contains(approved.Body, "Published&#32;review") {
-		t.Fatal("missing attribution or evidence")
+	if !strings.HasPrefix(approved.Body, "<!-- crq:v3:summary ") || !strings.Contains(approved.Body, "Published&#32;review") {
+		t.Fatal("missing evidence, or attributed a report no model wrote")
 	}
-	v := reportCLI(t, dir, false, "--model", modelName, "--apply", approved.Digest)
+	v := reportCLI(t, dir, false, "--apply", approved.Digest)
 	if v.Result == nil || v.Result.Status != report.Confirmed || v.Result.SummaryID != 711 || g.calls.Load() != 1 {
 		t.Fatalf("summary not confirmed: %+v", v)
 	}
@@ -255,12 +248,8 @@ func TestReportRecovery(t *testing.T) {
 			g := &testReportWriter{ci: kind == report.Rerun}
 			g.lose = true
 			_, stop := g.start(t, dir, "o/r", "", "o/r")
-			model := []string{"--model", modelName}
-			if g.ci {
-				model = nil
-			}
-			a := reportChoice(t, reportCLI(t, dir, false, model...), kind, true)
-			args := append(model, "--apply", a.Digest)
+			a := reportChoice(t, reportCLI(t, dir, false), kind, true)
+			args := []string{"--apply", a.Digest}
 			v := reportCLI(t, dir, true, args...)
 			if v.Result == nil || v.Result.Status != report.Uncertain || v.Receipt == 0 {
 				t.Fatalf("ambiguous result lost: %+v", v)
@@ -268,7 +257,7 @@ func TestReportRecovery(t *testing.T) {
 			reportCLI(t, dir, true, args...)
 			stop()
 			data, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
-			if err != nil || bytes.Contains(data, []byte("responding on behalf")) {
+			if err != nil || bytes.Contains(data, []byte("## Review status")) {
 				t.Fatalf("journal retained report body: %v", err)
 			}
 			g.start(t, dir, "", "", "")
@@ -286,7 +275,7 @@ func TestReportRecovery(t *testing.T) {
 					t.Fatal("read recovery did not confirm exactly once")
 				}
 			}
-			for _, action := range reportCLI(t, dir, false, model...).Actions {
+			for _, action := range reportCLI(t, dir, false).Actions {
 				if action.Kind == kind {
 					t.Fatal("completed report offered again")
 				}
@@ -299,18 +288,18 @@ func TestReportRevocation(t *testing.T) {
 	dir := t.TempDir()
 	g := new(testReportWriter)
 	g.start(t, dir, "o/r", "", "")
-	a := reportChoice(t, reportCLI(t, dir, false, "--model", modelName), report.Create, true)
+	a := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
 	g.revokeAt.Store(g.checks.Load() + 2)
-	v := reportCLI(t, dir, true, "--model", modelName, "--apply", a.Digest)
+	v := reportCLI(t, dir, true, "--apply", a.Digest)
 	if v.Result == nil || v.Result.Status != report.Blocked || g.calls.Load() != 0 {
 		t.Fatalf("revoked grant sent: %+v", v)
 	}
-	b := reportChoice(t, reportCLI(t, dir, false, "--model", modelName), report.Create, true)
+	b := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
 	if a.Digest == b.Digest || b.Previous != v.Receipt {
 		t.Fatal("stale approval reused")
 	}
-	reportCLI(t, dir, true, "--model", modelName, "--apply", a.Digest)
-	reportCLI(t, dir, false, "--model", modelName, "--apply", b.Digest)
+	reportCLI(t, dir, true, "--apply", a.Digest)
+	reportCLI(t, dir, false, "--apply", b.Digest)
 	if g.calls.Load() != 1 {
 		t.Fatal("did not send exactly once")
 	}
@@ -340,7 +329,7 @@ func TestReportTargetScope(t *testing.T) {
 		dir := t.TempDir()
 		g := new(testReportWriter)
 		c, _ := g.start(t, dir, "o/r", "", "")
-		a := reportChoice(t, reportCLI(t, dir, false, "--model", modelName), report.Create, true)
+		a := reportChoice(t, reportCLI(t, dir, false), report.Create, true)
 		g.onRead = func() error {
 			d, err := c.current("o/r", 1)
 			if err != nil {
@@ -351,7 +340,7 @@ func TestReportTargetScope(t *testing.T) {
 			p.Title = "fresh input"
 			return c.store.Apply(v3.Event{Pull: &p, Snapshot: true})
 		}
-		v := reportCLI(t, dir, pr == 1, "--model", modelName, "--apply", a.Digest)
+		v := reportCLI(t, dir, pr == 1, "--apply", a.Digest)
 		if pr == 1 && g.calls.Load() != 0 || pr == 2 && (v.Result == nil || g.calls.Load() != 1) {
 			t.Fatalf("snapshot on PR %d, sent %d", pr, g.calls.Load())
 		}
@@ -362,7 +351,7 @@ func TestReportConcurrentApply(t *testing.T) {
 	dir := t.TempDir()
 	g := &testReportWriter{ci: true, denyWorkflow: true, sending: make(chan struct{}), resume: make(chan struct{})}
 	g.start(t, dir, "o/r", "", "o/r")
-	preview := reportCLI(t, dir, false, "--model", modelName)
+	preview := reportCLI(t, dir, false)
 	a := reportChoice(t, preview, report.Create, true)
 	if !preview.RerunsUnavailable || len(preview.Actions) != 1 {
 		t.Fatal("an inaccessible workflow should suppress only the rerun")
@@ -371,7 +360,7 @@ func TestReportConcurrentApply(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, []string{"--dir", dir, "report", "o/r", "1", "--model", modelName, "--apply", a.Digest}, nil, io.Discard)
+		done <- run(ctx, []string{"--dir", dir, "report", "o/r", "1", "--apply", a.Digest}, nil, io.Discard)
 	}()
 	select {
 	case <-g.sending:
@@ -393,7 +382,7 @@ func TestReportConcurrentApply(t *testing.T) {
 	g.mu.Lock()
 	g.replies = g.replies[:1]
 	g.mu.Unlock()
-	reportCLI(t, dir, true, "--model", modelName, "--apply", a.Digest)
+	reportCLI(t, dir, true, "--apply", a.Digest)
 	close(g.resume)
 	if err := <-done; err != nil || g.calls.Load() != 1 {
 		t.Fatalf("expected one accepted action, got %d, %v", g.calls.Load(), err)

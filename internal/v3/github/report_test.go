@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -94,8 +96,16 @@ func TestReportSnapshotRequiresCompleteStableIssueComments(t *testing.T) {
 	page := func(p fields) fields { return pr(p)["comments"].(fields) }
 	page(first)["totalCount"], page(last)["totalCount"] = 2, 2
 	page(first)["pageInfo"] = fields{"hasNextPage": true, "endCursor": "next"}
+	maps.Copy(pr(first), fields{"baseRefName": "main", "changedFiles": 1, "additions": 4, "deletions": 2,
+		"files":   fields{"nodes": []fields{{"path": "a.go", "changeType": "MODIFIED", "additions": 4, "deletions": 2}}},
+		"commits": fields{"totalCount": 9, "nodes": []fields{{"commit": fields{"oid": head, "messageHeadline": "fix: a"}}}}})
 	c := &reportFake{pages: []fields{first, last}}
 	live, err := ReadReport(t.Context(), c, reportTarget)
+	want := &report.Change{Base: "main", Files: 1, Additions: 4, Deletions: 2, Commits: 9,
+		Paths: []report.File{{Path: "a.go", Kind: "MODIFIED", Additions: 4, Deletions: 2}}, Latest: []report.Commit{{Head: head, Title: "fix: a"}}}
+	if !reflect.DeepEqual(live.Change, want) {
+		t.Fatalf("incorrect change summary: %+v", live.Change)
+	}
 	if err != nil || !live.Complete || !live.Verified || len(live.Comments) != 2 || !live.Comments[0].Bot ||
 		live.Comments[0].Author != "reviewer[bot]" || live.Comments[1].ID != 5423123456 || !live.Comments[1].Owner {
 		t.Fatalf("incorrect viewer, pagination or author: %+v %v", live, err)
@@ -128,7 +138,7 @@ func reportPreview(t *testing.T, s *v3.State, c *reportFake, now time.Time) []re
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := report.PlanAs(s, live, now, "Example Model")
+	p, err := report.Plan(s, live, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,8 +157,8 @@ func TestReportCreateAndUpdateRequireStableApprovalAndReadOnlyRecovery(t *testin
 	c := &reportFake{pages: []fields{reportPage()}}
 	first := reportPreview(t, s, c, at)[0]
 	later := reportPreview(t, s, c, at.Add(29*time.Minute))[0]
-	if first.Kind != report.Create || first.Digest == "" || first != later || !strings.HasPrefix(first.Body, "> [!NOTE]\n> 🤖 **Example Model responding on behalf of Kristoffer**\n\n<!-- crq:v3:summary ") {
-		t.Fatal("attribution or digest changed with an unchanged decision")
+	if first.Kind != report.Create || first.Digest == "" || first != later || !strings.HasPrefix(first.Body, "<!-- crq:v3:summary ") {
+		t.Fatal("digest changed with an unchanged decision")
 	}
 	if expired := reportPreview(t, s, c, at.Add(31*time.Minute))[0]; expired.Digest == first.Digest {
 		t.Fatal("deadline passed without invalidating the old approval")
@@ -162,21 +172,6 @@ func TestReportCreateAndUpdateRequireStableApprovalAndReadOnlyRecovery(t *testin
 		t.Fatal("offline plan admitted to the operational path")
 	}
 	approve := func() error { return nil }
-	live, err := ReadReport(t.Context(), c, reportTarget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, err := report.Plan(s, live, at)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unattributed, err := PreviewReport(t.Context(), c, live, plain)
-	if err != nil || len(unattributed) != 1 {
-		t.Fatalf("preview without attribution failed: %v", err)
-	}
-	if r, _ := ApplyReport(t.Context(), c, unattributed[0], approve); r.Status != report.Blocked {
-		t.Fatal("unattributed comment sent")
-	}
 	tampered := first
 	tampered.Actor = "different"
 	if r, _ := ApplyReport(t.Context(), c, tampered, approve); r.Status != report.Blocked {

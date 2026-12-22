@@ -28,7 +28,7 @@ const importedHold = "preserved v2 hold, inspect the frozen export before releas
 func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.Snapshot, error) {
 	out := &v3.Snapshot{
 		Version: v3.JournalVersion, Now: now.UTC(), Filters: set.Filters,
-		Repos: map[string]v3.RepoSettings{}, Prior: maps.Clone(hist.Jobs),
+		Repos: map[string]v3.RepoSettings{}, Renames: maps.Clone(set.Renames), Prior: maps.Clone(hist.Jobs),
 		Usage: map[string]int64{}, Until: map[string]time.Time{}, Last: map[string]time.Time{}, Receipts: map[string]v3.Receipt{},
 		Outages: map[string]v3.Outage{}, Returns: map[string]time.Time{}, Answered: maps.Clone(hist.Answered), Noticed: maps.Clone(hist.Noticed),
 	}

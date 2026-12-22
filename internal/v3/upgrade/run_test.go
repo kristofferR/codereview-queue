@@ -52,8 +52,9 @@ func TestRunPreviewsThenWritesOnce(t *testing.T) {
 	b.save(dirs[1])
 	state, err := json.Marshal(object{"v": 7, "rev": 3,
 		// o/plain never left 2.x, and its review is still running.
-		"rounds": object{"o/plain#4": object{"repo": "o/plain", "pr": 4, "head": "abcdef123", "phase": "reviewing", "command_id": 9, "fired_at": at(1)}},
-		"holds":  object{"o/plain#5": object{"reason": "wait for the design"}},
+		"rounds":       object{"o/plain#4": object{"repo": "o/plain", "pr": 4, "head": "abcdef123", "phase": "reviewing", "command_id": 9, "fired_at": at(1)}},
+		"repo_aliases": object{"o/plane": "o/plain"},
+		"holds":        object{"o/plain#5": object{"reason": "wait for the design"}},
 		"enrolled": object{
 			"o/a":     object{"enabled": false, "reason": fencePrefix + a.state.Imported.FenceID},
 			"o/b":     object{"enabled": false, "reason": fencePrefix + b.state.Imported.FenceID},
@@ -122,7 +123,7 @@ func TestRunPreviewsThenWritesOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.Read(func(s *v3.State) {
-		if !s.Native() || !s.Owns("o/a") || !s.Owns("o/plain") || s.Owns("o/off") || len(s.Jobs) != 2 || len(s.PendingReviews()) != 1 {
+		if s.CurrentRepo("o/plane") != "o/plain" || !s.Native() || !s.Owns("o/a") || !s.Owns("o/plain") || s.Owns("o/off") || len(s.Jobs) != 2 || len(s.PendingReviews()) != 1 {
 			t.Errorf("new journal: %+v", s.Repos())
 		}
 	})

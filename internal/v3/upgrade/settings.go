@@ -32,6 +32,7 @@ type Settings struct {
 	// listed, except the ones in Excluded.
 	Owners   []string
 	Excluded map[string]string // repository to reason
+	Renames  map[string]string // old name to current, for checkouts that keep the old one
 	// Quiet are reviewers 2.x never asked where they were optional, although
 	// it asks them elsewhere.
 	Quiet    []string
@@ -496,6 +497,12 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 			if owner, _, _ := strings.Cut(repo, "/"); contains(s.Owners, owner) {
 				listed[repo] = true
 			}
+		}
+	}
+	s.Renames = map[string]string{}
+	for old, current := range st.Aliases {
+		if _, reused := listed[old]; !reused && v3.ValidRepo(old) && v3.ValidRepo(current) && old != current {
+			s.Renames[old] = current
 		}
 	}
 	excluded := split(strings.ToLower(e["CRQ_EXCLUDE"]))

@@ -49,6 +49,7 @@ type Pull struct {
 	License         string   `json:"license,omitempty"`
 	Approved        []string `json:"approved,omitempty"`
 	Closed          bool     `json:"closed,omitempty"`
+	Merged          bool     `json:"merged,omitempty"` // closed for good, GitHub cannot reopen it
 	Draft           bool     `json:"draft,omitempty"`
 	Merge           string   `json:"merge,omitempty"` // ready, wait, fix or blocked
 	Reason          string   `json:"reason,omitempty"`
@@ -377,6 +378,7 @@ type Job struct {
 	readTimed     bool
 	ReviewedHeads int
 	Updated       time.Time
+	changed       time.Time // last event of any kind, not only a new observation
 	Revision      uint64
 	Unverified    bool
 	History       []Review
@@ -827,6 +829,9 @@ func (s *State) Check(e Event) error {
 		if p.ChangedPaths != nil && (e.Version < 14 || !ValidChangedPaths(p.ChangedPaths)) {
 			return fmt.Errorf("expected a complete changed file list at journal version 14 or later")
 		}
+		if p.Merged && (e.Version < 21 || !p.Closed) {
+			return fmt.Errorf("a merged pull request is closed and needs journal version 21 or later")
+		}
 		switch p.Merge {
 		case "", "ready", "wait", "fix", "blocked":
 		default:
@@ -1213,10 +1218,44 @@ func (s *State) Accept(e Event) uint64 {
 		j.Rounds[e.Resolve.Head].legacyPass = nil
 		s.confirm(j)
 	}
+	if j := s.Jobs[s.about(e)]; j != nil {
+		j.changed = s.Now
+	}
 	if s.Native() {
 		s.noteBusy()
 	}
 	return s.Seq
+}
+
+// about names the pull request an accepted event changed, if it is one.
+func (s *State) about(e Event) string {
+	switch {
+	case e.Pull != nil:
+		return e.Pull.Key()
+	case e.Request != nil:
+		return e.Request.Key()
+	case e.Reserve != nil:
+		return e.Reserve.Key()
+	case e.Delivery != nil:
+		return s.commands[e.Delivery.Handoff].Key()
+	case e.Report != nil:
+		return e.Report.Key()
+	case e.Reported != nil:
+		return s.reportRecord(e.Reported.Digest).Grant.Key()
+	case e.Review != nil:
+		return e.Review.Key()
+	case e.Resolve != nil:
+		return e.Resolve.Key()
+	case e.Prioritize != nil:
+		return e.Prioritize.Key()
+	case e.Hold != nil:
+		return e.Hold.Key()
+	case e.Work != nil:
+		return e.Work.Key()
+	case e.Propagation != nil:
+		return e.Propagation.Key()
+	}
+	return ""
 }
 
 // Finite handoffs keep their lease. A temporary exemption only reserves

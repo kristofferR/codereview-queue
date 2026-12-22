@@ -15,7 +15,7 @@ import (
 )
 
 // restored sends a state through the written form of its snapshot, as a
-// journal that starts with one does, and fails unless nothing at all was lost. A decision
+// trimmed journal does, and fails unless nothing at all was lost. A decision
 // reads only the state, so an equal state decides equally at any later time.
 func restored(t testing.TB, s *State) *State {
 	t.Helper()
@@ -211,6 +211,7 @@ func TestSnapshotContinuesEveryTrace(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkTrace(t, data, 0, 1<<30)
+			checkTrimmed(t, data, 0, 1<<30)
 		})
 	}
 }
@@ -232,7 +233,313 @@ func TestSnapshotContinuesPrivateJournals(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%d", filepath.Base(filepath.Dir(file)), part), func(t *testing.T) {
 				t.Parallel()
 				checkTrace(t, data, max(0, part*n/4-1), (part+1)*n/4)
+				checkTrimmed(t, data, max(0, part*n/4-1), (part+1)*n/4)
 			})
+		}
+	}
+}
+
+// checkTrimmed runs a second state that is trimmed every few records beside
+// the replayed one. Whatever still matters must stay the same: each later
+// record is accepted, open pull requests decide alike, and nothing that was
+// spent, sent or reserved is forgotten. Old journals never recorded a merge,
+// so a pull request that stays closed counts as merged long ago.
+func checkTrimmed(t *testing.T, data []byte, from, to int) {
+	t.Helper()
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	events := make([]Event, len(lines))
+	reopens := map[string]int{} // last record that shows it open
+	for i, line := range lines {
+		if err := Decode(line, &events[i]); err != nil {
+			t.Fatal(err)
+		}
+		if p := events[i].Pull; p != nil && !p.Closed {
+			reopens[p.Key()] = i
+		}
+	}
+	var trimmed *State
+	i, dropped := -1, 0
+	_, err := ReplayEach(bytes.NewReader(data), func(s *State) error {
+		if i++; i < from || i >= to || events[i].Version == 0 {
+			return nil
+		}
+		if trimmed == nil {
+			trimmed = restored(t, s)
+		} else {
+			if err := trimmed.Check(events[i]); err != nil {
+				t.Fatalf("trimmed state refused record %d: %v", i+1, err)
+			}
+			trimmed.Accept(events[i])
+		}
+		for key, j := range trimmed.Jobs {
+			if j.Pull.Closed && !j.Unverified && reopens[key] < i {
+				j.Pull.Merged, j.changed = true, time.Time{}
+			}
+		}
+		if i%7 == 0 {
+			n, err := trimmed.Snapshot()
+			if err != nil {
+				return err
+			}
+			before := len(n.Jobs)
+			n.Trim()
+			dropped += before - len(n.Jobs)
+			if trimmed, err = decodeSnapshot(t, n).Restore(); err != nil {
+				return err
+			}
+		}
+		if i%3 != 0 {
+			return nil
+		}
+		for _, later := range []time.Duration{0, time.Hour} {
+			at := s.Now.Add(later)
+			for key, j := range s.Jobs {
+				if j.Pull.Closed {
+					continue
+				}
+				a, _ := s.Why(j.Pull.Repo, j.Pull.PR, at)
+				b, err := trimmed.Why(j.Pull.Repo, j.Pull.PR, at)
+				if err != nil || !reflect.DeepEqual(a, b) {
+					t.Fatalf("record %d: %s was\n%+v\nnow %v\n%+v", i+1, key, a, err, b)
+				}
+			}
+			for name := range s.Policy.Reviewers {
+				if a, b := s.NextCommand(name, at), trimmed.NextCommand(name, at); !reflect.DeepEqual(a, b) {
+					t.Fatalf("record %d: next %s command was %+v, now %+v", i+1, name, a, b)
+				}
+				if a, b := s.occupied(at)[name], trimmed.occupied(at)[name]; a != b {
+					t.Fatalf("record %d: %s slots were %+v, now %+v", i+1, name, a, b)
+				}
+			}
+		}
+		if s.Seq != trimmed.Seq || !reflect.DeepEqual(s.Usage, trimmed.Usage) || !reflect.DeepEqual(s.Last, trimmed.Last) ||
+			!reflect.DeepEqual(s.Until, trimmed.Until) || !reflect.DeepEqual(s.weeklyFires, trimmed.weeklyFires) {
+			t.Fatalf("record %d: spend or cooldowns changed", i+1)
+		}
+		for id, c := range s.commands {
+			if _, kept := trimmed.commands[id]; !kept && c.Unconfirmed() {
+				t.Fatalf("record %d: lost the unconfirmed send %d", i+1, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("retired %d pull requests", dropped)
+}
+
+func trimmed(t *testing.T, s *State) *State {
+	t.Helper()
+	n, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Trim()
+	next, err := decodeSnapshot(t, n).Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func TestTrimRetiresOnlySettledMergedPullRequests(t *testing.T) {
+	full := strings.Repeat("a", 40)
+	target := Target{"o/r", 1, full}
+	req := Request{target, "bot"}
+	merged := Pull{Target: target, HeadRepo: "o/r", Closed: true, Merged: true}
+	closed := merged
+	closed.Merged = false
+	open := closed
+	open.Closed, open.Merge = false, "ready"
+	second := open
+	second.PR = 2
+	fence := func() *Import {
+		m := pilotSeed()
+		m.FenceID, m.WriterHost, m.PrimaryEpoch = "pilot", "host", 1
+		m.Policy.Reviewers["bot"] = Reviewer{Login: "bot[bot]", Command: "review", Slots: 1}
+		return &m
+	}
+	shared := fence()
+	shared.PrimaryEpoch, shared.SharedPrimary, shared.InflightTimeout = 0, true, Duration(time.Hour)
+	quiet := Event{At: base.Add(KeepMerged + time.Hour), Tick: true}
+	posted := func(status string) *Delivery {
+		return &Delivery{Handoff: 3, Status: status, CommentID: 7, Actor: "me", CreatedAt: base.Add(30 * time.Second)}
+	}
+	manual := func(action string, receipt uint64) *WorkEvent {
+		e := &WorkEvent{Target: target, Action: action, Host: "host", Receipt: receipt}
+		if receipt == 0 {
+			e.Runner = "manual"
+		}
+		return e
+	}
+	findings := Event{Pull: &open, Snapshot: true, Reviews: []Review{{Request: req, Result: "findings", Observed: base, Findings: []Finding{{ID: "f", Title: "bug"}}}}}
+	for _, tc := range []struct {
+		name   string
+		events []Event
+		kept   bool
+	}{
+		{"merged and quiet", []Event{{Policy: fixPolicy()}, {Pull: &open, Snapshot: true}, {Pull: &merged, Snapshot: true}, quiet}, false},
+		{"merged recently", []Event{{Policy: fixPolicy()}, {Pull: &open, Snapshot: true}, {Pull: &merged, Snapshot: true},
+			{At: base.Add(KeepMerged - time.Hour), Tick: true}}, true},
+		{"closed without a merge", []Event{{Policy: fixPolicy()}, {Pull: &open, Snapshot: true}, {Pull: &closed, Snapshot: true}, quiet}, true},
+		{"on hold", []Event{{Policy: fixPolicy()}, {Pull: &open, Snapshot: true}, {Hold: &Hold{Target: target, Reason: "wait"}},
+			{Pull: &merged, Snapshot: true}, quiet}, true},
+		{"open claim", []Event{{Policy: fixPolicy()}, findings, {Work: manual("claim", 0)}, {Pull: &merged, Snapshot: true}, quiet}, true},
+		{"claim just settled", []Event{{Policy: fixPolicy()}, findings, {Work: manual("claim", 0)}, {Pull: &merged, Snapshot: true}, quiet,
+			{Work: manual("finished", 3)}, {Work: manual("ack", 3)}}, true},
+		{"held slot", []Event{{Policy: &Policy{Reviewers: fixPolicy().Reviewers, Rules: []Rule{{ID: "all", Deadline: new(Duration), Reviewers: fixPolicy().Rules[0].Reviewers}}}},
+			{Pull: &open, Snapshot: true}, {Request: &req}, {Pull: &merged, Snapshot: true}, quiet}, true},
+		{"unanswered", []Event{{Policy: fixPolicy()}, {Pull: &open, Snapshot: true}, {Request: &req, RequestID: "id"}, {Pull: &merged, Snapshot: true}, quiet}, false},
+		{"unconfirmed send", []Event{{Import: fence()}, {Pull: &open, Snapshot: true}, {Reserve: &req}, {Pull: &merged, Snapshot: true}, quiet}, true},
+		{"confirmed send", []Event{{Import: fence()}, {Pull: &open, Snapshot: true}, {Reserve: &req},
+			{At: base.Add(time.Minute), Delivery: posted("posted")}, {Pull: &merged, Snapshot: true}, quiet}, false},
+		{"earlier send on a shared account", []Event{{Import: shared}, {Pull: &open, Snapshot: true}, {Reserve: &req},
+			{At: base.Add(time.Minute), Delivery: posted("posted")}, {Pull: &merged, Snapshot: true}, quiet,
+			{Pull: &second, Snapshot: true}, {Reserve: &Request{second.Target, "bot"}}}, true},
+		{"send just recovered", []Event{{Import: fence()}, {Pull: &open, Snapshot: true}, {Reserve: &req},
+			{Delivery: &Delivery{Handoff: 3, Status: "uncertain", Reason: "lost reply"}}, {Pull: &merged, Snapshot: true}, quiet, {Delivery: posted("adopted")}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			for i, e := range tc.events {
+				e.Version = JournalVersion
+				if i == 0 {
+					e.At = base
+				}
+				apply(t, s, e)
+			}
+			next := trimmed(t, s)
+			if (next.Jobs[target.Key()] != nil) != tc.kept {
+				t.Fatalf("kept=%v", !tc.kept)
+			}
+			if !tc.kept && len(next.PendingReviews())+len(next.commands)+len(next.inFlight) != 0 {
+				t.Fatal("left obligations without their pull request")
+			}
+			if !reflect.DeepEqual(next.receipts, s.receipts) {
+				t.Fatal("a late retry of a request ID would take other work")
+			}
+			if !reflect.DeepEqual(next.Last, s.Last) || !reflect.DeepEqual(next.Usage, s.Usage) || next.Seq != s.Seq {
+				t.Fatal("trimming refunded a review or reused its receipt")
+			}
+			if s.Jobs[target.Key()] == nil {
+				t.Fatal("trimming changed the state it was taken from")
+			}
+		})
+	}
+}
+
+// A closed pull request can reopen on the same commit. What it forgot was
+// text, so nobody is asked again and the once-per-PR answer still counts.
+func TestReopenedPullRequestRemembersItsReviews(t *testing.T) {
+	policy := fixPolicy()
+	policy.Reviewers["once"] = Reviewer{Login: "once[bot]"}
+	policy.Rules[0].Reviewers["once"] = Selection{Mode: "required", Once: true}
+	p := Pull{Target: Target{"o/r", 1, "a"}, Merge: "ready", Checks: []Check{{Name: "test", State: "pass"}}}
+	s := New()
+	apply(t, s, Event{At: base, Policy: policy})
+	seen := []Review{{Request: Request{p.Target, "once"}, Result: "clean", Observed: base, Body: "Looks good"}}
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: seen})
+	req := Request{p.Target, "bot"}
+	id := apply(t, s, Event{Request: &req})
+	report := Review{Request: req, Handoff: id, Result: "findings", Body: "local report", Findings: []Finding{{ID: "f", Title: "bug"}}}
+	apply(t, s, Event{Review: &report})
+	apply(t, s, Event{Resolve: &Resolution{p.Target, "f", "intended"}})
+	p.Closed = true
+	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: seen})
+
+	next := trimmed(t, s)
+	j := next.Jobs[p.Key()]
+	if len(j.Pull.Checks) != 0 || j.History[0].Body != "" || j.observed[0].Body != "" || s.Jobs[p.Key()].History[0].Body == "" {
+		t.Fatal("kept text that GitHub still has, or took it from the original")
+	}
+	if len(j.Resolutions) != 1 || j.History[1].Body != "local report" {
+		t.Fatal("lost a ruling or a local worker's report")
+	}
+	p.Closed = false
+	for _, st := range []*State{s, next} {
+		apply(t, st, Event{Pull: &p, Snapshot: true, Reviews: seen})
+		if err := st.Check(Event{At: st.Now, Version: JournalVersion, Review: &report}); err != nil {
+			t.Fatal("a redelivered report is new", err)
+		}
+	}
+	a, _ := s.Why("o/r", 1, s.Now)
+	if b, err := next.Why("o/r", 1, s.Now); err != nil || !reflect.DeepEqual(a, b) {
+		t.Fatalf("was %+v\nnow %+v (%v)", a, b, err)
+	}
+}
+
+// A trim must see that an event touched its pull request. An operation that
+// names a pull request but is missing from about would look like silence.
+func TestEveryOperationMarksItsPullRequest(t *testing.T) {
+	target, checked := Target{"o/r", 1, "a"}, 0
+	for i := range reflect.TypeFor[Event]().NumField() {
+		var e Event
+		f := reflect.ValueOf(&e).Elem().Field(i)
+		if f.Kind() != reflect.Pointer {
+			continue
+		}
+		f.Set(reflect.New(f.Type().Elem()))
+		op := f.Elem()
+		if op.Type() != reflect.TypeFor[Target]() {
+			if op = op.FieldByName("Target"); !op.IsValid() {
+				continue
+			}
+		}
+		op.Set(reflect.ValueOf(target))
+		checked++
+		if New().about(e) != target.Key() {
+			t.Errorf("%s does not mark its pull request as changed", reflect.TypeFor[Event]().Field(i).Name)
+		}
+	}
+	if checked < 10 {
+		t.Fatal("found too few operations", checked)
+	}
+}
+
+func TestTrimKeepsWhatReportsStillNeed(t *testing.T) {
+	closed := Pull{Target: Target{"o/r", 1, "a"}, Closed: true}
+	merged := closed
+	merged.Merged = true
+	text := []Review{{Request: Request{closed.Target, "bot"}, Result: "findings", Body: "first", CommentID: 9, Findings: []Finding{{ID: "f", Title: "bug"}}}}
+	report := func(kind string, age time.Duration) []SnapshotReport {
+		r := ReportRecord{Receipt: 1, Grant: ReportGrant{Target: closed.Target, Kind: kind}, ReservedAt: base.Add(-age), Outcome: &ReportOutcome{Status: "confirmed"}}
+		if kind != "rerun" {
+			r.Outcome.SummaryID = 5
+		}
+		return []SnapshotReport{{ReportRecord: r}}
+	}
+	posting := report("create", 0)
+	posting[0].Outcome = nil
+	refused := report("rerun", 0)
+	refused[0].Outcome.Status = "blocked"
+	for _, tc := range []struct {
+		name    string
+		pull    Pull
+		reports []SnapshotReport
+		kept    bool
+	}{
+		{"closed", closed, nil, true},
+		{"merged with a published summary", merged, report("create", 0), false},
+		{"merged while a summary is being posted", merged, posting, true},
+		{"merged after a rerun GitHub still allows", merged, report("rerun", rerunLimit-time.Hour), true},
+		{"merged after an old rerun", merged, report("rerun", rerunLimit), false},
+		{"merged after a refused rerun", merged, refused, false},
+	} {
+		job := SnapshotJob{Pull: tc.pull, ObservedHead: "a", History: text}
+		n := &Snapshot{Now: base, Reports: tc.reports, Jobs: []SnapshotJob{job}}
+		n.Trim()
+		if len(n.Jobs) == 1 != tc.kept || tc.kept && n.Jobs[0].History[0].Body != "" {
+			t.Errorf("%s: %+v", tc.name, n.Jobs)
+		}
+		if tc.kept && len(n.Jobs[0].History[0].Findings) != 1 {
+			t.Errorf("%s: a commit with findings now looks clean", tc.name)
+		}
+		job.Work = &SnapshotWork{Work: Work{Target: tc.pull.Target}}
+		n = &Snapshot{Now: base, Jobs: []SnapshotJob{job}}
+		n.Trim()
+		if len(n.Jobs) != 1 || n.Jobs[0].History[0].Body == "" {
+			t.Errorf("%s: an open claim lost the text it was given", tc.name)
 		}
 	}
 }

@@ -414,6 +414,34 @@ func TestReplayDecisionTimeline(t *testing.T) {
 	}
 }
 
+// The writer forgets a merged pull request. Its older segments still show it.
+func TestReplayShowsATrimmedPullRequest(t *testing.T) {
+	trace := `{"at":"2026-01-01T00:00:00Z","version":21,"policy":{"reviewers":{"bot":{"model":"test"}},"rules":[]}}
+{"at":"2026-01-01T00:01:00Z","version":21,"pull":{"repo":"o/r","pr":1,"head":"a","closed":true,"merged":true}}
+{"at":"2026-02-01T00:00:00Z","version":21,"tick":true}
+`
+	s, err := v3.Replay(strings.NewReader(trace))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Trim()
+	record, err := json.Marshal(v3.Event{At: snap.Now, Restore: snap, Version: v3.JournalVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := replay([]string{"-", "--why", "o/r", "1"}, strings.NewReader(trace+string(record)), &out); err != nil || strings.Count(out.String(), "\n") != 2 {
+		t.Fatal(err, out.String())
+	}
+	if err := replay([]string{"-", "--why", "o/r", "1"}, strings.NewReader(string(record)), io.Discard); err == nil {
+		t.Fatal("found a pull request the trace never had")
+	}
+}
+
 func TestWaitDetachesAndWakesAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store, err := journal.Open(filepath.Join(t.TempDir(), "private"))

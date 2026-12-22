@@ -28,6 +28,7 @@ crq-v3 repos remove example/app --reason "archived"
 | `--autofix`, `--autofix=false` | let a permitted worker fix it unattended |
 | `--merge squash`, `merge`, `rebase` or `off` | [merge finished pull requests](v3-merge.md) by themselves |
 | `--keep-requests`, `--keep-requests=false` | leave [answered review requests](v3-tidy.md) instead of deleting them |
+| `--commands`, `--commands=false` | let people with write access post [`/crq` commands](v3-pr-commands.md) |
 
 Removing a repository keeps its history and stops new requests. Adding it
 again picks up where it left off.
@@ -35,7 +36,7 @@ again picks up where it left off.
 `repos add 'example/*'` adds every repository of that owner that you
 administer and that is not archived. New ones follow within ten minutes. A
 repository you removed stays out, and `repos remove 'example/*'` only stops
-new ones from being added. `--autofix` applies to each one it adds.
+new ones from being added. The options apply to each one it adds.
 
 When GitHub reports a new name for a repository, its settings and rules move
 to that name. One you removed stays removed under its new name, if you follow

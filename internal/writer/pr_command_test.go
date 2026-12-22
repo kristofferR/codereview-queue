@@ -116,7 +116,7 @@ func (w *commandWriter) start() {
 		w.t.Fatal(err)
 	}
 	w.c = newControl(store)
-	w.c.active = &authority{scope: &v3.Import{Repos: []string{"o/r"}}, client: w.gateway, check: func(context.Context, v3.Target, bool) error { return nil }}
+	w.c.actNatively(&authority{client: w.gateway})
 	w.c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 3_600_000}, func(context.Context, []string, func(string, int)) error { return nil },
 		func(ctx context.Context, repo string, pr int) error { return w.c.observe(ctx, w.gateway, repo, pr) })
 	if err != nil {
@@ -270,5 +270,36 @@ func TestExplainKeepsWriterProblemsPrivate(t *testing.T) {
 	w.sent([]string{"o/r 41 +1"}, 1)
 	if reply := w.gateway.posts[0]; strings.Contains(reply, "10.0.0.7") || !strings.Contains(reply, "**blocked**") || !strings.Contains(reply, "codex (not asked)") {
 		t.Fatalf("explain = %q", reply)
+	}
+}
+
+func TestRenameKeepsUsedCommands(t *testing.T) {
+	w := newCommandWriter(t, true)
+	w.gateway.add(41, "OWNER", "/crq stop")
+	w.sweep()
+	rename := func() {
+		if err := w.c.store.Apply(v3.Event{Rename: &v3.Rename{From: "o/r", To: "o/new"}}); err != nil {
+			t.Error(err)
+		}
+	}
+	// The repository can move while GitHub is still answering about a comment.
+	w.gateway.add(42, "OWNER", "/crq resume")
+	w.gateway.onLookup = rename
+	if err := w.c.intake.Refresh(t.Context(), "o/r", 1); err != nil {
+		t.Fatal(err)
+	}
+	w.c.drainPRCommands(t.Context())
+	w.sent([]string{"o/r 41 +1"}, 0)
+	for _, restart := range []bool{false, true} {
+		if restart {
+			w.stop()
+			w.start()
+		}
+		w.c.store.Read(func(s *v3.State) {
+			d, err := s.Why("o/new", 1, s.Now)
+			if err != nil || d.Hold == "" || !s.PRCommandHandled(41) || s.PRCommandHandled(42) || !s.TakesCommands("o/new") || s.TakesCommands("o/r") {
+				t.Fatalf("restart %t: the rename lost a hold or a used comment: %v %+v", restart, err, d)
+			}
+		})
 	}
 }

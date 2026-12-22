@@ -215,6 +215,7 @@ type repoPatch struct {
 	Autofix      *bool   `json:"autofix,omitempty"`
 	Merge        *string `json:"merge,omitempty"`
 	KeepRequests *bool   `json:"keep_requests,omitempty"`
+	Commands     *bool   `json:"commands,omitempty"`
 }
 
 func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
@@ -228,6 +229,7 @@ func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
 	replace(&r.Autofix, p.Autofix)
 	replace(&r.Merge, p.Merge)
 	replace(&r.KeepRequests, p.KeepRequests)
+	replace(&r.Commands, p.Commands)
 	return r
 }
 

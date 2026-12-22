@@ -133,7 +133,7 @@ func (c *control) runPRCommand(parent context.Context, key pullKey, comment gith
 	name, reviewer, _ := prcommand.Parse(comment.Body)
 	cmd := v3.PRCommand{CommentID: comment.ID, CreatedAt: comment.CreatedAt, Author: comment.Author, Name: name}
 	err = c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
-		if s.Jobs[target.Key()].Revision != revision {
+		if j := s.Jobs[target.Key()]; j == nil || j.Revision != revision {
 			return v3.Event{}, errors.New("the pull request changed while the author was being verified")
 		}
 		cmd.Target = target

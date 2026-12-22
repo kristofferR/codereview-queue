@@ -16,10 +16,16 @@ only for `explain`, or to say why something did not run.
 
 ## Turn it on
 
-Commands are off by default. The writer's journal stores the choice as
-`commands` in each repository's settings, so a change needs no restart. There
-is no CLI command that sets it yet. A journal transferred from v2 has to be
-migrated to its own settings first.
+Commands are off by default. Turn them on for a repository, or for each one
+that [`owner/*`](v3-settings.md#repositories) adds. It takes effect at once.
+
+```sh
+crq-v3 repos add example/app --commands     # `=false` to turn them off
+crq-v3 repos add 'example/*' --commands
+```
+
+A journal transferred from v2 has no settings of its own, so commands stay off
+there until it has been migrated.
 
 The writer also needs a `crq serve` gateway with the reaction route. Until
 that is updated, commands wait and the writer logs why.

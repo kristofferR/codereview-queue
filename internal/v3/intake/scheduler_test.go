@@ -610,10 +610,6 @@ func TestDiscoveryStopsForARemovedRepository(t *testing.T) {
 	if err := s.SetRepos([]string{"acme/repo"}); err != nil {
 		t.Fatal(err)
 	}
-	s.mu.Lock()
-	s.polls.remove(target{"acme/repo", 1})
-	signal(s.space)
-	s.mu.Unlock()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):

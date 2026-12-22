@@ -24,8 +24,9 @@ func Observe(ctx context.Context, client Observer, policy v3.Policy, repo string
 }
 
 type ObservationOptions struct {
-	// RepoID is the repository this name should be. Zero accepts any.
-	RepoID        int64
+	// Repo is told GitHub's ID of the repository that was read, and refuses
+	// one that only has the same name.
+	Repo          func(id int64) error
 	Skip          func(author, body string, labels []string) string
 	Pending       []v3.Command
 	SummaryTiming func(v3.Review) (cutoff, recovered time.Time)
@@ -48,8 +49,10 @@ func ObserveWith(ctx context.Context, client Observer, policy v3.Policy, repo st
 	if err != nil {
 		return v3.Pull{}, nil, err
 	}
-	if opts.RepoID != 0 && s.repository.DatabaseID != 0 && s.repository.DatabaseID != opts.RepoID {
-		return v3.Pull{}, nil, fmt.Errorf("another repository has the name %s now", repo)
+	if opts.Repo != nil && s.repository.DatabaseID != 0 {
+		if err := opts.Repo(s.repository.DatabaseID); err != nil {
+			return v3.Pull{}, nil, err
+		}
 	}
 	p, reviews, err := s.observe(repo, policy, now, opts.Skip)
 	if err == nil && s.paths != nil && !p.Draft && !p.Closed && p.SkipReason == "" && slices.ContainsFunc(policy.Rules, func(rule v3.Rule) bool {
@@ -509,6 +512,17 @@ func (c check) ci() engine.CISeen {
 	return ci
 }
 
+// awaitsApproval names a check that only a person can let through, such as a
+// deployment to a protected environment.
+func (s snapshot) awaitsApproval() string {
+	for _, c := range s.checks.Nodes {
+		if c.Type == "CheckRun" && c.Status == "WAITING" {
+			return cmp.Or(c.Name, "a check")
+		}
+	}
+	return ""
+}
+
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
 func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, bool) {
@@ -522,6 +536,8 @@ func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, boo
 		return "blocked", "the pull request is a draft", true
 	case s.reviewDecision == "CHANGES_REQUESTED" || s.reviewDecision == "REVIEW_REQUIRED":
 		return "blocked", "GitHub requires reviewer approval", true
+	case s.MergeStateStatus == "BLOCKED" && s.awaitsApproval() != "":
+		return "blocked", s.awaitsApproval() + " waits for someone to approve it", true
 	case s.MergeStateStatus == "BLOCKED" && g.Wait != "" && len(g.Failed) == 0:
 		return "wait", g.Wait, true // a required check may only be late
 	case s.MergeStateStatus == "BLOCKED":

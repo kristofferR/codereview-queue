@@ -142,6 +142,23 @@ func (c *control) dropReplaced(listed bool) error {
 	return errors.Join(errs...)
 }
 
+// checkID ties a name to the first repository read there. Later reads have
+// to come from the same one.
+func (c *control) checkID(repo string, id int64) error {
+	if err := c.learnID(repo, id); err != nil {
+		return err
+	}
+	var known int64
+	c.store.Read(func(s *v3.State) {
+		set, _ := s.RepoSettings(repo)
+		known = set.ID
+	})
+	if known != 0 && known != id {
+		return fmt.Errorf("another repository has the name %s now", repo)
+	}
+	return nil
+}
+
 func (c *control) learnID(repo string, id int64) error {
 	err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		cur, known := s.RepoSettings(repo)

@@ -405,10 +405,19 @@ func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
 		return nil, err
 	}
 	// A pull request may have been read under both names. Keep the record
-	// somebody relies on, or else the one with the history.
-	used, known, gone := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	// somebody relies on. Otherwise keep the new one if a reviewer was asked
+	// there, and the one with the older history if not.
+	asked, used, known, gone := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, c := range n.Commands {
-		used[c.Key()] = true
+		asked[c.Key()] = true
+	}
+	for _, p := range n.Pending {
+		used[p.Key()] = true
+	}
+	for _, l := range n.InFlight {
+		if l.Until.IsZero() || l.Until.After(n.Now) {
+			used[l.Key()] = true
+		}
 	}
 	for _, j := range n.Jobs {
 		known[j.Pull.Key()] = true
@@ -422,7 +431,7 @@ func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
 		case j.Pull.Repo != from || !known[now]:
 		case used[old] && used[now]:
 			return nil, fmt.Errorf("%s and %s are the same pull request and both are in use, settle one of them first", old, now)
-		case used[now]:
+		case used[now] || !used[old] && asked[now]:
 			gone[old] = true
 		default:
 			gone[now] = true
@@ -475,7 +484,7 @@ func renameRefs(v reflect.Value, from, to string) {
 	case reflect.Struct:
 		for i := range v.NumField() {
 			// A branch can have any name, also that of its repository.
-			if f := v.Type().Field(i); f.IsExported() && !strings.HasSuffix(f.Name, "Branch") {
+			if f := v.Type().Field(i); f.IsExported() && !strings.HasSuffix(f.Name, "Branch") && f.Name != "StackBase" {
 				renameRefs(v.Field(i), from, to)
 			}
 		}

@@ -483,6 +483,14 @@ func TestQueuedCheckIsNotABlocker(t *testing.T) {
 			t.Fatalf("%s: got %s (%s), want %s, %v", state, pull.Merge, pull.Reason, want, err)
 		}
 	}
+	p := pullPage()
+	p["mergeStateStatus"] = "BLOCKED"
+	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
+		fields{"__typename": "CheckRun", "name": "deploy", "status": "WAITING", "checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}}})}
+	pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
+	if err != nil || pull.Merge != "blocked" || !strings.Contains(pull.Reason, "deploy waits for someone") {
+		t.Fatal("waits forever for a person nobody told", pull.Merge, pull.Reason, err)
+	}
 }
 
 func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {

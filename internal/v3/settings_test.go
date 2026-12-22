@@ -902,6 +902,27 @@ func TestRenameKeepsTheRecordInUse(t *testing.T) {
 	}
 }
 
+// Reviews that are over do not make a record one that somebody relies on.
+func TestRenameAfterReviewsUnderBothNames(t *testing.T) {
+	j, p := nativeJournal(t)
+	p.StackBase, p.BaseBranch = "o/r", "o/r" // an integration branch
+	now := p
+	now.Repo, now.HeadRepo = "o/new", "o/new"
+	j.record(Event{Repo: &RepoSettings{Repo: "o/new"}})
+	for _, pull := range []Pull{p, now} {
+		j.record(Event{Pull: &pull, Snapshot: true})
+		sent := j.ask(pull, "codex")
+		j.record(Event{Pull: &pull, Snapshot: true, Reviews: []Review{{Request: Request{pull.Target, "codex"}, Result: "clean", Observed: sent.Add(500 * time.Millisecond)}}})
+	}
+	last := j.s.commands[j.s.latestCommand[Request{now.Target, "codex"}]].Outcome.CommentID
+	j.record(Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	for _, s := range j.both() {
+		if job := s.Jobs[now.Key()]; len(s.Jobs) != 1 || job.Pull.StackBase != "o/r" || !s.AlreadyPosted(now.Key(), last) {
+			t.Fatal("kept the wrong record", len(s.Jobs), job.Pull.StackBase)
+		}
+	}
+}
+
 func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
 	j, p := nativeJournal(t)
 	last := gate

@@ -499,14 +499,11 @@ func TestReadsOnlyTheRepositoryThatWasAdded(t *testing.T) {
 	cli(t, dir, "reviewers", "set", "*", "--must-answer", "codex")
 	cli(t, dir, "reviewers", "clear", "*") // also before the first repository
 	cli(t, dir, "repos", "add", "o/r")
-	if err := c.learnID("o/r", 7); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.observe(t.Context(), numberedGateway{gw, 8}, "o/r", 1); err == nil || !strings.Contains(err.Error(), "another repository") {
-		t.Fatal("read a pull request from a repository nobody added:", err)
-	}
-	if err := c.observe(t.Context(), numberedGateway{gw, 7}, "o/r", 1); err != nil {
-		t.Fatal(err)
+	for _, id := range []int64{7, 8, 7} { // the first one read is the one that was added
+		err := c.observe(t.Context(), numberedGateway{gw, id}, "o/r", 1)
+		if id == 7 && err != nil || id != 7 && (err == nil || !strings.Contains(err.Error(), "another repository")) {
+			t.Fatalf("repository %d: %v", id, err)
+		}
 	}
 }
 

@@ -217,6 +217,7 @@ func (s *Scheduler) SetRepos(names []string) error {
 	for repo := range s.status.Repositories {
 		if !w.allowed[repo] {
 			delete(s.status.Repositories, repo)
+			signal(s.space) // discovery may be waiting to queue one of its pull requests
 		}
 	}
 	for _, q := range []*queue{&s.hooks, &s.polls} {

@@ -25,16 +25,17 @@ func required(names ...string) map[string]v3.Selection {
 	return out
 }
 
-// journal is a transferred writer for repo, driven through real events.
-type journal struct {
+// transferred is a writer for repo, driven through real events.
+type transferred struct {
 	t     *testing.T
 	repo  string
 	state *v3.State
 	now   time.Time
+	log   []v3.Event
 }
 
-func newJournal(t *testing.T, repo string, jobs map[string]v3.ImportedJob, rules ...v3.Rule) *journal {
-	j := &journal{t, repo, v3.New(), at(0)}
+func newJournal(t *testing.T, repo string, jobs map[string]v3.ImportedJob, rules ...v3.Rule) *transferred {
+	j := &transferred{t: t, repo: repo, state: v3.New(), now: at(0)}
 	for i := range rules {
 		rules[i].Scope.Repo = repo
 	}
@@ -46,7 +47,7 @@ func newJournal(t *testing.T, repo string, jobs map[string]v3.ImportedJob, rules
 	return j
 }
 
-func (j *journal) apply(e v3.Event) uint64 {
+func (j *transferred) apply(e v3.Event) uint64 {
 	j.t.Helper()
 	j.now = j.now.Add(time.Second)
 	e.At, e.Version = j.now, v3.JournalVersion
@@ -54,10 +55,11 @@ func (j *journal) apply(e v3.Event) uint64 {
 	if err != nil {
 		j.t.Fatalf("%s: %v", j.repo, err)
 	}
+	j.log = append(j.log, e)
 	return seq
 }
 
-func (j *journal) see(pr, head int, reviews ...v3.Review) v3.Target {
+func (j *transferred) see(pr, head int, reviews ...v3.Review) v3.Target {
 	j.t.Helper()
 	target := v3.Target{Repo: j.repo, PR: pr, Head: sha(head)}
 	for i := range reviews {
@@ -69,17 +71,17 @@ func (j *journal) see(pr, head int, reviews ...v3.Review) v3.Target {
 	return target
 }
 
-func (j *journal) ask(target v3.Target, reviewer string, comment int64) uint64 {
+func (j *transferred) ask(target v3.Target, reviewer string, comment int64) uint64 {
 	j.t.Helper()
 	seq := j.apply(v3.Event{Reserve: &v3.Request{Target: target, Reviewer: reviewer}})
 	j.apply(v3.Event{Delivery: &v3.Delivery{Handoff: seq, Status: "posted", CommentID: comment, Actor: "op", CreatedAt: j.now}})
 	return seq
 }
 
-func (j *journal) source() Source { return Source{j.repo, j.state} }
+func (j *transferred) source() Source { return Source{j.repo, j.state} }
 
 // settings are what 2.x has recorded for these journals.
-func settings(journals ...*journal) *Settings {
+func settings(journals ...*transferred) *Settings {
 	set := &Settings{Reviewers: catalog.Reviewers(), Transferred: map[string]string{},
 		Default: v3.Rule{ID: "default", Reviewers: required("coderabbit", "codex"), Deadline: ref(v3.Duration(0)), MaxReviewRounds: ref(10)}}
 	rabbit := set.Reviewers["coderabbit"]
@@ -96,7 +98,7 @@ func none() *History {
 	return &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Primary: "coderabbit"}
 }
 
-func join(t *testing.T, hist *History, journals ...*journal) (*v3.Snapshot, *v3.State) {
+func join(t *testing.T, hist *History, journals ...*transferred) (*v3.Snapshot, *v3.State) {
 	t.Helper()
 	sources := []Source{}
 	for _, j := range journals {
@@ -183,7 +185,7 @@ func TestMergeCarriesHoldsAndOldRequests(t *testing.T) {
 		t.Fatalf("the hold lost its reason: %q", hold)
 	}
 	// Nobody had looked at number 9 yet. It opens held, and already asked.
-	b := &journal{t, "o/a", after, at(31)}
+	b := &transferred{t: t, repo: "o/a", state: after, now: at(31)}
 	b.see(9, 7)
 	d, err := after.Why("o/a", 9, b.now)
 	if err != nil || !strings.Contains(d.Reason, "not yet") {
@@ -229,7 +231,7 @@ func TestMergeKeepsWhatRulesDecide(t *testing.T) {
 
 func TestMergeRefusals(t *testing.T) {
 	rule := func() v3.Rule { return v3.Rule{ID: "base", Reviewers: required("codex")} }
-	try := func(set func(*Settings), journals ...*journal) error {
+	try := func(set func(*Settings), journals ...*transferred) error {
 		s, sources := settings(journals...), []Source{}
 		if set != nil {
 			set(s)

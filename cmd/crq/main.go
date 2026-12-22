@@ -137,7 +137,8 @@ func run(ctx context.Context, args []string) int {
 	// init bootstraps the state the server needs, and serve IS the one process
 	// allowed to reach GitHub. Every other command fails closed through it unless
 	// an operator explicitly asks for the recovery-only --direct path.
-	gh, err := configuredGitHub(ctx, cfg, direct || args[0] == "init" || args[0] == "serve")
+	// The migration reads GitHub itself, because crq serve is stopped for it.
+	gh, err := configuredGitHub(ctx, cfg, direct || args[0] == "init" || args[0] == "serve" || args[0] == "migrate")
 	if err != nil {
 		fatal(err)
 		return 1
@@ -157,6 +158,15 @@ func run(ctx context.Context, args []string) int {
 		gh.LimitThrottleWait(10 * time.Second)
 	}
 	gh.SetLogger(stderrLogger{})
+	if args[0] == "migrate" {
+		if err := migrate(ctx, cfg, gh, args[1:]); err != nil {
+			if !errors.Is(err, flag.ErrHelp) {
+				fatal(err)
+			}
+			return 1
+		}
+		return 0
+	}
 	store := crq.NewGitStateStore(cfg, gh, stderrLogger{})
 	defer store.Close()
 	service := crq.NewService(cfg, gh, store, stderrLogger{})

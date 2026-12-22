@@ -31,6 +31,10 @@ type v2State struct {
 	Account struct {
 		BlockedUntil time.Time `json:"blocked_until"`
 	} `json:"account"`
+	Leader struct {
+		Owner     string    `json:"owner"`
+		ExpiresAt time.Time `json:"expires_at"`
+	} `json:"leader"`
 	Holds map[string]struct {
 		Reason string `json:"reason"`
 	} `json:"holds"`

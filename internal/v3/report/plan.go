@@ -23,6 +23,8 @@ type Snapshot struct {
 	// Offline snapshots support proposals only. The GitHub reader supplies
 	// the authenticated viewer and actor types for operational previews.
 	Verified bool `json:"-"`
+	// Auto plans what the writer publishes without asking anybody.
+	Auto bool `json:"-"`
 }
 
 type Comment struct {
@@ -120,7 +122,10 @@ func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal
 	}
 	// The journal can lag behind an edited or deleted comment. Only archive
 	// and clean up what is on GitHub right now.
-	candidates, fold := v3.CleanupCandidates(d, s.Jobs[live.Key()], s.Policy), map[int64]v3.CleanupCandidate{}
+	candidates, fold := s.CleanupCandidates(d), map[int64]v3.CleanupCandidate{}
+	if live.Auto {
+		candidates = automatic(s, d)
+	}
 	for _, c := range live.Comments {
 		candidate, ok := candidates[c.ID]
 		if ok && c.ID != owned.ID && !c.Minimized && (c.Bot || !live.Verified) &&

@@ -43,6 +43,9 @@ type RepoSettings struct {
 	Commands bool `json:"commands,omitempty"`
 	// AutoReport keeps one report comment per pull request up to date.
 	AutoReport bool `json:"auto_report,omitempty"`
+	// AutoCleanup also archives finished bot comments in that report and
+	// then minimizes or deletes them, as each reviewer's cleanup says.
+	AutoCleanup bool `json:"auto_cleanup,omitempty"`
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -238,11 +241,14 @@ func (s *State) checkSettings(e Event) error {
 		if !ValidRepo(r.Repo) && !r.everything() {
 			return errors.New("use a lowercase owner/repo or owner/*")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests || r.AutoReport) {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests || r.AutoReport || r.AutoCleanup) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
 		if r.Merge != "" && !ValidMergeMethod(r.Merge) {
 			return errors.New("merge pull requests with merge, squash or rebase")
+		}
+		if r.AutoCleanup && !r.AutoReport {
+			return errors.New("auto_cleanup archives comments in the report, so it needs auto_report")
 		}
 		if s.learnsID(*r) {
 			return nil

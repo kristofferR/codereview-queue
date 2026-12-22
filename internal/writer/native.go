@@ -217,6 +217,7 @@ type repoPatch struct {
 	KeepRequests *bool   `json:"keep_requests,omitempty"`
 	Commands     *bool   `json:"commands,omitempty"`
 	AutoReport   *bool   `json:"auto_report,omitempty"`
+	AutoCleanup  *bool   `json:"auto_cleanup,omitempty"`
 }
 
 func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
@@ -232,6 +233,7 @@ func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
 	replace(&r.KeepRequests, p.KeepRequests)
 	replace(&r.Commands, p.Commands)
 	replace(&r.AutoReport, p.AutoReport)
+	replace(&r.AutoCleanup, p.AutoCleanup)
 	return r
 }
 
@@ -253,6 +255,7 @@ type reviewerPatch struct {
 	Interval  *v3.Duration `json:"interval,omitempty"`
 	Lease     *v3.Duration `json:"lease,omitempty"`
 	SelfStart *v3.Duration `json:"self_start,omitempty"`
+	Cleanup   *string      `json:"cleanup,omitempty"`
 }
 
 func (p reviewerPatch) apply(r v3.Reviewer) v3.Reviewer {
@@ -264,6 +267,7 @@ func (p reviewerPatch) apply(r v3.Reviewer) v3.Reviewer {
 	replace(&r.Interval, p.Interval)
 	replace(&r.Lease, p.Lease)
 	replace(&r.SelfStart, p.SelfStart)
+	replace(&r.Cleanup, p.Cleanup)
 	if p.Cents != nil {
 		r.EstimateCents = p.Cents
 	}

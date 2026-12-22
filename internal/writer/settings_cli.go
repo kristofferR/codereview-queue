@@ -47,6 +47,7 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 			onOff("keep-requests", "leave answered review requests on the pull request", &in.KeepRequests)
 			onOff("commands", "let people with write access post /crq commands on pull requests", &in.Commands)
 			onOff("auto-report", "keep one report comment per pull request up to date", &in.AutoReport)
+			onOff("auto-cleanup", "fold finished bot comments into that report", &in.AutoCleanup)
 			fs.Func("merge", "merge finished pull requests: squash, merge, rebase or off", func(v string) error {
 				if v = strings.ToLower(v); v == "off" {
 					v = ""
@@ -169,6 +170,7 @@ func parseReviewerPatch(name string, args []string) (reviewerPatch, error) {
 	text("model", &in.Model)
 	text("effort", &in.Effort)
 	text("command", &in.Command)
+	text("cleanup", &in.Cleanup)
 	cents := fs.Int64("cents", 0, "price of one review")
 	slots := fs.Int("slots", 0, "requests at a time")
 	window("interval", &in.Interval)

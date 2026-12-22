@@ -102,8 +102,8 @@ func (g *GitHub) verifyReport(ctx context.Context, op ReportOperation) (string, 
 		if !strings.EqualFold(data.Viewer.Login, op.Actor) || !strings.EqualFold(repo.NameWithOwner, op.Repo) ||
 			repo.IsArchived == nil || *repo.IsArchived || repo.ViewerPermission != "ADMIN" ||
 			pr.Number != op.PR || pr.HeadRefOID != op.Head || pr.IsDraft == nil ||
-			// An existing summary also follows a draft and a closed PR.
-			op.Action != "update" && (pr.State != "OPEN" || *pr.IsDraft) ||
+			// An existing summary and its archive also follow a closed PR.
+			(op.Action == "create" || rerun) && pr.State != "OPEN" || op.Action != "update" && *pr.IsDraft ||
 			pr.UpdatedAt.IsZero() || !updated.IsZero() && !updated.Equal(pr.UpdatedAt) {
 			return "", errReportChanged
 		}

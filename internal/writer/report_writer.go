@@ -70,7 +70,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 			return
 		}
 		p.previous = s.LastReport(target.Key())
-		p.live.SummaryID = s.ReportSummaryID(target.Key())
+		p.live.SummaryID, p.live.Auto = s.ReportSummaryID(target.Key()), auto
 		p.proposal, err = report.Plan(s, p.live, time.Now().UTC(), p.adjust)
 	})
 	if err != nil {
@@ -78,8 +78,13 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 	}
 	previewed := p.proposal
 	if auto {
-		// Only a person approves a rerun or a cleanup.
-		previewed.RetryChecks, previewed.Cleanup = nil, nil
+		// A person approves every rerun, and cleanup unless it is turned on.
+		previewed.RetryChecks = nil
+		c.store.Read(func(s *v3.State) {
+			if !s.CleanupDue(target.Key(), time.Now().UTC()) {
+				previewed.Cleanup = nil
+			}
+		})
 	}
 	actions, err := github.PreviewReport(ctx, client, p.live, previewed)
 	if err != nil {

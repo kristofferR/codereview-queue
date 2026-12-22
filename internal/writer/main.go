@@ -52,14 +52,14 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
     --suggest-check APP:NAME --paths file,dir/  Recommend checks by changed path
   rule remove ID               Remove one rule
   repos                        List the repositories this journal reviews
-  repos add REPO|OWNER/* [--autofix] [--merge squash|merge|rebase|off] [--keep-requests] [--commands] [--auto-report]
+  repos add REPO|OWNER/* [--autofix] [--merge squash|merge|rebase|off] [--keep-requests] [--commands] [--auto-report] [--auto-cleanup]
                                Review a repository, or everything an owner has. Again to change a setting
   repos remove REPO --reason TEXT
   reviewers [REPO]             Who reviews, which rules say so, and whose account is out
   reviewers set REPO|* --require NAMES [--optional NAMES] [--once NAMES] [--stage N]
                                List a repository's reviewers, or everyone's default
   reviewers clear REPO|*       Go back to the wider rules
-  reviewers edit NAME [--cents N] [--slots N] [--interval D] [--lease D] [--self-start D]
+  reviewers edit NAME [--cents N] [--slots N] [--interval D] [--lease D] [--self-start D] [--cleanup keep|minimize|delete]
                       [--command TEXT] [--login BOT | --model NAME --effort LEVEL]
                                Change or add a reviewer
   reviewers lift|restore NAME [--account OWNER] [--reason TEXT]

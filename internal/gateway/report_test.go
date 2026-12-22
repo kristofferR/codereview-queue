@@ -279,11 +279,13 @@ func TestReportGatewayDisambiguatesTheActionsApp(t *testing.T) {
 }
 
 func TestReportGatewayFollowsAnExistingSummary(t *testing.T) {
-	for _, mode := range []string{"draft", "closed"} {
-		op := reportOp("update")
-		client, writes := reportFixture(t, op, mode)
-		if receipt, err := client.ApplyReportOnce(t.Context(), op); err != nil || !receipt.Matches(op) || writes.Load() != 1 {
-			t.Fatalf("%s: writes=%d, err=%v", mode, writes.Load(), err)
+	for mode, actions := range map[string][]string{"draft": {"update"}, "closed": {"update", "minimize", "delete"}} {
+		for _, action := range actions {
+			op := reportOp(action)
+			client, writes := reportFixture(t, op, mode)
+			if receipt, err := client.ApplyReportOnce(t.Context(), op); err != nil || !receipt.Matches(op) || writes.Load() != 1 {
+				t.Fatalf("%s/%s: writes=%d, err=%v", action, mode, writes.Load(), err)
+			}
 		}
 	}
 }
@@ -292,7 +294,7 @@ func TestReportGatewayRejectsStaleOrAmbiguousTargets(t *testing.T) {
 	for action, modes := range map[string][]string{
 		"create": {"new head", "draft", "closed", "no permission", "switched actor", "duplicate", "missing page"},
 		"update": {"archive edit", "no owner"},
-		"delete": {"draft", "closed", "human", "wrong bot", "edited original", "archive edit"},
+		"delete": {"draft", "human", "wrong bot", "edited original", "archive edit"},
 		"rerun":  {"new attempt", "passed", "absent from PR", "unrelated job", "ambiguous job", "other app", "ambiguous check"},
 	} {
 		for _, mode := range modes {

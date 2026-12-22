@@ -5,6 +5,7 @@ package writer
 import (
 	"context"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -285,5 +286,117 @@ func TestReportThatNeverArrivedIsSentAgain(t *testing.T) {
 		k.observe(func(*v3.Pull) {})
 		k.until(map[int32]string{1: "- Audit did not answer before the deadline"}[writes], writes)
 		stop()
+	}
+}
+
+func (g *testReportWriter) bot(id int64, body string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.replies = append(g.replies, map[string]any{"fullDatabaseId": strconv.FormatInt(id, 10), "body": body, "viewerDidAuthor": false, "isMinimized": false,
+		"author": map[string]string{"login": "audit", "__typename": "Bot"}})
+}
+
+func TestFinishedCommentsAreArchivedThenFolded(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		g := new(testReportWriter)
+		g.lose = lose
+		dir := t.TempDir()
+		k, _ := newKeptReports(t, dir, g)
+		cli(t, dir, "reviewers", "edit", "audit", "--cleanup", "minimize")
+		cli(t, dir, "repos", "add", "o/r", "--auto-report", "--auto-cleanup")
+		g.bot(93, "First receipt")
+		g.bot(94, "Edited since it was read")
+		reviews := make([]v3.Review, 2)
+		for i, body := range []string{"First receipt", "As it was read"} {
+			reviews[i] = v3.Review{Request: v3.Request{Target: k.pull.Target, Reviewer: "audit"}, Body: body, Result: "clean", CommentID: int64(93 + i), Observed: time.Now().UTC()}
+		}
+		k.observe(func(p *v3.Pull) { p.Merge = "ready" }, reviews...)
+		k.until("Archived bot comments · 1", 2)
+		g.mu.Lock()
+		folded, kept := g.comment(93)["isMinimized"], g.comment(94)["isMinimized"]
+		g.mu.Unlock()
+		if folded != true || kept != false || !strings.Contains(k.body(), "First&#32;receipt") || strings.Contains(k.body(), "read") {
+			t.Fatalf("lost answers %t: folded %v, kept %v\n%s", lose, folded, kept, k.body())
+		}
+	}
+}
+
+// Automatic reports alone must not take the cleanup by hand away.
+func TestCleanupByHandWorksNextToAutomaticReports(t *testing.T) {
+	g := new(testReportWriter)
+	dir := t.TempDir()
+	k, _ := newKeptReports(t, dir, g)
+	cli(t, dir, "reviewers", "edit", "audit", "--cleanup", "minimize")
+	cli(t, dir, "repos", "add", "o/r", "--auto-report")
+	g.bot(93, "Receipt")
+	review := v3.Review{Request: v3.Request{Target: k.pull.Target, Reviewer: "audit"}, Body: "Receipt", Result: "clean", CommentID: 93, Observed: time.Now().UTC()}
+	k.observe(func(p *v3.Pull) { p.Merge = "ready" }, review)
+	k.until("Ready to merge", 1)
+	if strings.Contains(k.body(), "Archived") {
+		t.Fatal("archived a comment by itself")
+	}
+	if err := k.configureReports(t.Context(), "o/r", "o/r", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{report.Update, report.Minimize} { // the copy first, then the original
+		reportCLI(t, dir, false, "--apply", reportChoice(t, reportCLI(t, dir, false), kind, true).Digest)
+	}
+	k.until("Archived bot comments · 1", 3) // the next automatic report keeps the archive
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.comment(93)["isMinimized"] != true {
+		t.Fatal("the approved cleanup did nothing")
+	}
+}
+
+func TestLostCleanupNeverHoldsUpThePullRequest(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := journal.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: reportHead}, Merge: "ready"}
+	at := time.Now().UTC().Add(-2 * v3.ReportLapse)
+	review := v3.Review{Request: v3.Request{Target: pull.Target, Reviewer: "audit"}, Body: "Receipt", Result: "clean", CommentID: 93, Observed: at}
+	lost := v3.ReportGrant{Target: pull.Target, Kind: report.Minimize, Actor: "operator", SummaryID: 711, BodyDigest: report.BodyDigest("published"),
+		CommentID: 93, BotLogin: "audit[bot]", BotDigest: report.BodyDigest("Receipt"), Auto: true}
+	lost.Digest = lost.ComputeDigest()
+	for _, e := range []v3.Event{
+		{Policy: &v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]", Cleanup: "minimize"}}, Rules: []v3.Rule{{ID: "base", Reviewers: map[string]v3.Selection{"audit": {Mode: "required"}}}}}},
+		{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true, AutoCleanup: true}}, {Pull: &pull, Snapshot: true, Reviews: []v3.Review{review}}, {Report: &lost},
+	} {
+		e.At = at
+		if err := store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Somebody deleted the report while the answer was lost.
+	k, _ := newKeptReports(t, dir, new(testReportWriter))
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(2 * time.Millisecond) {
+		var pending bool
+		k.store.Read(func(s *v3.State) { pending = s.HasPendingReports() })
+		if !pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("still waiting for an effect that cannot be confirmed anymore")
+		}
+	}
+}
+
+func TestFoldingNeverHurriesAnEdit(t *testing.T) {
+	g := new(testReportWriter)
+	k, _ := newKeptReports(t, t.TempDir(), g) // reports are off, so only this call acts
+	k.observe(func(*v3.Pull) {})
+	keeper := reportKeeper{reportPace: k.reportPace, settled: map[string]string{}, failed: map[string]reportFailure{}}
+	job := reportJob{Target: k.pull.Target, edit: time.Now().Add(time.Hour)}
+	if err := k.keepReport(t.Context(), g, &keeper, job); err != nil || g.calls.Load() != 0 || !keeper.failed[job.Key()].until.Equal(job.edit) {
+		t.Fatalf("%d writes before the interval passed, %v, %+v", g.calls.Load(), err, keeper.failed)
 	}
 }

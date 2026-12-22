@@ -71,6 +71,46 @@ owns its settings has it.
 `--auto-report=false` stops it at once. Comments already on GitHub stay as they
 are. So do those from before a repository was renamed.
 
+## Fold away finished bot comments
+
+The writer can also tidy the bots' own comments. This needs the automatic
+report, because the report keeps their text:
+
+```sh
+crq-v3 --dir "$dir" repos add example/app --auto-cleanup
+crq-v3 --dir "$dir" reviewers edit codex --cleanup delete
+```
+
+What happens to a comment follows the `cleanup` setting of the reviewer that
+wrote it. That setting applies to all repositories of the writer:
+
+| `cleanup` | What the writer does |
+| --- | --- |
+| `keep` | Nothing. This is the default for every reviewer. |
+| `minimize` | Copies the comment into the report, then collapses the original as outdated. |
+| `delete` | Copies the comment into the report, then deletes the original if nothing needs it anymore. Otherwise it is minimized. |
+
+A comment is finished when a newer commit has replaced the one it reviewed,
+when the current commit is ready to merge, or when the pull request is merged
+or closed. The writer first publishes the copy, reads it back, and only then
+touches the original, one comment at a time.
+
+Without `--auto-cleanup`, an automatic report archives nothing by itself. A
+person can still approve each cleanup [by hand](#apply-one-action). These
+always stay as they are:
+
+* inline review threads and submitted reviews
+* a comment with a finding that is still open
+* a comment that was edited after crq read it, or that does not fit in the
+  report's archive
+* everything on a pull request that is on hold, a draft or being fixed, or
+  while a reviewer that was asked has not answered
+
+`delete` turns into `minimize` for a comment that answers for the current
+commit or a once-per-PR rule, and for one the bot comes back to. Codex keeps
+its review state in its status comment, and CodeRabbit and Greptile edit their
+summaries in place. Of the known bots, only Codex's plain receipts are deleted.
+
 ## Apply one action
 
 Use `crq-v3 --dir "$dir" report REPO PR` on the active writer's host. A
@@ -125,10 +165,9 @@ the observed results for this change. Published summaries omit paths and
 count unseen checks without naming them. Suggesting a check grants no
 permission to run it.
 
-* Cleanup needs a finished review, a published copy of the comment in the
-  report and an exact match on the bot's login, comment ID and body. The
-  reviewer policy defaults to `keep`. Deletion cannot remove evidence still
-  used on the current head or for a once-per-PR answer. The report never drops
+* Cleanup needs a finished comment, a published copy of it in the report and an
+  exact match on the bot's login, comment ID and body, under the same rules as
+  [automatic cleanup](#fold-away-finished-bot-comments). The report never drops
   archived text. Once the archive holds 36 KB, further comments stay as they
   are. Inline threads and review submissions are never cleanup targets.
 * A repository-scoped rule can list

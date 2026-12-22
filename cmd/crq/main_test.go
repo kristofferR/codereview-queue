@@ -1,371 +1,162 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
-	"time"
-
-	crqcore "github.com/kristofferR/codereview-queue/internal/crq"
-	"github.com/kristofferR/codereview-queue/internal/state"
 )
 
-func TestCheckServerReportsHealth(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/gateway/health" || r.URL.Query().Get("write") != "1" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer secret" {
-			t.Error("server health request did not carry the configured token")
-		}
-		_, _ = w.Write([]byte(`{"ok":true,"rev":7}`))
-	}))
-	defer server.Close()
-
-	got := checkServer(t.Context(), server.URL, "secret", true)
-	if !got.Reachable || !got.Healthy || got.Error != "" {
-		t.Fatalf("server health = %+v", got)
-	}
+// crq runs one command line, away from anything this machine really has.
+func crq(t *testing.T, args ...string) (code int, out, errs string) {
+	t.Helper()
+	var o, e bytes.Buffer
+	code = run(t.Context(), args, strings.NewReader(""), &o, &e)
+	return code, o.String(), e.String()
 }
 
-func TestCheckServerReadOnlyProbeOmitsWriteRequirement(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := r.URL.Query()["write"]; ok {
-			http.Error(w, "unexpected write requirement", http.StatusBadRequest)
-			return
-		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer server.Close()
-
-	got := checkServer(t.Context(), server.URL, "", false)
-	if !got.Reachable || !got.Healthy || got.Error != "" {
-		t.Fatalf("server health = %+v", got)
+func away(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	for k, v := range map[string]string{"HOME": home, "CRQ_DIR": filepath.Join(home, "journal"), "CRQ_CONFIG": filepath.Join(home, "env"),
+		"CRQ_SERVER_URL": "http://127.0.0.1:1", "CRQ_SERVER_TOKEN": "", "CRQ_REPO": ""} {
+		t.Setenv(k, v)
 	}
+	return home
 }
 
-func TestCheckServerDistinguishesAnUnhealthyServer(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"ok":false,"error":"state unavailable"}`))
-	}))
-	defer server.Close()
-
-	got := checkServer(t.Context(), server.URL, "", true)
-	if !got.Reachable || got.Healthy || got.Error != "state unavailable" {
-		t.Fatalf("server health = %+v", got)
-	}
-}
-
-func TestCheckServerRejectsRedirects(t *testing.T) {
-	targetReached := false
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		targetReached = true
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer target.Close()
-	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect)
-	}))
-	defer redirect.Close()
-
-	got := checkServer(t.Context(), redirect.URL, "", true)
-	if got.Reachable || got.Healthy || got.Error == "" {
-		t.Fatalf("server health = %+v, want rejected redirect", got)
-	}
-	if targetReached {
-		t.Fatal("server health probe followed the redirect")
-	}
-}
-
-func TestWatchDispatchOptionHonorsFalse(t *testing.T) {
-	if got := watchDispatchOption(true, false); got != nil {
-		t.Errorf("default dispatch = %v, want the configured default", *got)
-	}
+func TestCommandLine(t *testing.T) {
+	away(t)
 	for _, tc := range []struct {
-		name                 string
-		dispatch, noDispatch bool
+		args string
+		code int
+		want string
 	}{
-		{name: "standard false form", dispatch: false},
-		{name: "observer alias", dispatch: true, noDispatch: true},
-		{name: "false plus observer alias", dispatch: false, noDispatch: true},
+		{"", 0, "THE QUEUE"},
+		{"version", 0, version},
+		{"help next", 0, "crq wait returns when there is"},
+		{"hold --help", 0, "crq hold REPO PR"},
+		{"loop o/r 1", 1, "gone in 3.0. Use crq next"},
+		{"help autoreview", 0, "crq serve install"},
+		{"nonsense", 1, `unknown command "nonsense"`},
+		{"catalog --json", 0, `"coderabbit"`},
+		{"--json contract", 0, `"crq/checkout"`},
+		{"--json status", 1, `{"error":`},
+		{"status", 1, "crq serve does not run on this machine"},
+		{"why o/r 1 --json", 1, `{"error":`},
+		{"hold o/r 1", 1, "usage: hold REPO PR --reason TEXT"},
+		{"serve --poll 5s", 1, "flag provided but not defined"},
+		{"serve install --nonsense --json", 1, `{"error":"flag provided but not defined: -nonsense"}`},
+		{"auto", 1, "gone in 3.0. crq serve does this"},
+		{"autofix install", 1, "gone in 3.0. crq serve finds the work"},
+		{"serve install --take-over", 1, "for one start by hand"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := watchDispatchOption(tc.dispatch, tc.noDispatch)
-			if got == nil || *got {
-				t.Fatalf("watchDispatchOption(%t, %t) = %v, want explicit false",
-					tc.dispatch, tc.noDispatch, got)
-			}
-		})
-	}
-}
-
-func TestDebugForgetHostRejectsExtraArguments(t *testing.T) {
-	cfg := crqcore.Config{GateRepo: "o/gate", Host: "test"}
-	store := crqcore.NewMemoryStore(cfg)
-	svc := crqcore.NewService(cfg, nil, store, nil)
-	if _, err := store.Update(t.Context(), func(st *crqcore.State) error {
-		st.SetHostReport(crqcore.HostReport{Host: "old-host"}, time.Now().UTC())
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if code := debug(t.Context(), svc, store, cfg, []string{"forget-host", "old-host", "new-host"}); code == 0 {
-		t.Fatal("forget-host accepted an extra host argument")
-	}
-	st, _, err := store.Load(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := st.HostReports["old-host"]; !ok {
-		t.Fatal("forget-host removed a record despite rejecting its arguments")
-	}
-}
-
-// The thread commands take IDs bare so a caller can clear a whole round in one
-// process. The transcripts that motivated this were full of shell loops running
-// one `crq resolve` subprocess per thread, every round.
-func TestParseThreadCommand(t *testing.T) {
-	const (
-		t1 = "PRRT_kwDOAAAAAA1"
-		t2 = "PRRT_kwDOAAAAAA2"
-	)
-	cases := []struct {
-		name    string
-		args    []string
-		reason  bool
-		want    []string
-		wantRsn string
-		wantRes bool
-		wantErr bool
-	}{
-		{name: "bare ids", args: []string{t1, t2}, want: []string{t1, t2}},
-		{name: "flag form still works", args: []string{"--thread", t1, "--thread", t2}, want: []string{t1, t2}},
-		{name: "mixed forms", args: []string{"--thread", t1, t2}, want: []string{t1, t2}},
-		{
-			// The old signature demanded a target these commands never used:
-			// thread node IDs are globally unique.
-			name: "legacy repo and pr are dropped",
-			args: []string{"owner/repo", "123", t1},
-			want: []string{t1},
-		},
-		{
-			name: "legacy target with flag threads",
-			args: []string{"owner/repo", "123", "--thread", t1},
-			want: []string{t1},
-		},
-		{
-			// A repo-shaped first arg is only a target when a PR number follows,
-			// so an ID that happens to contain "/" is not eaten.
-			name: "slashed id without a pr number is a thread",
-			args: []string{"weird/id", t1},
-			want: []string{"weird/id", t1},
-		},
-		{name: "dangling --thread is an error", args: []string{"--thread"}, wantErr: true},
-		{
-			name: "unknown flag is an error, not a thread id",
-			args: []string{"--treahd", t1}, wantErr: true,
-		},
-		{
-			// Declining resolves by default: a thread left open keeps its finding
-			// actionable, so the loop would repeat `fix` forever.
-			name: "decline resolves by default",
-			args: []string{t1, "--reason", "not a real issue"}, reason: true,
-			want: []string{t1}, wantRsn: "not a real issue", wantRes: true,
-		},
-		{
-			name: "decline --keep-open leaves the disagreement open",
-			args: []string{t1, "--reason", "still discussing", "--keep-open"}, reason: true,
-			want: []string{t1}, wantRsn: "still discussing", wantRes: false,
-		},
-		{
-			// --resolve used to be required; accepting it as a no-op keeps existing
-			// callers working now that it is the default.
-			name: "legacy --resolve still accepted",
-			args: []string{t1, "--reason", "no", "--resolve"}, reason: true,
-			want: []string{t1}, wantRsn: "no", wantRes: true,
-		},
-		{
-			// resolve has no --reason, so passing one must fail rather than be
-			// swallowed as a positional.
-			name: "reason flag is rejected by resolve",
-			args: []string{t1, "--reason", "x"}, wantErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			threads, reason, resolve, ok := parseThreadCommand(tc.args, tc.reason)
-			if tc.wantErr {
-				if ok {
-					t.Fatalf("parseThreadCommand(%v) = %v, want an error", tc.args, threads)
-				}
-				return
-			}
-			if !ok {
-				t.Fatalf("parseThreadCommand(%v) failed, want %v", tc.args, tc.want)
-			}
-			if strings.Join(threads, ",") != strings.Join(tc.want, ",") {
-				t.Errorf("threads = %v, want %v", threads, tc.want)
-			}
-			if reason != tc.wantRsn {
-				t.Errorf("reason = %q, want %q", reason, tc.wantRsn)
-			}
-			if resolve != tc.wantRes {
-				t.Errorf("resolve = %v, want %v", resolve, tc.wantRes)
-			}
-		})
-	}
-}
-
-// A mistyped flag used to be dropped as a non-positional, so `--wiat` ran the
-// non-blocking form and looked like success.
-func TestUnknownFlag(t *testing.T) {
-	if _, found := unknownFlag([]string{"owner/repo", "1", "--wait"}, "--wait"); found {
-		t.Error("a known flag must be accepted")
-	}
-	bad, found := unknownFlag([]string{"owner/repo", "1", "--wiat"}, "--wait")
-	if !found || bad != "--wiat" {
-		t.Errorf("unknownFlag = (%q, %v), want (--wiat, true)", bad, found)
-	}
-}
-
-func TestReasonFlagDetection(t *testing.T) {
-	for _, args := range [][]string{
-		{"owner/repo", "1", "--reason", ""},
-		{"owner/repo", "1", "--reason="},
-		{"--reason=unused", "owner/repo", "1"},
-	} {
-		if !hasReasonArg(args) {
-			t.Errorf("hasReasonArg(%v) = false, want true", args)
+		code, out, errs := crq(t, strings.Fields(tc.args)...)
+		if code != tc.code || !strings.Contains(out+errs, tc.want) {
+			t.Errorf("crq %s: %d %.300s %.300s", tc.args, code, out, errs)
 		}
 	}
-	if hasReasonArg([]string{"owner/repo", "1"}) {
-		t.Error("arguments without --reason were reported as having it")
-	}
-}
-
-func TestSolverTargetIsUnambiguous(t *testing.T) {
-	if err := validateSolverTarget("owner/repo", true); err == nil {
-		t.Fatal("a repository together with --fleet must be rejected")
-	}
-	for _, target := range []struct {
-		repo  string
-		fleet bool
-	}{
-		{repo: "owner/repo"},
-		{fleet: true},
-	} {
-		if err := validateSolverTarget(target.repo, target.fleet); err != nil {
-			t.Errorf("valid target %+v was rejected: %v", target, err)
+	for _, s := range sections {
+		for _, e := range s.entries {
+			if _, gone := retired[e.name]; gone || !known(e.name) {
+				t.Errorf("%s is both there and gone", e.name)
+			}
 		}
 	}
 }
 
-func TestRunSolverParsesOnePassCampaign(t *testing.T) {
-	cfg := crqcore.Config{Host: "test"}
-	store := crqcore.NewMemoryStore(cfg)
-	svc := crqcore.NewService(cfg, nil, store, nil)
-	if code := runSolver(t.Context(), svc, []string{
-		"set", "owner/repo", "--models", "gpt-5.6-sol", "--effort", "medium",
-		"--attempts", "1", "--rounds", "6", "--one-pass", "on", "--merge", "squash",
-	}); code != 0 {
-		t.Fatalf("runSolver campaign exit = %d", code)
+// Someone who only updates the program must not get an empty queue that asks
+// for everything again.
+func TestServeWaitsForTheMigration(t *testing.T) {
+	away(t)
+	t.Setenv("CRQ_REPO", "o/state")
+	empty := t.TempDir() // made in advance, as a mount point would be
+	for _, args := range [][]string{{"serve"}, {"serve", "--journal", empty}, {"serve", "install", "--dry-run", "--journal", empty}} {
+		if code, _, errs := crq(t, args...); code != 1 || !strings.Contains(errs, "crq migrate") {
+			t.Fatalf("%v: %d %s", args, code, errs)
+		}
 	}
-	view, err := svc.Solver(t.Context(), "owner/repo")
-	if err != nil {
+}
+
+// The settings file reaches the service, the commands and a dry run alike.
+func TestSettingsFile(t *testing.T) {
+	home := away(t)
+	os.Unsetenv("CRQ_DIR")
+	dir := filepath.Join(home, "elsewhere")
+	if err := os.WriteFile(filepath.Join(home, "env"), []byte("CRQ_DRY_RUN=1\nCRQ_DIR="+dir+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !view.OnePass || view.MergeMethod != "squash" || view.Model != "gpt-5.6-sol" || view.Effort != "medium" || view.MaxAttempts != 1 || view.MaxReviewRounds != 6 {
-		t.Fatalf("campaign view = %+v", view)
+	if journalDir() != dir {
+		t.Fatalf("looks for the journal in %s", journalDir())
+	}
+	t.Chdir(home) // the service starts somewhere else
+	code, out, errs := crq(t, "serve", "install", "--skip-auth-check", "--addr", "127.0.0.1:7788", "--take-over=false", "--journal", "elsewhere", "--json")
+	var plan struct {
+		DryRun  bool     `json:"dry_run"`
+		Started bool     `json:"started"`
+		Command []string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(out), &plan); code != 0 || err != nil || !plan.DryRun || plan.Started || strings.Join(plan.Command[1:], " ") != "serve --addr=127.0.0.1:7788 --journal "+dir {
+		t.Fatalf("%d %v %s %s", code, err, out, errs)
 	}
 }
 
-func TestMutationFlagsRequireSetAction(t *testing.T) {
-	ctx := t.Context()
-	for _, tc := range []struct {
-		name string
-		run  func() int
-	}{
-		{name: "fleet show", run: func() int {
-			return runFleet(ctx, nil, []string{"--bots", "codex"})
-		}},
-		{name: "fleet clear", run: func() int {
-			return runFleet(ctx, nil, []string{"clear", "--weekly-limit", "60"})
-		}},
-		{name: "solver show", run: func() int {
-			return runSolver(ctx, nil, []string{"owner/repo", "--forks", "on"})
-		}},
-		{name: "solver clear", run: func() int {
-			return runSolver(ctx, nil, []string{"clear", "owner/repo", "--attempts", "2"})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if code := tc.run(); code == 0 {
-				t.Fatal("mutation flag outside set action succeeded")
-			}
-		})
+func TestDoctor(t *testing.T) {
+	home := away(t)
+	t.Setenv("PATH", t.TempDir())
+	report := func() (r doctorReport) {
+		code, out, errs := crq(t, "doctor")
+		if err := json.Unmarshal([]byte(out), &r); code != 1 || err != nil || r.Ready { // nothing runs here
+			t.Fatalf("%d %v %s", code, err, errs)
+		}
+		return r
 	}
-}
-
-func TestSolverAgentHostMarksHistoricalProbesStale(t *testing.T) {
-	const stamp = "2026-07-28T10:00:00Z"
-	now, err := time.Parse(time.RFC3339, stamp)
-	if err != nil {
+	// A setting that is not an address can be anything, also a secret.
+	t.Setenv("CRQ_SERVER_URL", "https://me:hunter2@crq.example.test/?token=hunter3")
+	if _, out, errs := crq(t, "doctor"); strings.Contains(out+errs, "hunter") {
+		t.Fatal(out, errs)
+	}
+	t.Setenv("CRQ_SERVER_URL", "http://127.0.0.1:1")
+	if r := report(); r.Ready || r.Server.Reachable || r.Server.Error == "" || len(r.Advice) == 0 {
+		t.Fatalf("%+v", r)
+	}
+	// Another crq in the way is worth knowing about.
+	if err := os.MkdirAll(filepath.Join(home, "go", "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	report := state.HostReport{
-		Host:  "fixer",
-		Roles: []string{"serve"},
-		Tools: []state.ToolReport{{Name: "codex", Path: "/usr/bin/codex"}},
-		At:    now,
+	if err := os.WriteFile(filepath.Join(home, "go", "bin", "crq"), []byte("#!/bin/sh\necho 2.2.0\n"), 0o755); err != nil {
+		t.Fatal(err)
 	}
-
-	got := solverAgentHost(report, "codex", now)
-	if !got.Stale {
-		t.Fatal("a host that no longer reports the autofix role must be stale")
-	}
-	if got.Has == nil || !*got.Has || got.Path != "/usr/bin/codex" {
-		t.Fatalf("historical probe = %+v, want the last known installed path", got)
+	if r := report(); len(r.OtherInstalls) != 1 || r.OtherInstalls[0].Version != "2.2.0" {
+		t.Fatalf("%+v", r.OtherInstalls)
 	}
 }
 
-// parseDismissArgs decides what counts as a finding ID, so a typo must not
-// quietly become one.
-func TestParseDismissArgs(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		args   []string
-		rest   []string
-		reason string
-		ok     bool
-	}{
-		{"separate reason", []string{"o/r", "7", "abc", "--reason", "why"}, []string{"o/r", "7", "abc"}, "why", true},
-		{"equals reason", []string{"o/r", "7", "abc", "--reason=why"}, []string{"o/r", "7", "abc"}, "why", true},
-		{"several ids", []string{"o/r", "7", "a", "b", "--reason", "why"}, []string{"o/r", "7", "a", "b"}, "why", true},
-		{"reason first", []string{"--reason", "why", "o/r", "7", "a"}, []string{"o/r", "7", "a"}, "why", true},
-		{"missing value", []string{"o/r", "7", "a", "--reason"}, nil, "", false},
-		{"unknown flag", []string{"o/r", "7", "a", "--resaon", "why"}, nil, "", false},
-		{"empty reason", []string{"o/r", "7", "a", "--reason", ""}, []string{"o/r", "7", "a"}, "", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rest, reason, ok := parseDismissArgs(tc.args)
-			if ok != tc.ok || reason != tc.reason {
-				t.Fatalf("got rest=%v reason=%q ok=%v, want reason=%q ok=%v", rest, reason, ok, tc.reason, tc.ok)
-			}
-			if !tc.ok {
-				return
-			}
-			if len(rest) != len(tc.rest) {
-				t.Fatalf("rest = %v, want %v", rest, tc.rest)
-			}
-			for i := range rest {
-				if rest[i] != tc.rest[i] {
-					t.Fatalf("rest = %v, want %v", rest, tc.rest)
-				}
-			}
-		})
+// Without a crq here, commands go to the HTTPS server with its token. Plain
+// HTTP never gets the token.
+func TestCommandsReachAnotherMachine(t *testing.T) {
+	away(t)
+	var asked []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+	}))
+	defer srv.Close()
+	t.Setenv("CRQ_SERVER_URL", srv.URL)
+	t.Setenv("CRQ_SERVER_TOKEN", "secret")
+	link, dir, done := connect()
+	defer done()
+	if _, unreachable := link.(unreachable); unreachable || dir != "" {
+		t.Fatalf("%T with directory %q", link, dir)
+	}
+	if code, _, errs := crq(t, "propagate", "o/r", "1"); code != 1 || !strings.Contains(errs, "on the machine crq serve runs on") || len(asked) != 0 {
+		t.Fatalf("%d %s, asked %v", code, errs, asked)
+	}
+	t.Setenv("CRQ_SERVER_URL", strings.Replace(srv.URL, "https", "http", 1))
+	if code, _, _ := crq(t, "repos"); code != 1 || len(asked) != 0 {
+		t.Fatalf("%d, asked %v", code, asked)
 	}
 }

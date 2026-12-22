@@ -5,6 +5,9 @@ import (
 	"strings"
 )
 
+// maxIntent bounds what a client may send to the writer.
+const maxIntent = 64 << 10
+
 // handleWriter hands a request to the review writer in this process. This
 // decides who may ask, and the writer decides what.
 func (s *Server) handleWriter(w http.ResponseWriter, r *http.Request) {
@@ -17,14 +20,14 @@ func (s *Server) handleWriter(w http.ResponseWriter, r *http.Request) {
 	if !s.Authorize(w, r) {
 		return
 	}
-	if r.Method != http.MethodGet && (s.opts.ReadOnly || fromPage(r)) {
+	if r.Method != http.MethodGet && fromPage(r) {
 		http.Error(w, "writes unavailable", http.StatusForbidden)
 		return
 	}
 	w.Header().Set("X-CRQ-Writer", "1")
 	in := r.Clone(r.Context())
 	in.URL.Path, in.URL.RawPath = "/api/"+r.PathValue("path"), ""
-	in.Body = http.MaxBytesReader(w, r.Body, maxAgentIntent)
+	in.Body = http.MaxBytesReader(w, r.Body, maxIntent)
 	s.opts.Writer.ServeHTTP(w, in)
 }
 

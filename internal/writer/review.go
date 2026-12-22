@@ -28,7 +28,7 @@ func localReview(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 0 || *check && (m.Name != "" || m.Effort != "") || !*check && m.Name == "" {
-		return errors.New("usage: crq-v3 review --source PATH --base SHA --head SHA (--check | --model NAME [--effort LEVEL])")
+		return errors.New("usage: crq review --source PATH --base SHA --head SHA (--check | --model NAME [--effort LEVEL])")
 	}
 	input, err := autofix.PrepareReview(ctx, *source, "", *base, *head)
 	if err != nil {

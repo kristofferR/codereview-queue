@@ -143,7 +143,7 @@ func ApplyReport(ctx context.Context, client ReportClient, a report.Action, auth
 	if authorize == nil || a != a.Seal() || !a.ValidReceipt() || !op.Valid() {
 		return blocked("missing authorization or invalid report action", nil)
 	}
-	if err := client.CheckReportGateway(ctx); err != nil {
+	if err := client.CheckWrites(); err != nil {
 		return blocked("single-attempt report gateway unavailable", err)
 	}
 	if err := authorize(); err != nil {

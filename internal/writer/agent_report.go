@@ -33,14 +33,17 @@ type agentPush struct {
 type agentReport struct {
 	agentView
 	v3.Target
-	Action          string          `json:"action,omitempty"`
-	Push            *agentPush      `json:"push,omitempty"`
-	Status          string          `json:"status"`
-	Reason          string          `json:"reason"`
-	Converged       bool            `json:"converged"`
-	CheckedAt       time.Time       `json:"checked_at"`
-	Findings        []agentFinding  `json:"findings"`
-	Pending         []string        `json:"pending,omitempty"`
+	Action    string         `json:"action,omitempty"`
+	Push      *agentPush     `json:"push,omitempty"`
+	Status    string         `json:"status"`
+	Reason    string         `json:"reason"`
+	Converged bool           `json:"converged"`
+	CheckedAt time.Time      `json:"checked_at"`
+	Findings  []agentFinding `json:"findings"`
+	Pending   []string       `json:"pending,omitempty"`
+	// Dismissed is how many findings on this commit somebody has ruled on.
+	// The answer to a dismissal lists their IDs in its place.
+	Dismissed       any             `json:"dismissed,omitempty"`
 	ReviewedBy      map[string]bool `json:"reviewed_by"`
 	LocalHead       string          `json:"local_head,omitempty"`
 	LocalWork       bool            `json:"local_work"`
@@ -50,7 +53,19 @@ type agentReport struct {
 
 func (v agentView) feedback() agentReport {
 	r := agentReport{agentView: v, Target: v.Pull.Target, Status: v.Action, Reason: v.Reason,
-		Converged: v.Action == "done" && v.Unapplied == "", CheckedAt: v.PullUpdatedAt, Findings: []agentFinding{}, ReviewedBy: make(map[string]bool)}
+		Converged: v.Action == "done", CheckedAt: v.PullUpdatedAt, Findings: []agentFinding{}, ReviewedBy: make(map[string]bool)}
+	ruled := 0
+	for _, r := range v.Resolutions {
+		if r.Head == v.Pull.Head {
+			ruled++
+		}
+	}
+	switch {
+	case len(v.Dismissed) > 0:
+		r.Dismissed = v.Dismissed
+	case ruled > 0 && len(v.Already) == 0:
+		r.Dismissed = ruled
+	}
 	for _, reviewer := range v.Reviewers {
 		if reviewer.Mode != "required" {
 			continue
@@ -129,8 +144,6 @@ func (v agentView) feedback() agentReport {
 		r.Status = "waiting"
 	case len(r.Findings) > 0:
 		r.Status = "feedback"
-	case v.Unapplied != "":
-		r.Status, r.Reason = "waiting", v.Unapplied
 	case v.Action == "wait" || v.Action == "review":
 		r.Status = "waiting"
 	default:
@@ -159,8 +172,6 @@ func (v agentView) plan(local agentCheckout) agentReport {
 		r.Action, r.Reason = "blocked", "a manual receipt is required to fix this head"
 	case v.Action == "fix" && (v.Work == nil || !v.Work.CoversFindings || !r.LocalWork):
 		r.Action = "fix"
-	case v.Action == "done" && !r.LocalWork && v.Unapplied != "":
-		r.Action, r.Status, r.Reason = "wait", "wait", v.Unapplied
 	case v.Action == "done" && !r.LocalWork:
 		r.Action = "done"
 	case v.Action == "fix" || v.Action == "done":

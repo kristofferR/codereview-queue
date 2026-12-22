@@ -17,7 +17,7 @@ import (
 
 type prCommandClient interface {
 	github.Observer
-	CheckReactionGateway(context.Context) error
+	CheckWrites() error
 	ReactOnce(ctx context.Context, repo string, commentID int64, content string) error
 	PostIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (gh.IssueComment, error)
 }
@@ -93,7 +93,7 @@ func (c *control) drainPRCommands(ctx context.Context) {
 			}
 			if err := c.runPRCommand(ctx, key, comment); err != nil {
 				if ctx.Err() == nil {
-					fmt.Fprintf(os.Stderr, "crq-v3: %s command in comment %d: %v\n", v3.Key(key.repo, key.pr), comment.ID, err)
+					fmt.Fprintf(os.Stderr, "crq: %s command in comment %d: %v\n", v3.Key(key.repo, key.pr), comment.ID, err)
 				}
 				break // later commands must not overtake this one, the next observation offers them all again
 			}
@@ -117,7 +117,7 @@ func (c *control) runPRCommand(parent context.Context, key pullKey, comment gith
 	ctx, cancel := context.WithTimeout(parent, time.Minute)
 	defer cancel()
 	client, ok := c.active.client.(prCommandClient)
-	if !ok || client.CheckReactionGateway(ctx) != nil {
+	if !ok || client.CheckWrites() != nil {
 		return errors.New("answering commands needs a gateway that can add reactions, update crq serve")
 	}
 	if err := c.active.check(ctx, target, false); err != nil {
@@ -183,7 +183,7 @@ func (c *control) answerPRCommand(parent context.Context, client prCommandClient
 		err = errors.Join(err, replyErr)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "crq-v3: %s: answering comment %d: %v\n", cmd.Key(), cmd.CommentID, err)
+		fmt.Fprintf(os.Stderr, "crq: %s: answering comment %d: %v\n", cmd.Key(), cmd.CommentID, err)
 	}
 }
 
@@ -197,7 +197,7 @@ func (c *control) explainPublicly(repo string, pr int) string {
 			return
 		}
 		reason := d.Reason
-		c.dispatchStatus(&d)
+		c.dispatchStatus(s, &d)
 		if d.Reason != reason {
 			d.Reason = "the writer has a problem of its own, see crq why on its host"
 		}

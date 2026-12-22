@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,12 +22,8 @@ import (
 type control struct {
 	store      *journal.Store
 	intake     *intake.Scheduler
-	shadowSkip func(string, string, []string) string
-	fixHosts   map[string]string
-	fixRunners map[string]string
-	propagate  map[string]bool
+	host       string // this machine, which every fix runs on
 	active     *authority
-	reports    reportPermissions
 	commands   prCommands
 	reportPace reportPace
 	tidyNext   map[string]time.Time     // per PR, when the sender reads its requests again
@@ -39,10 +36,6 @@ type control struct {
 	// writer's own knowledge, so it is shown on decisions, never journaled.
 	refusedMu sync.Mutex
 	refused   map[string]refusal
-	// unfollowed holds, per repository, why the fleet record's current
-	// requirements are not in the journal yet. Until they are, no PR there
-	// may report done under the old ones.
-	unfollowed map[string]string
 	// reload applies this journal's own settings to a running native writer.
 	reload func()
 	// owners lists what an "owner/*" record covers, and adopt asks for it now.
@@ -60,19 +53,6 @@ type refusal struct {
 // refusalPatience is how long a refusal must last before a round stops
 // waiting for the reviewer. A throttled request usually goes through by then.
 const refusalPatience = 5 * time.Minute
-
-func (c *control) noteFollowed(repo string, err error) {
-	c.refusedMu.Lock()
-	defer c.refusedMu.Unlock()
-	if err == nil {
-		delete(c.unfollowed, repo)
-		return
-	}
-	if c.unfollowed == nil {
-		c.unfollowed = map[string]string{}
-	}
-	c.unfollowed[repo] = err.Error()
-}
 
 func (c *control) noteDispatch(name string, err error, now time.Time) {
 	c.refusedMu.Lock()
@@ -93,20 +73,20 @@ func (c *control) noteDispatch(name string, err error, now time.Time) {
 }
 
 func newControl(store *journal.Store) *control {
-	return &control{store: store, branches: map[string]*branchLookup{}, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
+	host, _ := localHost() // without a name it just cannot fix anything
+	return &control{store: store, host: host, branches: map[string]*branchLookup{}, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
 }
 
 type snapshot struct {
 	Now            time.Time            `json:"now"`
 	Sequence       uint64               `json:"sequence"`
 	PolicyRevision uint64               `json:"policy_revision"`
-	FixHosts       map[string]string    `json:"autofix_hosts,omitempty"`
-	FixRunners     map[string]string    `json:"autofix_runners,omitempty"`
-	Propagation    map[string]bool      `json:"allow_propagation,omitempty"`
 	Jobs           []v3.Decision        `json:"jobs"`
 	Pending        []v3.PendingReview   `json:"pending_reviews,omitempty"`
 	Commands       []v3.Command         `json:"commands,omitempty"`
 	Active         []string             `json:"active,omitempty"`
+	Host           string               `json:"host"`            // this machine, as fixes name it
+	Fixes          []string             `json:"fixes,omitempty"` // repositories that may be fixed unattended
 	Policy         v3.Policy            `json:"policy"`
 	Usage          map[string]int64     `json:"usage"`
 	Until          map[string]time.Time `json:"until"`
@@ -117,44 +97,26 @@ func overview(s *v3.State, now time.Time) snapshot {
 	return snapshot{Now: now, Sequence: s.Seq, PolicyRevision: s.PolicyRevision, Jobs: s.Decisions(now), Pending: s.PendingReviews(), Commands: s.Commands(), Policy: s.Policy, Usage: s.Usage, Until: s.Until}
 }
 
-func (c *control) runner(repo string) string {
-	if c.fixHosts[repo] != "" && c.fixRunners[repo] == "" {
-		return "t3"
+// localHost is how this machine names itself in fix claims.
+func localHost() (string, error) {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return "", errors.New("cannot identify this machine by its hostname")
 	}
-	return c.fixRunners[repo]
+	return strings.ToLower(host), nil
 }
 
-// The host allowlist belongs to this writer, independent of the journal.
-func (c *control) dispatchStatus(d *v3.Decision) {
-	c.holdDone(d)
+// dispatchStatus adds what the journal does not know. Fixes are claimed over
+// the private socket, so they always run on this machine.
+func (c *control) dispatchStatus(s *v3.State, d *v3.Decision) {
 	c.showRefusals(d)
-	d.AutofixHost = c.fixHosts[d.Pull.Repo]
-	d.AutofixRunner = c.runner(d.Pull.Repo)
-	if d.AutofixHost == "" && d.Action == "fix" && d.AutofixBlocked == "" {
-		d.AutofixBlocked = "no host enabled by the writer's --allow-autofix"
+	if s.FixesUnattended(d.Pull.Repo) {
+		d.AutofixHost = c.host
+	} else if d.Action == "fix" && d.AutofixBlocked == "" {
+		d.AutofixBlocked = "unattended fixing is off for this repository, see crq repos add --autofix"
 	}
-	if w := d.Work; w != nil && (w.Host != d.AutofixHost || w.Runner != d.AutofixRunner) {
+	if w := d.Work; w != nil && w.Host != d.AutofixHost {
 		w.MayStart = false
-	}
-}
-
-// unapplied says why d may not count as done yet: its repository has
-// requirements the journal cannot take, and next is when to look again.
-func (c *control) unapplied(d v3.Decision) (why string, next *time.Time) {
-	c.refusedMu.Lock()
-	defer c.refusedMu.Unlock()
-	refused, ok := c.unfollowed[d.Pull.Repo]
-	if !ok || d.Action != "done" {
-		return "", nil
-	}
-	at := time.Now().Add(30 * time.Second) // the next follow pass
-	return "the fleet's reviewer requirements are not applied yet: " + refused, &at
-}
-
-// holdDone turns done into wait while d's repository has such requirements.
-func (c *control) holdDone(d *v3.Decision) {
-	if why, next := c.unapplied(*d); why != "" {
-		d.Action, d.Reason, d.RecheckAt = "wait", why, next
 	}
 }
 
@@ -233,7 +195,7 @@ func (c *control) decision(ctx context.Context, repo string, pr int, wait bool) 
 func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	c.store.Read(func(s *v3.State) {
 		d, err = s.Why(repo, pr, time.Now().UTC())
-		c.dispatchStatus(&d)
+		c.dispatchStatus(s, &d)
 		c.noteMerge(s, &d, time.Now().UTC())
 	})
 	return d, err
@@ -312,24 +274,25 @@ func (c *control) reads(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)
-			view.FixHosts = c.fixHosts
-			view.FixRunners = c.fixRunners
-			view.Propagation = c.propagate
+			view.Host = c.host
 			if c.active != nil {
 				for _, r := range s.Repos() {
 					view.Active = append(view.Active, r.Repo)
+					if s.FixesUnattended(r.Repo) {
+						view.Fixes = append(view.Fixes, r.Repo)
+					}
 				}
 			}
 			for i := range view.Jobs {
 				d := &view.Jobs[i]
-				c.dispatchStatus(d)
+				c.dispatchStatus(s, d)
 				c.noteMerge(s, d, now)
-				if c.propagate[d.Pull.Repo] && d.RestackOnto != nil {
-					if plan, err := s.PlanStack(d.Pull.Target, now); err == nil && plan.Host == d.AutofixHost && plan.Runner == d.AutofixRunner {
+				if d.RestackOnto != nil {
+					if plan, err := s.PlanStack(d.Pull.Target, now); err == nil && plan.Host == c.host {
 						d.StackPlan = &plan
 					}
 				}
-				if d.AutofixRunner == "codex" && d.Action == "fix" && d.AutofixBlocked == "" {
+				if d.AutofixHost != "" && d.Action == "fix" && d.AutofixBlocked == "" {
 					if err := proposalSources(s, *d); err != nil {
 						d.ProposalBlocked = err.Error()
 					}
@@ -346,7 +309,7 @@ func (c *control) reads(mux *http.ServeMux) {
 		repo, pr := target(r)
 		var summary string
 		var err error
-		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC(), c.holdDone) })
+		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC()) })
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -417,7 +380,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if !decodeRequest(w, r, &live) {
 			return
 		}
-		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now, c.holdDone) })
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now) })
 	})
 	mux.HandleFunc("PUT /api/policy", func(w http.ResponseWriter, r *http.Request) {
 		var p v3.Policy

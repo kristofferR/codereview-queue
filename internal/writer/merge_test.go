@@ -31,7 +31,7 @@ type mergeWriter struct {
 	found  []v3.Review
 }
 
-func (g *mergeWriter) CheckMergeGateway(context.Context) error { return nil }
+func (g *mergeWriter) CheckWrites() error { return nil }
 
 func (g *mergeWriter) MergeOnce(_ context.Context, op gh.MergeOperation) (gh.MergeReceipt, error) {
 	g.ops = append(g.ops, op)
@@ -76,7 +76,7 @@ func (g *mergeWriter) open(t *testing.T, dir, method string) *control {
 		}
 	}
 	c := newControl(store)
-	c.active = &authority{scope: &v3.Import{Repos: []string{"o/r"}}, client: g, check: func(context.Context, v3.Target, bool) error {
+	c.active = &authority{owned: owns("o/r"), client: g, check: func(context.Context, v3.Target, bool) error {
 		if g.checks++; g.checks == g.revoke {
 			return errors.New("ownership moved")
 		}

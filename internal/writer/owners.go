@@ -31,7 +31,7 @@ func (c *control) followRepos(ctx context.Context) {
 		err := errors.Join(c.followRenames(), c.adoptRepos(ctx))
 		err = errors.Join(err, c.dropReplaced(err == nil))
 		if err != nil && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "crq-v3: following repositories: %v\n", err)
+			fmt.Fprintf(os.Stderr, "crq: following repositories: %v\n", err)
 		}
 		select {
 		case <-ctx.Done():

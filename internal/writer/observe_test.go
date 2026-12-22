@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +16,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
@@ -135,7 +134,6 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CRQ_CONFIG", cfg)
-	t.Setenv("CRQ_AUTOREVIEW_SKIP_MARKER", "<!-- private-skip -->")
 	// An explicitly empty URL selects the default gateway, even when a
 	// config file is present. Exercise only the isolated fixture here.
 	for _, key := range []string{"CRQ_SERVER_URL", "CRQ_SERVER_TOKEN"} {
@@ -144,20 +142,21 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	client, err := crq.NewGatewayClient()
+	client, _, err := gatewayClient("test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	newNative(t, filepath.Join(dir, "private"), time.Now().UTC(), nil, nil)
 	store, err := journal.Open(filepath.Join(dir, "private"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	c := newControl(store)
-	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}}, false, gatewayClient); err != nil {
+	if err := store.Apply(v3.Event{Filters: &v3.Filters{SkipMarker: "<!-- private-skip -->"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.policy(v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "required", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}); err != nil {
+	c := newControl(store)
+	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}}, testClient(t)); err != nil {
 		t.Fatal(err)
 	}
 	observe := func(want string) uint64 {
@@ -191,7 +190,7 @@ func TestObservationThroughConfiguredGateway(t *testing.T) {
 	// A URL override cannot inadvertently inherit the operator's token.
 	t.Setenv("CRQ_SERVER_URL", gateway.URL)
 	override.Store(true)
-	client, err = crq.NewGatewayClient()
+	client, _, err = gatewayClient("test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +249,7 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	secret := []byte("test")
-	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}, Secret: secret}, false, gatewayClient); err != nil {
+	if err := c.startIntake(intake.Config{Repos: []string{"o/r"}, Secret: secret}, testClient(t)); err != nil {
 		t.Fatal(err)
 	}
 	rule, err := parseRule([]string{"named", "o/r", "--prs", "1,2", "--require", "codex"})
@@ -320,18 +319,11 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	check("done") // a duplicate delivery cannot invalidate a later refresh
 }
 
-// A writer that cannot bind its address must not have touched its journal.
-func TestFailedStartLeavesTheJournalAlone(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "w")
-	taken, err := net.Listen("tcp", "127.0.0.1:0")
+func testClient(t *testing.T) *gh.GitHub {
+	t.Helper()
+	client, _, err := gatewayClient("test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer taken.Close()
-	if err := serve(t.Context(), dir, []string{"--listen", taken.Addr().String()}, gatewayClient); err == nil {
-		t.Fatal("served on an address that was taken")
-	}
-	if data, err := os.ReadFile(filepath.Join(dir, "events.jsonl")); err == nil && len(data) > 0 {
-		t.Fatalf("wrote %d bytes without starting", len(data))
-	}
+	return client
 }

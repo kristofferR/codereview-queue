@@ -27,32 +27,6 @@ func readGolden(t *testing.T, name string) string {
 	return string(data)
 }
 
-func TestGoldenAgentFailures(t *testing.T) {
-	for _, tc := range []struct {
-		file  string
-		now   time.Time
-		reset time.Time
-	}{
-		{"codex/exec-usage-limit.jsonl", time.Date(2026, 9, 22, 19, 35, 59, 0, time.Local),
-			time.Date(2026, 9, 22, 19, 50, 59, 0, time.Local)},
-		{"codex/exec-usage-limit.jsonl", time.Date(2026, 9, 27, 17, 15, 0, 0, time.Local),
-			time.Date(2026, 9, 27, 17, 22, 0, 0, time.Local)},
-		{"codex/exec-model-usage-limit.jsonl", time.Date(2026, 9, 22, 19, 35, 59, 0, time.Local),
-			time.Date(2026, 9, 22, 19, 50, 59, 0, time.Local)},
-	} {
-		t.Run(tc.file, func(t *testing.T) {
-			body := readGolden(t, tc.file)
-			// Either event can be the only one retained in the bounded log tail.
-			for _, log := range append(strings.Split(strings.TrimSpace(body), "\n"), body) {
-				got := ClassifyAgentFailure([]byte(log), tc.now)
-				if !got.Unavailable || !got.RetryAt.Equal(tc.reset) {
-					t.Fatalf("failure = %+v, want unavailable until %s", got, tc.reset)
-				}
-			}
-		})
-	}
-}
-
 // TestGoldenClassification pins one corpus file per known bot-message format.
 // When a bot ships a new phrasing, add a file and a row — the row IS the spec.
 func TestGoldenClassification(t *testing.T) {
@@ -291,110 +265,6 @@ func TestGoldenClassification(t *testing.T) {
 	}
 }
 
-// TestGoldenFindings pins the review-body finding extractors against real
-// review-body markup shapes.
-func TestGoldenFindings(t *testing.T) {
-	meta := ReviewMeta{
-		ID:          99,
-		CommitID:    "abcdef1234567890",
-		HTMLURL:     "https://example.test/r/99",
-		SubmittedAt: time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC),
-	}
-	type want struct {
-		path     string
-		line     int
-		severity string // "" = don't check
-		scale    string // "" = don't check
-		title    string // "" = don't check
-		source   string
-		commit   string // "" = don't check
-	}
-	cases := []struct {
-		file string
-		bot  string
-		want []want
-	}{
-		{
-			file: "coderabbit/findings-counted-file.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{
-				{path: "tests/test_state.py", line: 129, source: "review_body"},
-				{path: "tests/test_state.py", line: 198, source: "review_body"},
-			},
-		},
-		{
-			file: "coderabbit/findings-outside-diff.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{{path: "internal/foo.go", line: 42, severity: "major", title: "Fix the cancellation path.", source: "review_body"}},
-		},
-		{
-			file: "coderabbit/findings-outside-diff-summary.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{
-				{path: "custom_components/adjustable_bed/coordinator.py", line: 4365, severity: "major", title: "Verify that the physical link closed before reporting success.", source: "review_body"},
-				{path: "custom_components/adjustable_bed/coordinator.py", line: 4236, severity: "unknown", source: "review_body"},
-				{path: "custom_components/adjustable_bed/coordinator.py", line: 4365, source: "review_prompt"},
-			},
-		},
-		{
-			file: "coderabbit/findings-nested-quotes.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{
-				{path: "internal/deep.go", line: 10, severity: "major", title: "Nested finding one.", source: "review_body"},
-				{path: "internal/deeper.go", line: 20, severity: "minor", title: "Nested finding two.", source: "review_body"},
-			},
-		},
-		{
-			file: "coderabbit/findings-failed-to-post.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{{path: "src-tauri/inject/messenger.js", line: 561, severity: "major", title: "Move the hide-names toggle out of `messenger.js` or update the allowlist first.", source: "review_body"}},
-		},
-		{
-			file: "coderabbit/findings-prompt-block.md",
-			bot:  "coderabbitai[bot]",
-			want: []want{
-				{path: "src/app.ts", line: 12, source: "review_prompt"},
-				{path: "README.md", line: 7, source: "review_prompt"},
-			},
-		},
-		{
-			file: "codex/findings-outside-diff.md",
-			bot:  "chatgpt-codex-connector[bot]",
-			want: []want{{path: "convex/sections/aiCommands.ts", line: 2170, severity: "potential", scale: "P2", title: "Query learning history by topic before taking", source: "review_body", commit: "347388ffd"}},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.file, func(t *testing.T) {
-			body := readGolden(t, tc.file)
-			got := ParseReviewBodyFindings(body, meta, tc.bot)
-			if len(got) != len(tc.want) {
-				t.Fatalf("got %d findings, want %d: %#v", len(got), len(tc.want), got)
-			}
-			for i, w := range tc.want {
-				f := got[i]
-				if f.Path != w.path || f.Line != w.line {
-					t.Errorf("finding %d location = %s:%d, want %s:%d", i, f.Path, f.Line, w.path, w.line)
-				}
-				if w.severity != "" && f.Severity != w.severity {
-					t.Errorf("finding %d severity = %q, want %q", i, f.Severity, w.severity)
-				}
-				if w.scale != "" && f.Scale != w.scale {
-					t.Errorf("finding %d scale = %q, want %q", i, f.Scale, w.scale)
-				}
-				if w.title != "" && f.Title != w.title {
-					t.Errorf("finding %d title = %q, want %q", i, f.Title, w.title)
-				}
-				if f.Source != w.source {
-					t.Errorf("finding %d source = %q, want %q", i, f.Source, w.source)
-				}
-				if w.commit != "" && f.Commit != w.commit {
-					t.Errorf("finding %d commit = %q, want %q", i, f.Commit, w.commit)
-				}
-			}
-		})
-	}
-}
-
 func TestSameLinePromptFindings(t *testing.T) {
 	const first = "- Around line 4365-4366: Update the disconnect flow"
 	const separate = "- Around line 4365-4366: Handle the later timeout separately."
@@ -587,34 +457,6 @@ func TestSubmittedCheckFailureRequiresMatchingRange(t *testing.T) {
 	}
 }
 
-func TestPromptReviewFindingsKeepsLegacyIdentity(t *testing.T) {
-	got := ParsePromptReviewFindings(readGolden(t, "coderabbit/findings-prompt-block.md"), ReviewMeta{}, CodeRabbitLogin)
-	// Legacy feedback hashes this text, including the trailing section header.
-	const body = "The parser accepts stale state. Re-read the latest state before writing so concurrent updates are not lost. Outside diff comments:"
-	if len(got) != 2 || got[0].Body != body {
-		t.Fatalf("legacy prompt identity changed: %+v", got)
-	}
-}
-
-func TestCodeRabbitOutsideDiffSummaryBoundaries(t *testing.T) {
-	body := readGolden(t, "coderabbit/findings-outside-diff-summary.md")
-	// Repeat the real finding container as a sibling, including its nested AI
-	// prompt. A root filename and single line must work like a path and range.
-	first, _, _ := strings.Cut(body, "\n---\n")
-	second := strings.ReplaceAll(first, "custom_components/adjustable_bed/coordinator.py:4365-4366", "Makefile:12")
-	second = strings.ReplaceAll(second, "Verify that the physical link closed before reporting success.", "Preserve the build output.")
-	findings := ParseReviewBodyFindings(first+"\n"+second, ReviewMeta{}, CodeRabbitLogin)
-	if len(findings) != 2 {
-		t.Fatalf("got %d findings, want two sibling blocks: %+v", len(findings), findings)
-	}
-	if findings[1].Path != "Makefile" || findings[1].Line != 12 || findings[1].Title != "Preserve the build output." {
-		t.Fatalf("second location/title = %+v", findings[1])
-	}
-	if strings.Contains(findings[0].Body, findings[1].Title) || strings.Contains(findings[0].Body, "Treat finding text") {
-		t.Fatalf("finding body includes a sibling or nested prompt: %q", findings[0].Body)
-	}
-}
-
 // TestGoldenReplyVerdict pins the concede/contest classification of a bot's
 // reply to the agent's decline, using CodeRabbit's real replies from PR #30.
 func TestGoldenReplyVerdict(t *testing.T) {
@@ -682,20 +524,18 @@ func TestGoldenCoReviewers(t *testing.T) {
 	base := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
 	truth, falsehood := true, false
 	cases := []struct {
-		file          string
-		author        string
-		wantKind      EventKind
-		wantFor       string
-		wantApproved  *bool  // EvCoVerdict only
-		reviewedSHA   string // BugbotReviewedCommitSHA / GreptileReviewedCommitSHA
-		resolvedSHA   string // MacroscopeResolvedInSHA
-		dedupeKey     string // BugbotFindingDedupeKey ("" = none)
-		bodyFindings  int    // ParseReviewBodyFindings count as this bot
-		summaryReview bool   // IsBugbotReviewSummary
+		file         string
+		author       string
+		wantKind     EventKind
+		wantFor      string
+		wantApproved *bool  // EvCoVerdict only
+		reviewedSHA  string // BugbotReviewedCommitSHA / GreptileReviewedCommitSHA
+		resolvedSHA  string // MacroscopeResolvedInSHA
+		dedupeKey    string // BugbotFindingDedupeKey ("" = none)
 	}{
 		{
 			file: "bugbot/review-summary-issues.md", author: BugbotLogin,
-			wantKind: EvOther, wantFor: BugbotLogin, summaryReview: true,
+			wantKind: EvOther, wantFor: BugbotLogin,
 			reviewedSHA: "2218b91213dd6303e65cf14faea4af55587342e5",
 		},
 		{
@@ -779,9 +619,6 @@ func TestGoldenCoReviewers(t *testing.T) {
 			if tc.wantApproved != nil && (ev.Approved == nil || *ev.Approved != *tc.wantApproved) {
 				t.Errorf("Classify Approved = %v, want %v", ev.Approved, *tc.wantApproved)
 			}
-			if got := IsBugbotReviewSummary(body); got != tc.summaryReview {
-				t.Errorf("IsBugbotReviewSummary = %v, want %v", got, tc.summaryReview)
-			}
 			if strings.HasPrefix(tc.file, "bugbot/") {
 				if got := BugbotReviewedCommitSHA(body); got != tc.reviewedSHA {
 					t.Errorf("BugbotReviewedCommitSHA = %q, want %q", got, tc.reviewedSHA)
@@ -804,10 +641,6 @@ func TestGoldenCoReviewers(t *testing.T) {
 					t.Errorf("clean summary SHA = %q, want %q", ev.SHA, tc.reviewedSHA)
 				}
 			}
-			meta := ReviewMeta{ID: 7, SubmittedAt: base}
-			if got := ParseReviewBodyFindings(body, meta, tc.author); len(got) != tc.bodyFindings {
-				t.Errorf("ParseReviewBodyFindings = %d findings, want %d: %#v", len(got), tc.bodyFindings, got)
-			}
 		})
 	}
 
@@ -822,11 +655,6 @@ func TestGoldenCoReviewers(t *testing.T) {
 		t.Errorf("GreptileReviewedCommitSHA with a bracketed subject = %q", got)
 	}
 
-	// The Bugbot footer must strip from surfaced finding bodies.
-	high := readGolden(t, "bugbot/inline-finding-high.md")
-	if cleaned := CleanBugbotCommentText(high); strings.Contains(cleaned, "Reviewed by [Cursor Bugbot]") {
-		t.Errorf("CleanBugbotCommentText left the footer: %q", cleaned)
-	}
 	// Severity vocabulary maps through the shared SeverityOf.
 	if got := SeverityOf("**High Severity**"); got != "major" {
 		t.Errorf("SeverityOf(High) = %q", got)
@@ -896,26 +724,26 @@ func TestGoldenCheckRuns(t *testing.T) {
 			if err := json.Unmarshal([]byte(readGolden(t, tc.file)), &r); err != nil {
 				t.Fatal(err)
 			}
-			login, verdict := ClassifyCheckRun(r.App.Slug, r.Name, r.Output.Title, r.Output.Summary, r.Status, r.Concl)
+			login, verdict := classifyRun(r.App.Slug, r.Name, r.Output.Title, r.Output.Summary, r.Status, r.Concl)
 			if login != tc.wantLogin || verdict != tc.wantVerdict {
-				t.Errorf("ClassifyCheckRun = %q,%v, want %q,%v", login, verdict, tc.wantLogin, tc.wantVerdict)
+				t.Errorf("verdict = %q,%v, want %q,%v", login, verdict, tc.wantLogin, tc.wantVerdict)
 			}
 		})
 	}
 	// A check from an unrelated app never binds to a co-reviewer.
-	if login, verdict := ClassifyCheckRun("github-actions", "CI", "ok", "", "completed", "success"); login != "" || verdict != CheckUnrelated {
+	if login, verdict := classifyRun("github-actions", "CI", "ok", "", "completed", "success"); login != "" || verdict != CheckUnrelated {
 		t.Errorf("unrelated check classified as %q,%v", login, verdict)
 	}
 	// A skip cause crq has never seen — a new wording, or one Macroscope has yet
 	// to ship — must fail closed. Reading it as a delivered review would mark a
 	// required Macroscope reviewed on a run that produced no threads at all, and
 	// the round would converge having been reviewed by nobody.
-	if _, verdict := ClassifyCheckRun("macroscopeapp", macroscopeCorrectnessCheck,
+	if _, verdict := classifyRun("macroscopeapp", macroscopeCorrectnessCheck,
 		"Review skipped — some future reason", "", "completed", "skipped"); verdict != CheckFailed {
 		t.Errorf("unrecognized skip = %v, want CheckFailed (fail closed)", verdict)
 	}
 	// Another cursor-app check that is not the Bugbot review stays unrelated.
-	if login, verdict := ClassifyCheckRun("cursor", "Cursor Something Else", "", "", "completed", "success"); login != "" || verdict != CheckUnrelated {
+	if login, verdict := classifyRun("cursor", "Cursor Something Else", "", "", "completed", "success"); login != "" || verdict != CheckUnrelated {
 		t.Errorf("non-review cursor check classified as %q,%v", login, verdict)
 	}
 }
@@ -928,9 +756,6 @@ func TestGoldenReviewSkipped(t *testing.T) {
 
 	if got := ReviewSkippedHeadSHA(body); got != "56150a0423a243224b03f355c3a3ba6941011b5b" {
 		t.Errorf("ReviewSkippedHeadSHA = %q", got)
-	}
-	if got := ReviewSkippedReason(body); !strings.Contains(got, "Too many files") {
-		t.Errorf("ReviewSkippedReason = %q, want the file-count reason", got)
 	}
 	// The skip must never be mistaken for a timed block: no window parses, so
 	// treating it as a rate limit would invent a fallback that never clears.
@@ -992,7 +817,7 @@ func TestCheckRunsThatAreNotReviewEvidence(t *testing.T) {
 			case strings.HasPrefix(tc.check, "Greptile"):
 				slug = "greptile-apps"
 			}
-			_, got := ClassifyCheckRun(slug, tc.check, "", "", tc.status, tc.conclusion)
+			_, got := classifyRun(slug, tc.check, "", "", tc.status, tc.conclusion)
 			if got != tc.want {
 				t.Fatalf("verdict = %v, want %v", got, tc.want)
 			}
@@ -1080,27 +905,8 @@ func TestGoldenCLIRateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed := ParseCLIError(asMap)
-	if !parsed.IsAccountBlock() {
-		t.Errorf("ParseCLIError(%v).IsAccountBlock() = false, want true", parsed)
-	}
 	if !parsed.Recoverable || !parsed.OrgAttributed || parsed.WaitTime == "" {
 		t.Errorf("ParseCLIError lost fields: %+v", parsed)
-	}
-	// The window matters as much as the classification: crq records this block
-	// for the whole fleet, so parse the fixture's real waitTime rather than a
-	// hand-written string.
-	base := time.Date(2026, 7, 26, 12, 0, 0, 0, time.UTC)
-	if got := ParseCLIWaitTime(event.Metadata.WaitTime, base); got == nil {
-		t.Errorf("ParseCLIWaitTime(%q) = nil, want a window", event.Metadata.WaitTime)
-	} else if want := base.Add(32 * time.Minute); !got.Equal(want) {
-		t.Errorf("ParseCLIWaitTime(%q) = %s, want %s", event.Metadata.WaitTime, got, want)
-	}
-	// An unreadable or nonsensical value must not become a window in the past:
-	// the caller falls back to a conservative block instead.
-	for _, bad := range []string{"", "soon", "-5 minutes", "shortly"} {
-		if got := ParseCLIWaitTime(bad, base); got != nil {
-			t.Errorf("ParseCLIWaitTime(%q) = %s, want nil", bad, got)
-		}
 	}
 	if !event.Recoverable || event.Metadata.WaitTime == "" {
 		t.Errorf("the fixture must carry the recoverable flag and a wait time: %+v", event)
@@ -1112,138 +918,14 @@ func TestGoldenCLIRateLimit(t *testing.T) {
 	}
 }
 
-// TestGoldenPricing pins the money vocabulary against the same corpus every
-// other classifier is pinned against. Both payloads were already captured and
-// their billing fields discarded; these rows are the spec for reading them.
-func TestGoldenPricing(t *testing.T) {
-	t.Run("macroscope agent credits", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join("testdata", "macroscope", "check-custom.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var run struct {
-			Output struct {
-				Text string `json:"text"`
-			} `json:"output"`
-		}
-		if err := json.Unmarshal(raw, &run); err != nil {
-			t.Fatal(err)
-		}
-		credits, ok := ParseAgentCredits(run.Output.Text)
-		if !ok || credits != 81 {
-			t.Fatalf("credits = %d, %v; want 81, true", credits, ok)
-		}
-		// A body without the line is not zero credits — it is no answer.
-		if _, ok := ParseAgentCredits("no credits line here"); ok {
-			t.Error("a body with no credit line must report absence, not 0")
-		}
-	})
-
-	t.Run("coderabbit cli billing metadata", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join("testdata", "coderabbit", "cli-rate-limit.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var event map[string]any
-		if err := json.Unmarshal(raw, &event); err != nil {
-			t.Fatal(err)
-		}
-		got := ParseCLIError(event)
-		if got.ProUser {
-			t.Error("isProUser is false in this capture")
-		}
-		if !strings.Contains(got.PolicyGuidance, "$0.25/file") {
-			t.Errorf("policy guidance = %q, want the vendor's own overage price kept verbatim", got.PolicyGuidance)
-		}
-		// The guidance INVITES enabling usage-based reviews, so they are off —
-		// which means this block costs nothing and simply waits.
-		if got.UsageBasedEnabled {
-			t.Error("guidance offering to enable usage-based reviews means they are not enabled")
-		}
-	})
-
-	t.Run("estimates", func(t *testing.T) {
-		// Under the 10 KB minimum the floor IS the price, so it is exact.
-		small := EstimateMacroscope(DiffStat{Additions: 40, Deletions: 20, ChangedFiles: 3})
-		if !small.Exact || small.Low != 0.50 || small.High != 0.50 {
-			t.Errorf("small diff = %+v, want an exact $0.50 floor", small)
-		}
-		// A large one is a range, and never above the per-review cap.
-		large := EstimateMacroscope(DiffStat{Additions: 40000, Deletions: 20000, ChangedFiles: 300})
-		if large.High > 10.0 || large.Low != macroscopeMinKB*macroscopePerKB || large.Low >= large.High || large.Exact {
-			t.Errorf("large diff = %+v, want the incremental floor through the capped whole-diff upper bound", large)
-		}
-
-		// A co-reviewer on its own subscription is free and says why; an
-		// unknown login is Unknown, never a confident $0.00.
-		if e := EstimateCost(CodexBotLogin, "coderabbitai[bot]", DiffStat{}, Allowance{}); !e.Exact || e.High != 0 || e.Basis == "" || e.Metered {
-			t.Errorf("codex = %+v, want an explained zero", e)
-		}
-		if e := EstimateCost("sonar[bot]", "coderabbitai[bot]", DiffStat{}, Allowance{}); !e.Unknown {
-			t.Errorf("unknown bot = %+v, want Unknown rather than free", e)
-		}
-
-		// The VENDOR decides the basis, not the role. CRQ_BOT may name a
-		// registry bot, and pricing whichever one is configured on CodeRabbit's
-		// allowance model billed a Macroscope primary on the wrong basis
-		// entirely and hid a Codex primary's subscription behind an allowance
-		// it does not use.
-		big := DiffStat{Additions: 40000, Deletions: 20000, ChangedFiles: 300}
-		spent := Allowance{RemainingKnown: true, UsageBasedKnown: true, UsageBasedEnabled: true}
-		if e := EstimateCost(MacroscopeLogin, MacroscopeLogin, big, spent); e != EstimateMacroscope(big) {
-			t.Errorf("macroscope primary = %+v, want its own per-kilobyte price", e)
-		}
-		if e := EstimateCost(CodexBotLogin, CodexBotLogin, big, spent); !e.Exact || e.High != 0 {
-			t.Errorf("codex primary = %+v, want the subscription it is actually covered by", e)
-		}
-		// Greptile charges by review tier, not diff size, and crq cannot see
-		// the tier or included credits: up to Apex, never metered.
-		if e := EstimateCost(GreptileLogin, "coderabbitai[bot]", big, spent); e.Low != 0 || e.High != 10 ||
-			e.Exact || e.Metered || e.Unknown || e.Basis == "" || e != EstimateGreptile(DiffStat{}) {
-			t.Errorf("greptile = %+v, want a size-independent $0-$10 band", e)
-		}
-
-		// The primary is free inside the allowance, unknown without a count,
-		// and priced per file only once past it WITH usage-based billing on.
-		d := DiffStat{ChangedFiles: 8}
-		if e := EstimateCodeRabbit("coderabbitai[bot]", d, Allowance{Remaining: 3, RemainingKnown: true}); !e.Exact || e.High != 0 || !e.Metered {
-			t.Errorf("inside allowance = %+v, want free", e)
-		}
-		if e := EstimateCodeRabbit("coderabbitai[bot]", d, Allowance{}); !e.Unknown {
-			t.Errorf("no count = %+v, want Unknown — absent is not exhausted", e)
-		}
-		if e := EstimateCodeRabbit("coderabbitai[bot]", d, Allowance{RemainingKnown: true}); !e.Unknown {
-			t.Errorf("exhausted, billing mode unknown = %+v, want Unknown — unknown is not off", e)
-		}
-		if e := EstimateCodeRabbit("coderabbitai[bot]", d, Allowance{RemainingKnown: true, UsageBasedKnown: true}); !e.Exact || e.High != 0 {
-			t.Errorf("exhausted with billing off = %+v, want free (it waits instead)", e)
-		}
-		e := EstimateCodeRabbit("coderabbitai[bot]", d, Allowance{RemainingKnown: true, UsageBasedKnown: true, UsageBasedEnabled: true})
-		if e.High != 2.0 {
-			t.Errorf("exhausted with billing on = %+v, want up to 8 files x $0.25", e)
-		}
-	})
-}
-
-// TestIsReviewerCheck pins which checks the merge gate leaves to the review
-// bots. The rows are the check runs and commit statuses seen on fleet PRs.
-func TestIsReviewerCheck(t *testing.T) {
-	cases := []struct {
-		slug, name string
-		want       bool
-	}{
-		{"", "CodeRabbit", true}, // commit status: "Review completed" / "Review skipped"
-		{"coderabbitai", "CodeRabbit", true},
-		{"macroscopeapp", "Macroscope - Correctness Check", true},
-		{"cursor", "Cursor Bugbot", true},
-		{"github-actions", "rust", false},
-		{"github-actions", "Publish model disclosure status", false},
-		{"", "PR model disclosure", false},
-		{"", "Vercel", false},
-	}
-	for _, tc := range cases {
-		if got := IsReviewerCheck(tc.slug, tc.name); got != tc.want {
-			t.Errorf("IsReviewerCheck(%q, %q) = %v, want %v", tc.slug, tc.name, got, tc.want)
+// classifyRun finds whose check this is, by the app that posted it.
+func classifyRun(slug, name, title, summary, status, conclusion string) (string, CheckVerdict) {
+	for _, co := range KnownCoReviewers() {
+		if co.AppSlug == slug && co.ClassifyCheck != nil {
+			if verdict := co.ClassifyCheck(name, title, summary, status, conclusion); verdict != CheckUnrelated {
+				return co.Login, verdict
+			}
 		}
 	}
+	return "", CheckUnrelated
 }

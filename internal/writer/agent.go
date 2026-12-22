@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +15,21 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/v3/agent"
 )
+
+// ForAgents picks the stable JSON meant for agents where the writer also has an
+// answer of its own.
+func ForAgents(cmd string, args []string) []string {
+	targets := 0
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			targets++
+		}
+	}
+	if !slices.Contains(args, "--agent") && (cmd == "wait" || cmd == "why" || cmd == "status" && targets == 2) {
+		return append([]string{"--agent"}, args...)
+	}
+	return args
+}
 
 func agentInvocation(cmd string, args []string) bool {
 	switch cmd {
@@ -69,9 +83,6 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	}
 	if o.PR == 0 && localErr != nil {
 		return localErr
-	}
-	if pinned := os.Getenv("CRQ_V3_ROUTE_REPO"); pinned != "" && (o.PR == 0 && pinned != local.repo || o.PR != 0 && pinned != o.Repo) {
-		return errors.New("agent target changed since writer selection, rerun crq")
 	}
 	q := url.Values{"host": {local.host}, "resume": {strconv.FormatBool(local.session)}}
 	if o.PR == 0 {

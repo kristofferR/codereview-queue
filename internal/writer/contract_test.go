@@ -26,12 +26,12 @@ func TestCheckoutContract(t *testing.T) {
 	}
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_STATE_HOME", "")
-	t.Setenv("CRQ_V3_DIR", "")
+	t.Setenv("CRQ_DIR", "")
 	var out bytes.Buffer
-	if err := run(t.Context(), []string{"--json", "contract"}, nil, &out); err != nil {
+	if err := run(t.Context(), []string{"contract", "--json"}, nil, &out); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(out.Bytes(), &spec); err != nil || spec.Version != 1 || spec.Entry != "next" {
+	if err := json.Unmarshal(out.Bytes(), &spec); err != nil || spec.Version != 2 || spec.Entry != "next" {
 		t.Fatalf("checkout contract: %v %s", err, out.String())
 	}
 	if err := run(t.Context(), []string{"contract", "extra"}, nil, io.Discard); err == nil {
@@ -58,7 +58,7 @@ func TestCheckoutContract(t *testing.T) {
 	invoke := func(op string) []byte {
 		t.Helper()
 		c, ok := spec.Commands[op]
-		if !ok || len(c.Argv) == 0 || c.Argv[0] != op || !agentInvocation(op, c.Argv[1:]) {
+		if !ok || len(c.Argv) == 0 || c.Argv[0] != op || !agentInvocation(op, ForAgents(op, c.Argv[1:])) {
 			t.Fatalf("unknown operation %q", op)
 		}
 		args := append([]string(nil), c.Argv...)
@@ -70,7 +70,7 @@ func TestCheckoutContract(t *testing.T) {
 				args[i] = val
 			}
 		}
-		return []byte(cli(t, f.dir, args...))
+		return []byte(cli(t, f.dir, append([]string{op}, ForAgents(op, args[1:])...)...))
 	}
 	for _, op := range []string{"why", "status", "feedback"} {
 		var result struct{ Head string }
@@ -90,7 +90,7 @@ func TestCheckoutContract(t *testing.T) {
 	if err := json.Unmarshal(invoke(spec.Actions["hold"].Then), &result); err != nil || result.Receipt != next.Receipt || result.Action != "fix" {
 		t.Fatal("wait did not retain claim", err)
 	}
-	if err := json.Unmarshal(invoke("dismiss"), &result); err != nil || len(result.Dismissed) != 1 {
+	if err := json.Unmarshal(invoke("dismiss"), &result); err != nil || len(dismissedIDs(result)) != 1 {
 		t.Fatal("did not record dismissal", err)
 	}
 	result = agentReport{}

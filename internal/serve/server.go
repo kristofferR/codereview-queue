@@ -81,15 +81,9 @@ type Options struct {
 	// GatewayToken authenticates non-loopback gateway clients. Empty is safe
 	// only for the default loopback-bound server; the handler enforces that.
 	GatewayToken string
-	// V3AgentDir resolves an explicitly shared repo to a private local writer.
-	// Resolve each request so an operator can withdraw access immediately.
-	V3AgentDir func(repo string) (string, error)
 	// Requests reports what the gateway asked of GitHub over the last window
 	// (zero means all it has). Nil serves no accounting.
 	Requests func(window time.Duration) any
-	// WriteLock hands out the lease that lets one state write proceed at a
-	// time across the fleet. Nil serves none, and writers go ahead unqueued.
-	WriteLock WriteLocker
 	// EnrollFor resolves whether crq reviews one repository. Nil falls back to
 	// reading the env lists alone, which is what the dashboard did before
 	// enrollment records existed.
@@ -202,15 +196,7 @@ func New(loader Loader, opts Options) *Server {
 		events: newEventLog(300), discovered: &discoverCache{}, costs: &costCache{}}
 	s.gateway = gateway.New(gateway.Options{
 		Addr: opts.Addr, Host: opts.Host, AllowedHosts: opts.AllowedHosts,
-		Token: opts.GatewayToken, ReadOnly: opts.ReadOnly, GitHub: opts.Gateway, Requests: opts.Requests,
-		GateRepo: opts.Fleet.GateRepo, AgentDir: opts.V3AgentDir,
-		Health: func() (int64, error) {
-			snap, loaded, err := s.snapshot()
-			if err == nil && !loaded {
-				err = errors.New(firstLoadError(nil))
-			}
-			return snap.Overview.Rev, err
-		},
+		Token: opts.GatewayToken, GitHub: opts.Gateway, Requests: opts.Requests,
 	})
 	return s
 }
@@ -248,8 +234,6 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.gateway.Register(mux)
-	mux.HandleFunc("POST /api/state-lock", s.handleStateLock)
-	mux.HandleFunc("DELETE /api/state-lock", s.handleStateUnlock)
 	mux.HandleFunc("GET /api/icon/{kind}/{name...}", s.handleIcon)
 	mux.HandleFunc("GET /api/pr/{owner}/{name}/{pr}", s.handlePR)
 	mux.HandleFunc("GET /api/discover", s.handleDiscover)

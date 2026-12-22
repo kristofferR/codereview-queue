@@ -144,11 +144,36 @@ type queue struct {
 	pending map[target]*list.Element
 	spacing time.Duration
 	next    time.Time
+	perHour int
+	// ahead are reads that need not wait for next, in the first minutes after
+	// a start. The budget of the hour after them pays for them.
+	ahead, taken int
+	begun, paid  time.Time
+}
+
+const startup = 5 * time.Minute
+
+// took plans the next read after one at now.
+func (q *queue) took(now time.Time) {
+	if q.begun.IsZero() {
+		q.begun = now
+	}
+	if q.ahead > 0 && now.Before(q.begun.Add(startup)) {
+		q.ahead--
+		q.taken++
+		q.paid = now.Add(time.Hour)
+		return
+	}
+	spacing := q.spacing
+	if now.Before(q.paid) {
+		spacing = time.Hour/time.Duration(q.perHour-q.taken) + 1
+	}
+	q.next = now.Add(spacing)
 }
 
 func newQueue(perHour int) queue {
 	// Round up, so even an uneven divisor respects the hourly budget.
-	return queue{pending: make(map[target]*list.Element), spacing: (time.Hour-1)/time.Duration(perHour) + 1}
+	return queue{pending: make(map[target]*list.Element), spacing: (time.Hour-1)/time.Duration(perHour) + 1, perHour: perHour}
 }
 
 func (q *queue) remove(t target) {
@@ -271,13 +296,13 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 		return nil, errors.New("negative sweep interval or observation budget")
 	}
 	if c.SweepInterval == 0 {
-		c.SweepInterval = 15 * time.Minute
+		c.SweepInterval = 5 * time.Minute
 	}
 	if c.WebhookPerHour == 0 {
 		c.WebhookPerHour = 240
 	}
 	if c.PollPerHour == 0 {
-		c.PollPerHour = 120
+		c.PollPerHour = 300
 	}
 	watched, err := newWatchlist(c.Repos)
 	if err != nil {
@@ -296,6 +321,9 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 		checks:     make(map[target]*verification),
 		deliveries: make(map[string]bool),
 	}
+	// After a start nothing is decided before it has been read again. Half the
+	// hour's budget need not wait, so the other half still reaches the end.
+	s.polls.ahead = c.PollPerHour / 2
 	s.watched.Store(watched)
 	return s, nil
 }
@@ -618,7 +646,7 @@ func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Durat
 	t := q.items.Front().Value.(target)
 	q.remove(t)
 	s.lastRead = now
-	q.next = now.Add(q.spacing)
+	q.took(now)
 	// An arriving request must never attach to an already dequeued read.
 	check := s.checks[t]
 	delete(s.checks, t)

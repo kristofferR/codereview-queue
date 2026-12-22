@@ -7,81 +7,53 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 )
 
-func TestAgentClientIsScopedAndFailsClosed(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("X-CRQ-Client") != "1" || r.Header.Get("Cookie") != "" {
-			t.Error("gateway received unexpected credentials")
+func TestClientNeedsHTTPSAndAToken(t *testing.T) {
+	for endpoint, token := range map[string]string{"https://crq.example": "", "http://127.0.0.1:7777": "x", "https://me@crq.example": "x", "https://crq.example?a=b": "x"} {
+		if _, err := NewClient(endpoint, token); err == nil {
+			t.Errorf("accepted %s with token %q", endpoint, token)
 		}
-		switch calls.Add(1) {
-		case 1:
-			if r.URL.Path != "/api/gateway/agent/inspect" || r.URL.RawQuery != "pr=7&repo=o%2Fr" {
-				t.Error("incorrect agent read")
-			}
-			w.Header().Set("X-CRQ-Agent", "1")
-			fmt.Fprint(w, `{"ok":true}`)
-		case 2:
-			b, _ := io.ReadAll(r.Body)
-			if r.Method != "POST" || r.URL.Path != "/api/gateway/agent/verify" || string(b) != `{"repo":"o/r"}` {
-				t.Error("incorrect agent write")
-			}
-			w.Header().Set("X-CRQ-Agent", "1")
-			http.Redirect(w, r, "/redirect", http.StatusTemporaryRedirect)
-		case 3:
-			fmt.Fprint(w, `{"ok":true}`) // missing gateway confirmation
-		case 4, 5:
-			w.Header().Set("X-CRQ-Agent", "restarting")
-			w.WriteHeader(http.StatusServiceUnavailable)
-		default:
-			t.Error("unexpected retry, redirect or operation")
+	}
+}
+
+// The token goes to the configured server and nowhere else, and nothing the
+// caller set goes with it.
+func TestClientFollowsNothing(t *testing.T) {
+	calls := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("Cookie") != "" || !strings.HasPrefix(r.URL.Path, "/api/gateway/writer/") {
+			t.Errorf("sent %s with %v", r.URL, r.Header)
+		}
+		if r.URL.Path == "/api/gateway/writer/moved" {
+			w.Header().Set("X-CRQ-Writer", "1")
+			http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
 		}
 	}))
 	defer srv.Close()
-	for endpoint, token := range map[string]string{srv.URL: "", "http://127.0.0.1:7777": "fixture"} {
-		if _, err := NewClient(endpoint, token, true); err == nil {
-			t.Fatalf("accepted %s with token %q", endpoint, token)
-		}
-	}
-	g, err := NewClient(srv.URL, "fixture", true)
+	c, err := NewClient(srv.URL, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.transport = srv.Client().Transport.(*http.Transport).Clone()
-	defer g.CloseIdleConnections()
-	for i, tc := range []struct {
-		method, path string
-		status       int // zero requires a transport error
-	}{
-		{"GET", "/api/agent/inspect?pr=7&repo=o%2Fr", http.StatusOK},
-		{"POST", "/api/agent/verify", 0},
-		{"GET", "/api/agent/wait", 0},
-		{"GET", "/api/agent/wait", http.StatusServiceUnavailable},
-		{"POST", "/api/agent", 0},
-		{"POST", "/api/event", 0},
-	} {
-		var body io.Reader
-		if tc.method == "POST" {
-			body = strings.NewReader(`{"repo":"o/r"}`)
-		}
-		req, err := http.NewRequestWithContext(t.Context(), tc.method, "http://crq"+tc.path, body)
+	c.transport = srv.Client().Transport.(*http.Transport).Clone()
+	defer c.CloseIdleConnections()
+	for _, path := range []string{"/api/moved", "/api/unmarked"} { // some other server
+		req, err := http.NewRequestWithContext(t.Context(), "POST", "http://crq"+path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Cookie", "never-forward")
-		resp, err := g.RoundTrip(req)
-		if resp != nil {
-			resp.Body.Close()
+		if resp, err := c.RoundTrip(req); err == nil {
+			t.Errorf("%s: accepted HTTP %d", path, resp.StatusCode)
 		}
-		if (err == nil) != (tc.status != 0) || (err == nil && resp.StatusCode != tc.status) || req.Header.Get("Authorization") != "" {
-			t.Fatalf("exchange %d: %v", i, err)
+		if req.Header.Get("Authorization") != "" {
+			t.Error("the token leaked into the caller's request")
 		}
 	}
-	if calls.Load() != 5 {
-		t.Fatal("wrong request count", calls.Load())
+	if calls != 2 {
+		t.Fatalf("%d requests", calls)
 	}
 }
 
@@ -97,7 +69,7 @@ func TestClientReachesTheWriter(t *testing.T) {
 	})
 	srv := httptest.NewTLSServer(New(Options{Addr: "127.0.0.1:1", Token: "fixture", Writer: writer}).Handler())
 	defer srv.Close()
-	c, err := NewClient(srv.URL, "fixture", false)
+	c, err := NewClient(srv.URL, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +94,7 @@ func TestClientReachesTheWriter(t *testing.T) {
 	// While it restarts, its proxy answers. A wait has to come back.
 	restarting := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
 	defer restarting.Close()
-	away, err := NewClient(restarting.URL, "fixture", false)
+	away, err := NewClient(restarting.URL, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

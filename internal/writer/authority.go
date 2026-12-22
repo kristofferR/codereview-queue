@@ -5,46 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
 
-// An import alone confers no authority. Only an explicitly activated writer
-// may dispatch reviews, authorize an agent or publish a fix.
+// authority is what lets a writer act on GitHub. Everything in it is asked
+// again right before each action.
 type authority struct {
-	client   dispatch.Client
-	check    func(context.Context, v3.Target, bool) error
-	reviewer func(context.Context, v3.Command) (trigger, error)
+	client dispatch.Client
+	owned  func(repo string) bool
+	check  func(ctx context.Context, target v3.Target, autofix bool) error
+	// reviewer refuses a command whose reviewer changed since it was chosen.
+	reviewer func(context.Context, v3.Command) error
 	skip     func(author, body string, labels []string) string
-	owned    func(repo string) bool // set by a native writer
-	// These follow a transfer from v2. A native writer has none of them.
-	scope  *v3.Import
-	shared *sharedAccount
-	fleet  *fleet
-}
-
-// trigger is how a reviewer may be asked right now.
-type trigger struct {
-	mode  string // always or selfheal
-	grace time.Duration
-}
-
-func (a *authority) owns(repo string) bool {
-	if a.owned != nil {
-		return a.owned(repo)
-	}
-	return a.scope.Contains(repo)
-}
-
-// sharesAccount reports a reviewer whose requests v2 may still compete for.
-func (a *authority) sharesAccount(name string) bool {
-	return a.scope != nil && a.scope.SharedPrimary && name == a.scope.Primary
 }
 
 func (c *control) agentEnabled(repo string) bool {
-	return c.active != nil && c.active.owns(repo) && c.intake != nil && c.intake.Watches(repo)
+	return c.active != nil && c.active.owned(repo) && c.intake != nil && c.intake.Watches(repo)
 }
 
 // Refresh each witnessed ancestor first, then the target itself.

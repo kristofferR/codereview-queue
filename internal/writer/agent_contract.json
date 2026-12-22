@@ -1,9 +1,8 @@
 {
-  "name": "crq-v3/checkout",
-  "version": 1,
-  "executable": "crq-v3",
+  "name": "crq/checkout",
+  "version": 2,
+  "executable": "crq",
   "global_flags": ["--json"],
-  "transport_options": [["--dir", "PATH"], ["--agent-gateway"]],
   "entry": "next",
   "target": ["REPO", "PR"],
   "implicit_target": "Omit both REPO and PR only in the matching checkout with one observed open PR.",
@@ -15,18 +14,18 @@
       "result": "action"
     },
     "wait": {
-      "argv": ["wait", "--agent", "REPO", "PR"],
+      "argv": ["wait", "REPO", "PR"],
       "checkout": true, "optional_target": true, "accepts_receipt": true,
       "writes": ["claim", "checkpoint", "renew", "acknowledge"],
       "result": "action"
     },
     "why": {
-      "argv": ["why", "--agent", "REPO", "PR"],
+      "argv": ["why", "REPO", "PR"],
       "checkout": false, "optional_target": true, "accepts_receipt": false,
       "writes": [], "result": "inspection"
     },
     "status": {
-      "argv": ["status", "--agent", "REPO", "PR"],
+      "argv": ["status", "REPO", "PR"],
       "checkout": false, "optional_target": false, "accepts_receipt": false,
       "writes": [], "result": "inspection"
     },

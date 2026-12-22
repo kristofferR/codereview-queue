@@ -33,7 +33,7 @@ type commandGateway struct {
 	posts      []string
 }
 
-func (g *commandGateway) CheckReactionGateway(context.Context) error { return nil }
+func (g *commandGateway) CheckWrites() error { return nil }
 
 func (g *commandGateway) GraphQL(ctx context.Context, q string, vars map[string]any, out any) error {
 	if !strings.Contains(q, "CommandAccess") {

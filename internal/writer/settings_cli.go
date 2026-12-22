@@ -114,7 +114,7 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 		}
 		return put(path, in)
 	}
-	return "", "", nil, fmt.Errorf("invalid %q command or arguments, see crq-v3 help", cmd)
+	return "", "", nil, fmt.Errorf("invalid %q command or arguments, see crq help", cmd)
 }
 
 func settingsFlags(name string) *flag.FlagSet {

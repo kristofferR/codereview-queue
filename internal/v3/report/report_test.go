@@ -220,7 +220,10 @@ func TestReportExplainsMissingReviewers(t *testing.T) {
 			d.Pull.Checks = []v3.Check{{Name: "Build", State: "pending"}}
 		}, "- Checks are still running\n- GitHub does not allow the merge yet, check approvals and branch rules\n"},
 	} {
-		body, err := Summary(fixture(t), target.Repo, target.PR, time.Now(), test.edit)
+		s := fixture(t)
+		d, err := s.Why(target.Repo, target.PR, time.Now())
+		test.edit(&d)
+		body := preview(s, d)
 		if err != nil || !strings.Contains(body, test.want) || strings.Contains(body, "private text") {
 			t.Errorf("want %q, %v, in\n%s", test.want, err, body)
 		}

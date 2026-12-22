@@ -46,7 +46,7 @@ func (m Model) options() ([]string, error) {
 
 func (m Model) Validate() error { _, err := m.options(); return err }
 
-func title(w v3.Work) string { return fmt.Sprintf("crq-v3 %s fix %d", w.Key(), w.Receipt) }
+func title(w v3.Work) string { return fmt.Sprintf("crq %s fix %d", w.Key(), w.Receipt) }
 
 // A path inside another T3 project may resolve to that project's root.
 // Register the exact checkout, require its echoed canonical root, then pass

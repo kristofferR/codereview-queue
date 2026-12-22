@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/dialect"
-	"github.com/kristofferR/codereview-queue/internal/engine"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
@@ -122,7 +121,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			p.Threads[id] = t.IsResolved
 		}
 	}
-	gate := engine.MergeSeen{State: strings.ToLower(s.MergeStateStatus)}
+	gate := MergeSeen{State: strings.ToLower(s.MergeStateStatus)}
 	var reviews []v3.Review
 	for _, c := range s.checks.Nodes {
 		var fact v3.Check
@@ -489,25 +488,25 @@ func (c check) run() gh.CheckRun {
 	return r
 }
 
-func (c check) ci() engine.CISeen {
-	ci := engine.CISeen{Name: c.Name, URL: c.URL, State: engine.CIPending}
+func (c check) ci() CISeen {
+	ci := CISeen{Name: c.Name, URL: c.URL, State: CIPending}
 	switch c.Type {
 	case "CheckRun":
 		if c.Status == "COMPLETED" {
 			switch c.Conclusion {
 			case "SUCCESS", "NEUTRAL", "SKIPPED":
-				ci.State = engine.CIPass
+				ci.State = CIPass
 			case "FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "CANCELLED", "ACTION_REQUIRED", "STALE":
-				ci.State = engine.CIFail
+				ci.State = CIFail
 			}
 		}
 	case "StatusContext":
 		ci.Name, ci.URL = c.Context, c.TargetURL
 		switch c.State {
 		case "SUCCESS":
-			ci.State = engine.CIPass
+			ci.State = CIPass
 		case "FAILURE", "ERROR":
-			ci.State = engine.CIFail
+			ci.State = CIFail
 		}
 	default:
 		ci.Name = "unknown check type"
@@ -529,8 +528,8 @@ func (s snapshot) awaitsApproval() string {
 
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
-func (s snapshot) merge(seen engine.MergeSeen, behind bool) (string, string, bool) {
-	g := engine.MergeGate(seen)
+func (s snapshot) merge(seen MergeSeen, behind bool) (string, string, bool) {
+	g := MergeGate(seen)
 	// A failing check identifies work but cannot authorize automated fixes
 	// while a person or a repository rule still blocks publication.
 	switch {

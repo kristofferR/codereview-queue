@@ -189,7 +189,7 @@ func TestReportKeeperWaitsItsTurn(t *testing.T) {
 	first := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: reportHead}, Merge: "wait"}
 	second := first
 	second.PR = 2
-	next := func(at time.Time) *reportJob { return keeper.next(s, at, func(*v3.Decision) {}) }
+	next := func(at time.Time) *reportJob { return keeper.next(s, at) }
 	apply(v3.Event{Policy: &policy})
 	apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true}})
 	apply(v3.Event{Pull: &first, Snapshot: true})
@@ -335,11 +335,8 @@ func TestCleanupByHandWorksNextToAutomaticReports(t *testing.T) {
 	if strings.Contains(k.body(), "Archived") {
 		t.Fatal("archived a comment by itself")
 	}
-	if err := k.configureReports(t.Context(), "o/r", "o/r", ""); err != nil {
-		t.Fatal(err)
-	}
 	for _, kind := range []string{report.Update, report.Minimize} { // the copy first, then the original
-		reportCLI(t, dir, false, "--apply", reportChoice(t, reportCLI(t, dir, false), kind, true).Digest)
+		reportCLI(t, dir, false, "--apply", reportChoice(t, reportCLI(t, dir, false), kind).Digest)
 	}
 	k.until("Archived bot comments · 1", 3) // the next automatic report keeps the archive
 	g.mu.Lock()

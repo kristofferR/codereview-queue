@@ -96,7 +96,7 @@ func (g *stackServer) start(enabled bool) (*control, func()) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.active = &authority{scope: &g.scope, check: func(_ context.Context, target v3.Target, writing bool) error {
+		c.active = &authority{owned: owns(g.scope.Repos...), check: func(_ context.Context, target v3.Target, writing bool) error {
 			if writing {
 				g.checks[target.PR].Add(1)
 			}
@@ -105,14 +105,8 @@ func (g *stackServer) start(enabled bool) (*control, func()) {
 			}
 			return nil
 		}}
-		if c.configurePropagation("o/r") == nil {
-			t.Fatal("permitted a repository without a fixer")
-		}
 		if enabled {
-			c.fixHosts = map[string]string{"o/r": g.host}
-			if err := c.configurePropagation("o/r"); err != nil {
-				t.Fatal(err)
-			}
+			c.host = g.host
 		}
 	})
 }

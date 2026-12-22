@@ -39,7 +39,7 @@ type stackView struct {
 // Publishing is restricted to the configured fixer. The operator command
 // inspects and settles an existing grant, without sending anything to Git.
 func propagateCommand(ctx context.Context, dir string, args []string, out io.Writer) error {
-	usage := errors.New("usage: crq-v3 propagate REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]")
+	usage := errors.New("usage: crq propagate REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]")
 	if len(args) < 2 {
 		return usage
 	}
@@ -86,25 +86,6 @@ func (q stackRequest) call(ctx context.Context, dir string) (stackView, error) {
 	return v, nil
 }
 
-func (c *control) configurePropagation(names string) error {
-	if names == "" {
-		return nil
-	}
-	allowed := make(map[string]bool)
-	for _, name := range strings.Split(names, ",") {
-		repo := strings.ToLower(strings.TrimSpace(name))
-		if c.inactive(repo, "--allow-propagation") {
-			continue
-		}
-		if !v3.ValidRepo(repo) || allowed[repo] || !c.agentEnabled(repo) || c.fixHosts[repo] == "" || !v3.AutomatedRunner(c.runner(repo)) {
-			return errors.New("--allow-propagation needs distinct active repositories with --allow-autofix")
-		}
-		allowed[repo] = true
-	}
-	c.propagate = allowed
-	return nil
-}
-
 func (c *control) stackRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/propagate", func(w http.ResponseWriter, r *http.Request) {
 		var q stackRequest
@@ -129,7 +110,7 @@ func (c *control) stackOperation(ctx context.Context, q stackRequest) (stackView
 			err = errors.New("no observed child PR")
 			return
 		}
-		v = stackView{Target: j.Pull.Target, Enabled: c.propagate[q.Repo]}
+		v = stackView{Target: j.Pull.Target, Enabled: s.FixesUnattended(q.Repo)}
 		if w, status := j.StackPublication(); w != nil {
 			v.Grant, v.Receipt, v.Until = w.Propagation, w.Receipt, w.PublishUntil
 			v.Digest, v.Released, v.Outcome = w.Propagation.Digest(), w.Acknowledged, status
@@ -140,7 +121,7 @@ func (c *control) stackOperation(ctx context.Context, q stackRequest) (stackView
 		if err == nil && (v.Grant == nil || v.Released) && q.Confirm == "" {
 			if plan, planErr := s.PlanStack(v.Target, time.Now().UTC()); planErr == nil {
 				v.Plan = &plan
-				v.Enabled = v.Enabled && plan.Host == c.fixHosts[q.Repo] && plan.Runner == c.runner(q.Repo)
+				v.Enabled = v.Enabled && plan.Host == c.host
 			} else if v.Grant == nil || q.Publish != nil {
 				err = planErr
 			} else {

@@ -16,8 +16,6 @@ func (g *callerGateway) Forward(ctx context.Context, _ string, _ string, _ []byt
 	return Response{Status: http.StatusOK, Body: []byte(`{}`)}, nil
 }
 
-func (*callerGateway) CanWrite(context.Context, string) (bool, error) { return true, nil }
-
 // Attribution is only as good as the name that reaches the transport: the
 // handler has to carry what the client called itself through to the forward.
 func TestGatewayForwardsTheCallerItWasTold(t *testing.T) {

@@ -101,7 +101,7 @@ func reserveFix(path string, value any) error {
 func sameFix(d v3.Decision, w v3.Work) bool {
 	p := d.Pull
 	return d.Work != nil && !d.Work.Acknowledged && !d.Work.CancelRequested && d.Work.Host == w.Host && d.Work.Receipt == w.Receipt &&
-		v3.AutomatedRunner(w.Runner) && d.Work.Runner == w.Runner && (d.AutofixRunner == w.Runner || d.AutofixRunner == "" && w.Runner == "t3") &&
+		v3.AutomatedRunner(w.Runner) && d.Work.Runner == w.Runner &&
 		d.AutofixHost == w.Host && d.PolicyRevision == w.PolicyRevision && p.Target == w.Target &&
 		p.Stack == w.Stack && p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch && eligibleFix(d)
 }

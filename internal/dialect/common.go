@@ -13,29 +13,6 @@ const (
 	SeverityUnknown   = "unknown"
 )
 
-var severities = [...]string{
-	SeverityCritical,
-	SeverityMajor,
-	SeverityPotential,
-	SeverityMinor,
-	SeverityUnknown,
-}
-
-// KnownSeverities returns the normalized severity vocabulary emitted by review
-// bots and accepted by autofix configuration.
-func KnownSeverities() []string {
-	return append([]string(nil), severities[:]...)
-}
-
-func IsSeverity(severity string) bool {
-	for _, known := range severities {
-		if severity == known {
-			return true
-		}
-	}
-	return false
-}
-
 var (
 	boldTitleRE = regexp.MustCompile(`(?m)^\*\*([^*\n]+)\*\*`)
 	// CodeRabbit opens a finding with its labels, also in bold:
@@ -225,59 +202,8 @@ func ShortOID(oid string) string {
 	return oid
 }
 
-func BotSet(bots []string) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, bot := range bots {
-		bot = strings.TrimSpace(bot)
-		if bot != "" {
-			out[bot] = struct{}{}
-		}
-	}
-	return out
-}
-
-// InBots matches a comment author against the configured bots, tolerating the
-// "[bot]" suffix: GitHub's REST API reports "coderabbitai[bot]" but GraphQL
-// (review threads) reports "coderabbitai", and the config may use either form.
-// Without this, crq missed every review-thread finding and so never surfaced a
-// thread_id to resolve.
-func InBots(bots map[string]struct{}, login string) bool {
-	if _, ok := bots[login]; ok {
-		return true
-	}
-	stripped := strings.TrimSuffix(login, "[bot]")
-	if _, ok := bots[stripped]; ok {
-		return true
-	}
-	_, ok := bots[stripped+"[bot]"]
-	return ok
-}
-
 func NormalizeBotName(login string) string {
 	return strings.TrimSuffix(login, "[bot]")
-}
-
-// ParseReviewBodyFindings extracts every finding representable only in a
-// review's body text: CodeRabbit's failed-to-post/outside-diff detail blocks,
-// its "Prompt for AI agents" block, and whatever the authoring co-reviewer's
-// registry entry knows how to pull out of a body (Codex's blob-link items).
-//
-// The co-reviewer part dispatches through the registry rather than calling the
-// per-bot parsers directly, so a bot added with a ReviewBodyFindings hook is
-// actually consulted — the hook existed but nothing called it, which would have
-// silently dropped every body-only finding a new co-reviewer reported.
-func ParseReviewBodyFindings(body string, review ReviewMeta, bot string) []Finding {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return nil
-	}
-	clean := StripMarkdownQuote(body)
-	out := ParseDetailedReviewFindings(clean, review, bot)
-	out = append(out, ParsePromptReviewFindings(clean, review, bot)...)
-	if co, ok := CoReviewerByName(bot); ok && co.ReviewBodyFindings != nil {
-		out = append(out, co.ReviewBodyFindings(clean, review)...)
-	}
-	return out
 }
 
 func firstNonEmpty(values ...string) string {

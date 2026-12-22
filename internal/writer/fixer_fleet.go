@@ -2,7 +2,6 @@ package writer
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +20,7 @@ type fixerFleet struct {
 	repos         []fixer
 	concurrency   int
 	interval      time.Duration
-	single, once  bool
+	once          bool
 	cursor        int
 	inputMismatch map[string]fixResult
 }
@@ -46,9 +45,6 @@ func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fix
 	}
 	for _, d := range view.Jobs {
 		if _, allowed := jobs[d.Pull.Repo]; allowed {
-			if !view.Propagation[d.Pull.Repo] {
-				d.StackPlan = nil
-			}
 			jobs[d.Pull.Repo] = append(jobs[d.Pull.Repo], d)
 		}
 	}
@@ -67,10 +63,12 @@ func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fix
 		})
 		var problem string
 		switch {
-		case view.FixHosts[f.repo] != f.host || cmp.Or(view.FixRunners[f.repo], "t3") != f.Runner():
-			problem = fmt.Sprintf("the writer has not enabled this repository on this fixer host and runner, check --allow-autofix %s@%s:%s", f.repo, f.host, f.Runner())
-		case !fleet.single && !slices.Contains(view.Active, f.repo):
-			problem = "automatic fixes need an active writer for this repository, check the cutover and watch list"
+		case view.Host != f.host:
+			problem = "run the fixer on the machine crq serve runs on, " + view.Host
+		case !slices.Contains(view.Active, f.repo):
+			problem = "crq does not review this repository, add it with crq repos add " + f.repo + " --autofix"
+		case !slices.Contains(view.Fixes, f.repo):
+			problem = "unattended fixing is off for this repository, turn it on with crq repos add " + f.repo + " --autofix"
 		}
 		if problem != "" {
 			q.resume, q.launch = nil, nil

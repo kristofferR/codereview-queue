@@ -14,7 +14,7 @@ import (
 
 type ReportClient interface {
 	Observer
-	CheckReportGateway(context.Context) error
+	CheckWrites() error
 	ApplyReportOnce(context.Context, gh.ReportOperation) (gh.ReportReceipt, error)
 	ResolveReportCheck(ctx context.Context, repo, head, checkID, checkName string) (gh.ActionsJob, gh.ActionsRun, error)
 	GetActionsRun(ctx context.Context, repo string, runID int64) (gh.ActionsRun, error)

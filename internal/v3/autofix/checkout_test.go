@@ -120,7 +120,7 @@ test -z "${GH_TOKEN-}${CRQ_V3_WEBHOOK_SECRET-}${T3CODE_THREAD_ID-}" || exit 14
 case "$1 $2" in
   "project add") test "$5" = "$PWD"; echo "Added project project-a ($4) at $5." ;;
   "thread start")
-    test "$3 $4 $5" = "--json --title crq-v3 o/r#1 fix 7"
+    test "$3 $4 $5" = "--json --title crq o/r#1 fix 7"
     shift 5
     test "$*" = "--provider codex --model local-test --option reasoningEffort=high project-a -"
     cat > ../prompt
@@ -128,7 +128,7 @@ case "$1 $2" in
     echo '{"threadId":"thread-b","projectId":"project-a","runId":"run-c"}' ;;
   "thread list")
     test "$4 $5" = "--project project-a"
-    echo '[{"threadId":"thread-b","projectId":"project-a","title":"crq-v3 o/r#1 fix 7"}]' ;;
+    echo '[{"threadId":"thread-b","projectId":"project-a","title":"crq o/r#1 fix 7"}]' ;;
   "thread show")
     test "$3 $4 $5 $6" = "--json --messages 0 thread-b"
     cat ../status ;;

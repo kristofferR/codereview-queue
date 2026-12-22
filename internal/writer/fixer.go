@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -58,11 +57,10 @@ func (f *fixer) validate(publish bool) error {
 }
 
 func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer) error {
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		return errors.New("cannot identify this fixer host")
+	host, err := localHost()
+	if err != nil {
+		return err
 	}
-	host = strings.ToLower(host)
 	if len(args) > 0 && (args[0] == "--fleet" || strings.HasPrefix(args[0], "--fleet=")) {
 		return fixerFleetCommand(ctx, dir, host, args, out)
 	}
@@ -70,10 +68,10 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 		return errWriterDir
 	}
 	if len(args) == 0 || !v3.ValidRepo(strings.ToLower(args[0])) {
-		return errors.New("usage: crq-v3 fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check] | --fleet /absolute/file.json [--once | --check | --check-host]")
+		return errors.New("usage: crq fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check] | --fleet /absolute/file.json [--once | --check | --check-host]")
 	}
 	f := fixer{dir: dir, repo: strings.ToLower(args[0]), host: host}
-	fleet := fixerFleet{single: true}
+	fleet := fixerFleet{}
 	fs := flag.NewFlagSet("fixer", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&f.runner, "runner", "t3", "t3 or codex")
@@ -144,12 +142,12 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 			w.Phase != "finished" && w.Phase != "canceled" && w.Phase != "failed" && !(w.Phase == "claimed" && w.Expired) {
 			batch.occupied++
 		}
-		if f.prs != nil && !f.prs[p.PR] || d.AutofixHost != f.host || cmp.Or(d.AutofixRunner, "t3") != f.Runner() {
+		if f.prs != nil && !f.prs[p.PR] || d.AutofixHost != f.host {
 			continue
 		}
 		if w != nil && !w.Acknowledged && w.Runner == "stack" {
 			if !f.propagate || !f.canConfirmStack(d) {
-				problem(p.PR, w.Receipt, errors.New("inspect the pending publication with crq-v3 propagate before continuing"))
+				problem(p.PR, w.Receipt, errors.New("inspect the pending publication with crq propagate before continuing"))
 			} else {
 				batch.resume = append(batch.resume, d)
 			}

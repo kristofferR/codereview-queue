@@ -30,26 +30,11 @@ const (
 	maxListed    = 60 // rows in any other list
 )
 
-// Adjust changes a decision before it is rendered, for what only the writer
-// knows and the journal does not hold.
-type Adjust func(*v3.Decision)
-
-func decide(s *v3.State, repo string, pr int, now time.Time, adjust []Adjust) (v3.Decision, error) {
-	d, err := s.Why(repo, pr, now)
-	if err != nil {
-		return d, err
-	}
-	for _, f := range adjust {
-		f(&d)
-	}
-	return d, nil
-}
-
 // Summary renders the comment from the journal alone, without the change
 // summary that needs a live read. Its text is stable while the decision and
 // evidence stay the same, even as the clock advances.
-func Summary(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (string, error) {
-	d, err := decide(s, repo, pr, now, adjust)
+func Summary(s *v3.State, repo string, pr int, now time.Time) (string, error) {
+	d, err := s.Why(repo, pr, now)
 	if err != nil {
 		return "", err
 	}
@@ -71,8 +56,8 @@ func automatic(s *v3.State, d v3.Decision) map[int64]v3.CleanupCandidate {
 
 // View identifies what Summary shows, to notice a change without reading
 // GitHub. The change summary only moves along with the commit.
-func View(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (string, error) {
-	body, err := Summary(s, repo, pr, now, adjust...)
+func View(s *v3.State, repo string, pr int, now time.Time) (string, error) {
+	body, err := Summary(s, repo, pr, now)
 	return BodyDigest(body), err
 }
 

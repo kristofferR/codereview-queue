@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/dialect"
-	"github.com/kristofferR/codereview-queue/internal/gateway"
-	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/state"
 )
 
@@ -1143,21 +1141,3 @@ func TestBotCardShowsUnableUntilTheBotAnswersAgain(t *testing.T) {
 		t.Fatalf("an answer after the notice must clear it: %+v", got)
 	}
 }
-
-// Installers probe the gateway's health, which must follow this server's
-// own state: not ready before the first load, and ready after it.
-func TestGatewayHealthFollowsTheLoadedState(t *testing.T) {
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: healthyGateway{}})
-	httpServer := httptest.NewServer(srv.routes())
-	defer httpServer.Close()
-
-	if err := gh.ProbeServer(t.Context(), httpServer.URL, "", false); err == nil || !strings.Contains(err.Error(), "still reading") {
-		t.Fatalf("probe before the first load = %v", err)
-	}
-	srv.refresh(t.Context())
-	if err := gh.ProbeServer(t.Context(), httpServer.URL, "", false); err != nil {
-		t.Fatalf("probe after a load: %v", err)
-	}
-}
-
-type healthyGateway struct{ gateway.GitHub }

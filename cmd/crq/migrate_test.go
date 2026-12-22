@@ -1,11 +1,10 @@
 package main
 
 import (
-	"context"
 	"encoding/base64"
-	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,8 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
-	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/writer"
 )
 
@@ -31,7 +29,7 @@ func TestMigratedJournalServes(t *testing.T) {
 	}
 	refs := 0 // how often the ref moved while it was being read
 	github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/repos/o/state/git/"), "/")
+		kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/github/repos/o/state/git/"), "/")
 		answer := map[string]string{
 			"ref":     fmt.Sprintf(`{"object":{"sha":"c%d"}}`, refs),
 			"commits": `{"tree":{"sha":"t"}}`,
@@ -44,38 +42,40 @@ func TestMigratedJournalServes(t *testing.T) {
 		if kind == "blobs" && refs > 0 {
 			refs++
 		}
+		w.Header().Set("X-CRQ-Gateway", "1")
 		fmt.Fprint(w, answer)
 	}))
 	defer github.Close()
-	cfg, err := crq.BuildConfig(map[string]string{"CRQ_REPO": "o/state", "CRQ_REPOS": "o/r", "CRQ_HOST": "box"})
-	if err != nil {
+	settings := filepath.Join(home, "env")
+	if err := os.WriteFile(settings, []byte("CRQ_REPO=o/state\nCRQ_REPOS=o/r\nCRQ_HOST=box\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	offline := func() (*ghapi.GitHub, error) { return nil, errors.New("no token here") }
-	if err := migrate(t.Context(), cfg, offline, []string{"--state", state, "--into", into}); err != nil {
+	t.Setenv("CRQ_CONFIG", settings)
+	t.Setenv("CRQ_SERVER_URL", "http://127.0.0.1:1") // no server is needed for a saved state
+	if err := migrate(t.Context(), []string{"--state", state, "--into", into}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := migrate(t.Context(), cfg, offline, []string{"--state", state, "--into", into, "--apply"}); err == nil {
+	if err := migrate(t.Context(), []string{"--state", state, "--into", into, "--apply"}, io.Discard); err == nil {
 		t.Fatal("migrated from a saved file")
 	}
-	online := func() (*ghapi.GitHub, error) { return ghapi.NewTestClient(github.URL, nil), nil }
+	t.Setenv("CRQ_SERVER_URL", github.URL)
 	refs = 1
-	if err := migrate(t.Context(), cfg, online, []string{"--into", into, "--apply"}); err == nil || !strings.Contains(err.Error(), "changed") {
+	if err := migrate(t.Context(), []string{"--into", into, "--apply"}, io.Discard); err == nil || !strings.Contains(err.Error(), "changed") {
 		t.Fatalf("migrated while 2.x was writing: %v", err)
 	}
 	refs = 0
 	if _, err := os.Stat(into); !os.IsNotExist(err) {
 		t.Fatal("a preview or a refused migration wrote something")
 	}
-	if err := migrate(t.Context(), cfg, online, []string{"--into", into, "--apply"}); err != nil {
+	if err := migrate(t.Context(), []string{"--into", into, "--apply"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	client := ghapi.NewTestClient("http://127.0.0.1:1", nil)
+	client := gh.NewTestClient("http://127.0.0.1:1", nil)
 	client.EnableRequestLog("serve")
 	var opts writer.Options
 	opts.Register(flag.NewFlagSet("", flag.ContinueOnError))
 	open := func(dir string) error {
-		w, err := writer.Open(context.Background(), dir, opts, func(string) (*ghapi.GitHub, crq.Config, error) { return client, cfg, nil })
+		w, err := writer.Open(t.Context(), dir, opts, client)
 		if err == nil {
 			err = w.Close()
 		}

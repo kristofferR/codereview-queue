@@ -34,7 +34,7 @@ func (c coordinator) inspectLocal(ctx context.Context, d v3.Decision, out io.Wri
 func (c coordinator) runCodex(ctx context.Context, d v3.Decision, m autofix.Model, prompt string) (v3.Decision, error) {
 	if d.Work == nil || !d.Work.MayStart || d.Work.Expired || d.Work.CancelRequested || d.Work.Runner != "codex" ||
 		d.Work.Phase != "starting" || d.Work.ProjectID != "" || d.Work.ThreadID != "" || d.Pull.Target != c.owner.Target ||
-		d.Unverified || d.AutofixRunner != "codex" || d.AutofixHost != c.owner.Host {
+		d.Unverified || d.AutofixHost != c.owner.Host {
 		return v3.Decision{}, errors.New("proposal launch no longer authorized")
 	}
 	if err := autofix.CheckSources(d); err != nil {
@@ -59,7 +59,7 @@ func (c coordinator) activeProposal(d v3.Decision) bool {
 	w, p := d.Work, d.Pull
 	return w != nil && w.Runner == "codex" && w.Phase == "running" && !w.CancelRequested && !w.Acknowledged && !w.Expired &&
 		w.Receipt == c.owner.Receipt && w.Host == c.owner.Host && w.Target == c.owner.Target && p.Target == w.Target &&
-		!p.Closed && !p.Draft && !d.Unverified && d.Hold == "" && d.AutofixHost == w.Host && d.AutofixRunner == w.Runner &&
+		!p.Closed && !p.Draft && !d.Unverified && d.Hold == "" && d.AutofixHost == w.Host &&
 		d.PolicyRevision == w.PolicyRevision && p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch && p.Stack == w.Stack
 }
 

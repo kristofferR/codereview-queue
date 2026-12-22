@@ -25,7 +25,7 @@ const deleteReportComment = `mutation DeleteReportComment($id:ID!, $receipt:Stri
 }`
 
 // All failures in this phase are known no-send outcomes, including a
-// failed read. No write is retried on either side of the gateway.
+// failed read. No write is retried.
 func (g *GitHub) reportPreflight(ctx context.Context, op ReportOperation) (string, error) {
 	var suiteID int64
 	if op.Action == "rerun" {
@@ -56,9 +56,9 @@ func (g *GitHub) reportPreflight(ctx context.Context, op ReportOperation) (strin
 	return node, nil
 }
 
-// ForwardReportOnce runs on the direct, authenticated gateway only. All
-// GitHub routes are constructed from a verified repository and integer IDs.
-func (g *GitHub) ForwardReportOnce(ctx context.Context, op ReportOperation) (ReportReceipt, error) {
+// sendReport builds every GitHub route from a verified repository and integer
+// IDs.
+func (g *GitHub) sendReport(ctx context.Context, op ReportOperation) (ReportReceipt, error) {
 	credential := g.authToken()
 	if g.gatewayURL != "" || credential == "" || !op.Valid() {
 		return ReportReceipt{}, &CommentRefusal{Status: http.StatusBadRequest, Local: true}

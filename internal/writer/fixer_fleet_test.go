@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,22 +84,19 @@ func TestFixerFleetRunnerFence(t *testing.T) {
 		t.Fatal("invalid mixed runner example", err)
 	}
 	first, second := fleet.repos[0], fleet.repos[1]
-	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{first.repo: "host", second.repo: "host"}, Active: []string{first.repo, second.repo},
+	view := snapshot{PolicyRevision: 1, Host: "host", Fixes: []string{first.repo}, Active: []string{first.repo, second.repo},
 		Jobs: []v3.Decision{fleetJob(first.repo, "host", 12), fleetJob(second.repo, "host", 7)}}
-	view.Jobs[1].AutofixRunner = "codex"
 	view.Jobs[1].Findings = []v3.Finding{{ID: "thread:1", Path: "main.go", Title: "fix"}}
-	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo || len(b.problems) != 1 || !strings.Contains(b.problems[0].Problem, "@host:codex") {
-		t.Fatal("an old writer must authorize T3 only", b)
+	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo || len(b.problems) != 1 || !strings.Contains(b.problems[0].Problem, "crq repos add "+second.repo+" --autofix") {
+		t.Fatal("fixed a repository where it is off", b)
 	}
-	view.FixRunners = map[string]string{second.repo: "codex"}
-	view.Jobs[1].AutofixRunner = ""
-	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo {
-		t.Fatal("runner disagreement did not suppress the claim", b)
+	view.Fixes, view.Host = view.Active, "elsewhere"
+	if b := fleet.selectJobs(view, nil); len(b.jobs) != 0 || len(b.problems) != 2 || !strings.Contains(b.problems[0].Problem, "elsewhere") {
+		t.Fatal("claimed for another machine", b)
 	}
-	view.Jobs[1].AutofixRunner = "codex"
+	view.Host = "host"
 	second.prs[6] = true
 	unlocated := fleetJob(second.repo, "host", 6)
-	unlocated.AutofixRunner = "codex"
 	view.Jobs = append([]v3.Decision{unlocated}, view.Jobs...)
 	b := fleet.selectJobs(view, nil)
 	if len(b.jobs) != 2 || len(b.problems) != 1 || b.problems[0].PR != 6 {
@@ -125,7 +123,7 @@ func TestFixerFleetRunnerFence(t *testing.T) {
 func TestFixerFleetPropagationDisabled(t *testing.T) {
 	f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", propagate: true, prs: map[int]bool{1: true, 2: true, 3: true}}
 	fleet := fixerFleet{concurrency: 2, repos: []fixer{f}}
-	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{f.repo: f.host}, Active: []string{f.repo},
+	view := snapshot{PolicyRevision: 1, Host: f.host, Fixes: []string{f.repo}, Active: []string{f.repo},
 		Jobs: []v3.Decision{fleetJob(f.repo, f.host, 1), fleetJob(f.repo, f.host, 2), fleetJob(f.repo, f.host, 3)}}
 	d := &view.Jobs[0]
 	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: "t3", Phase: "question"}}
@@ -146,7 +144,7 @@ func TestMismatchedDependencyInputsDoNotStarveFleet(t *testing.T) {
 	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1, inputMismatch: map[string]fixResult{
 		first.Pull.Key(): {Repo: f.repo, PR: 1, Phase: "manual_review", skippedHead: first.Pull.Head},
 	}}
-	view := snapshot{PolicyRevision: 1, Active: []string{f.repo}, FixHosts: map[string]string{f.repo: f.host},
+	view := snapshot{PolicyRevision: 1, Active: []string{f.repo}, Fixes: []string{f.repo}, Host: f.host,
 		Jobs: []v3.Decision{first, fleetJob(f.repo, f.host, 2)}}
 	if got := fleet.selectJobs(view, nil); len(got.jobs) != 1 || got.jobs[0].Pull.PR != 2 || len(got.problems) != 1 || got.problems[0].PR != 1 {
 		t.Fatal("first PR consumed another slot", got)
@@ -160,10 +158,9 @@ func TestMismatchedDependencyInputsDoNotStarveFleet(t *testing.T) {
 func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	fleet := fixerFleet{concurrency: 2}
-	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{}, Active: []string{"o/a", "o/b", "o/c"}}
+	view := snapshot{PolicyRevision: 1, Host: "host", Fixes: []string{"o/a", "o/b", "o/c"}, Active: []string{"o/a", "o/b", "o/c"}}
 	for _, repo := range view.Active {
 		fleet.repos = append(fleet.repos, fixer{repo: repo, dir: dir, host: "host"})
-		view.FixHosts[repo] = "host"
 		view.Jobs = append(view.Jobs, fleetJob(repo, "host", 1), fleetJob(repo, "host", 2))
 	}
 	check := func(active map[string]bool, want ...string) {
@@ -201,10 +198,9 @@ func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 func TestFixerReportsUnboundSources(t *testing.T) {
 	dir := t.TempDir()
 	f := fixer{dir: dir, repo: "o/r", host: "host", runner: "codex"}
-	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1, single: true}
+	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1}
 	c, _ := startWith(t, dir, func(c *control) {
-		c.fixHosts = map[string]string{f.repo: f.host}
-		c.fixRunners = map[string]string{f.repo: f.runner}
+		c.host = f.host
 	})
 	cli(t, dir, "rule", "set", "gate", f.repo, "--require", "codex")
 	p := fleetJob(f.repo, f.host, 1).Pull
@@ -222,6 +218,7 @@ func TestFixerReportsUnboundSources(t *testing.T) {
 	if err != nil || len(view.Jobs) != 1 || len(view.Jobs[0].FixEvidence) != 0 {
 		t.Fatal("unexpected overview", view, err)
 	}
+	view.Active, view.Fixes = []string{f.repo}, []string{f.repo}
 	b := fleet.selectJobs(view, nil)
 	if len(b.jobs) != 0 || len(b.problems) != 1 || b.problems[0].Phase != "manual_review" ||
 		!strings.Contains(b.problems[0].Problem, "verified location") {
@@ -246,9 +243,8 @@ func TestScopedFixerLaunch(t *testing.T) {
 				}}}
 			}
 			c, _ := startWith(t, dir, func(c *control) {
-				c.fixHosts = map[string]string{f.repo: f.host}
-				c.fixRunners = map[string]string{f.repo: runner}
-				c.active = &authority{scope: &v3.Import{Repos: []string{f.repo}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+				c.host = f.host
+				c.active = &authority{owned: owns(f.repo), check: func(context.Context, v3.Target, bool) error { return nil }}
 				var err error
 				c.intake, err = intake.New(intake.Config{Repos: []string{f.repo}, WebhookPerHour: 360000},
 					func(context.Context, []string, func(string, int)) error { return nil },
@@ -314,7 +310,6 @@ func TestFixerFleetInterruptedReceipts(t *testing.T) {
 		t.Run(tc.runner+"-"+tc.phase, func(t *testing.T) {
 			f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", runner: tc.runner, validatorID: "checks"}
 			d := fleetJob(f.repo, f.host, 1)
-			d.AutofixRunner = tc.runner
 			w := v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: tc.runner, Phase: tc.phase, PolicyRevision: d.PolicyRevision}
 			path := f.markerPath(w.Target)
 			// A coordinator may exit after the claim but before its local write.
@@ -333,10 +328,10 @@ func TestFixerFleetInterruptedReceipts(t *testing.T) {
 			}
 			d.Work = &v3.WorkStatus{Work: w, Expired: tc.expired}
 			next := fleetJob(f.repo, f.host, 2)
-			next.PolicyRevision, next.AutofixRunner = d.PolicyRevision, tc.runner
+			next.PolicyRevision = d.PolicyRevision
 			next.Findings = []v3.Finding{{ID: "one", Head: next.Pull.Head, Path: "src.go"}}
 			view := snapshot{Jobs: []v3.Decision{d, next}, PolicyRevision: d.PolicyRevision, Active: []string{f.repo},
-				FixHosts: map[string]string{f.repo: f.host}, FixRunners: map[string]string{f.repo: tc.runner}}
+				Host: f.host, Fixes: []string{f.repo}}
 			fleet := fixerFleet{repos: []fixer{f}, concurrency: 1}
 			q := fleet.candidates(view, nil)[0]
 			if q.occupied != tc.occupied || len(q.resume) != 0 || len(q.problems) != 1 || q.problems[0].Receipt != w.Receipt ||
@@ -384,9 +379,6 @@ func TestFixerFleetHostBeforeTransfer(t *testing.T) {
 			strings.Contains(out.String(), `"ready"`) || strings.Contains(out.String(), `"eligible"`) {
 			t.Fatalf("unexpected host-only report: %v %s", err, out.String())
 		}
-		if report, err := parseFixerReport(out.Bytes()); err != nil || report["o/r"].ValidatorSHA256 != got.Repos[0].ValidatorSHA256 {
-			t.Fatal("cutover preview could not read the host report", err)
-		}
 	}
 	check(true)
 	if err := run(t.Context(), append([]string{"--dir", writer, "fixer"}, args...), nil, io.Discard); err != nil {
@@ -398,7 +390,7 @@ func TestFixerFleetHostBeforeTransfer(t *testing.T) {
 		{"fixer", "o/r", "--once", "--provider", "fake", "--model", "test"},
 		{"review", "audit", "o/r", "1", "--id", "test", "--head", "abc", "--source", ".", "--check"},
 	} {
-		if err := run(t.Context(), cmd, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "set --dir") {
+		if err := run(t.Context(), cmd, nil, io.Discard); err == nil || !strings.Contains(err.Error(), "CRQ_DIR") && !errors.Is(err, errElsewhere) {
 			t.Fatal("writer command lacks directory guard", cmd, err)
 		}
 	}
@@ -441,7 +433,7 @@ func TestFixerFleetCheckAndSharedLocks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
-	view := snapshot{PolicyRevision: 1, FixHosts: map[string]string{"o/a": host, "o/b": host, "o/c": host}, Active: []string{"o/a", "o/b", "o/c"},
+	view := snapshot{PolicyRevision: 1, Host: host, Fixes: []string{"o/a", "o/b", "o/c"}, Active: []string{"o/a", "o/b", "o/c"},
 		Jobs: []v3.Decision{fleetJob("o/c", host, 1), fleetJob("o/a", host, 1), fleetJob("o/a", host, 2), fleetJob("o/b", host, 2), fleetJob("o/b", host, 3)}}
 	var reads atomic.Int32
 	claims := make(chan v3.WorkEvent, 8)

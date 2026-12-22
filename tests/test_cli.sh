@@ -1,76 +1,36 @@
 #!/usr/bin/env bash
+# Installs this checkout into a temporary directory and tries what a new user
+# does first. It needs Go, and no GitHub or network.
 set -euo pipefail
 
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$DIR"
-install_tmp="$(mktemp -d)"
-trap 'rm -rf "$install_tmp"' EXIT
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+unset CRQ_REPO CRQ_SERVER_URL CRQ_SERVER_TOKEN CRQ_DIR CRQ_CONFIG XDG_STATE_HOME
+# The Go caches stay where they are.
+GOCACHE="$(go env GOCACHE)" GOPATH="$(go env GOPATH)"
+export GOCACHE GOPATH HOME="$tmp/home"
+mkdir -p "$HOME/.config/crq"
 
-go test ./...
-bash -n ./install.sh
-./crq version | grep -q '^crq '
-./crq help | grep -q 'crq loop <repo> <pr>'
-./crq help | grep -q 'humans and automation'
-./crq help | grep -q 'QUEUE WORKFLOWS'
-if ./crq help | grep -q 'crq wait <repo> <pr>'; then
-  echo "unexpected legacy wait command in help" >&2
-  exit 1
-fi
-./crq help wait | grep -Fq 'crq wait [<repo> <pr>]'
-if ./crq help | grep -q 'crq enqueue <repo> <pr>'; then
-  echo "unexpected legacy enqueue command in help" >&2
-  exit 1
-fi
-if ./crq help | grep -q 'COMPATIBILITY'; then
-  echo "unexpected compatibility section in help" >&2
-  exit 1
-fi
-./crq help loop | grep -q 'Never post @coderabbitai review directly'
-./crq loop --help | grep -q 'Review round primitive for humans and agents'
-./crq help feedback | grep -Fq 'findings[]'
-./crq help preflight | grep -q 'official local CodeRabbit CLI'
-./crq help doctor | grep -q 'JSON readiness report'
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+has() { case "$1" in *"$2"*) ;; *) fail "expected '$2' in: ${1:0:400}" ;; esac; }
+install() { CRQ_INSTALL_SOURCE_DIR="$root" CRQ_BIN_DIR="$tmp/bin" CRQ_SKILL_DIR="$tmp/skill" bash "$root/install.sh" 2>&1; }
 
-install_log="$(
-  CRQ_INSTALL_V3=1 \
-  CRQ_INSTALL_SOURCE_DIR="$DIR" \
-  CRQ_BIN_DIR="$install_tmp/bin" \
-  CRQ_SKILL_DIR="$install_tmp/skills/codereview-queue" \
-  ./install.sh
-)"
-printf '%s' "$install_log" | grep -q 'installed Codex skill'
-[ -x "$install_tmp/bin/crq" ]
-[ -x "$install_tmp/bin/crq-v3" ]
-"$install_tmp/bin/crq-v3" catalog | jq -e '.reviewers.codex.login' >/dev/null
-[ -f "$install_tmp/skills/codereview-queue/SKILL.md" ]
-grep -q 'crq preflight --type uncommitted' "$install_tmp/skills/codereview-queue/SKILL.md"
+out="$(install)"
+has "$out" "crq serve install"
+[ -f "$tmp/skill/SKILL.md" ] || fail "the skill was not installed"
+crq="$tmp/bin/crq"
 
-mkdir -p "$install_tmp/shared-skills"
-ln -s "$install_tmp/shared-skills/codereview-queue" "$install_tmp/codex-skill-link"
-symlink_install_log="$(
-  CRQ_INSTALL_SOURCE_DIR="$DIR" \
-  CRQ_BIN_DIR="$install_tmp/bin" \
-  CRQ_SKILL_DIR="$install_tmp/codex-skill-link" \
-  ./install.sh
-)"
-printf '%s' "$symlink_install_log" | grep -q 'via'
-[ -L "$install_tmp/codex-skill-link" ]
-[ -f "$install_tmp/shared-skills/codereview-queue/SKILL.md" ]
-grep -q 'crq preflight --type uncommitted' "$install_tmp/shared-skills/codereview-queue/SKILL.md"
-# doctor exits 0 when ready and 1 when not (the documented path on a bare CI
-# host). Capture both the JSON and the exit code, and assert it is exactly 0 or 1
-# — a bare "|| true" would hide a regression that changed the exit contract.
-set +e
-doctor_json="$(CRQ_CONFIG=/tmp/crq-test-missing-env CRQ_REPO=owner/crq-state CRQ_ISSUE=1 ./crq doctor)"
-doctor_rc=$?
-set -e
-[ "$doctor_rc" -eq 0 ] || [ "$doctor_rc" -eq 1 ] || { echo "crq doctor exited $doctor_rc, expected 0 or 1" >&2; exit 1; }
-printf '%s' "$doctor_json" | jq -e '
-  .status == "doctor"
-  and (.ready | type == "boolean")
-  and (.agent_commands | index("crq preflight --type uncommitted") != null)
-  and (.agent_commands | index("crq loop <repo> <pr>") != null)
-  and (.tools.gh.found | type == "boolean")
-  and (.github.authenticated | type == "boolean")
-  and (.coderabbit_cli.authenticated | type == "boolean")
-' >/dev/null
+has "$("$crq" help)" "THE QUEUE"
+has "$("$crq" catalog)" '"coderabbit"'
+has "$("$crq" replay "$root/examples/v3/receipts.jsonl" --why example/app 1 | head -1)" '"action"'
+out="$("$crq" status 2>&1)" && fail "status without a server succeeded"
+has "$out" "crq serve does not run on this machine"
+has "$("$crq" serve install --dry-run)" '"dry_run": true'
+
+# Someone coming from 2.x is told to move first.
+echo 'CRQ_REPO=someone/crq-state' > "$HOME/.config/crq/env"
+has "$(install)" "crq migrate"
+out="$("$crq" serve 2>&1)" && fail "served an empty queue beside a 2.x installation"
+has "$out" "crq migrate"
+echo "ok"

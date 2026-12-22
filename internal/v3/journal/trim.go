@@ -60,7 +60,7 @@ func (s *Store) trim() {
 	}
 	if err != nil {
 		s.trimAt = s.size + trimSize/4
-		fmt.Fprintf(os.Stderr, "crq-v3: trimming the journal: %v\n", err)
+		fmt.Fprintf(os.Stderr, "crq: trimming the journal: %v\n", err)
 		return
 	}
 	if old, err := segments(s.dir); err == nil && len(old) > keepSegments {

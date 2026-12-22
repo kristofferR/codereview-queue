@@ -61,7 +61,7 @@ func (g *tidyWriter) open(t *testing.T, dir string) *control {
 		Policy: v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "base", Scope: v3.Scope{Repo: "o/r"},
 			Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}}
 	c := newControl(store)
-	c.active = &authority{scope: &scope, client: g, check: func(context.Context, v3.Target, bool) error {
+	c.active = &authority{owned: owns("o/r"), client: g, check: func(context.Context, v3.Target, bool) error {
 		if g.denied {
 			return errors.New("ownership moved")
 		}

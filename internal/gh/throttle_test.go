@@ -222,7 +222,7 @@ func TestGatewayClientLearnsTheResetOfAForwardedThrottle(t *testing.T) {
 	if !errors.As(err, &throttled) || throttled.Kind != "secondary" {
 		t.Fatalf("err = %T %v, want a secondary throttle", err, err)
 	}
-	if wait, _ := ThrottleWait(err); wait < 50*time.Second || wait > 61*time.Second {
+	if wait := time.Until(throttled.Until); wait < 50*time.Second || wait > 61*time.Second {
 		t.Fatalf("client was told to wait %s, want GitHub's 60s", wait)
 	}
 }
@@ -274,7 +274,7 @@ func TestGraphQLSecondaryLimitIsNotTakenForAnExhaustedAllowance(t *testing.T) {
 		if !errors.As(err, &throttled) || throttled.Kind != "secondary" {
 			t.Fatalf("query %d: err = %T %v, want a secondary throttle", i+1, err, err)
 		}
-		if wait, _ := ThrottleWait(err); wait > 61*time.Second {
+		if wait := time.Until(throttled.Until); wait > 61*time.Second {
 			t.Fatalf("query %d: told to wait %s, want Retry-After, not the primary reset", i+1, wait)
 		}
 	}

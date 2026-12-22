@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
@@ -152,7 +151,7 @@ func (j Job) countsSummary(c v3.ReviewSummary) bool {
 	return j.SummaryAllowed(c, cutoff)
 }
 
-func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time) Result {
+func (j Job) authorize(v github.DispatchView, now time.Time) Result {
 	switch {
 	case v.Running || j.RetryOf != nil && !v.AnsweredAt.Before(j.After):
 		return blocked("reviewer already active or answered on this head")
@@ -224,7 +223,7 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	// A failure and an answer in the same GitHub second are unordered,
 	// even if the writer supplied the failure as the retry cutoff.
 	tied := answered.Equal(v.FailedAt) && answered.After(j.ConfirmationAfter) && !answered.Before(j.After)
-	if tied || running.After(terminal) || j.fresh(answered) || j.recentReply(v, defaults, terminal) {
+	if tied || running.After(terminal) || j.fresh(answered) || j.recentReply(v, terminal) {
 		return blocked("reviewer already replied on this head")
 	}
 	// GitHub timestamps are only precise to the second. A command created
@@ -233,29 +232,13 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 		next := now.Truncate(time.Second).Add(time.Second)
 		return Result{Status: Blocked, RetryAt: &next, Reason: "waiting for a distinct command timestamp"}
 	}
-	if j.Mode == "selfheal" {
-		if j.StartedAt.IsZero() || (!j.SeenActive && !v.Active) {
-			return blocked("selfheal requires established reviewer activity and a known round start")
-		}
-		anchor := j.StartedAt
-		if j.ConfirmationAfter.After(anchor) {
-			anchor = j.ConfirmationAfter
-		}
-		ready := anchor.Add(j.SelfHealGrace)
-		if now.Before(ready) {
-			return Result{Status: Blocked, RetryAt: &ready, Reason: "selfheal grace period"}
-		}
-	}
 	return Result{}
 }
 
 // A v2 completion reply may lack a SHA. A recent reply can suppress another
 // trigger, but can never be submitted as v3 review evidence.
-func (j Job) recentReply(v github.DispatchView, defaults crq.Config, answered time.Time) bool {
-	classifier := dialect.Classifier{Bot: dialect.CodeRabbitLogin, CodeRabbit: dialect.CodeRabbit{
-		CompletionMarker: defaults.CompletionMarker, CalibrationMarker: defaults.CalibrationMarker,
-		RateLimitMarker: defaults.RateLimitMarker,
-	}, CoReviewers: dialect.KnownCoReviewers()}
+func (j Job) recentReply(v github.DispatchView, answered time.Time) bool {
+	classifier := dialect.Classifier{Bot: dialect.CodeRabbitLogin, CodeRabbit: dialect.DefaultCodeRabbit, CoReviewers: dialect.KnownCoReviewers()}
 	for _, c := range v.Comments {
 		if !c.Bot || c.User.Login != j.ReviewerConfig.Login {
 			continue

@@ -17,27 +17,12 @@ const BugbotLogin = "cursor[bot]"
 const bugbotCheckName = "Cursor Bugbot"
 
 var (
-	// bugbotReviewMarkerRE matches the hidden marker Bugbot opens its review
-	// summary body with.
-	bugbotReviewMarkerRE = regexp.MustCompile(`<!--\s*BUGBOT_REVIEW\s*-->`)
 	// bugbotFooterRE matches the "Reviewed by [Cursor Bugbot](…) for commit
 	// <full-sha>" footer line on inline finding comments.
 	bugbotFooterRE = regexp.MustCompile(`(?im)^.*Reviewed by \[Cursor Bugbot\]\([^)]*\) for commit ([0-9a-fA-F]{7,40}).*$`)
 	// bugbotBugIDRE matches the stable per-bug identity marker.
 	bugbotBugIDRE = regexp.MustCompile(`<!--\s*BUGBOT_BUG_ID:\s*([0-9a-fA-F-]+)\s*-->`)
 )
-
-func IsBugbotBot(login string) bool {
-	return NormalizeBotName(login) == NormalizeBotName(BugbotLogin)
-}
-
-// IsBugbotReviewSummary reports whether a review body is Bugbot's summary
-// ("Cursor Bugbot has reviewed your changes … found N potential issues").
-// The summary itself carries ZERO findings — they arrive as inline comments —
-// so the review-body finding parsers must never extract from it.
-func IsBugbotReviewSummary(body string) bool {
-	return bugbotReviewMarkerRE.MatchString(body)
-}
 
 // BugbotReviewedCommitSHA extracts the commit hash from the "Reviewed by
 // [Cursor Bugbot](…) for commit <sha>" footer, or "" when absent.
@@ -58,12 +43,6 @@ func BugbotFindingDedupeKey(body string) (string, bool) {
 		return strings.ToLower(match[1]), true
 	}
 	return "", false
-}
-
-// CleanBugbotCommentText strips Bugbot's footer line from a finding body
-// (htmlCommentRE in CompactReviewBody already strips the marker comments).
-func CleanBugbotCommentText(text string) string {
-	return strings.TrimSpace(bugbotFooterRE.ReplaceAllString(text, ""))
 }
 
 // ClassifyBugbotCheck classifies one check run owned by the "cursor" app.

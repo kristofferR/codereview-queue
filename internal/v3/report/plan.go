@@ -86,8 +86,8 @@ func (live Snapshot) OwnedSummary() (Comment, error) {
 
 // Plan only proposes cleanup of a comment whose text is already published in
 // the archive. A proposal alone never authorizes a write.
-func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal, error) {
-	d, err := decide(s, live.Repo, live.PR, now, adjust)
+func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
+	d, err := s.Why(live.Repo, live.PR, now)
 	if err != nil {
 		return Proposal{}, err
 	}

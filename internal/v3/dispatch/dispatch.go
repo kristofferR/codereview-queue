@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/crq"
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -23,31 +22,28 @@ import (
 
 type Client interface {
 	github.Observer
-	CheckCommentGateway(context.Context) error
+	CheckWrites() error
 	ListCommentReactions(context.Context, string, int64) ([]gh.Reaction, error)
 	PostIssueCommentOnce(context.Context, string, int, string) (gh.IssueComment, error)
 }
 
 type Job struct {
 	v3.Receipt
-	RetryOf               *v3.Command
-	Expected              *v3.Pull
-	BaseHead, Actor, Mode string
-	ReservedAt            time.Time
-	Spent                 func(commentID int64) bool
-	SummaryAllowed        func(v3.ReviewSummary, time.Time) bool
+	RetryOf         *v3.Command
+	Expected        *v3.Pull
+	BaseHead, Actor string
+	ReservedAt      time.Time
+	Spent           func(commentID int64) bool
+	SummaryAllowed  func(v3.ReviewSummary, time.Time) bool
 	// A reissued request may only reuse evidence after its latest
-	// retry/confirmation cutoff. StartedAt anchors self-healing.
+	// retry/confirmation cutoff.
 	After, ConfirmationAfter, StartedAt time.Time
 	// AccountBack is when the reviewer's account last came back. Requests and
 	// refusals up to then say nothing about whether it can review now.
-	AccountBack               time.Time
-	SelfHealGrace             time.Duration
-	SeenActive, Once, Recover bool
-	Skip                      func(author, body string, labels []string) string
-	SkipAuthors, SkipLabels   map[string]bool
-	SkipMarker                string
-	Removed                   []v3.Command // earlier requests whose comments the writer deleted
+	AccountBack   time.Time
+	Once, Recover bool
+	Skip          func(author, body string, labels []string) string
+	Removed       []v3.Command // earlier requests whose comments the writer deleted
 }
 
 const (
@@ -142,29 +138,6 @@ func (j Job) trigger() (trigger, bool) {
 	return t, true
 }
 
-func (j Job) filter(defaults crq.Config) func(string, string, []string) string {
-	if j.Skip != nil {
-		return j.Skip
-	}
-	if j.SkipAuthors != nil {
-		defaults.SkipAuthors = j.SkipAuthors
-	}
-	if j.SkipMarker != "" {
-		defaults.SkipMarker = j.SkipMarker
-	}
-	return func(author, body string, labels []string) string {
-		if defaults.SkipAuthors[dialect.NormalizeBotName(strings.ToLower(author))] || defaults.SkipsReview(body) {
-			return "the PR author or body excludes review"
-		}
-		for _, label := range labels {
-			if j.SkipLabels[strings.ToLower(strings.TrimSpace(label))] {
-				return "the PR has a skip label"
-			}
-		}
-		return ""
-	}
-}
-
 // Execute returns Blocked only when no comment could have been created. On Uncertain
 // retain the reservation and reconcile it read-only with Recover. GitHub's
 // comment API has no atomic head condition, so check the writer one last
@@ -192,25 +165,22 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 		}
 		return failure("no matching command found, keep the receipt reserved", nil)
 	}
-	if j.Mode != "always" && j.Mode != "selfheal" || j.SelfHealGrace < 0 {
-		return blocked("reviewer trigger mode does not authorize a command"), nil
-	}
 	if revalidate == nil {
 		return blocked("missing reservation check"), nil
 	}
-	if err := client.CheckCommentGateway(ctx); err != nil {
+	if err := client.CheckWrites(); err != nil {
 		return blocked("single-attempt gateway unavailable"), err
-	}
-	defaults, err := crq.BuildConfig(nil)
-	if err != nil {
-		return failure("could not load review defaults", err)
 	}
 	// A policy key can be an alias. Keep it for accounting and evidence,
 	// but always use the authenticated catalog identity for comparisons.
 	j.ReviewerConfig.Login = t.source.Login
 	offer := j.Offer
 	offer.ReviewerConfig.AppSlug, offer.ReviewerConfig.CheckName = t.source.AppSlug, t.source.CheckName
-	view, err := github.ReadDispatch(ctx, client, offer, j.ConfirmationAfter, j.AccountBack, j.filter(defaults))
+	skip := j.Skip
+	if skip == nil {
+		skip = v3.Filters{}.Excludes
+	}
+	view, err := github.ReadDispatch(ctx, client, offer, j.ConfirmationAfter, j.AccountBack, skip)
 	if err != nil {
 		return failure("could not verify GitHub evidence", errors.New("incomplete dispatch observation"))
 	}
@@ -249,7 +219,7 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	if until.After(now) {
 		return finish(Result{Status: Blocked, RetryAt: &until, Reason: "reviewer cooldown"})
 	}
-	if result := j.authorize(view, defaults, now); result.Status != "" {
+	if result := j.authorize(view, now); result.Status != "" {
 		return result, nil
 	}
 	if j.RetryOf != nil {

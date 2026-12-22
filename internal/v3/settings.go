@@ -158,6 +158,10 @@ func (s *State) RepoWithID(id int64) string {
 // Filters returns the exclusions this journal owns.
 func (s *State) Filters() Filters { return s.filters }
 
+// FixesUnattended reports whether a worker may fix repo by itself. A journal
+// that is only replayed or tried out has nobody to ask.
+func (s *State) FixesUnattended(repo string) bool { return !s.live() || s.mayAutofix(repo) }
+
 func (s *State) mayAutofix(repo string) bool {
 	if s.Native() {
 		return s.Owns(repo) && s.repos[repo].Autofix

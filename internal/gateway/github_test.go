@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,14 +12,12 @@ import (
 )
 
 type recordingGateway struct {
-	calls         int
-	method        string
-	uri           string
-	body          string
-	result        Response
-	err           error
-	canWrite      bool
-	canWriteError error
+	calls  int
+	method string
+	uri    string
+	body   string
+	result Response
+	err    error
 }
 
 func (g *recordingGateway) Forward(_ context.Context, method, uri string, body []byte) (Response, error) {
@@ -29,18 +26,12 @@ func (g *recordingGateway) Forward(_ context.Context, method, uri string, body [
 	return g.result, g.err
 }
 
-func (g *recordingGateway) CanWrite(context.Context, string) (bool, error) {
-	return g.canWrite, g.canWriteError
-}
-
 type sizingGateway struct{ bodyBytes int }
 
 func (g *sizingGateway) Forward(_ context.Context, _ string, _ string, body []byte) (Response, error) {
 	g.bodyBytes = len(body)
 	return Response{Status: http.StatusOK, Body: []byte(`{}`)}, nil
 }
-
-func (*sizingGateway) CanWrite(context.Context, string) (bool, error) { return true, nil }
 
 func gatewayRequest(t *testing.T, srv *Server, method, rawURL, remote, token string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -123,8 +114,6 @@ func (g slowGateway) Forward(ctx context.Context, _ string, _ string, _ []byte) 
 	}
 }
 
-func (slowGateway) CanWrite(context.Context, string) (bool, error) { return true, nil }
-
 // The read deadline covers reading the request. Still armed while the forward
 // runs, it expired under any upstream call slower than itself and cancelled the
 // request context, which the caller saw as a 502 "context canceled".
@@ -194,40 +183,6 @@ func TestGitHubGatewayRequiresClientHeader(t *testing.T) {
 	}
 }
 
-func TestGatewayHealthReportsWriteCapability(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		readOnly  bool
-		canWrite  bool
-		wantError string
-	}{
-		{name: "writable", canWrite: true},
-		{name: "server read only", readOnly: true, canWrite: true, wantError: "read-only"},
-		{name: "credential read only", wantError: "cannot write"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			gateway := &recordingGateway{canWrite: tc.canWrite}
-			srv := New(Options{
-				Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: tc.readOnly,
-				GateRepo: "o/gate",
-			})
-			httpServer := httptest.NewServer(srv.Handler())
-			defer httpServer.Close()
-
-			if err := ghapi.ProbeServer(t.Context(), httpServer.URL, "", false); err != nil {
-				t.Fatalf("read capability probe: %v", err)
-			}
-			err := ghapi.ProbeServer(t.Context(), httpServer.URL, "", true)
-			if tc.wantError == "" && err != nil {
-				t.Fatal(err)
-			}
-			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
-				t.Fatalf("write capability probe = %v, want %q", err, tc.wantError)
-			}
-		})
-	}
-}
-
 func TestGitHubGatewayRequiresATokenOffLoopback(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -283,65 +238,5 @@ func TestGitHubGatewayDoesNotTrustALoopbackReverseProxyWithoutAToken(t *testing.
 		"http://crq.example.test/api/github/repos/o/r", "127.0.0.1:4321", "")
 	if rec.Code != http.StatusUnauthorized || gateway.calls != 0 {
 		t.Fatalf("proxied request = %d, calls = %d; want a server token", rec.Code, gateway.calls)
-	}
-}
-
-func TestReadOnlyServerRefusesGitHubMutations(t *testing.T) {
-	gateway := &recordingGateway{result: Response{Status: http.StatusOK, Body: []byte(`{}`)}}
-	srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: true})
-	rec := gatewayRequest(t, srv, http.MethodPost,
-		"http://127.0.0.1:7777/api/github/repos/o/r/issues", "127.0.0.1:4321", "")
-	if rec.Code != http.StatusForbidden || gateway.calls != 0 {
-		t.Fatalf("read-only mutation = %d, calls = %d", rec.Code, gateway.calls)
-	}
-
-	rec = gatewayRequest(t, srv, http.MethodGet,
-		"http://127.0.0.1:7777/api/github/repos/o/r", "127.0.0.1:4321", "")
-	if rec.Code != http.StatusOK || gateway.calls != 1 {
-		t.Fatalf("read-only GET = %d, calls = %d", rec.Code, gateway.calls)
-	}
-}
-
-func TestReadOnlyServerAllowsGraphQLQueriesButRejectsMutations(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		query string
-		want  int
-		calls int
-	}{
-		{
-			name:  "named query with object default",
-			query: `query Review($filter: Filter = {name: "mutation"}) { repository { name } }`,
-			want:  http.StatusOK, calls: 1,
-		},
-		{
-			name: "fragment before query",
-			query: `# mutation in a comment
-fragment mutation on Repository { name }
-query Read { repository { ...mutation } }`,
-			want: http.StatusOK, calls: 1,
-		},
-		{name: "anonymous query", query: `{ viewer { login } }`, want: http.StatusOK, calls: 1},
-		{name: "mutation", query: `mutation Resolve { resolveReviewThread(input: {}) { clientMutationId } }`, want: http.StatusForbidden},
-		{name: "mutation after query", query: `query Read { viewer { login } } mutation Write { deleteThing }`, want: http.StatusForbidden},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			gateway := &recordingGateway{result: Response{Status: http.StatusOK, Body: []byte(`{"data":{}}`)}}
-			srv := New(Options{Addr: "127.0.0.1:7777", GitHub: gateway, ReadOnly: true})
-			body, err := json.Marshal(map[string]string{"query": tc.query})
-			if err != nil {
-				t.Fatal(err)
-			}
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
-				"http://127.0.0.1:7777/api/github/graphql", strings.NewReader(string(body)))
-			req.RemoteAddr = "127.0.0.1:4321"
-			req.Header.Set("X-CRQ-Client", "1")
-			rec := httptest.NewRecorder()
-			srv.Handler().ServeHTTP(rec, req)
-
-			if rec.Code != tc.want || gateway.calls != tc.calls {
-				t.Fatalf("response = %d, calls = %d; want %d, %d", rec.Code, gateway.calls, tc.want, tc.calls)
-			}
-		})
 	}
 }

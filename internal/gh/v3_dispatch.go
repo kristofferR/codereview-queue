@@ -19,7 +19,7 @@ import (
 type CommentRefusal struct {
 	Status int  `json:"status"`
 	Local  bool `json:"local,omitempty"`
-	// A throttle affects all comment writes through the gateway.
+	// A throttle affects every write.
 	RetryAt time.Time `json:"retry_at,omitzero"`
 }
 
@@ -28,7 +28,7 @@ func (e *CommentRefusal) Error() string {
 		return "GitHub writes throttled"
 	}
 	if e.Local {
-		return fmt.Sprintf("gateway declined to send the request (HTTP %d)", e.Status)
+		return fmt.Sprintf("crq did not send the request (HTTP %d)", e.Status)
 	}
 	return fmt.Sprintf("GitHub rejected the request (HTTP %d)", e.Status)
 }
@@ -45,111 +45,52 @@ func (e *CommentRefusal) Valid() bool {
 	case http.StatusForbidden:
 		return true // permission denial or a documented throttle
 	case http.StatusConflict:
-		return e.Local && e.RetryAt.IsZero() // stale gateway precondition
+		return e.Local && e.RetryAt.IsZero() // it changed before the write
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity:
 		return e.RetryAt.IsZero()
 	}
 	return false
 }
 
-// The ordinary gateway can retry a POST after losing its reply. Reviewer
-// commands have no GitHub idempotency key, so both hops must send only once.
-// Older gateways do not expose this route.
-func (g *GitHub) commentGateway(ctx context.Context, method, route string, payload []byte, want int) (ForwardResponse, error) {
-	if g.gatewayURL == "" {
-		return ForwardResponse{}, errors.New("reviewer comments require the crq gateway")
-	}
-	timeout := 5 * time.Second
-	if method == http.MethodPost {
-		// Let the gateway's 30-second GitHub request finish first.
-		timeout = 35 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	address := strings.TrimSuffix(g.gatewayURL, "/api/github") + "/api/gateway/" + route
-	r, err := g.once(ctx, method, address, payload, "")
-	if err != nil {
-		return ForwardResponse{}, err
-	}
-	if method == http.MethodPost && r.Header.Get("X-CRQ-Comment-Once") == "1" && r.Header.Get("X-CRQ-Comment-Outcome") == "refused" {
-		var refusal CommentRefusal
-		decoder := json.NewDecoder(bytes.NewReader(r.Body))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&refusal) == nil && decoder.Decode(new(json.RawMessage)) == io.EOF && r.Status == refusal.Status && refusal.Valid() {
-			return ForwardResponse{}, &refusal
-		}
-		return ForwardResponse{}, errors.New("invalid comment refusal from gateway")
-	}
-	if r.Header.Get("X-CRQ-Comment-Once") != "1" || r.Status != want {
-		return ForwardResponse{}, fmt.Errorf("expected a write-enabled single-attempt comment gateway (HTTP %d)", r.Status)
-	}
-	return r, nil
-}
-
 // errNoCredential stops a write that GitHub would only refuse.
 var errNoCredential = errors.New("no GitHub credential for writes")
 
-// CheckCommentGateway verifies, without posting, that this client can send
-// a comment once: through the authenticated gateway, or by itself in the
-// process that owns the GitHub credential.
-func (g *GitHub) CheckCommentGateway(ctx context.Context) error {
-	if g.gatewayURL == "" {
-		if g.authToken() == "" {
-			return errNoCredential
-		}
-		return nil
+// CheckWrites verifies, without writing, that this client can write for itself.
+// Only the process that owns the GitHub credential can.
+func (g *GitHub) CheckWrites() error {
+	if g.gatewayURL != "" || g.authToken() == "" {
+		return errNoCredential
 	}
-	_, err := g.commentGateway(ctx, http.MethodGet, "comment", nil, http.StatusNoContent)
-	return err
+	return nil
 }
 
 // PostIssueCommentOnce never retries an ambiguous outcome. Callers must
 // reconcile the original command before considering another handoff.
+// No caller-supplied path, query, headers or redirect can change the target.
 func (g *GitHub) PostIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (IssueComment, error) {
-	var r ForwardResponse
-	var err error
-	if g.gatewayURL == "" {
-		r, err = g.ForwardIssueCommentOnce(ctx, repo, pr, body)
-		if _, refused := err.(*CommentRefusal); !refused && (err != nil || r.Status != http.StatusCreated) {
-			// The cause can quote a private GitHub reply.
-			err = errors.New("could not confirm comment creation")
-		}
-	} else {
-		var payload []byte
-		if payload, err = json.Marshal(map[string]any{"repo": repo, "pr": pr, "body": body}); err == nil {
-			r, err = g.commentGateway(ctx, http.MethodPost, "comment", payload, http.StatusCreated)
-		}
+	if g.CheckWrites() != nil || !validReportRepo(repo) || pr < 1 || !validCommentBody(body) {
+		return IssueComment{}, &CommentRefusal{Status: http.StatusBadRequest, Local: true}
 	}
+	payload, err := json.Marshal(map[string]string{"body": body})
 	if err != nil {
 		return IssueComment{}, err
 	}
+	r, err := g.writeOnce(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/issues/%d/comments", g.apiBase, repoPath(repo), pr), payload, "")
+	if refusal, ok := err.(*CommentRefusal); ok {
+		return IssueComment{}, refusal
+	}
 	var comment IssueComment
-	if err := json.Unmarshal(r.Body, &comment); err != nil {
-		return IssueComment{}, errors.New("invalid comment receipt")
+	if err != nil || r.Status != http.StatusCreated || json.Unmarshal(r.Body, &comment) != nil {
+		// The cause can quote a private GitHub reply.
+		return IssueComment{}, errors.New("could not confirm comment creation")
 	}
 	return comment, nil
 }
 
 var commentRepo = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$`)
 
-// ForwardIssueCommentOnce sends the one request PostIssueCommentOnce allows.
-// Only the client that owns the GitHub credential can use it.
-// No caller-supplied path, query, headers or redirect can change the target.
-func (g *GitHub) ForwardIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (ForwardResponse, error) {
-	if g.gatewayURL != "" || !commentRepo.MatchString(repo) || strings.HasSuffix(repo, "/.") || strings.HasSuffix(repo, "/..") ||
-		pr < 1 || strings.TrimSpace(body) == "" || len(body) > 65536 {
-		return ForwardResponse{}, &CommentRefusal{Status: http.StatusBadRequest, Local: true}
-	}
-	url := fmt.Sprintf("%s/repos/%s/issues/%d/comments", g.apiBase, repoPath(repo), pr)
-	payload, err := json.Marshal(map[string]string{"body": body})
-	if err != nil {
-		return ForwardResponse{}, err
-	}
-	return g.writeOnce(ctx, http.MethodPost, url, payload, "")
-}
-
-// writeOnce is only used by the direct gateway client. Keep throttle
-// accounting shared with ordinary GitHub calls, but never replay a write.
+// writeOnce shares throttle accounting with ordinary GitHub calls, but never
+// replays a write.
 func (g *GitHub) writeOnce(ctx context.Context, method, url string, payload []byte, credential string) (ForwardResponse, error) {
 	bucket := quotaBucket(url)
 	if rl := g.throttled(bucket, method, url); rl != nil {

@@ -66,11 +66,7 @@ func (o Outage) status(login string) *AccountStatus {
 }
 
 func (o Outage) reason() string {
-	means := o.Means
-	if means == "" {
-		means = "account cannot review"
-	}
-	return means + " under " + o.Owner + " since " + o.Since.UTC().Format(time.RFC3339)
+	return o.Means + " under " + o.Owner + " since " + o.Since.UTC().Format(time.RFC3339)
 }
 
 func repoOwner(repo string) string {
@@ -83,6 +79,9 @@ func (s *State) Outages() map[string]Outage { return s.outages }
 
 func (s *State) outage(reviewer, repo string) *Outage {
 	if o, ok := s.outages[outageKey(reviewer, repoOwner(repo))]; ok {
+		if o.Means == "" {
+			o.Means = unableMeans(s.Policy.Reviewers[reviewer].Login)
+		}
 		return &o
 	}
 	return nil
@@ -121,6 +120,10 @@ func (s *State) checkOutage(o Outage, version uint8, now time.Time) error {
 }
 
 func (s *State) acceptOutage(o Outage) {
+	since := o.Back
+	if cur, out := s.outages[o.Key()]; out {
+		since = cur.Since
+	}
 	if o.Since.IsZero() {
 		delete(s.outages, o.Key())
 	} else {
@@ -134,7 +137,7 @@ func (s *State) acceptOutage(o Outage) {
 			continue
 		}
 		if !o.Back.IsZero() {
-			s.askAgain(j, o.Reviewer, o.Back)
+			s.askAgain(j, o.Reviewer, since, o.Back)
 		}
 		s.activate(j)
 	}
@@ -143,11 +146,16 @@ func (s *State) acceptOutage(o Outage) {
 // askAgain reopens reviewer's part of the current round if its account came
 // back before it answered. Its response window starts over, because it could
 // not have used the old one.
-func (s *State) askAgain(j *Job, reviewer string, back time.Time) {
+func (s *State) askAgain(j *Job, reviewer string, since, back time.Time) {
 	round := j.Rounds[j.Pull.Head]
-	mode := s.Policy.resolve(j.Pull, s.Now).reviewers[reviewer].Mode
+	e := s.Policy.resolve(j.Pull, s.Now)
+	mode := e.reviewers[reviewer].Mode
 	if j.Pull.Closed || round == nil || mode == "" || mode == "off" || !round.attempts[reviewer].current.answered.IsZero() {
 		return
+	}
+	if s.Native() && !round.Started.IsZero() && e.windowFor(reviewer).duration > 0 &&
+		!s.reviewDeadline(j, e, reviewer, "").After(since) {
+		return // its time had run out before the account did
 	}
 	if round.returned == nil {
 		round.returned = map[string]time.Time{}

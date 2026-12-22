@@ -13,7 +13,7 @@ import (
 // out is what makes writers on different hosts take turns.
 func TestStateWriteLeaseIsSharedAcrossGatewayClients(t *testing.T) {
 	lock := &ghapi.WriteLock{}
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: &recordingGateway{}, WriteLock: lock})
+	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", WriteLock: lock})
 	httpServer := httptest.NewServer(srv.routes())
 	defer httpServer.Close()
 

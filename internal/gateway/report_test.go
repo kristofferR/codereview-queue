@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"bytes"
@@ -26,9 +26,9 @@ func (g *testReportGateway) ApplyReportOnce(ctx context.Context, op gh.ReportOpe
 	return g.g.ForwardReportOnce(gh.WithCaller(ctx, CallerOf(ctx)), op)
 }
 
-func (g *testReportGateway) Forward(ctx context.Context, method, uri string, body []byte) (GitHubResponse, error) {
+func (g *testReportGateway) Forward(ctx context.Context, method, uri string, body []byte) (Response, error) {
 	r, err := g.g.Forward(gh.WithCaller(ctx, CallerOf(ctx)), method, uri, body)
-	return GitHubResponse{Status: r.Status, Header: r.Header, Body: r.Body}, err
+	return Response{Status: r.Status, Header: r.Header, Body: r.Body}, err
 }
 
 func reportOp(action string) gh.ReportOperation {
@@ -245,7 +245,7 @@ func reportFixture(t *testing.T, op gh.ReportOperation, mode string) (*gh.GitHub
 	t.Cleanup(upstream.Close)
 	direct := gh.NewTestClient(upstream.URL, upstream.Client())
 	direct.EnableRequestLog("test")
-	return commentClient(t, Options{Gateway: &testReportGateway{g: direct}}, "test"), &writes
+	return commentClient(t, Options{GitHub: &testReportGateway{g: direct}}, "test"), &writes
 }
 
 func TestReportGatewayValidatesThenWritesOnce(t *testing.T) {
@@ -319,14 +319,14 @@ func TestReportGatewayAmbiguityAndThrottle(t *testing.T) {
 }
 
 func TestReportGatewayRequiresExplicitAuthenticationAndOneIntent(t *testing.T) {
-	opts := Options{Gateway: &testReportGateway{}, GatewayToken: "test", Addr: "127.0.0.1:7777"}
+	opts := Options{GitHub: &testReportGateway{}, Token: "test", Addr: "127.0.0.1:7777"}
 	good, _ := json.Marshal(reportOp("create"))
 	for _, mode := range []string{"no token", "wrong token", "read only", "browser", "extra", "duplicate", "trailing", "edited", "wrong head", "wrong repo", "injected job"} {
 		t.Run(mode, func(t *testing.T) {
 			o, body, token := opts, good, "test"
 			switch mode {
 			case "no token":
-				o.GatewayToken = ""
+				o.Token = ""
 			case "wrong token":
 				token = "other"
 			case "read only":
@@ -355,7 +355,7 @@ func TestReportGatewayRequiresExplicitAuthenticationAndOneIntent(t *testing.T) {
 				req.Header.Set("Origin", "http://localhost")
 			}
 			w := httptest.NewRecorder()
-			New(&stubLoader{}, o).routes().ServeHTTP(w, req)
+			New(o).Handler().ServeHTTP(w, req)
 			if w.Code < 400 || w.Header().Get("X-CRQ-Report-Outcome") != "refused" {
 				t.Fatalf("unexpected HTTP %d for %s", w.Code, mode)
 			}

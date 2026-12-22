@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"bytes"
@@ -26,8 +26,8 @@ func (s *Server) handleReportOnce(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-CRQ-Report-Outcome", "refused")
 		writeJSON(w, err.Status, err)
 	}
-	gateway, ok := s.opts.Gateway.(reportGateway)
-	if !ok || s.opts.ReadOnly || strings.TrimSpace(s.opts.GatewayToken) == "" ||
+	gateway, ok := s.opts.GitHub.(reportGateway)
+	if !ok || s.opts.ReadOnly || strings.TrimSpace(s.opts.Token) == "" ||
 		r.Header.Values("Origin") != nil || r.Header.Values("Referer") != nil ||
 		r.Header.Values("Sec-Fetch-Site") != nil || r.Header.Values("Sec-Fetch-Mode") != nil {
 		refuse(&gh.CommentRefusal{Status: http.StatusForbidden, Local: true})

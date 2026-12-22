@@ -1,0 +1,764 @@
+package v3
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A journal that owns its settings: Codex and CodeRabbit required on o/r,
+// a second repository, and a bot v2 never knew.
+func nativeJournal(t *testing.T) (*journal, Pull) {
+	t.Helper()
+	_, p := dispatchFixture()
+	window := Duration(30 * time.Minute)
+	policy := Policy{Reviewers: map[string]Reviewer{
+		"rabbit": {Login: "rabbit[bot]", Command: "@rabbit review", Slots: 1, Interval: Duration(time.Minute), Lease: Duration(15 * time.Minute)},
+		"codex":  {Login: "codex[bot]", Command: "@codex review"},
+		"cubic":  {Login: "cubic[bot]", Command: "@cubic review"},
+		"local":  {Model: "gpt"},
+	}, Rules: []Rule{{ID: "all", Reviewers: map[string]Selection{"codex": gate}, Deadline: &window}}}
+	j := &journal{t: t, s: New()}
+	j.record(Event{Policy: &policy}, Event{Repo: &RepoSettings{Repo: "o/r"}}, Event{Repo: &RepoSettings{Repo: "o/two"}},
+		Event{Pull: &p, Snapshot: true})
+	return j, p
+}
+
+func set(r Rule) Event { return Event{RuleEdit: &RuleEdit{ID: r.ID, Set: &r}} }
+
+func (j *journal) refuses(e Event, reason string) {
+	j.t.Helper()
+	e.At, e.Version = j.s.Now.Add(time.Second), JournalVersion
+	if err := j.s.Check(e); err == nil || !strings.Contains(err.Error(), reason) {
+		j.t.Fatalf("expected %q, got %v", reason, err)
+	}
+}
+
+func modes(d Decision) string {
+	var out []string
+	for _, r := range d.Reviewers {
+		out = append(out, r.Name+":"+r.Mode)
+	}
+	return strings.Join(out, " ")
+}
+
+func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(
+		set(Rule{ID: "these", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Reviewers: map[string]Selection{"cubic": gate}}),
+		set(Rule{ID: "own-docs", Scope: Scope{Repo: "o/two", Label: "docs"}, Reviewers: map[string]Selection{"cubic": gate}}),
+		set(Rule{ID: "docs", Scope: Scope{Label: "docs"}, Reviewers: map[string]Selection{"rabbit": {Mode: "off"}, "cubic": {Mode: "off"}}}),
+		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate, "cubic": {Mode: "optional"}}}),
+	)
+	docs := p
+	docs.PR, docs.Labels = 2, []string{"Docs"}
+	other := p
+	other.Repo, other.PR, other.HeadRepo = "o/two", 3, "o/two"
+	own := other
+	own.PR, own.Labels = 4, []string{"docs"}
+	j.record(Event{Pull: &own, Snapshot: true}, Event{Pull: &docs, Snapshot: true}, Event{Pull: &other, Snapshot: true})
+	for _, s := range j.both() {
+		for _, tc := range []struct {
+			pull Pull
+			want string
+		}{
+			{p, "codex:required cubic:required rabbit:required"},
+			{docs, "codex:required"},
+			{other, "codex:required"},
+			{own, "codex:required cubic:required"},
+		} {
+			d, err := s.Why(tc.pull.Repo, tc.pull.PR, s.Now)
+			if err != nil || modes(d) != tc.want {
+				t.Fatalf("%s: got %q, want %q (%v)", tc.pull.Key(), modes(d), tc.want, err)
+			}
+		}
+		var order []string
+		for _, r := range s.Policy.Rules {
+			order = append(order, r.ID)
+		}
+		if !slices.Equal(order, []string{"all", "repo", "docs", "own-docs", "these"}) {
+			t.Fatal("rules are not in order of scope", order)
+		}
+	}
+}
+
+func TestExtraSelectorMakesARuleNarrower(t *testing.T) {
+	branch := Rule{ID: "branch", Scope: Scope{Repo: "o/r", Label: "docs", Branch: "main"}, Reviewers: map[string]Selection{"cubic": gate}}
+	label := Rule{ID: "label", Scope: Scope{Repo: "o/r", Label: "docs"}, Reviewers: map[string]Selection{"cubic": {Mode: "off"}}}
+	one := Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{1}}, OnePass: new(bool)}
+	some := Rule{ID: "some", Scope: Scope{Repo: "o/r", PRs: []int{1, 2}}, OnePass: new(bool)}
+	twice := Rule{ID: "twice", Scope: Scope{Repo: "o/r", PRs: []int{1, 1}, Branch: "main"}, OnePass: new(bool)}
+	for _, rules := range [][]Rule{{branch, label, twice, one, some}, {some, one, twice, label, branch}} {
+		j, _ := nativeJournal(t)
+		var order []string
+		for _, r := range rules {
+			j.record(set(r))
+		}
+		for _, r := range j.s.Policy.Rules {
+			order = append(order, r.ID)
+		}
+		if !slices.Equal(order, []string{"all", "label", "branch", "some", "one", "twice"}) {
+			t.Fatal("the narrower rule does not win", order)
+		}
+	}
+}
+
+func TestReviewersCanTakeTurns(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate, "codex": last}}))
+	if j.s.NextCommand("cubic", j.s.Now) == nil || j.s.NextCommand("codex", j.s.Now) != nil {
+		t.Fatal("the second reviewer did not wait for the first")
+	}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "clean", Observed: j.s.Now}}})
+	for _, s := range j.both() {
+		if s.NextCommand("codex", s.Now) == nil {
+			t.Fatal("the second reviewer was not asked after the first finished")
+		}
+	}
+}
+
+func TestRuleEditsStayInTheirRepository(t *testing.T) {
+	j, p := nativeJournal(t)
+	finding := Review{Request: Request{p.Target, "codex"}, Result: "findings", Observed: base, Findings: []Finding{{ID: "thread:x", Title: "bug"}}}
+	p.Threads = map[string]bool{"thread:x": false}
+	other := p
+	other.Repo, other.HeadRepo = "o/two", "o/two"
+	elsewhere := finding
+	elsewhere.Repo = "o/two"
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{finding}}, Event{Pull: &other, Snapshot: true, Reviews: []Review{elsewhere}},
+		Event{Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "mac", Runner: "manual"}},
+		Event{Repo: &RepoSettings{Repo: "o/two", Autofix: true}})
+	two := j.s.PolicyFor("o/two")
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": {Mode: "optional"}}}))
+	for _, s := range j.both() {
+		if s.PolicyFor("o/two") != two || s.PolicyFor("o/r") == two {
+			t.Fatal("a rule for one repository changed another's policy")
+		}
+		if w := s.Jobs[p.Key()].Work; w.PolicyRevision != s.PolicyFor("o/r") {
+			t.Fatal("a rule change orphaned an open manual fix")
+		}
+	}
+	// Nobody rechecks the rules for an unattended worker, so its
+	// repository waits. The other one does not.
+	j.record(Event{Work: &WorkEvent{Target: other.Target, Action: "claim", Host: "mac", Runner: "codex"}})
+	edit := Rule{ID: "two", Scope: Scope{Repo: "o/two"}, Reviewers: map[string]Selection{"cubic": {Mode: "optional"}}}
+	j.refuses(set(edit), "settle work receipt")
+	everywhere := edit
+	everywhere.Scope = Scope{Label: "docs"}
+	j.refuses(set(everywhere), "settle work receipt")
+	edit.Scope.Repo = "o/r"
+	j.record(set(edit))
+}
+
+func TestOwnedRepositories(t *testing.T) {
+	j, p := nativeJournal(t)
+	req := Request{p.Target, "codex"}
+	if j.s.NextCommand("codex", j.s.Now) == nil {
+		t.Fatal("an owned repository is not asked for reviews")
+	}
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true}}, "needs a reason")
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/new", Removed: true, Reason: "gone"}}, "not in the queue")
+	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true, Reason: "archived"}})
+	for _, s := range j.both() {
+		if s.Owns("o/r") || s.NextCommand("codex", s.Now) != nil || len(s.Repos()) != 1 {
+			t.Fatal("a removed repository is still asked for reviews")
+		}
+	}
+	j.refuses(Event{Reserve: &req}, "no longer eligible")
+	j.refuses(Event{Pull: &p, Snapshot: true}, "in-scope")
+	j.record(Event{Repo: &RepoSettings{Repo: "o/r"}})
+	if j.s.NextCommand("codex", j.s.Now) == nil {
+		t.Fatal("a repository that came back is not asked for reviews")
+	}
+}
+
+func TestOldJournalsKeepTheirSettings(t *testing.T) {
+	m, _ := accountFixture(gate, gate)
+	j := &journal{t: t, s: New()}
+	j.record(Event{Import: &m})
+	repo := Event{Repo: &RepoSettings{Repo: "o/r"}}
+	j.refuses(repo, "migrate it")
+	repo.At, repo.Version = base, 20
+	if err := New().Check(repo); err == nil {
+		t.Fatal("version 20 has no settings")
+	}
+}
+
+// A sent request holds a limited reviewer's only slot until its lease ends,
+// and the next one waits for the interval as well.
+func TestLimitedReviewerSlots(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}))
+	second := p
+	second.PR = 2
+	j.record(Event{Pull: &second, Snapshot: true})
+	req := Request{p.Target, "rabbit"}
+	j.record(Event{Reserve: &req})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: sent, Actor: "me"}})
+	for _, s := range j.both() {
+		if s.NextCommand("rabbit", sent.Add(14*time.Minute)) != nil {
+			t.Fatal("sent a second request while the slot was taken")
+		}
+		if next := s.NextCommand("rabbit", sent.Add(16*time.Minute)); next == nil || next.PR != 2 {
+			t.Fatal("the slot was never returned", next)
+		}
+	}
+}
+
+func TestRoundStartsWhenSomeoneCanReview(t *testing.T) {
+	j, p := nativeJournal(t)
+	off := map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: off}))
+	until := j.s.Now.Add(time.Hour)
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "rabbit"}, Unbound: true, Result: "retry", Observed: j.s.Now, RetryAt: &until, Notice: "limit"}}})
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	for _, s := range j.both() {
+		d := why(t, s, next.Target, until.Add(29*time.Minute), "review")
+		if d.Deadline == nil || !d.Deadline.Equal(until.Add(30*time.Minute)) {
+			t.Fatal("the response window ran while nobody could be asked", d.Deadline)
+		}
+	}
+}
+
+func TestJournalKeepsReviewerAccounts(t *testing.T) {
+	j, p := nativeJournal(t)
+	two := p
+	two.Repo, two.HeadRepo = "o/two", "o/two"
+	notice := func(p Pull, at time.Time) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Unbound: true, Result: "notice", Notice: "out of credits", AccountOut: true, Observed: at}}}
+	}
+	clean := func(p Pull, at time.Time) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "clean", Observed: at}}}
+	}
+	window := Duration(5 * time.Hour)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Deadline: &window}))
+	j.at = time.Hour
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	j.record(clean(two, at(10)), notice(p, at(5)))
+	if len(j.s.Outages()) != 0 {
+		t.Fatal("an old notice read after a newer answer marked a working account out")
+	}
+	j.record(notice(p, at(20)))
+	for _, s := range j.both() {
+		d, _ := s.Why("o/r", 1, s.Now)
+		if g := reviewer(d, "cubic"); g.Status != "waived" || g.Account.Evidence != "o/r#1" || s.NextCommand("cubic", s.Now) != nil {
+			t.Fatalf("an account that is out still gates: %+v", g)
+		}
+	}
+	j.record(clean(two, at(30)), notice(p, at(20)))
+	for _, s := range j.both() {
+		if len(s.Outages()) != 0 || !s.AccountBack("cubic", "o/r").Equal(at(30)) || s.NextCommand("cubic", s.Now) == nil {
+			t.Fatal("an answer elsewhere did not bring the account back")
+		}
+	}
+}
+
+func TestLocalModelsReviewOnALiveWriter(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"local": gate}}))
+	ask := func(name string) Event {
+		return Event{Request: &Request{p.Target, name}, RequestID: name + "-1", ReviewBase: p.BaseHead}
+	}
+	unpinned := ask("local")
+	unpinned.ReviewBase = ""
+	j.refuses(unpinned, "comparison base")
+	answer := Review{Request: Request{p.Target, "local"}, Result: "clean", Observed: j.s.Now}
+	j.refuses(Event{Request: &Request{p.Target, "codex"}}, "itself")
+	j.refuses(Event{Review: &answer}, "authenticated")
+	j.record(ask("local"))
+	answer.Handoff, answer.Observed = j.s.Seq, j.s.Now
+	j.record(Event{Review: &answer})
+	forged := answer
+	forged.Reviewer = "codex"
+	j.refuses(Event{Review: &forged}, "authenticated")
+	for _, s := range j.both() {
+		if d, _ := s.Why("o/r", 1, s.Now); reviewer(d, "local").Status != "clean" || reviewer(d, "codex").Status != "ready" {
+			t.Fatal("the local review did not count", d.Reviewers)
+		}
+	}
+}
+
+// The order in which pull requests happen to be read cannot decide.
+func TestAccountStatusIgnoresReadingOrder(t *testing.T) {
+	at := func(m int) time.Time { return base.Add(time.Duration(m) * time.Minute) }
+	for _, order := range [][]int{{10, 30, -20}, {10, -20, 30}, {30, 10, -20}, {30, -20, 10}, {-20, 10, 30}, {-20, 30, 10}} {
+		j, p := nativeJournal(t)
+		j.at = time.Hour
+		for i, m := range order {
+			pull := p
+			pull.PR = i + 1
+			r := Review{Request: Request{pull.Target, "cubic"}, Unbound: true, Result: "notice", Notice: "out of credits", AccountOut: true, Observed: at(max(m, -m))}
+			if m < 0 {
+				r = Review{Request: r.Request, Result: "clean", Observed: r.Observed}
+			}
+			j.record(Event{Pull: &pull, Snapshot: true, Reviews: []Review{r}})
+		}
+		if j.s.outage("cubic", "o/r") == nil {
+			t.Fatalf("reading in the order %v lost the newest notice", order)
+		}
+	}
+	for _, order := range [][]int{{30, -30}, {-30, 30}} {
+		j, p := nativeJournal(t)
+		asked := p
+		asked.PR = 9
+		req := Request{asked.Target, "cubic"}
+		j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}}),
+			Event{Pull: &asked, Snapshot: true}, Event{Prioritize: &asked.Target}, Event{Reserve: &req})
+		j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: j.s.Now, Actor: "me"}})
+		j.at = time.Hour
+		for i, m := range order {
+			pull := p
+			pull.PR = i + 1
+			r := Review{Request: Request{pull.Target, "cubic"}, Result: "clean", Observed: at(30)}
+			if m > 0 {
+				r.Unbound, r.Result, r.Notice, r.AccountOut = true, "notice", "out of credits", true
+			}
+			j.record(Event{Pull: &pull, Snapshot: true, Reviews: []Review{r}})
+		}
+		if j.s.outage("cubic", "o/r") != nil {
+			t.Fatalf("reading in the order %v decided a tie", order)
+		}
+		if a := j.s.Jobs[asked.Key()].Rounds[asked.Head].attempts["cubic"]; a.requested.IsZero() {
+			t.Fatalf("reading in the order %v forgot a request that was already sent", order)
+		}
+	}
+}
+
+func TestManualVerdictsNeverReachALiveWriter(t *testing.T) {
+	_, p := nativeJournal(t)
+	j := &journal{t: t, s: New()}
+	policy := Policy{Reviewers: map[string]Reviewer{"codex": {Login: "codex[bot]", Command: "@codex review"}}, Rules: []Rule{{ID: "all", Reviewers: map[string]Selection{"codex": gate}}}}
+	j.record(Event{Policy: &policy}, Event{Pull: &p}, Event{Review: &Review{Request: Request{p.Target, "codex"}, Result: "clean", Observed: base}})
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r"}}, "start a new journal")
+}
+
+func TestRoundWaitsForItsFirstStage(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate, "codex": last}}))
+	until := j.s.Now.Add(time.Hour)
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "rabbit"}, Unbound: true, Result: "retry", Observed: j.s.Now, RetryAt: &until, Notice: "limit"}}})
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	d := why(t, j.s, next.Target, until.Add(29*time.Minute), "review")
+	if reviewer(d, "rabbit").Status != "ready" || d.Deadline == nil || !d.Deadline.Equal(until.Add(30*time.Minute)) {
+		t.Fatal("a later stage spent the window of a reviewer nobody could ask", d.Deadline, d.Reviewers)
+	}
+}
+
+func TestRoundWaitsForAFreeSlot(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	req := Request{p.Target, "rabbit"}
+	j.record(Event{Reserve: &req})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: sent, Actor: "me"}})
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	d := why(t, j.s, next.Target, sent.Add(20*time.Minute), "review")
+	if d.Deadline == nil || d.Deadline.Before(sent.Add(45*time.Minute)) {
+		t.Fatal("waiting for a slot used up the response window", d.Deadline)
+	}
+}
+
+// Nobody answers, so each pull request gets the slot when the last lease ends.
+func TestEveryPullGetsItsTurnForASlot(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	for pr := 2; pr <= 5; pr++ {
+		next := p
+		next.PR = pr
+		j.record(Event{Pull: &next, Snapshot: true})
+	}
+	for turn, now := 1, j.s.Now; turn <= 5; turn++ {
+		c := j.s.NextCommand("rabbit", now)
+		if c == nil {
+			t.Fatalf("pull request %d never got a turn", turn)
+		}
+		j.record(Event{Reserve: &c.Request})
+		sent := j.s.Now
+		j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: int64(turn), CreatedAt: sent, Actor: "me"}})
+		d := why(t, j.s, c.Target, j.s.Now, "wait")
+		if due := reviewer(d, "rabbit").Deadline; due == nil || !due.Equal(sent.Add(30*time.Minute)) {
+			t.Fatal("the response window does not run from the request", due, sent)
+		}
+		now = sent.Add(15 * time.Minute)
+		j.at += 15 * time.Minute
+	}
+}
+
+func TestLaterStageHasItsOwnWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "cubic": last}}))
+	req := Request{p.Target, "codex"}
+	j.record(Event{Reserve: &req})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: sent, Actor: "me"}})
+	// The first stage timing out ends the round, or cubic would wait forever.
+	why(t, j.s, p.Target, sent.Add(30*time.Minute), "blocked")
+	answered := sent.Add(29 * time.Minute)
+	j.at = 29 * time.Minute
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: req, Result: "clean", Observed: answered}}})
+	d := why(t, j.s, p.Target, sent.Add(40*time.Minute), "review")
+	if due := reviewer(d, "cubic").Deadline; due == nil || !due.Equal(answered.Add(30*time.Minute)) {
+		t.Fatal("the second stage did not get a window of its own", due)
+	}
+}
+
+// The second stage opened when the first was skipped, and stays over.
+func TestLateAnswerDoesNotReopenTheNextStage(t *testing.T) {
+	j, p := nativeJournal(t)
+	five := Duration(5 * time.Minute)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "cubic": last}, Deadline: &five}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &five, DeadlineFor: "codex", OnTimeout: TimeoutSkip}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	why(t, j.s, p.Target, start.Add(6*time.Minute), "review")
+	why(t, j.s, p.Target, start.Add(11*time.Minute), "blocked")
+	j.at = 12 * time.Minute
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: start.Add(12 * time.Minute)}}})
+	if d := why(t, j.s, p.Target, start.Add(13*time.Minute), "blocked"); reviewer(d, "codex").Status != "clean" {
+		t.Fatal("lost the late answer", d.Reviewers)
+	}
+}
+
+func TestReopenedPullKeepsItsPauses(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	j.s.busy["rabbit"] = []span{{start.Add(time.Minute), start.Add(16 * time.Minute)}}
+	j.at = 35 * time.Minute
+	clean := []Review{{Request: Request{p.Target, "rabbit"}, Result: "clean", Observed: start.Add(35 * time.Minute)}}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: clean})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	closed := p
+	closed.Closed = true
+	j.record(Event{Pull: &closed, Snapshot: true, Reviews: clean})
+	for range 150 {
+		j.at += time.Hour
+		j.s.Until["rabbit"] = base.Add(j.at + 10*time.Minute)
+		j.record(set(Rule{ID: "noise", Scope: Scope{Repo: "o/two"}, OnePass: new(bool)}))
+	}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: clean})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	j.at += 60 * 24 * time.Hour
+	j.s.Until["rabbit"] = base.Add(j.at + 10*time.Minute)
+	closed.Closed = true
+	j.record(Event{Pull: &closed, Snapshot: true, Reviews: clean})
+	if n := len(j.s.busy["rabbit"]); n != 1 {
+		t.Fatal("old spans are never dropped", n)
+	}
+}
+
+func TestOneTimeoutLeavesTheOthersTheirWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.s.Until["rabbit"] = j.s.Now.Add(time.Hour)
+	j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "required"}, "rabbit": gate}}))
+	why(t, j.s, p.Target, j.s.Now.Add(40*time.Minute), "wait")
+	why(t, j.s, p.Target, j.s.Now.Add(70*time.Minute), "review")
+	why(t, j.s, p.Target, j.s.Now.Add(2*time.Hour), "blocked")
+}
+
+// ask reserves and posts name's command on p, and returns when.
+func (j *journal) ask(p Pull, name string) time.Time {
+	j.t.Helper()
+	j.record(Event{Reserve: &Request{p.Target, name}})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: int64(1000 + j.s.Seq), CreatedAt: sent, Actor: "me"}})
+	return sent
+}
+
+// limit reports that name's allowance is used up, as a refusal would.
+func (j *journal) limit(name string, until time.Time) {
+	j.s.extendCooldown(name, until)
+	j.s.noteBusy()
+}
+
+func (j *journal) edit(name string, change func(*Reviewer)) {
+	j.t.Helper()
+	r := j.s.Policy.Reviewers[name]
+	change(&r)
+	j.record(Event{ReviewerEdit: &ReviewerEdit{Name: name, Set: r}})
+}
+
+// A window that ended stays ended, whatever the reviewer does elsewhere.
+func TestSkippedReviewerIsNotAskedLater(t *testing.T) {
+	j, p := nativeJournal(t)
+	window := Duration(30 * time.Minute)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &window, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: j.s.Now}}})
+	other := p
+	other.PR = 2
+	j.at = 40 * time.Minute
+	j.record(Event{Pull: &other, Snapshot: true})
+	why(t, j.s, p.Target, j.s.Now, "done")
+	sent := j.ask(other, "rabbit")
+	for _, after := range []time.Duration{time.Minute, 16 * time.Minute, time.Hour} {
+		why(t, j.s, p.Target, sent.Add(after), "done")
+	}
+}
+
+// "Skip CodeRabbit after 3 hours" means three hours, however long the queue.
+func TestSkipDeadlineCountsTheQueue(t *testing.T) {
+	j, p := nativeJournal(t)
+	three := Duration(3 * time.Hour)
+	free := j.s.Now.Add(time.Hour) // known when the round begins
+	j.limit("rabbit", free)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &three, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	waiting := p
+	waiting.PR = 50
+	j.record(Event{Pull: &waiting, Snapshot: true, Reviews: []Review{{Request: Request{waiting.Target, "codex"}, Result: "clean", Observed: base}}})
+	due := free.Add(3 * time.Hour)
+	j.at = time.Hour
+	for pr := 2; pr < 14; pr++ { // others keep the only slot busy
+		next := p
+		next.PR = pr
+		j.record(Event{Pull: &next, Snapshot: true}, Event{Prioritize: &next.Target})
+		j.ask(next, "rabbit")
+		j.at += 16 * time.Minute
+	}
+	why(t, j.s, waiting.Target, due.Add(-time.Second), "wait")
+	d := why(t, j.s, waiting.Target, due, "done")
+	if r := reviewer(d, "rabbit"); r.Status != "skipped" || !r.Deadline.Equal(due) {
+		t.Fatal("the queue moved a skip", r)
+	}
+}
+
+func TestLaterStageStartsItsOwnSkip(t *testing.T) {
+	j, p := nativeJournal(t)
+	three, ack := Duration(3*time.Hour), Duration(6*time.Hour)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "rabbit": last}, Deadline: &ack}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &three, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	j.at = time.Hour
+	free := start.Add(6 * time.Hour)
+	j.record(Event{Prioritize: &p.Target})
+	j.limit("rabbit", free) // while the first stage still runs
+	j.at = 2 * time.Hour
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: start.Add(2 * time.Hour)}}})
+	job := j.s.Jobs[p.Key()]
+	due := free.Add(3 * time.Hour)
+	if at := reviewer(why(t, j.s, p.Target, due.Add(-time.Second), "review"), "rabbit").Deadline; at == nil || !at.Equal(due) {
+		t.Fatal("skipped before the reviewer could ever be asked", at, due)
+	}
+	// Every other check has to use the same deadline.
+	if at := j.s.reviewDeadline(job, j.s.Policy.resolve(p, j.s.Now), "rabbit", ""); !at.Equal(due) {
+		t.Fatal("two deadlines for one reviewer", at, due)
+	}
+	why(t, j.s, p.Target, due, "done")
+	// Going out and coming back does not bring back a window that ended.
+	j.at = 10 * time.Hour
+	j.record(Event{Outage: &Outage{Reviewer: "rabbit", Owner: "o", Since: start.Add(10 * time.Hour), Manual: true, Means: "no credits"}})
+	j.at = 11 * time.Hour
+	j.record(Event{Outage: &Outage{Reviewer: "rabbit", Owner: "o", Back: start.Add(11 * time.Hour)}})
+	why(t, j.s, p.Target, j.s.Now.Add(time.Minute), "done")
+}
+
+func TestCorrectedReviewerIsAskedAgain(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(Event{Reserve: &Request{p.Target, "codex"}})
+	j.record(Event{Delivery: &Delivery{Status: "blocked", Handoff: j.s.Seq, Reason: "unknown request"}})
+	if j.s.NextCommand("codex", j.s.Now) != nil {
+		t.Fatal("repeats a request that was refused")
+	}
+	j.edit("codex", func(r *Reviewer) { r.Command = "@codex review please" })
+	if j.s.NextCommand("codex", j.s.Now) == nil {
+		t.Fatal("still refuses after the setting was corrected")
+	}
+}
+
+func TestLostRequestGivesItsSlotBack(t *testing.T) {
+	j, p := nativeJournal(t)
+	forever := Duration(0)
+	j.record(set(Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Reviewers: map[string]Selection{"codex": gate}, Deadline: &forever}),
+		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate}}))
+	sent := j.ask(p, "codex")
+	j.edit("codex", func(r *Reviewer) { r.Slots = 1 })
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	why(t, j.s, next.Target, sent.Add(50*time.Minute), "wait")
+	why(t, j.s, next.Target, sent.Add(70*time.Minute), "review")
+	why(t, j.s, next.Target, sent.Add(48*time.Hour), "blocked")
+}
+
+func TestLowerLimitCountsWhatIsAlreadyOut(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.Slots, r.Lease = 2, Duration(time.Hour) })
+	window := Duration(2 * time.Hour)
+	j.record(set(Rule{ID: "slow", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Deadline: &window}))
+	sent := j.ask(p, "codex")
+	j.edit("codex", func(r *Reviewer) { r.Slots = 1 })
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	why(t, j.s, next.Target, sent.Add(61*time.Minute), "review")
+}
+
+func TestSlotLastsAsLongAsTheAnswerMayTake(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.Slots, r.Lease = 1, Duration(2*time.Hour) })
+	next := p
+	next.PR = 2
+	req := Request{p.Target, "codex"}
+	j.record(Event{Pull: &next, Snapshot: true}, Event{Reserve: &req})
+	id := j.s.Seq
+	j.at = 10 * time.Minute
+	posted := j.s.Now.Add(10 * time.Minute)
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: id, CommentID: 5, CreatedAt: posted, Actor: "me"}})
+	if j.s.NextCommand("codex", posted.Add(29*time.Minute)) != nil {
+		t.Fatal("gave the slot away while the first request could still be answered")
+	}
+	if c := j.s.NextCommand("codex", posted.Add(30*time.Minute)); c == nil || c.PR != 2 {
+		t.Fatal("the slot was not free after the first request timed out", c)
+	}
+}
+
+func TestMandatoryReviewerOutlastsOthers(t *testing.T) {
+	short := Duration(5 * time.Minute)
+	t.Run("a mandatory one times out first", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		j.s.Until["rabbit"] = j.s.Now.Add(40 * time.Minute)
+		j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}))
+		at := j.s.Now.Add(41 * time.Minute)
+		why(t, j.s, p.Target, at, "review")
+		if j.s.NextCommand("rabbit", at) == nil {
+			t.Fatal("codex timing out stopped a request to rabbit")
+		}
+	})
+	t.Run("over budget", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		cents, limit := int64(100), int64(10)
+		j.edit("cubic", func(r *Reviewer) { r.EstimateCents = &cents })
+		j.record(set(Rule{ID: "both", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate, "codex": {Mode: "required"}}}),
+			set(Rule{ID: "short", Scope: Scope{Repo: "o/r"}, Deadline: &short, DeadlineFor: "codex"}))
+		zero := int64(0)
+		j.edit("codex", func(r *Reviewer) { r.EstimateCents = &zero })
+		j.record(set(Rule{ID: "cap", Scope: Scope{Repo: "o/r"}, BudgetCents: &limit}))
+		why(t, j.s, p.Target, j.s.Now.Add(10*time.Minute), "blocked")
+	})
+	t.Run("a later stage started by itself", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		last := gate
+		last.Stage = 1
+		j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "cubic": last}}),
+			set(Rule{ID: "short", Scope: Scope{Repo: "o/r"}, Deadline: &short, DeadlineFor: "cubic"}))
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "cubic"}, Result: "running", Observed: j.s.Now}}})
+		at := j.s.Now.Add(10 * time.Minute)
+		if why(t, j.s, p.Target, at, "review"); j.s.NextCommand("codex", at) == nil {
+			t.Fatal("the later stage's window ran out before the first was asked")
+		}
+	})
+}
+
+func TestSelfStartIsNotPartOfTheWindow(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.edit("codex", func(r *Reviewer) { r.SelfStart = Duration(time.Hour) })
+	why(t, j.s, p.Target, j.s.Now.Add(50*time.Minute), "wait")
+	why(t, j.s, p.Target, j.s.Now.Add(70*time.Minute), "review")
+}
+
+func TestReviewerMayStartByItself(t *testing.T) {
+	j, p := nativeJournal(t)
+	cubic := j.s.Policy.Reviewers["cubic"]
+	cubic.SelfStart = Duration(10 * time.Minute)
+	j.record(Event{ReviewerEdit: &ReviewerEdit{Name: "cubic", Set: cubic}},
+		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}}))
+	due := j.s.Jobs[p.Key()].Rounds[p.Head].Started.Add(10 * time.Minute)
+	for _, s := range j.both() {
+		if s.NextCommand("cubic", due.Add(-time.Second)) != nil || s.NextCommand("cubic", due) == nil {
+			t.Fatal("a reviewer that starts by itself is not given its time, or never asked")
+		}
+	}
+}
+
+func TestSettingsWaitForWorkInProgress(t *testing.T) {
+	j, p := nativeJournal(t)
+	req := Request{p.Target, "codex"}
+	j.record(Event{Reserve: &req})
+	id := j.s.Seq
+	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true, Reason: "gone"}}, "settle unconfirmed")
+	j.record(Event{Repo: &RepoSettings{Repo: "o/three"}})
+	if j.s.CanDeliver(id, j.s.Now) != nil {
+		t.Fatal("another repository stopped this request")
+	}
+	// A pull request a new filter may exclude has to be read again first.
+	j.record(Event{Filters: &Filters{SkipLabels: []string{"wip"}}})
+	if j.s.CanDeliver(id, j.s.Now) == nil {
+		t.Fatal("sent a request that a new filter may exclude")
+	}
+}
+
+func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
+	j, p := nativeJournal(t)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "local": last}}))
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "findings", Observed: base, Findings: []Finding{{ID: "review:1", Title: "bug", Head: p.Head}}}}})
+	if d := why(t, j.s, p.Target, j.s.Now, "fix"); reviewer(d, "local").Status != "ready" || j.s.Next("local", j.s.Now) == nil {
+		t.Fatal("the model reviewer shows ready but cannot be given the work", d.Reviewers)
+	}
+	j.record(Event{Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "mac", Runner: "manual"}})
+	if j.s.Next("local", j.s.Now) == nil {
+		t.Fatal("a person fixing the same pull request stopped the review")
+	}
+	behind := p
+	behind.Behind, behind.Merge = true, "fix"
+	j.record(Event{Pull: &behind, Snapshot: true})
+	if j.s.Next("local", j.s.Now) != nil {
+		t.Fatal("asked for a review of a branch that needs an update first")
+	}
+}
+
+func TestEarlierInstallationsAreRemembered(t *testing.T) {
+	j, p := nativeJournal(t)
+	old := p
+	old.PR = 7
+	j.s.Prior = map[string]ImportedJob{"o/r#7": {Head: p.Head[:9], Finalized: true, ReviewedHeads: []string{p.Head[:9]},
+		Commands: []ImportedCommand{{Reviewer: "codex", ID: 77, At: base.Add(-time.Hour)}}}}
+	apply(t, j.s, Event{At: j.s.Now, Version: JournalVersion, Pull: &old, Snapshot: true})
+	d, err := j.s.Why("o/r", 7, j.s.Now)
+	if err != nil || d.ReviewedHeads != 1 || reviewer(d, "codex").Status != "observing" || j.s.NextCommand("codex", j.s.Now).PR == 7 {
+		t.Fatalf("a commit finished before the migration is asked about again: %+v %v", d.Reviewers, err)
+	}
+	next := old
+	next.Head = strings.Repeat("c", 40)
+	apply(t, j.s, Event{At: j.s.Now, Version: JournalVersion, Pull: &next, Snapshot: true})
+	if d, _ := j.s.Why("o/r", 7, j.s.Now); reviewer(d, "codex").Status != "ready" {
+		t.Fatal("a new commit is not reviewed", d.Reviewers)
+	}
+}
+
+func TestReviewerIdentityIsFixed(t *testing.T) {
+	j, _ := nativeJournal(t)
+	price := int64(25)
+	cubic := j.s.Policy.Reviewers["cubic"]
+	cubic.EstimateCents = &price
+	j.record(Event{ReviewerEdit: &ReviewerEdit{Name: "cubic", Set: cubic}},
+		Event{ReviewerEdit: &ReviewerEdit{Name: "extra", Set: Reviewer{Login: "extra[bot]"}}},
+		Event{Filters: &Filters{SkipAuthors: []string{"dependabot[bot]"}, SkipMarker: "<!-- skip -->"}})
+	for _, s := range j.both() {
+		if *s.Policy.Reviewers["cubic"].EstimateCents != 25 || s.Policy.Reviewers["extra"].Login == "" || len(s.Filters().SkipAuthors) != 1 {
+			t.Fatal("settings did not survive replay")
+		}
+	}
+	cubic.Login = "someone[bot]"
+	j.refuses(Event{ReviewerEdit: &ReviewerEdit{Name: "cubic", Set: cubic}}, "stable identity")
+	j.refuses(Event{Filters: &Filters{SkipAuthors: []string{"Dependabot"}}}, "lowercase")
+}

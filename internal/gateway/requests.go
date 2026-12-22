@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -31,7 +31,7 @@ func withCaller(r *http.Request) context.Context {
 // Authorized like the gateway it describes: the report names the fleet's hosts
 // and what each was doing, and its only reader is the crq command line.
 func (s *Server) handleRequests(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeGateway(w, r) {
+	if !s.Authorize(w, r) {
 		return
 	}
 	if s.opts.Requests == nil {

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/dialect"
+	"github.com/kristofferR/codereview-queue/internal/gateway"
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/state"
 )
 
@@ -318,48 +320,6 @@ func TestBroadcastReplacesAQueuedStaleFrame(t *testing.T) {
 	broadcastFrame([]byte("new"), []chan []byte{ch})
 	if got := string(<-ch); got != "new" {
 		t.Fatalf("queued frame = %q, want the latest frame", got)
-	}
-}
-
-// The dashboard header stops an ordinary cross-site POST but not a DNS rebind:
-// a name the attacker controls, re-pointed at 127.0.0.1, is same-origin as far
-// as the browser is concerned and may set any header it likes. The name the
-// request was addressed to is what still tells the two apart.
-func TestActionsAreRefusedOnANameThatOnlyResolvesHere(t *testing.T) {
-	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Host: "atlas", AllowedHosts: []string{"crq.example.test"}})
-
-	for _, host := range []string{
-		"127.0.0.1:7777", "[::1]:7777", "192.168.1.4:7777", // an IP literal cannot be rebound
-		"localhost:7777", "crq.localhost:7777",
-		"atlas", "atlas.local:7777", "atlas.tail1234.ts.net", // the same machine, however it is reached
-		"crq.example.test:7777", // named with --allow-host
-	} {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/action/hold", nil)
-		req.Host = host
-		if err := srv.addressedHere(req); err != nil {
-			t.Errorf("Host %q was refused: %v", host, err)
-		}
-	}
-	for _, host := range []string{
-		"", "evil.test:7777", "crq.example.test.evil.test:7777",
-		// The machine is called `atlas`, and this name is not it: a zone its
-		// owner controls, pointed here, is the rebinding the check is for.
-		"atlas.attacker.example:7777", "atlas.evil.test",
-	} {
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/action/hold", nil)
-		req.Host = host
-		if err := srv.addressedHere(req); err == nil {
-			t.Errorf("Host %q was accepted; a page on that name could act on this fleet", host)
-		}
-	}
-
-	// And an Origin that contradicts the Host is not a same-origin request
-	// whatever it claims, even when the Host itself is one we answer to.
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/action/hold", nil)
-	req.Host = "localhost:7777"
-	req.Header.Set("Origin", "http://evil.test")
-	if err := srv.addressedHere(req); err == nil {
-		t.Error("a cross-origin POST to localhost was accepted")
 	}
 }
 
@@ -1183,3 +1143,21 @@ func TestBotCardShowsUnableUntilTheBotAnswersAgain(t *testing.T) {
 		t.Fatalf("an answer after the notice must clear it: %+v", got)
 	}
 }
+
+// Installers probe the gateway's health, which must follow this server's
+// own state: not ready before the first load, and ready after it.
+func TestGatewayHealthFollowsTheLoadedState(t *testing.T) {
+	srv := New(&stubLoader{}, Options{Addr: "127.0.0.1:7777", Gateway: healthyGateway{}})
+	httpServer := httptest.NewServer(srv.routes())
+	defer httpServer.Close()
+
+	if err := gh.ProbeServer(t.Context(), httpServer.URL, "", false); err == nil || !strings.Contains(err.Error(), "still reading") {
+		t.Fatalf("probe before the first load = %v", err)
+	}
+	srv.refresh(t.Context())
+	if err := gh.ProbeServer(t.Context(), httpServer.URL, "", false); err != nil {
+		t.Fatalf("probe after a load: %v", err)
+	}
+}
+
+type healthyGateway struct{ gateway.GitHub }

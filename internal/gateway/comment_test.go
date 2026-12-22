@@ -1,4 +1,4 @@
-package serve
+package gateway
 
 import (
 	"context"
@@ -19,15 +19,15 @@ type testCommentGateway struct {
 	client *gh.GitHub
 }
 
-func (g *testCommentGateway) PostIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (GitHubResponse, error) {
+func (g *testCommentGateway) PostIssueCommentOnce(ctx context.Context, repo string, pr int, body string) (Response, error) {
 	r, err := g.client.ForwardIssueCommentOnce(gh.WithCaller(ctx, CallerOf(ctx)), repo, pr, body)
-	return GitHubResponse{Status: r.Status, Body: r.Body}, err
+	return Response{Status: r.Status, Body: r.Body}, err
 }
 
 func commentClient(t *testing.T, opts Options, token string) *gh.GitHub {
 	t.Helper()
-	opts.Addr, opts.GatewayToken = "127.0.0.1:7777", "test"
-	s := httptest.NewServer(New(&stubLoader{}, opts).routes())
+	opts.Addr, opts.Token = "127.0.0.1:7777", "test"
+	s := httptest.NewServer(New(opts).Handler())
 	t.Cleanup(s.Close)
 	client, err := gh.NewGitHubViaServer(s.URL, token)
 	if err != nil {
@@ -68,7 +68,7 @@ func TestCommentGatewaySingleAttempt(t *testing.T) {
 			raw := gh.NewTestClient(upstream.URL, upstream.Client())
 			raw.EnableRequestLog("test")
 			g := &testCommentGateway{client: raw}
-			client := commentClient(t, Options{Gateway: g}, "test")
+			client := commentClient(t, Options{GitHub: g}, "test")
 			if err := client.CheckCommentGateway(t.Context()); err != nil || calls.Load() != 0 {
 				t.Fatalf("probe made a request or failed: %v", err)
 			}
@@ -138,9 +138,9 @@ func TestCommentGatewayRefusesUnsupportedOrUntrustedRequests(t *testing.T) {
 	g := &testCommentGateway{client: direct}
 	for _, c := range []*gh.GitHub{
 		direct,
-		commentClient(t, Options{Gateway: g}, "wrong"),
-		commentClient(t, Options{Gateway: g, ReadOnly: true}, "test"),
-		commentClient(t, Options{Gateway: &recordingGateway{}}, "test"),
+		commentClient(t, Options{GitHub: g}, "wrong"),
+		commentClient(t, Options{GitHub: g, ReadOnly: true}, "test"),
+		commentClient(t, Options{GitHub: &recordingGateway{}}, "test"),
 	} {
 		if c.CheckCommentGateway(t.Context()) == nil {
 			t.Fatal("reported an unsupported gateway as enabled")
@@ -149,7 +149,7 @@ func TestCommentGatewayRefusesUnsupportedOrUntrustedRequests(t *testing.T) {
 			t.Fatal("allowed a post to an unsupported gateway")
 		}
 	}
-	client := commentClient(t, Options{Gateway: g}, "test")
+	client := commentClient(t, Options{GitHub: g}, "test")
 	for _, repo := range []string{"o/..", "o/r?query", "o/r/../admin", "o/%2e"} {
 		if _, err := client.PostIssueCommentOnce(t.Context(), repo, 42, "review"); err == nil {
 			t.Fatalf("allowed invalid target %q", repo)

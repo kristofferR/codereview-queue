@@ -18,7 +18,6 @@ var errStaleReport = errors.New("report approval is stale or unavailable, previe
 type reportPlan struct {
 	live              report.Snapshot
 	proposal          report.Proposal
-	model             string
 	revision          uint64
 	previous          uint64
 	rerunsUnavailable bool
@@ -36,14 +35,14 @@ func (p reportPlan) current(s *v3.State, now time.Time, receipt uint64) error {
 	if !p.verified(s) || s.LastReport(p.live.Key()) != receipt {
 		return errStaleReport
 	}
-	next, err := report.PlanAs(s, p.live, now, p.model, p.adjust)
+	next, err := report.Plan(s, p.live, now, p.adjust)
 	if err != nil || !reflect.DeepEqual(next, p.proposal) {
 		return errStaleReport
 	}
 	return nil
 }
 
-func (c *control) prepareReport(ctx context.Context, client github.ReportClient, target v3.Target, model string) (reportPlan, []report.Action, error) {
+func (c *control) prepareReport(ctx context.Context, client github.ReportClient, target v3.Target) (reportPlan, []report.Action, error) {
 	seq, err := c.verifyStack(ctx, target, false, nil)
 	if err != nil {
 		return reportPlan{}, nil, errors.New("report requires fresh stack verification and active ownership")
@@ -52,7 +51,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 	if err != nil {
 		return reportPlan{}, nil, errors.New("could not verify the current PR, repository admin and complete issue comments")
 	}
-	p := reportPlan{live: live, model: model, revision: seq, adjust: c.holdDone}
+	p := reportPlan{live: live, revision: seq, adjust: c.holdDone}
 	c.store.Read(func(s *v3.State) {
 		if !p.verified(s) || s.LastReport(target.Key()) > seq {
 			err = errStaleReport
@@ -60,7 +59,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 		}
 		p.previous = s.LastReport(target.Key())
 		p.live.SummaryID = s.ReportSummaryID(target.Key())
-		p.proposal, err = report.PlanAs(s, p.live, time.Now().UTC(), model, p.adjust)
+		p.proposal, err = report.Plan(s, p.live, time.Now().UTC(), p.adjust)
 	})
 	if err != nil {
 		return reportPlan{}, nil, err
@@ -118,7 +117,7 @@ func (c *control) processReport(ctx context.Context, q reportRequest) (reportVie
 	if view.Head == "" {
 		return reportView{}, errors.New("no observed pull request for this report")
 	}
-	p, actions, err := c.prepareReport(ctx, client, view.Target, q.Model)
+	p, actions, err := c.prepareReport(ctx, client, view.Target)
 	if err != nil {
 		return reportView{}, err
 	}
@@ -146,8 +145,6 @@ func (c *control) processReport(ctx context.Context, q reportRequest) (reportVie
 			opt := reportOption{ReportGrant: a.ReportGrant, Enabled: c.reports.allows(a.Repo, a.Kind), BotBody: a.BotBody}
 			if a.Kind == report.Create || a.Kind == report.Update {
 				opt.Body = a.Body
-				opt.RequiresModel = q.Model == ""
-				opt.Enabled = opt.Enabled && !opt.RequiresModel
 			}
 			view.Actions = append(view.Actions, opt)
 		}
@@ -158,9 +155,6 @@ func (c *control) processReport(ctx context.Context, q reportRequest) (reportVie
 func (c *control) applyReport(ctx context.Context, client github.ReportClient, p reportPlan, a report.Action) (reportView, error) {
 	if !c.reports.allows(a.Repo, a.Kind) {
 		return reportView{}, errors.New("writer has not enabled this report action for the repository")
-	}
-	if (a.Kind == report.Create || a.Kind == report.Update) && p.model == "" {
-		return reportView{}, errors.New("preview and apply summaries with --model and the full model name")
 	}
 	receipt, err := c.commit(func(s *v3.State, now time.Time) (v3.Event, error) {
 		if ctx.Err() != nil || p.current(s, now, p.previous) != nil {

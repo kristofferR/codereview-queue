@@ -39,18 +39,24 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 // Reviewer describes a source of evidence. Commands are proposals for a
 // worker, never shell commands executed by the engine.
 type Reviewer struct {
-	Login         string       `json:"login,omitempty"`
-	AppSlug       string       `json:"app_slug,omitempty"`
-	CheckName     string       `json:"check_name,omitempty"`
-	CleanReviews  []string     `json:"clean_reviews,omitempty"`
-	Command       string       `json:"command,omitempty"`
-	Model         string       `json:"model,omitempty"`
-	Effort        string       `json:"effort,omitempty"`
-	Slots         int          `json:"slots,omitempty"`
-	Interval      Duration     `json:"interval,omitempty"`
-	EstimateCents *int64       `json:"estimate_cents,omitempty"`
-	OSS           *Eligibility `json:"oss,omitempty"`
-	Cleanup       string       `json:"cleanup,omitempty"`
+	Login         string   `json:"login,omitempty"`
+	AppSlug       string   `json:"app_slug,omitempty"`
+	CheckName     string   `json:"check_name,omitempty"`
+	CleanReviews  []string `json:"clean_reviews,omitempty"`
+	Command       string   `json:"command,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	Effort        string   `json:"effort,omitempty"`
+	Slots         int      `json:"slots,omitempty"`
+	Interval      Duration `json:"interval,omitempty"`
+	EstimateCents *int64   `json:"estimate_cents,omitempty"`
+	// Lease is how long a request holds a slot without an answer. A native
+	// journal gives a limited reviewer an hour when it is zero.
+	Lease Duration `json:"lease,omitempty"`
+	// SelfStart is how long to let the reviewer begin by itself before it
+	// is asked. Zero asks at once.
+	SelfStart Duration     `json:"self_start,omitempty"`
+	OSS       *Eligibility `json:"oss,omitempty"`
+	Cleanup   string       `json:"cleanup,omitempty"`
 }
 
 type Eligibility struct {
@@ -204,7 +210,7 @@ func (p Policy) Validate() error {
 	logins := map[string]string{}
 	checks := map[[2]string]string{}
 	for name, r := range p.Reviewers {
-		if !nameRE.MatchString(name) || r.Slots < 0 || r.Interval < 0 ||
+		if !nameRE.MatchString(name) || r.Slots < 0 || r.Interval < 0 || r.Lease < 0 || r.SelfStart < 0 ||
 			r.EstimateCents != nil && *r.EstimateCents < 0 || r.OSS != nil && (r.OSS.Stars < 0 || r.OSS.PushedWithin < 0) {
 			return fmt.Errorf("invalid reviewer %q", name)
 		}
@@ -472,3 +478,6 @@ func (e *Eligibility) Matches(p Pull, name string, pushedAt, now time.Time) bool
 		(!e.Approval || slices.Contains(p.Approved, name)) &&
 		(e.PushedWithin == 0 || !pushedAt.IsZero() && !pushedAt.After(now) && now.Sub(pushedAt) <= time.Duration(e.PushedWithin))
 }
+
+// local reports a reviewer that only a worker on this machine can run.
+func (r Reviewer) local() bool { return r.Model != "" && r.Login == "" && r.Command == "" }

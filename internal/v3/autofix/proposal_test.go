@@ -221,7 +221,7 @@ func TestCodexSandboxWithoutLogin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	out, err := codexCommand(ctx, "", "", false, "--version").Output()
-	if err != nil || strings.TrimSpace(string(out)) != "codex-cli 0.177.4" {
+	if err != nil || !reviewedBuild(string(out)) {
 		t.Skip("no reviewed sandbox build")
 	}
 	if err := checkCodexSandbox(ctx); err != nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -19,6 +20,7 @@ const (
 
 var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,79}$`)
 
+// Note attributes text that a model wrote. A comment without any has none.
 func Note(model string) (string, error) {
 	if model == "" {
 		return "", nil
@@ -36,12 +38,24 @@ var archiveEscaper = strings.NewReplacer(
 // Archived keeps commands, mentions and markup literal inside <pre><code>.
 func Archived(text string) string { return archiveEscaper.Replace(text) }
 
-// Only the renderer's standalone HTML blocks can witness a public copy.
-// Reject unknown markup rather than counting text inside an HTML comment,
-// a fenced example, or an unclosed wrapper. The caller strips the envelope.
-func archive(text string) (map[string]int, bool) {
+// Block is one archived comment and the line that introduces it.
+type Block struct {
+	Caption string
+	Payload string // as escaped by Archived
+}
+
+func (b Block) String() string {
+	return b.Caption + "\n<pre><code>" + b.Payload + "</code></pre>\n"
+}
+
+// Blocks lists the archived comments in a report. Only the renderer's
+// standalone HTML blocks can witness a public copy. Reject unknown markup
+// rather than counting text inside an HTML comment, a fenced example, or an
+// unclosed wrapper. The caller strips the envelope.
+func Blocks(text string) ([]Block, bool) {
 	const open, close = "<pre><code>", "</code></pre>"
-	counts := make(map[string]int)
+	var blocks []Block
+	var caption string
 	details := false
 	for text != "" {
 		if rest, ok := strings.CutPrefix(text, open); ok {
@@ -49,8 +63,8 @@ func archive(text string) (map[string]int, bool) {
 			if !closed || payload == "" || strings.Contains(payload, "<") || tail != "" && tail[0] != '\n' {
 				return nil, false
 			}
-			counts[payload]++
-			text = strings.TrimPrefix(tail, "\n")
+			blocks = append(blocks, Block{caption, payload})
+			caption, text = "", strings.TrimPrefix(tail, "\n")
 			continue
 		}
 		line, rest, _ := strings.Cut(text, "\n")
@@ -69,26 +83,32 @@ func archive(text string) (map[string]int, bool) {
 			details = false
 		case strings.ContainsAny(line, "<\r") || strings.Contains(line, "```") || strings.Contains(line, "~~~"):
 			return nil, false
+		case line != "":
+			caption = line
 		}
 	}
-	return counts, !details
+	return blocks, !details
 }
 
 func HasArchive(payload, body string) bool {
-	counts, ok := archive(payload)
-	return ok && counts[Archived(body)] > 0
+	blocks, ok := Blocks(payload)
+	return ok && slices.ContainsFunc(blocks, func(b Block) bool { return b.Payload == Archived(body) })
 }
 
 // PreservesArchive prevents a later update from erasing the last public
 // copy of a cleaned-up comment. Review order can change between renders.
 func PreservesArchive(previous, next string) bool {
-	before, ok := archive(previous)
-	after, valid := archive(next)
+	before, ok := Blocks(previous)
+	after, valid := Blocks(next)
 	if !ok || !valid {
 		return false
 	}
-	for body, n := range before {
-		if after[body] < n {
+	counts := make(map[string]int)
+	for _, b := range after {
+		counts[b.Payload]++
+	}
+	for _, b := range before {
+		if counts[b.Payload]--; counts[b.Payload] < 0 {
 			return false
 		}
 	}

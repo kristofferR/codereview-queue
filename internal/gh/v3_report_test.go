@@ -89,13 +89,11 @@ func TestReportUpdateNeverLosesArchivedText(t *testing.T) {
 	if op.Valid() {
 		t.Fatal("accepted an update dropping the only public copy of a comment")
 	}
-	op.SummaryBody = summary.Stamp("o/r#1", "", heading+"new\n"+archive)
-	if !op.ValidPreview() || op.Valid() {
-		t.Fatal("an unattributed summary is preview-only")
-	}
-	op.SummaryBody = summary.Stamp("o/r#1", note, heading+"new\n"+archive)
-	if !op.Valid() {
-		t.Fatal("retained archive rejected")
+	for _, prologue := range []string{"", note} {
+		op.SummaryBody = summary.Stamp("o/r#1", prologue, heading+"new\n"+archive)
+		if !op.Valid() {
+			t.Fatalf("retained archive rejected after %q", prologue)
+		}
 	}
 	for _, hidden := range []string{"<!--\n" + archive + "\n-->", "<!--" + archive + "-->", "<script>\n" + archive + "\n</script>", "```\n" + archive + "\n```", "<details>\n<summary>\n" + archive + "\n</summary>\n</details>"} {
 		bad := op

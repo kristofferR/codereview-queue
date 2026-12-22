@@ -17,6 +17,7 @@ type Snapshot struct {
 	Complete  bool      `json:"complete"`
 	Comments  []Comment `json:"comments"`
 	SummaryID int64     `json:"summary_id,omitempty"` // prior receipt, when known
+	Change    *Change   `json:"change,omitempty"`     // absent when GitHub could not list it
 	// Offline snapshots support proposals only. The GitHub reader supplies
 	// the authenticated viewer and actor types for operational previews.
 	Verified bool `json:"-"`
@@ -33,13 +34,12 @@ type Comment struct {
 
 type Proposal struct {
 	v3.Target
-	Action          string          `json:"action"` // create, update, unchanged or unavailable
-	SummaryID       int64           `json:"summary_id,omitempty"`
-	Body            string          `json:"body"`
-	ArchiveComplete bool            `json:"archive_complete"`
-	Cleanup         []Cleanup       `json:"cleanup,omitempty"`
-	RetryChecks     []v3.RetryCheck `json:"retry_checks,omitempty"`
-	RestackOnto     *v3.Target      `json:"restack_onto,omitempty"`
+	Action      string          `json:"action"` // create, update, unchanged or unavailable
+	SummaryID   int64           `json:"summary_id,omitempty"`
+	Body        string          `json:"body"`
+	Cleanup     []Cleanup       `json:"cleanup,omitempty"`
+	RetryChecks []v3.RetryCheck `json:"retry_checks,omitempty"`
+	RestackOnto *v3.Target      `json:"restack_onto,omitempty"`
 }
 
 type Cleanup struct {
@@ -75,18 +75,9 @@ func (live Snapshot) OwnedSummary() (Comment, error) {
 	return found, nil
 }
 
-// Plan only proposes cleanup once the full archive is visible on GitHub.
-// A proposal alone never authorizes a write.
+// Plan only proposes cleanup of a comment whose text is already published in
+// the archive. A proposal alone never authorizes a write.
 func Plan(s *v3.State, live Snapshot, now time.Time, adjust ...Adjust) (Proposal, error) {
-	return PlanAs(s, live, now, "", adjust...)
-}
-
-// PlanAs includes an optional model attribution within the integrity check.
-func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string, adjust ...Adjust) (Proposal, error) {
-	note, err := summary.Note(attribution)
-	if err != nil {
-		return Proposal{}, err
-	}
 	d, err := decide(s, live.Repo, live.PR, now, adjust)
 	if err != nil {
 		return Proposal{}, err
@@ -109,39 +100,34 @@ func PlanAs(s *v3.State, live Snapshot, now time.Time, attribution string, adjus
 	if err != nil {
 		return withoutComments(err)
 	}
-	// A cleanup preview compares against the already-published attribution.
-	// It has no new author and never needs to invent or remove a note.
-	if live.Verified && attribution == "" && owned.ID != 0 {
-		note, _, _ = summary.Parse(live.Key(), owned.Body)
+	// Render around the published archive. An earlier cleanup may have left
+	// it as the only public copy of a comment.
+	_, old, _ := summary.Parse(live.Key(), owned.Body)
+	archived, ok := summary.Blocks(old)
+	if !ok {
+		return withoutComments(fmt.Errorf("published archive is unreadable"))
 	}
-	job := s.Jobs[live.Key()]
-	body, full := render(d, job, note, live.Verified)
-	p := Proposal{Target: live.Target, Action: Create, Body: body, ArchiveComplete: full,
-		RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
-	if owned.ID != 0 {
-		p.Action, p.SummaryID = Update, owned.ID
-		if owned.Body == body {
-			p.Action = "unchanged"
-		} else {
-			// An earlier cleanup may have left the summary as the only
-			// published copy. Overflow cannot silently evict that evidence.
-			_, old, _ := summary.Parse(live.Key(), owned.Body)
-			_, next, ok := summary.Parse(live.Key(), body)
-			if !ok || !summary.PreservesArchive(old, next) {
-				return withoutComments(fmt.Errorf("update would remove previously archived review evidence"))
-			}
-		}
-	}
-	if p.Action != "unchanged" || !full {
-		return p, nil
-	}
-	candidates := v3.CleanupCandidates(d, job, s.Policy)
+	// The journal can lag behind an edited or deleted comment. Only archive
+	// and clean up what is on GitHub right now.
+	candidates, fold := v3.CleanupCandidates(d, s.Jobs[live.Key()], s.Policy), map[int64]v3.CleanupCandidate{}
 	for _, c := range live.Comments {
 		candidate, ok := candidates[c.ID]
-		if !ok || c.ID == p.SummaryID || c.Minimized || live.Verified && !c.Bot {
-			continue
+		if ok && c.ID != owned.ID && !c.Minimized && (c.Bot || !live.Verified) &&
+			c.Body == candidate.Review.Body && strings.EqualFold(c.Author, candidate.Login) {
+			fold[c.ID] = candidate
 		}
-		if c.Body == candidate.Review.Body && strings.EqualFold(c.Author, candidate.Login) {
+	}
+	body := render(s, d, live.Change, archived, fold)
+	p := Proposal{Target: live.Target, Action: Create, Body: body, RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
+	if owned.ID != 0 {
+		p.Action, p.SummaryID = Update, owned.ID
+	}
+	if owned.Body != body {
+		return p, nil
+	}
+	p.Action = Unchanged
+	for _, c := range live.Comments {
+		if candidate, ok := fold[c.ID]; ok && summary.HasArchive(old, c.Body) {
 			p.Cleanup = append(p.Cleanup, Cleanup{CommentID: c.ID, Action: candidate.Action})
 		}
 	}

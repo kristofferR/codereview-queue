@@ -10,12 +10,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
 )
 
 // The agent endpoints are private. They include untrusted review bodies and
@@ -143,11 +146,16 @@ func (c *control) agentRead(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	pr, err = c.meet(r.Context(), repo, pr, q.Get("branch"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
-		if q.Get("pr") == "" && q.Get("branch") != "" {
+		if pr == 0 && q.Get("branch") != "" {
 			for _, j := range s.Jobs {
 				p := j.Pull
-				if p.Closed || p.Repo != repo || p.Branch != q.Get("branch") || p.HeadRepo != "" && p.HeadRepo != repo {
+				if !onBranch(p, repo, q.Get("branch")) {
 					continue
 				}
 				if pr != 0 {
@@ -164,6 +172,95 @@ func (c *control) agentRead(w http.ResponseWriter, r *http.Request) {
 		}
 		return c.agentView(s, now, repo, pr, q.Get("host"), receipt, q.Get("resume") == "true")
 	})
+}
+
+// meet finds the pull request an agent means and reads it if the writer never
+// has. An agent asks for its next action right after opening one, long before
+// discovery gets there. Zero leaves the choice to what was already observed.
+func (c *control) meet(ctx context.Context, repo string, pr int, branch string) (int, error) {
+	if !c.agentEnabled(repo) || pr == 0 && branch == "" {
+		return pr, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	known := func() (known bool) {
+		c.store.Read(func(s *v3.State) {
+			j := s.Jobs[v3.Key(repo, pr)]
+			// GitHub just called it open, so a closed one was reopened.
+			known = j != nil && (branch == "" || !j.Pull.Closed)
+			for _, j := range s.Jobs {
+				known = known || pr == 0 && onBranch(j.Pull, repo, branch)
+			}
+		})
+		return known
+	}
+	if pr == 0 {
+		// The journal can still show the branch's last pull request as open
+		// when it was merged a minute ago and the next one is already there.
+		found, err := c.branchPull(ctx, repo, branch)
+		if err != nil {
+			if !errors.Is(err, github.ErrManyPulls) && known() {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("find the pull request for this branch: %w", err)
+		}
+		if found == 0 {
+			return 0, errors.New("no open pull request for this branch")
+		}
+		pr = found
+	}
+	if known() {
+		return pr, nil
+	}
+	if err := c.intake.RefreshOnce(ctx, repo, pr); err != nil {
+		return 0, fmt.Errorf("this pull request has not been read yet, and reading it now failed: %w", err)
+	}
+	return pr, nil
+}
+
+// branchPatience is how long GitHub's answer about a branch is used again.
+// The scheduler does not ration this lookup, and agents ask in loops.
+const branchPatience = 10 * time.Second
+
+type branchLookup struct {
+	answered time.Time // zero while GitHub is being asked
+	pull     func() (int, error)
+}
+
+// branchPull asks GitHub which pull request a branch has. Everyone who asks
+// at once shares one request.
+func (c *control) branchPull(ctx context.Context, repo, branch string) (int, error) {
+	if until := c.intake.Status().BlockedUntil; time.Now().Before(until) {
+		return 0, errors.New("GitHub allows no more reads until " + until.UTC().Format(time.RFC3339))
+	}
+	key := repo + " " + branch
+	c.mu.Lock()
+	maps.DeleteFunc(c.branches, func(_ string, l *branchLookup) bool {
+		return !l.answered.IsZero() && time.Since(l.answered) >= branchPatience
+	})
+	l := c.branches[key]
+	if l == nil {
+		l = new(branchLookup)
+		shared := context.WithoutCancel(ctx) // the others still want it
+		l.pull = sync.OnceValues(func() (int, error) {
+			ctx, cancel := context.WithTimeout(shared, 30*time.Second)
+			defer cancel()
+			pr, err := github.OpenPull(ctx, c.active.client, repo, branch)
+			c.mu.Lock()
+			l.answered = time.Now()
+			c.mu.Unlock()
+			return pr, err
+		})
+		c.branches[key] = l
+	}
+	c.mu.Unlock()
+	return l.pull()
+}
+
+// onBranch reports an open pull request from one of repo's own branches. A
+// fork can use the same branch name.
+func onBranch(p v3.Pull, repo, branch string) bool {
+	return !p.Closed && p.Repo == repo && p.Branch == branch && (p.HeadRepo == "" || p.HeadRepo == repo)
 }
 
 func (c *control) agentView(s *v3.State, now time.Time, repo string, pr int, host string, receipt uint64, resume bool) (agentView, error) {

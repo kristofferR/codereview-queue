@@ -134,3 +134,48 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 		cancel()
 	}
 }
+
+// ErrManyPulls means a branch name alone does not settle which one is meant.
+var ErrManyPulls = errors.New("multiple open PRs on the branch, specify REPO PR")
+
+// OpenPull finds the open pull request that repo has for one of its own
+// branches, or zero. Two of them are ambiguous.
+func OpenPull(ctx context.Context, client Observer, repo, branch string) (int, error) {
+	owner, name, _ := strings.Cut(repo, "/")
+	var out struct {
+		Repository *struct {
+			PullRequests struct {
+				PageInfo struct{ HasNextPage bool }
+				Nodes    []struct {
+					Number         int
+					HeadRepository *struct{ NameWithOwner string }
+				}
+			}
+		}
+	}
+	const query = `query OpenPull($owner:String!, $name:String!, $branch:String!) {
+  repository(owner:$owner, name:$name) {
+    pullRequests(states:OPEN, headRefName:$branch, first:20) { pageInfo { hasNextPage } nodes { number headRepository { nameWithOwner } } }
+  }
+}`
+	if err := client.GraphQL(ctx, query, map[string]any{"owner": owner, "name": name, "branch": branch}, &out); err != nil {
+		return 0, err
+	}
+	if out.Repository == nil {
+		return 0, errors.New("repository not found")
+	}
+	pulls, pr := out.Repository.PullRequests, 0
+	if pulls.PageInfo.HasNextPage {
+		return 0, ErrManyPulls
+	}
+	for _, n := range pulls.Nodes {
+		if n.HeadRepository == nil || !strings.EqualFold(n.HeadRepository.NameWithOwner, repo) {
+			continue
+		}
+		if pr != 0 {
+			return 0, ErrManyPulls
+		}
+		pr = n.Number
+	}
+	return pr, nil
+}

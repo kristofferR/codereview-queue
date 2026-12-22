@@ -76,7 +76,7 @@ func newAgentWriter(t *testing.T, active bool, initial *v3.Event) *agentFixture 
 			}
 		}
 		if active {
-			c.active = &authority{scope: &v3.Import{Repos: []string{"o/r"}}, check: func(context.Context, v3.Target, bool) error { return nil }}
+			c.active = &authority{client: new(branchGateway), scope: &v3.Import{Repos: []string{"o/r"}}, check: func(context.Context, v3.Target, bool) error { return nil }}
 		}
 		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
 			func(context.Context, []string, func(string, int)) error { return nil },
@@ -902,6 +902,7 @@ func TestAgentBranchResolutionAndReviewQueue(t *testing.T) {
 	}
 	f.p.PR = 2
 	f.seed(f.snapshot(""))
+	f.c.active.client.(*branchGateway).two.Store(true)
 	f.reject("multiple open PRs", "next")
 	f.report("wait", "next", "o/r", "1")
 	fixtureGit(t, "branch", "-m", "other")

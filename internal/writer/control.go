@@ -27,11 +27,12 @@ type control struct {
 	propagate  map[string]bool
 	active     *authority
 	reports    reportPermissions
-	mergeNext  map[string]time.Time // per PR, when the sender looks at its merge again
-	tidyNext   map[string]time.Time // per PR, when the sender reads its requests again
-	reporting  sync.Map             // PR key while applying or reconciling an action
 	commands   prCommands
 	reportPace reportPace
+	tidyNext   map[string]time.Time     // per PR, when the sender reads its requests again
+	mergeNext  map[string]time.Time     // per PR, when the sender looks at its merge again
+	reporting  sync.Map                 // PR key while applying or reconciling an action
+	branches   map[string]*branchLookup // by repository and branch
 	mu         sync.Mutex
 	changed    chan struct{}
 	// refused holds each reviewer's standing dispatch refusal. It is the
@@ -92,7 +93,7 @@ func (c *control) noteDispatch(name string, err error, now time.Time) {
 }
 
 func newControl(store *journal.Store) *control {
-	return &control{store: store, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
+	return &control{store: store, branches: map[string]*branchLookup{}, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
 }
 
 type snapshot struct {

@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -545,5 +547,98 @@ func TestReviewerRequestMustBeKnown(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%v: expected %q, got %v", args, want, err)
 		}
+	}
+}
+
+// branchGateway also knows which pull request a branch has.
+type branchGateway struct {
+	nativeGateway
+	reads, lookups atomic.Int32
+	two            atomic.Bool // the branch has a second one
+}
+
+func (g *branchGateway) GraphQL(ctx context.Context, query string, vars map[string]any, out any) error {
+	if !strings.Contains(query, "query OpenPull") {
+		g.reads.Add(1)
+		return g.nativeGateway.GraphQL(ctx, query, vars, out)
+	}
+	g.lookups.Add(1)
+	nodes := `{"number":9,"headRepository":{"nameWithOwner":"fork/r"}}`
+	if vars["branch"] == "feature" {
+		nodes += `,{"number":1,"headRepository":{"nameWithOwner":"O/r"}}`
+	}
+	if g.two.Load() {
+		nodes += `,{"number":2,"headRepository":{"nameWithOwner":"o/r"}}`
+	}
+	return json.Unmarshal([]byte(`{"repository":{"pullRequests":{"nodes":[`+nodes+`]}}}`), out)
+}
+
+// An agent that just opened a pull request gets an answer at once, although
+// discovery has not listed it.
+func TestFirstRead(t *testing.T) {
+	for name, tc := range map[string]struct {
+		query string
+		reads int32
+	}{"number": {"pr=1", 1}, "branch": {"branch=feature", 1}, "reused": {"branch=feature", 1}, "reopened": {"branch=feature", 1}, "none": {"branch=nothing-open", 0}} {
+		t.Run(name, func(t *testing.T) { // short, a socket path has a limit
+			query, reads := tc.query, tc.reads
+			dir, gw := filepath.Join(t.TempDir(), "w"), new(branchGateway)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c, stop := startWith(t, dir, func(c *control) {
+				var err error
+				c.intake, err = intake.New(intake.Config{WebhookPerHour: 360000, PollPerHour: 360000},
+					func(context.Context, []string, func(string, int)) error { return nil },
+					func(ctx context.Context, repo string, pr int) error { return c.observe(ctx, gw, repo, pr) })
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.actNatively(&authority{client: gw})
+				if err := c.applySettings(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			defer stop()
+			cli(t, dir, "repos", "add", "o/r")
+			if name == "reused" || name == "reopened" {
+				// Nobody has noticed yet that the first of these was merged, and
+				// that the other one is open again.
+				old := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 5, Head: strings.Repeat("b", 40)}, Branch: "feature", HeadRepo: "o/r"}
+				if name == "reopened" {
+					old.PR, old.Closed = 1, true
+				}
+				if err := c.store.Apply(v3.Event{Snapshot: true, Pull: &old}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			err := request(t.Context(), filepath.Join(dir, "control.sock"), "GET", "/api/agent/inspect?repo=o/r&"+query, nil, &out)
+			if (err == nil) != (reads > 0) || gw.reads.Load() != reads {
+				t.Fatalf("%d reads, %v: %.200s", gw.reads.Load(), err, out.String())
+			}
+			if reads > 0 && !strings.Contains(out.String(), `"pr":1`) {
+				t.Fatalf("answered for another pull request: %.300s", out.String())
+			}
+			if name == "none" { // an agent may ask in a loop
+				request(t.Context(), filepath.Join(dir, "control.sock"), "GET", "/api/agent/inspect?repo=o/r&"+query, nil, &out)
+				if n := gw.lookups.Load(); n != 1 {
+					t.Fatalf("looked the branch up %d times", n)
+				}
+			}
+			// Now it is known, and asking again costs nothing.
+			if again := request(t.Context(), filepath.Join(dir, "control.sock"), "GET", "/api/agent/inspect?repo=o/r&pr=1", nil, &out); reads > 0 && (again != nil || gw.reads.Load() != reads) {
+				t.Fatalf("read again: %d, %v", gw.reads.Load(), again)
+			}
+		})
+	}
+}
+
+func TestAForkIsNotOnTheBranch(t *testing.T) {
+	own := v3.Pull{Target: v3.Target{Repo: "o/r"}, Branch: "feature", HeadRepo: "o/r"}
+	fork, closed := own, own
+	fork.HeadRepo, closed.Closed = "fork/r", true
+	if !onBranch(own, "o/r", "feature") || onBranch(fork, "o/r", "feature") || onBranch(closed, "o/r", "feature") {
+		t.Fatal("a fork or closed pull request hides the one for this branch")
 	}
 }

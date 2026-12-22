@@ -133,8 +133,8 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 	if code, body := get("/api/gateway/health", "", trusted); code != http.StatusOK || !strings.Contains(body, `"ok": true`) {
 		t.Fatalf("health: %d %s", code, body)
 	}
-	// The agent route reaches the writer, which has not seen this one.
-	if code, body := get("/api/gateway/agent/inspect?repo=o/r&pr=7", "", trusted); !strings.Contains(body, "unknown") {
+	// The agent route reaches the writer, which tries to read this one now.
+	if code, body := get("/api/gateway/agent/inspect?repo=o/r&pr=7", "", trusted); !strings.Contains(body, "has not been read yet") {
 		t.Fatalf("agent route: %d %s", code, body)
 	}
 	// No page may offer the writer's control operations.

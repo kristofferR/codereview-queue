@@ -119,7 +119,7 @@ func (s snapshot) verifyRefusals(ctx context.Context, client Observer, reviews [
 					cfg := c.ReviewerConfig
 					cfg.Login = m.Author.botLogin()
 					policy := v3.Policy{Reviewers: map[string]v3.Reviewer{r.Reviewer: cfg}}
-					v, err := s.reviewActivity(DispatchView{Pull: v3.Pull{Target: r.Target}}, policy, cfg, time.Time{}, now)
+					v, err := s.reviewActivity(DispatchView{Pull: v3.Pull{Target: r.Target}}, policy, cfg, time.Time{}, time.Time{}, now)
 					if err != nil || v.Running {
 						break
 					}

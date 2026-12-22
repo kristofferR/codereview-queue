@@ -28,12 +28,13 @@ type journal struct {
 	t   *testing.T
 	s   *State
 	log bytes.Buffer
+	at  time.Duration // added to every later record
 }
 
 func (j *journal) record(events ...Event) {
 	j.t.Helper()
 	for _, e := range events {
-		e.At, e.Version = base.Add(time.Duration(j.s.Seq+1)*time.Second), JournalVersion
+		e.At, e.Version = base.Add(j.at+time.Duration(j.s.Seq+1)*time.Second), JournalVersion
 		if err := json.NewEncoder(&j.log).Encode(e); err != nil {
 			j.t.Fatal(err)
 		}
@@ -76,7 +77,7 @@ func TestOutAccountIsWaivedUntilItIsBack(t *testing.T) {
 			t.Fatal("asked a reviewer whose account is out")
 		}
 	}
-	j.record(Event{Outage: &Outage{Reviewer: "greptile", Owner: "o"}})
+	j.record(Event{Outage: &Outage{Reviewer: "greptile", Owner: "o", Back: base.Add(time.Second)}})
 	for _, s := range j.both() {
 		if d := why(t, s, p.Target, s.Now, "review"); reviewer(d, "greptile").Status != "ready" || s.NextCommand("greptile", s.Now) == nil {
 			t.Fatal("a restored account is not required again", d.Reviewers)
@@ -251,5 +252,135 @@ func TestOnlyAcceptedFleetRulesCount(t *testing.T) {
 	}
 	if kept := s.Policy.Rules[s.Policy.ruleIndex(old.ID)]; kept.Deadline == nil || *kept.Deadline != d {
 		t.Fatalf("the version 18 rule lost its deadline: %+v", kept)
+	}
+}
+
+func back(at time.Time) Event {
+	return Event{Outage: &Outage{Reviewer: "greptile", Owner: "o", Back: at}}
+}
+
+// The SelfHQ pull requests that stayed stuck: a request the reviewer could
+// not serve, a round that ran out in the meantime, and an account that works
+// again. The writer never journaled the outage itself.
+func TestReturnedAccountIsAskedAgain(t *testing.T) {
+	m, p := accountFixture(Selection{Mode: "optional"}, gate)
+	req := Request{p.Target, "greptile"}
+	j := &journal{t: t, s: New()}
+	j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true}, Event{Reserve: &req},
+		Event{Delivery: &Delivery{Status: "posted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}})
+	j.at = 24 * time.Hour
+	j.record(Event{Tick: true})
+	if d := why(t, j.s, p.Target, j.s.Now, "blocked"); reviewer(d, "greptile").Status != "timed_out" {
+		t.Fatal("the fixture did not run out", d.Reviewers)
+	}
+	j.record(back(base.Add(time.Hour)))
+	for _, s := range j.both() {
+		d := why(t, s, p.Target, s.Now, "review")
+		g := reviewer(d, "greptile")
+		if g.Status != "ready" || g.Deadline == nil || !g.Deadline.Equal(s.Now.Add(30*time.Minute)) {
+			t.Fatalf("not asked again with a whole window: %+v", g)
+		}
+		if len(s.PendingReviews()) != 0 || s.NextCommand("greptile", s.Now) == nil {
+			t.Fatal("the unanswered request was not retired", s.PendingReviews())
+		}
+		if usage := s.Commands(); len(usage) != 1 || usage[0].ChargedAt.IsZero() {
+			t.Fatal("retiring a request refunded it", usage)
+		}
+	}
+	// The new request is an ordinary one: it can run out as well.
+	j.record(Event{Reserve: &req}, Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq + 1, CommentID: 18, CreatedAt: j.s.Now.Add(2 * time.Second), Actor: "operator"}})
+	why(t, j.s, p.Target, j.s.Now, "wait")
+	why(t, j.s, p.Target, j.s.Now.Add(time.Hour), "blocked")
+}
+
+func TestReturnLeavesOtherWorkAlone(t *testing.T) {
+	m, p := accountFixture(Selection{Mode: "optional"}, gate)
+	req := Request{p.Target, "greptile"}
+	start := func(reviews ...Review) *journal {
+		j := &journal{t: t, s: New()}
+		j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true}, Event{Reserve: &req},
+			Event{Delivery: &Delivery{Status: "posted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}})
+		if reviews != nil {
+			j.record(Event{Pull: &p, Snapshot: true, Reviews: reviews})
+		}
+		return j
+	}
+	status := func(j *journal) string {
+		d, err := j.s.Why(p.Repo, p.PR, j.s.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reviewer(d, "greptile").Status
+	}
+
+	late := start()
+	late.record(back(base.Add(2 * time.Second)))
+	if len(late.s.PendingReviews()) != 1 || status(late) != "requested" {
+		t.Fatal("retired a request made after the account came back")
+	}
+	running := start(Review{Request: req, Result: "running", Observed: base.Add(5 * time.Second)})
+	running.record(back(base.Add(5 * time.Second)))
+	if status(running) != "running" {
+		t.Fatal("asked a reviewer that is already reviewing", status(running))
+	}
+	answered := start(Review{Request: req, Result: "clean", Observed: base.Add(5 * time.Second)})
+	revision := answered.s.Jobs[p.Key()].Revision
+	answered.record(back(base.Add(5 * time.Second)))
+	if status(answered) != "clean" || answered.s.Jobs[p.Key()].Revision != revision {
+		t.Fatal("reopened an answered review", status(answered))
+	}
+}
+
+// Macroscope reports a billing failure as a check run on the commit, so it
+// stays in every later observation of that commit.
+func TestAccountFailureStopsCountingOnceItIsBack(t *testing.T) {
+	m, p := accountFixture(Selection{Mode: "optional"}, gate)
+	billing := func(at time.Time) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "greptile"}, Result: "unavailable",
+			AccountOut: true, CheckID: "9", CheckStartedAt: at, Observed: at}}}
+	}
+	j := &journal{t: t, s: New()}
+	j.record(Event{Import: &m}, billing(base.Add(time.Second)))
+	why(t, j.s, p.Target, j.s.Now, "blocked")
+	j.record(back(base.Add(2*time.Second)), billing(base.Add(time.Second)))
+	for _, s := range j.both() {
+		if d := why(t, s, p.Target, s.Now, "review"); reviewer(d, "greptile").Status != "ready" {
+			t.Fatal("an old billing check still blocks", d.Reviewers)
+		}
+		if _, changed := s.Observation(p, billing(base.Add(time.Second)).Reviews); changed {
+			t.Fatal("the same billing check is journaled again on every refresh")
+		}
+	}
+	j.record(billing(base.Add(4 * time.Second)))
+	if d := why(t, j.s, p.Target, j.s.Now, "blocked"); reviewer(d, "greptile").Status != "unavailable" {
+		t.Fatal("a newer billing check was ignored", d.Reviewers)
+	}
+}
+
+func TestReturnNeedsANewTime(t *testing.T) {
+	m, _ := accountFixture(gate, gate)
+	j := &journal{t: t, s: New()}
+	out := creditsOut
+	out.Since = base.Add(2 * time.Second)
+	j.record(Event{Import: &m}, back(base.Add(time.Second)), Event{Outage: &out})
+	check := func(e Event, version uint8) error {
+		e.At, e.Version = j.s.Now.Add(time.Second), version
+		return j.s.Check(e)
+	}
+	for name, e := range map[string]Event{
+		"no time":            {Outage: &Outage{Reviewer: "greptile", Owner: "o"}},
+		"before the outage":  back(base.Add(1500 * time.Millisecond)),
+		"in the future":      back(j.s.Now.Add(time.Hour)),
+		"with outage fields": {Outage: &Outage{Reviewer: "greptile", Owner: "o", Back: base.Add(3 * time.Second), Means: "x"}},
+	} {
+		if check(e, JournalVersion) == nil {
+			t.Fatal("accepted a return", name)
+		}
+	}
+	if check(back(base.Add(3*time.Second)), 19) == nil || check(back(base.Add(3*time.Second)), JournalVersion) != nil {
+		t.Fatal("a return belongs to journal version 20")
+	}
+	if err := check(Event{Outage: &Outage{Reviewer: "greptile", Owner: "o"}}, 19); err != nil {
+		t.Fatal("an older journal no longer replays:", err)
 	}
 }

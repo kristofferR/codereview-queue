@@ -325,7 +325,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		}
 		if w.duration == 0 {
 			deadline, status.NoDeadline = nil, true
-		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "") {
+		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "" || !r.returned[status.Name].IsZero()) {
 			if end := s.reviewDeadline(r, status.Name, w.duration); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}

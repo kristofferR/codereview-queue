@@ -132,12 +132,14 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	defer cancel()
 	var p v3.Pull
 	var original *v3.Command
+	var back time.Time
 	if cmd.RetryOf != 0 {
 		original = new(v3.Command) // missing proof must fail closed
 	}
 	spent := map[int64]bool{}
 	c.store.Read(func(s *v3.State) {
 		p = s.Jobs[cmd.Key()].Pull
+		back = s.AccountBack(cmd.Reviewer, cmd.Repo)
 		for _, old := range s.Commands() {
 			if original != nil && old.Handoff == cmd.RetryOf {
 				*original = old
@@ -151,7 +153,7 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	job := dispatch.Job{
 		Receipt: cmd.Receipt, RetryOf: original, ReservedAt: cmd.ReservedAt, Expected: &p, BaseHead: p.BaseHead,
 		After: cmd.After, ConfirmationAfter: cmd.ConfirmationAfter, StartedAt: cmd.StartedAt,
-		SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
+		AccountBack: back, SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
 		Spent: func(id int64) bool { return spent[id] || a.scope.Jobs[cmd.Key()].HasCommand(id) },
 		SummaryAllowed: func(summary v3.ReviewSummary, after time.Time) bool {
 			var allowed bool

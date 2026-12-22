@@ -113,8 +113,9 @@ func dispatchComments(rows []message, viewer string, now time.Time) ([]DispatchC
 
 // ReadDispatch uses the same fully paged observation as intake. A reviewer
 // can have engaged with this head even without a classifiable clean answer.
-// This suppresses another trigger, but never makes the PR ready.
-func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirmationAfter time.Time, skip func(author, body string, labels []string) string) (DispatchView, error) {
+// This suppresses another trigger, but never makes the PR ready. A check that
+// only says the account could not review stops counting at accountBack.
+func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirmationAfter, accountBack time.Time, skip func(author, body string, labels []string) string) (DispatchView, error) {
 	s, err := read(ctx, client, offer.Repo, offer.PR, false, false)
 	if err != nil {
 		return DispatchView{}, err
@@ -138,12 +139,12 @@ func ReadDispatch(ctx context.Context, client Observer, offer v3.Offer, confirma
 	for _, c := range v.Comments {
 		v.Active = v.Active || c.Bot && c.User.Login == cfg.Login
 	}
-	return s.reviewActivity(v, policy, cfg, confirmationAfter, now)
+	return s.reviewActivity(v, policy, cfg, confirmationAfter, accountBack, now)
 }
 
 // A pending review, app check or legacy status can veto both a new
 // command and the retirement of an old one. Neither grants an answer.
-func (s snapshot) reviewActivity(v DispatchView, policy v3.Policy, cfg v3.Reviewer, confirmationAfter, now time.Time) (DispatchView, error) {
+func (s snapshot) reviewActivity(v DispatchView, policy v3.Policy, cfg v3.Reviewer, confirmationAfter, accountBack, now time.Time) (DispatchView, error) {
 	p := v.Pull
 	for _, r := range s.reviews.Nodes {
 		if r.Author.botLogin() != cfg.Login {
@@ -189,7 +190,8 @@ func (s snapshot) reviewActivity(v DispatchView, policy v3.Policy, cfg v3.Review
 		verdict := dialect.V3Check(cfg.Login, run.Name, run.Output.Title, run.Output.Summary, run.Status, run.Conclusion)
 		previous := owned && !c.StartedAt.IsZero() && !c.StartedAt.After(confirmationAfter)
 		switch {
-		case verdict == dialect.CheckAuxiliary:
+		case verdict == dialect.CheckAuxiliary,
+			verdict == dialect.CheckUnable && !run.CompletedAt.IsZero() && !run.CompletedAt.After(accountBack):
 			continue
 		case verdict == dialect.CheckInProgress:
 			// Known earlier checks remain in Reviews. Compare each with

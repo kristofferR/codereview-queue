@@ -38,11 +38,14 @@ type Job struct {
 	// A reissued request may only reuse evidence after its latest
 	// retry/confirmation cutoff. StartedAt anchors self-healing.
 	After, ConfirmationAfter, StartedAt time.Time
-	SelfHealGrace                       time.Duration
-	SeenActive, Once, Recover           bool
-	Skip                                func(author, body string, labels []string) string
-	SkipAuthors, SkipLabels             map[string]bool
-	SkipMarker                          string
+	// AccountBack is when the reviewer's account last came back. Requests and
+	// refusals up to then say nothing about whether it can review now.
+	AccountBack               time.Time
+	SelfHealGrace             time.Duration
+	SeenActive, Once, Recover bool
+	Skip                      func(author, body string, labels []string) string
+	SkipAuthors, SkipLabels   map[string]bool
+	SkipMarker                string
 }
 
 const (
@@ -205,7 +208,7 @@ func Execute(ctx context.Context, client Client, j Job, revalidate func() error)
 	j.ReviewerConfig.Login = t.source.Login
 	offer := j.Offer
 	offer.ReviewerConfig.AppSlug, offer.ReviewerConfig.CheckName = t.source.AppSlug, t.source.CheckName
-	view, err := github.ReadDispatch(ctx, client, offer, j.ConfirmationAfter, j.filter(defaults))
+	view, err := github.ReadDispatch(ctx, client, offer, j.ConfirmationAfter, j.AccountBack, j.filter(defaults))
 	if err != nil {
 		return failure("could not verify GitHub evidence", errors.New("incomplete dispatch observation"))
 	}

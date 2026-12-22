@@ -744,3 +744,63 @@ func TestSilentRetryFinalObservation(t *testing.T) {
 		})
 	}
 }
+
+// What a reviewer said while its account was out, and the request it could
+// not serve, must not stop the first request after the account came back.
+func TestReturnedAccountCanBeAsked(t *testing.T) {
+	fixtures := func(name string) string {
+		body, err := os.ReadFile("../../dialect/testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for _, name := range []string{"codex", "greptile"} {
+		notice := map[string]string{"codex": "codex/usage-limit.md", "greptile": "greptile/credits-exhausted.md"}[name]
+		j, f := fixture(name)
+		refused := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Minute)
+		old := comment(j.ReviewerConfig.Command+"\n\n<!-- crq:v3-review "+j.Head+" "+name+" 4 5 -->", refused.Add(-time.Minute))
+		old["fullDatabaseId"] = "501"
+		login := strings.TrimSuffix(j.ReviewerConfig.Login, "[bot]")
+		f.pull["comments"] = page(old, data{"fullDatabaseId": "502", "author": data{"login": login, "__typename": "Bot"},
+			"body": fixtures(notice), "createdAt": refused, "updatedAt": refused})
+		j.Spent = func(id int64) bool { return id == 501 }
+		if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+			t.Fatalf("%s was asked while its account is out: %+v, %v", name, r, err)
+		}
+		j.AccountBack = refused.Add(-time.Second)
+		if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked || f.sends != 0 {
+			t.Fatalf("%s: a refusal after the return did not count: %+v, %v", name, r, err)
+		}
+		j.AccountBack = refused
+		if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Posted || f.sends != 1 {
+			t.Fatalf("%s was not asked again: %+v, %v", name, r, err)
+		}
+	}
+}
+
+func TestReturnedAccountIgnoresItsBillingCheck(t *testing.T) {
+	j, f := fixture("macroscope")
+	var run struct {
+		Name   string
+		Output struct{ Title, Summary string }
+	}
+	raw, err := os.ReadFile("../../dialect/testdata/macroscope/check-correctness-skipped-billing.json")
+	if err == nil {
+		err = json.Unmarshal(raw, &run)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Minute)
+	check := reviewerCheck(j, "SKIPPED", at)
+	check["name"], check["title"], check["summary"] = run.Name, run.Output.Title, run.Output.Summary
+	f.pull["statusCheckRollup"] = data{"commit": data{"oid": j.Head}, "contexts": page(check)}
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Blocked {
+		t.Fatalf("a billing check did not count: %+v, %v", r, err)
+	}
+	j.AccountBack = at
+	if r, err := Execute(t.Context(), f, j, allow); err != nil || r.Status != Posted {
+		t.Fatalf("a billing check from before the return still blocks: %+v, %v", r, err)
+	}
+}

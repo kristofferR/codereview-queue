@@ -557,7 +557,16 @@ func (s *State) updateEarlyReview(j *Job, r *Round) {
 	}
 }
 
+// A reviewer whose account was out gets its whole window once it is back.
 func (s *State) reviewDeadline(r *Round, name string, window Duration) time.Time {
+	end := s.plannedDeadline(r, name, window)
+	if back := r.returned[name]; !back.IsZero() && back.Add(time.Duration(window)).After(end) {
+		return back.Add(time.Duration(window))
+	}
+	return end
+}
+
+func (s *State) plannedDeadline(r *Round, name string, window Duration) time.Time {
 	end := r.Started.Add(time.Duration(window))
 	w := r.early
 	if w == nil {

@@ -14,15 +14,29 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
+// asked are the bots 2.x sends a command to somewhere without having seen
+// them on the pull request first.
+func asked(service *crq.Service, st crq.State) map[string]bool {
+	out := map[string]bool{}
+	for _, repo := range append(slices.Collect(maps.Keys(st.Repos)), "") {
+		for _, r := range service.ConfigIn(st, repo).Reviewers {
+			if r.Trigger == engine.TriggerAlways || r.Required && r.Trigger != engine.TriggerNever {
+				out[bot(r.Login)] = true
+			}
+		}
+	}
+	return out
+}
+
 // want is what 2.x itself resolves for a repository, in native terms. An
-// optional bot it would never ask there is left out.
-func want(cfg crq.Config, s *Settings, seen map[string]bool) map[string]v3.Selection {
+// optional bot is left out where only the native journal would ask it.
+func want(cfg crq.Config, s *Settings, asked map[string]bool) map[string]v3.Selection {
 	out := map[string]v3.Selection{}
 	has := func(list []string, login string) bool {
 		return slices.ContainsFunc(list, func(v string) bool { return bot(v) == bot(login) })
 	}
 	for _, r := range cfg.Reviewers {
-		if !r.Required && !r.Metered() && (r.Trigger == engine.TriggerNever || r.Trigger == engine.TriggerSelfHeal && !seen[bot(r.Login)]) {
+		if !r.Required && !r.Metered() && r.Trigger != engine.TriggerAlways && asked[bot(r.Login)] {
 			continue
 		}
 		sel := v3.Selection{Mode: "optional", Once: has(cfg.OnceBots, r.Login)}
@@ -72,6 +86,7 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 		t.Fatal(err)
 	}
 	service := crq.NewService(cfg, nil, nil, nil)
+	asks := asked(service, old)
 	for _, repo := range append([]string{""}, repos...) {
 		resolved := service.ConfigIn(old, repo)
 		if repo != "" {
@@ -84,17 +99,20 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 					now = &r
 				}
 			}
-			if byOwner := view.Source == "scope"; view.Enabled != (now != nil || byOwner) || byOwner && slices.Contains(cfg.Scope, owner) != contains(s.Owners, owner) {
+			if byOwner := view.Enabled && view.Source == "scope"; view.Enabled != (now != nil || byOwner) || byOwner && slices.Contains(cfg.Scope, owner) != contains(s.Owners, owner) {
 				t.Fatalf("%s: 2.x reviews it: %t (%s), migrated: %+v and owners %v", repo, view.Enabled, view.Source, now, s.Owners)
 			}
 			if now != nil && now.Autofix != old.AutofixEnabled(repo) {
 				t.Fatalf("%s: autofix changed", repo)
 			}
+			if !view.Enabled && contains(s.Owners, owner) && s.Excluded[repo] == "" {
+				t.Fatalf("%s is reviewed through its owner now", repo)
+			}
 			if !view.Enabled || view.Source == "scope" && !contains(s.Owners, owner) {
 				continue // 2.x never looks there
 			}
 		}
-		if w, g := want(resolved, s, st.activity()[repo]), got(s, repo); !maps.Equal(w, g) {
+		if w, g := want(resolved, s, asks), got(s, repo); !maps.Equal(w, g) {
 			t.Fatalf("%q: 2.x runs %+v, migrated %+v\nhost %v\nstate %s", repo, w, g, host, state)
 		}
 		limit := s.Default.MaxReviewRounds
@@ -124,8 +142,11 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 				}
 				// One answer has to serve every repository, so a bot may get
 				// more time to start by itself than 2.x gave it here.
-				if r.Trigger != engine.TriggerNever && now.Command != r.Command || r.Trigger == engine.TriggerNever && now.Command != "" ||
-					r.Trigger == engine.TriggerSelfHeal && now.SelfStart != v3.Duration(r.SelfHealGrace) {
+				command := r.Command
+				if !asks[bot(r.Login)] {
+					command = ""
+				}
+				if now.Command != command || command != "" && r.Trigger == engine.TriggerSelfHeal && now.SelfStart != v3.Duration(r.SelfHealGrace) {
 					t.Fatalf("%q: 2.x asks %s with %q (%s), migrated %+v", repo, name, r.Command, r.Trigger, now)
 				}
 			}
@@ -167,6 +188,7 @@ func TestSettingsMatchV2(t *testing.T) {
 	for i := range 3000 {
 		host := map[string]string{"CRQ_REPO": "o/state"}
 		maybe(host, "CRQ_BOT", "coderabbitai[bot]", "greptile-apps[bot]")
+		maybe(host, "CRQ_COBOT_GREPTILE_TRIGGER", "selfheal", "always")
 		maybe(host, "CRQ_COBOTS", "", "codex", "codex,bugbot", "greptile")
 		maybe(host, "CRQ_REQUIRED_BOTS", "coderabbitai[bot]", "coderabbitai[bot],chatgpt-codex-connector[bot]", "acme-review[bot]")
 		maybe(host, "CRQ_COBOT_CODEX_REQUIRED", "true", "false")
@@ -193,7 +215,7 @@ func TestSettingsMatchV2(t *testing.T) {
 			fleet["autofix_default"] = rng.IntN(2) == 0
 		}
 		state := map[string]any{"v": 7, "rev": i, "rounds": map[string]any{}, "account": map[string]any{}, "fleet": fleet}
-		own, enrolled, solver, autofix := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
+		own, enrolled, solver, autofix, missing := map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}, map[string]any{}
 		for _, repo := range repos {
 			if rng.IntN(2) == 0 {
 				own[repo] = override()
@@ -207,18 +229,11 @@ func TestSettingsMatchV2(t *testing.T) {
 			if rng.IntN(4) == 0 {
 				autofix[repo] = map[string]any{"enabled": rng.IntN(2) == 0}
 			}
-		}
-		activity := map[string]any{}
-		for i, repo := range repos {
-			if rng.IntN(2) == 0 {
-				bots := map[string]any{}
-				for _, login := range pick(co...) {
-					bots[bot(login)] = "2026-12-01T10:00:00Z"
-				}
-				activity[fmt.Sprintf("%s#%d", repo, i+1)] = bots
+			if rng.IntN(8) == 0 {
+				missing[repo] = map[string]any{}
 			}
 		}
-		state["co_activity"] = activity
+		state["missing_repos"] = missing
 		state["repos"], state["enrolled"], state["repo_solver"], state["repo_autofix"] = own, enrolled, solver, autofix
 		data, err := json.Marshal(state)
 		if err != nil {
@@ -228,5 +243,34 @@ func TestSettingsMatchV2(t *testing.T) {
 		if t.Failed() {
 			return
 		}
+	}
+}
+
+func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
+	read := func(host map[string]string, fleet object) *Settings {
+		data, err := json.Marshal(object{"v": 7, "rev": 1, "rounds": object{}, "fleet": fleet})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := readV2(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := readSettings(host, st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := read(map[string]string{"CRQ_REPO": "o/state", "CRQ_REVIEW_CMD": "@coderabbitai look at this"}, nil)
+	if len(s.Blockers) != 1 || !strings.Contains(s.Blockers[0], "look at this") {
+		t.Errorf("a command 3.0 cannot send: %v", s.Blockers)
+	}
+	if s = read(map[string]string{"CRQ_REPO": "o/state"}, nil); len(s.Blockers) != 0 || s.Primary != "coderabbit" {
+		t.Errorf("2.x defaults: primary %s, %v", s.Primary, s.Blockers)
+	}
+	// What the fleet agreed on wins over this machine.
+	if s = read(map[string]string{"CRQ_REPO": "o/state"}, object{"env": object{"CRQ_BOT": "cursor[bot]"}}); s.Primary != "bugbot" {
+		t.Errorf("metered reviewer %s", s.Primary)
 	}
 }

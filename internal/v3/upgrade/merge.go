@@ -49,6 +49,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	for _, o := range hist.Returns {
 		out.Returns[o.Key()] = o.Back
 	}
+	inService := maps.Clone(hist.InService)
 	later(out.Last, hist.Primary, hist.Last)
 	later(out.Until, hist.Primary, hist.Until)
 
@@ -119,7 +120,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			}
 			out.Prior[key] = j
 		}
-		accounts(out, snap, hist)
+		accounts(out, snap, inService)
 		if until := weeklyReset(m, snap); until.After(now) {
 			later(out.Until, m.Primary, until)
 		}
@@ -163,6 +164,8 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			return nil, fmt.Errorf("%s belongs to journal %s, include that journal", repo, set.Transferred[repo])
 		}
 	}
+
+	maps.DeleteFunc(out.Outages, func(key string, o v3.Outage) bool { return inService[key].After(o.Since) })
 
 	merged, err := mergeRules(set, rules)
 	if err != nil {
@@ -376,21 +379,17 @@ func budgetRules(snap *v3.Snapshot) map[string]bool {
 	return ids
 }
 
-// accounts keeps what a journal knows about reviewer accounts and 2.x has no
-// record of. Where 2.x has one, a journal that still says "out" missed that
-// the account came back.
-func accounts(out, snap *v3.Snapshot, hist *History) {
+// accounts adds a journal's word on the reviewer accounts. The newest notice
+// counts, unless there is a later sign that the account works. Only a recorded
+// return retires what was asked before it, an answer does not.
+func accounts(out, snap *v3.Snapshot, inService map[string]time.Time) {
 	for key, back := range snap.Returns {
 		later(out.Returns, key, back)
+		later(inService, key, back)
 	}
 	for key, o := range snap.Outages {
-		if _, still := out.Outages[key]; still {
-			continue
-		}
-		if !hist.Accounts[key] {
+		if o.Since.After(out.Outages[key].Since) {
 			out.Outages[key] = o
-		} else if at := hist.Answered[key]; at.After(o.Since) {
-			later(out.Returns, key, at)
 		}
 	}
 }

@@ -64,8 +64,15 @@ func collapse(rules []v3.Rule) (repoPolicy, error) {
 		var again []v3.Rule
 		for i := range p.narrow {
 			n := &p.narrow[i]
-			for name := range r.Reviewers {
-				delete(n.Reviewers, name)
+			if r.Only {
+				n.Reviewers, n.Only = nil, false
+			}
+			for name, sel := range r.Reviewers {
+				if n.Only {
+					n.Reviewers[name] = sel // it will drop the wide rule's
+				} else {
+					delete(n.Reviewers, name)
+				}
 			}
 			if r.OnePass != nil {
 				n.OnePass = nil
@@ -83,6 +90,9 @@ func collapse(rules []v3.Rule) (repoPolicy, error) {
 		}
 		p.narrow = append(p.narrow, again...)
 
+		if r.Only {
+			clear(p.reviewers)
+		}
 		maps.Copy(p.reviewers, r.Reviewers)
 		if r.OnePass != nil {
 			p.onePass = *r.OnePass
@@ -154,7 +164,8 @@ func mergeRules(set *Settings, transferred map[string][]v3.Rule) ([]v3.Rule, err
 	}
 
 	// The commonest window becomes the default, the longest if tied. Zero is
-	// no deadline at all, and wraps around to the longest.
+	// no deadline at all, and wraps around to the longest. Repositories that
+	// are reviewed without being listed keep what 2.x did for them.
 	type window struct {
 		duration v3.Duration
 		action   v3.TimeoutAction
@@ -163,7 +174,7 @@ func mergeRules(set *Settings, transferred map[string][]v3.Rule) ([]v3.Rule, err
 	for _, p := range repos {
 		uses[window{p.window, p.onTimeout}]++
 	}
-	if len(uses) > 0 {
+	if len(uses) > 0 && len(set.Owners) == 0 {
 		common := slices.MaxFunc(slices.Collect(maps.Keys(uses)), func(a, b window) int {
 			return cmp.Or(cmp.Compare(uses[a], uses[b]), cmp.Compare(uint64(a.duration)-1, uint64(b.duration)-1), strings.Compare(string(a.action), string(b.action)))
 		})

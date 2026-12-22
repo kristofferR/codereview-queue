@@ -99,6 +99,10 @@ func Open(ctx context.Context, dir string, o Options, connect func(caller string
 	return open(ctx, dir, o, true, "", "", connect, connect)
 }
 
+// Claim makes dir the place its new journal acts from. A writer refuses one
+// that was used before and never claimed, because it could be a copy.
+func Claim(dir string) error { return claimDirectory(dir, false, false) }
+
 func (w *Writer) Close() error {
 	return errors.Join(w.local.Close(), w.store.Close())
 }

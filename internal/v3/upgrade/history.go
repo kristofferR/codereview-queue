@@ -31,11 +31,10 @@ type History struct {
 	// Answered and Noticed date each account's last answer and last notice
 	// that it cannot review, by account key.
 	Answered, Noticed map[string]time.Time
-	// Accounts are the ones 2.x has any record of. Its word is newer than a
-	// journal's, which only followed it.
-	Accounts map[string]bool
-	Blockers []string
-	Notes    []string
+	// InService is the newest sign in 2.x that an account could review.
+	InService map[string]time.Time
+	Blockers  []string
+	Notes     []string
 }
 
 const dispatchTTL = 10 * time.Minute
@@ -63,8 +62,8 @@ func pullKey(key string) (repo string, ok bool) {
 // readHistory reads what is worth keeping for the repositories 2.x still
 // reviews. A journal that took one over knows its history better. now bounds
 // timestamps another machine may have written ahead of it.
-func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time) (*History, error) {
-	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Accounts: map[string]bool{}}
+func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
+	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, InService: map[string]time.Time{}}
 	wanted := func(repo string) bool {
 		reviewed, _ := set.scope(repo)
 		return reviewed
@@ -75,7 +74,7 @@ func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time)
 			byBot[bot(r.Login)] = name
 		}
 	}
-	h.Primary = byBot[bot(primaryLogin)]
+	h.Primary = set.Primary
 	past := func(t time.Time) time.Time {
 		if t.After(now) {
 			return now
@@ -161,9 +160,10 @@ func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time)
 		if !v2Head.MatchString(r.Head) {
 			return nil, fmt.Errorf("%s has no usable commit", key)
 		}
-		if n := len(r.Dismissed); n > 0 && r.Phase != "abandoned" {
-			// 3.0 names a finding by where it stands, 2.x by what it says.
-			h.Notes = append(h.Notes, fmt.Sprintf("%s: %d findings dismissed at %s will be listed again if that is still its commit, dismiss them once more", key, n, r.Head))
+		if n := len(r.Dismissed); n > 0 && r.Phase != "abandoned" && h.Holds[key] == "" {
+			// 2.x knew a finding only by a hash of its text. 3.0 would list it
+			// again, and dismissing it again can buy another review.
+			h.Blockers = append(h.Blockers, fmt.Sprintf("%s has %d findings dismissed in 2.x that cannot be carried over. Merge it, push to it or run crq hold on it", key, n))
 		}
 		edit(key, func(j *v3.ImportedJob) {
 			j.Head, j.ConfirmationAfter, j.LastAttemptAt = r.Head, past(r.ConfirmationAfter), past(r.LastAttemptAt)
@@ -191,12 +191,13 @@ func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time)
 		}
 	}
 	rounds := slices.Collect(maps.Values(st.Rounds))
-	for i, r := range append(rounds, st.Archive...) {
+	for _, r := range append(rounds, st.Archive...) {
 		key := v3.Key(strings.ToLower(r.Repo), r.PR)
 		if !selected(key) || !v2Head.MatchString(r.Head) {
 			continue
 		}
-		if x.round(key, r) && i < len(rounds) {
+		// A post may still go through after its round was replaced.
+		if x.round(key, r) && !r.merged() {
 			uncertain(key)
 		}
 		if !r.merged() {
@@ -205,6 +206,37 @@ func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time)
 					active(key, login)
 				}
 			}
+		}
+	}
+	answered := func(key, head, login string, at time.Time) {
+		name := byBot[bot(login)]
+		if at.IsZero() || name == "" {
+			return
+		}
+		edit(key, func(j *v3.ImportedJob) {
+			if at = past(at); !at.Before(j.Answered[name].Observed) {
+				if j.Answered == nil {
+					j.Answered = map[string]v3.Witness{}
+				}
+				j.Answered[name] = v3.Witness{Head: head, Observed: at}
+			}
+		})
+	}
+	for key, bots := range st.CoAnswers { // outlives the round that knew the commit
+		for login, at := range bots {
+			if selected(key) {
+				answered(key, "an earlier commit", login, at)
+			}
+		}
+	}
+	for _, r := range append(rounds, st.Archive...) {
+		key := v3.Key(strings.ToLower(r.Repo), r.PR)
+		if !selected(key) || r.merged() {
+			continue
+		}
+		answered(key, r.Head, r.PrimaryAnsweredBy, r.PrimaryAnsweredAt)
+		for login, co := range r.CoBots {
+			answered(key, r.Head, login, co.AnsweredAt)
 		}
 	}
 	for _, index := range []map[string]map[string]time.Time{st.CoActivity, st.CoAnswers} {
@@ -291,7 +323,9 @@ func (h *History) accounts(st *v2State, set *Settings, byBot map[string]string, 
 				continue
 			}
 			o := v3.Outage{Reviewer: name, Owner: owner}
-			h.Accounts[o.Key()] = true
+			for _, at := range []time.Time{n.AnsweredAt, n.RestoredAt, n.BackAt} {
+				later(h.InService, o.Key(), past(at))
+			}
 			later(h.Answered, o.Key(), past(n.AnsweredAt))
 			if n.At.IsZero() {
 				continue
@@ -381,4 +415,25 @@ func (x *commandIndex) round(key string, r v2Round) (interrupted bool) {
 		x.add(key, r.Head, x.primary, r.CommandID, r.FiredAt)
 	}
 	return interrupted
+}
+
+// serviceTTL is how long 2.x considered a host's own report current.
+const serviceTTL = 30 * time.Minute
+
+// services lists what may still be running. A stopped service looks alive
+// until its last report is old.
+func (st *v2State) services(now time.Time) []string {
+	var out []string
+	if st.Leader.ExpiresAt.After(now) {
+		out = append(out, "crq autoreview ("+st.Leader.Owner+")")
+	}
+	for name, h := range st.Hosts {
+		for role, seen := range h.RoleSeen {
+			if role != "serve" && now.Sub(seen) < serviceTTL {
+				out = append(out, fmt.Sprintf("crq %s on %s, last seen %s", role, cmp.Or(h.Host, name), seen.UTC().Format(time.RFC3339)))
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }

@@ -1056,6 +1056,9 @@ func (s *State) Accept(e Event) uint64 {
 			s.restoreV2Requests(j, e.Hold.CancelPrior != "")
 		}
 		j.Hold, j.heldAt = strings.TrimSpace(e.Hold.Reason), s.Now
+		if why := s.prior(e.Hold.Key()).HoldReason; e.Hold.ReconciledV2 && j.Hold != ImportedCommandHold && why != "" {
+			j.Hold = why // somebody's own hold was waiting behind this one
+		}
 		s.activate(j)
 	case e.PRCommand != nil:
 		s.acceptPRCommand(*e.PRCommand)

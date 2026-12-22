@@ -42,6 +42,10 @@ type v2State struct {
 		By     string `json:"by"`
 	} `json:"holds"`
 	PrimaryOwner string `json:"v3_primary_owner"` // the journal with the metered account
+	Hosts        map[string]struct {
+		Host     string               `json:"host"`
+		RoleSeen map[string]time.Time `json:"role_seen"`
+	} `json:"host_reports"`
 
 	Fleet struct {
 		v2Reviewers
@@ -123,6 +127,8 @@ type v2Round struct {
 	Note              string             `json:"note"`
 	Dispatch          *v2Dispatch        `json:"dispatch"`
 	Dismissed         map[string]string  `json:"dismissed"`
+	PrimaryAnsweredAt time.Time          `json:"primary_answered_at"`
+	PrimaryAnsweredBy string             `json:"primary_answered_by"`
 	// The queue state a running fix session hides.
 	HeldRetryAt time.Time `json:"dispatch_hold_retry_at"`
 	// Codex's fields from before every co-reviewer had its own record.

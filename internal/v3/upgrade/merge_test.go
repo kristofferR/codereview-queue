@@ -95,7 +95,7 @@ func settings(journals ...*transferred) *Settings {
 }
 
 func none() *History {
-	return &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Accounts: map[string]bool{}, Primary: "coderabbit"}
+	return &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, InService: map[string]time.Time{}, Primary: "coderabbit"}
 }
 
 func join(t *testing.T, hist *History, journals ...*transferred) (*v3.Snapshot, *v3.State) {
@@ -297,11 +297,100 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 		a := newJournal(t, "o/a", nil, codex())
 		a.apply(v3.Event{Outage: &v3.Outage{Reviewer: "codex", Owner: "o", Since: at(0), Means: "no credits"}})
 		hist := none()
-		hist.Accounts["codex/o"], hist.Answered["codex/o"] = true, at(20)
+		hist.InService["codex/o"] = at(20)
 		snap, err := Merge([]Source{a.source()}, settings(a), hist, at(30))
-		if err != nil || len(snap.Outages) != 0 || !snap.Returns["codex/o"].Equal(at(20)) {
+		// Only a recorded return retires what was asked before it.
+		if err != nil || len(snap.Outages) != 0 || len(snap.Returns) != 0 {
 			t.Fatalf("outages %+v, returns %+v, %v", snap.Outages, snap.Returns, err)
 		}
+		hist.InService["codex/o"] = at(0).Add(-time.Minute)
+		if snap, err = Merge([]Source{a.source()}, settings(a), hist, at(30)); err != nil || len(snap.Outages) != 1 {
+			t.Fatalf("an older answer ended the outage: %+v, %v", snap.Outages, err)
+		}
+	})
+	t.Run("a reviewer that answers once per pull request", func(t *testing.T) {
+		set, hist := settings(), none()
+		set.Repos = []v3.RepoSettings{{Repo: "o/a"}}
+		set.Default.Reviewers = map[string]v3.Selection{"codex": {Mode: "required", MustAnswer: true, Once: true}}
+		hist.Jobs["o/a#1"] = v3.ImportedJob{Answered: map[string]v3.Witness{"codex": {Head: "an earlier commit", Observed: at(5)}}}
+		snap, err := Merge(nil, set, hist, at(30))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := snap.Restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j, d := first(t, after, "o/a", 1, 1); after.NextCommand("codex", j.now) != nil || d.Reviewers[0].Status != "answered_once" {
+			t.Fatalf("asks for a second review: %+v", d.Reviewers)
+		}
+		if j, _ := first(t, after, "o/a", 2, 2); after.NextCommand("codex", j.now) == nil {
+			t.Fatal("no review on another pull request")
+		}
+	})
+	t.Run("a hold behind a post left half done", func(t *testing.T) {
+		set, hist := settings(), none()
+		set.Repos = []v3.RepoSettings{{Repo: "o/a"}}
+		hist.Jobs["o/a#1"] = v3.ImportedJob{Hold: true, HoldReason: "waiting on the API", Uncertain: true}
+		snap, err := Merge(nil, set, hist, at(30))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := snap.Restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, d := first(t, after, "o/a", 1, 1)
+		target := d.Pull.Target
+		if after.Jobs["o/a#1"].Hold != v3.ImportedCommandHold {
+			t.Fatalf("held for %q", after.Jobs["o/a#1"].Hold)
+		}
+		if after.NeedsV2Refresh("o/a#1") {
+			j.apply(v3.Event{Hold: &v3.Hold{Target: target, Reason: v3.ImportedCommandHold, ReconciledV2: true}})
+			j.see(1, 1)
+		}
+		if after.Jobs["o/a#1"].Hold != v3.ImportedCommandHold {
+			t.Fatalf("the check was skipped: %q", after.Jobs["o/a#1"].Hold)
+		}
+		j.apply(v3.Event{Hold: &v3.Hold{Target: target, Reason: "verified", ReconciledV2: true}})
+		if why := after.Jobs["o/a#1"].Hold; why != "waiting on the API" {
+			t.Fatalf("the operator's hold became %q", why)
+		}
+	})
+	t.Run("repositories reviewed through their owner", func(t *testing.T) {
+		a := newJournal(t, "o/a", nil, codex())
+		b := newJournal(t, "o/b", nil, codex())
+		set := settings(a, b)
+		set.Owners = []string{"o"}
+		snap, err := Merge([]Source{a.source(), b.source()}, set, none(), at(30))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after, err := snap.Restore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := &transferred{t: t, repo: "o/new", state: after, now: at(30)}
+		found.apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/new"}})
+		if _, d := first(t, after, "o/new", 1, 1); d.Deadline != nil {
+			t.Fatalf("2.x waits for as long as it takes, now until %v", d.Deadline)
+		}
+		if _, d := first(t, after, "o/a", 1, 1); d.Deadline == nil {
+			t.Fatal("a transferred repository lost its deadline")
+		}
+	})
+	t.Run("a rule that replaced the reviewers", func(t *testing.T) {
+		only := codex()
+		only.ID, only.Only = "only", true
+		narrow := v3.Rule{ID: "docs", Scope: v3.Scope{PRs: []int{1}}, Reviewers: required("greptile")}
+		a := newJournal(t, "o/a", nil, v3.Rule{ID: "base", Reviewers: required("coderabbit", "codex")}, narrow, only)
+		b := newJournal(t, "o/b", nil, v3.Rule{ID: "base", Reviewers: required("coderabbit", "codex")},
+			v3.Rule{ID: "one", Scope: v3.Scope{PRs: []int{1}}, Reviewers: required("codex"), Only: true}, v3.Rule{ID: "late", Reviewers: required("greptile")})
+		for pr := 1; pr <= 2; pr++ {
+			a.see(pr, pr)
+			b.see(pr, pr+10)
+		}
+		join(t, none(), a, b) // compares every decision
 	})
 	t.Run("a weekly allowance that is used up", func(t *testing.T) {
 		a := newJournal(t, "o/a", nil, v3.Rule{ID: "base", Reviewers: required("coderabbit")})

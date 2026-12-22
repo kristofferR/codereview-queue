@@ -3,6 +3,7 @@ package upgrade
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,8 +63,10 @@ func TestRunPreviewsThenWritesOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var claimed []string
 	o := Options{Env: map[string]string{"CRQ_REPO": "o/state", "CRQ_REPOS": "o/plain", "CRQ_REQUIRED_BOTS": "coderabbitai[bot],chatgpt-codex-connector[bot]", "CRQ_COBOTS": ""},
-		State: state, Journals: dirs, Into: filepath.Join(root, "new")}
+		State: state, Journals: dirs, Into: filepath.Join(root, "new"),
+		Claim: func(dir string) error { claimed = append(claimed, dir); return nil }, Unchanged: func() error { return nil }}
 	before := contents(t, dirs[0]) + contents(t, dirs[1])
 
 	plan, err := Run(o, at(30))
@@ -94,7 +97,24 @@ func TestRunPreviewsThenWritesOnce(t *testing.T) {
 	release()
 	running.Close()
 
-	if plan, err = Run(o, at(30)); err != nil || !plan.Applied {
+	// So could 2.x itself, unless somebody vouches that it is stopped.
+	busy := o
+	busy.State = bytes.Replace(state, []byte(`"rev":3`), []byte(`"rev":3,"host_reports":{"mac":{"host":"mac","role_seen":{"autofix":"2026-12-01T10:10:00Z","serve":"2026-12-01T10:29:00Z","autoreview":"2026-12-01T09:00:00Z"}}}`), 1)
+	if plan, err := Run(busy, at(30)); err == nil || len(plan.Blockers) != 1 || !strings.Contains(plan.Blockers[0], "crq autofix on mac") {
+		t.Fatalf("migrated beside a running service: %+v, %v", plan, err)
+	}
+	busy.Stopped, busy.Unchanged = true, func() error { return errors.New("the 2.x state changed") }
+	if plan, err := Run(busy, at(30)); err == nil || len(plan.Blockers) != 0 || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("migrated a state that is no longer current: %+v, %v", plan, err)
+	}
+	busy.Unchanged = nil
+	if _, err := Run(busy, at(30)); err == nil {
+		t.Fatal("migrated from a saved file")
+	}
+	if _, err := os.Stat(o.Into); !os.IsNotExist(err) || len(claimed) != 0 {
+		t.Fatal("a refused migration wrote something")
+	}
+	if plan, err = Run(o, at(30)); err != nil || !plan.Applied || len(claimed) != 1 || claimed[0] != o.Into {
 		t.Fatalf("apply: %+v, %v", plan, err)
 	}
 	store, err := journal.Open(o.Into)

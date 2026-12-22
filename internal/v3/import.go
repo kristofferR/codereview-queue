@@ -53,6 +53,10 @@ type ImportedJob struct {
 	RetryAt           time.Time         `json:"retry_at,omitzero"`
 	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`
 	Commands          []ImportedCommand `json:"commands,omitempty"`
+
+	// Answered keeps who finished a review on any commit, for reviewers that
+	// are asked once per pull request. A transferred journal has none.
+	Answered map[string]Witness `json:"answered,omitempty"`
 }
 
 // A v2 command may have outlived the bounded archive that named its head.

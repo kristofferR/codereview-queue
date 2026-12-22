@@ -12,10 +12,12 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
 
 // Settings are a 2.x installation's choices in a native journal's terms.
 type Settings struct {
+	Primary   string // the metered reviewer
 	Repos     []v3.RepoSettings
 	Reviewers map[string]v3.Reviewer
 	// Default applies to every repository without a rule of its own,
@@ -226,18 +228,17 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		return nil, err
 	}
 	fleet := base.with(st.Fleet.v2Reviewers)
-	modes := triggers{e, st.activity(), map[string]map[string]bool{}}
+	modes := triggers{e, map[string]map[string]bool{}}
+	modes.note(fleet)
 	choices := map[string]choice{}
-	for _, repo := range slices.Sorted(maps.Keys(st.Repos)) {
-		choices[repo] = modes.apply(repo, fleet.with(st.Repos[repo]))
+	for repo, ov := range st.Repos {
+		choices[repo] = fleet.with(ov)
+		modes.note(choices[repo])
 	}
-	// Elsewhere the fleet's choice differs only by which bots were seen.
-	for repo := range modes.seen {
-		if _, own := choices[repo]; !own {
-			choices[repo] = modes.apply(repo, fleet)
-		}
+	for repo, c := range choices {
+		choices[repo] = modes.apply(c)
 	}
-	fleet = modes.apply("", fleet)
+	fleet = modes.apply(fleet)
 
 	byBot := map[string]string{}
 	for name, r := range out.Reviewers {
@@ -264,6 +265,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			byBot[name], out.Reviewers[id] = id, v3.Reviewer{Login: name + "[bot]", Cleanup: "keep"}
 		}
 	}
+	out.Primary = byBot[fleet.primary]
 	if err := out.commands(e, st, byBot, fleet.primary, modes.used, note); err != nil {
 		return nil, err
 	}
@@ -342,17 +344,29 @@ func lower(list []string) []string {
 	return out
 }
 
-// triggers decides whom 2.x would really ask. It chose that per repository.
-// A native journal has one answer per reviewer, so one that 2.x would leave
-// alone somewhere is switched off there. Its findings still count.
+// triggers decides whom 2.x would ask. It chose that per repository, and it
+// nudged an optional bot that starts by itself only on a pull request where it
+// had already been at work. A native journal has one answer per reviewer, so
+// it may ask a bot only if 2.x asks for it somewhere without that condition.
 type triggers struct {
 	env  env
-	seen map[string]map[string]bool // bots at work, by repository
 	used map[string]map[string]bool // trigger modes in use, by bot
+}
+
+// command is what asks co for a review, if anything does.
+func (e env) command(co dialect.CoReviewer) string {
+	key := "CRQ_COBOT_" + strings.ToUpper(co.Name) + "_CMD"
+	command := e.set(key, strings.TrimSpace(co.Command))
+	if _, own := e[key]; !own && co.LegacyCommandEnv != "" {
+		command = e.set(co.LegacyCommandEnv, command)
+	}
+	return command
 }
 
 func (t triggers) mode(co dialect.CoReviewer, required bool) string {
 	switch mode := strings.ToLower(t.env.or("CRQ_COBOT_"+strings.ToUpper(co.Name)+"_TRIGGER", "")); {
+	case t.env.command(co) == "":
+		return "never"
 	case mode == "never" || mode == "selfheal" || mode == "always":
 		return mode
 	case required && co.RequiredTrigger != "":
@@ -361,52 +375,29 @@ func (t triggers) mode(co dialect.CoReviewer, required bool) string {
 	return cmp.Or(co.DefaultTrigger, "selfheal")
 }
 
-func (t triggers) apply(repo string, c choice) choice {
-	enabled := c.enabled
-	c.enabled = nil
-	for _, name := range enabled {
+func (t triggers) note(c choice) {
+	for _, name := range c.enabled {
 		co, _ := dialect.CoReviewerByName(name)
 		required := contains(c.required, name)
-		mode := t.mode(co, required)
-		// 2.x nudged a bot that starts by itself only where it had seen it.
-		// Asking one that was never installed would only leave a comment.
-		if name != c.primary && !required && (mode == "never" || mode == "selfheal" && !t.seen[repo][name]) {
-			continue
-		}
-		c.enabled = append(c.enabled, name)
 		if t.used[name] == nil {
 			t.used[name] = map[string]bool{}
 		}
+		mode := t.mode(co, required)
 		t.used[name][mode] = true
+		if mode == "always" || required && mode == "selfheal" {
+			t.used[name]["asked"] = true
+		}
 	}
-	return c
 }
 
-// activity lists the bots 2.x saw at work in each repository.
-func (st *v2State) activity() map[string]map[string]bool {
-	out := map[string]map[string]bool{}
-	see := func(key, login string) {
-		repo, _, _ := strings.Cut(key, "#")
-		if out[repo] == nil {
-			out[repo] = map[string]bool{}
-		}
-		out[repo][bot(login)] = true
-	}
-	for _, index := range []map[string]map[string]time.Time{st.CoActivity, st.CoAnswers} {
-		for key, bots := range index {
-			for login := range bots {
-				see(key, login)
-			}
-		}
-	}
-	for key, r := range st.Rounds {
-		for login, co := range r.CoBots {
-			if !co.SeenActiveAt.IsZero() || !co.AnsweredAt.IsZero() {
-				see(key, login)
-			}
-		}
-	}
-	return out
+// apply switches an optional bot off where 2.x would not ask it outright but
+// the native journal would. Its own reviews still count there.
+func (t triggers) apply(c choice) choice {
+	c.enabled = slices.DeleteFunc(slices.Clone(c.enabled), func(name string) bool {
+		co, _ := dialect.CoReviewerByName(name)
+		return name != c.primary && !contains(c.required, name) && t.used[name]["asked"] && t.mode(co, false) != "always"
+	})
+	return c
 }
 
 // commands carries over how each reviewer is asked and paced.
@@ -444,13 +435,10 @@ func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary
 		}
 		name, key, modes := byBot[login], "CRQ_COBOT_"+strings.ToUpper(co.Name), used[login]
 		r := s.Reviewers[name]
-		r.Command = e.set(key+"_CMD", strings.TrimSpace(co.Command))
-		if _, own := e[key+"_CMD"]; !own && co.LegacyCommandEnv != "" {
-			r.Command = e.set(co.LegacyCommandEnv, r.Command)
-		}
+		r.Command = e.command(co)
 		switch {
-		case modes["never"]:
-			r.Command = "" // required, but only its own reviews count
+		case len(modes) > 0 && !modes["asked"]:
+			r.Command = "" // only its own reviews count
 		case modes["selfheal"]:
 			if r.SelfStart, err = duration(key+"_GRACE", e.or(key+"_GRACE", ""), 10*time.Minute); err != nil {
 				return err
@@ -460,6 +448,12 @@ func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary
 			}
 		}
 		s.Reviewers[name] = r
+	}
+	// The dispatcher only sends commands it can recognize afterwards.
+	for _, name := range append(slices.Sorted(maps.Keys(used)), primary) {
+		if r := s.Reviewers[byBot[name]]; r.Command != "" && !dispatch.SupportsCommand(r) {
+			s.Blockers = append(s.Blockers, fmt.Sprintf("3.0 cannot ask %s with %q, set its command back to the default first", byBot[name], r.Command))
+		}
 	}
 	return nil
 }
@@ -484,6 +478,20 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 			s.Transferred[repo] = id
 		}
 		listed[repo] = enrolled.Enabled || transferred
+	}
+	if len(s.Owners) > 0 {
+		// Exceptions among repositories nobody listed.
+		for repo, own := range st.RepoAutofix {
+			owner, _, _ := strings.Cut(repo, "/")
+			if _, decided := listed[repo]; !decided && contains(s.Owners, owner) && own.Enabled != s.AutofixDefault {
+				listed[repo] = true
+			}
+		}
+		for repo := range st.Missing {
+			if owner, _, _ := strings.Cut(repo, "/"); contains(s.Owners, owner) {
+				listed[repo] = true
+			}
+		}
 	}
 	excluded := split(strings.ToLower(e["CRQ_EXCLUDE"]))
 	excluded = append(excluded, strings.ToLower(e.or("CRQ_REPO", "")))

@@ -16,19 +16,21 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/crq"
 	ghapi "github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3/upgrade"
+	"github.com/kristofferR/codereview-queue/internal/writer"
 )
 
-const migrateUsage = "usage: crq migrate [--apply] [--into DIR] [--journal DIR]... [--state FILE]"
+const migrateUsage = "usage: crq migrate [--apply [--stopped]] [--into DIR] [--journal DIR]... [--state FILE]"
 
 // migrate previews or performs the one-time move from 2.x to a journal that
 // owns its settings. It reads the old state and journals and never writes
 // to them.
 func migrate(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, args []string) error {
-	o := upgrade.Options{Env: cfg.Env()}
+	o := upgrade.Options{Env: cfg.Env(), Claim: writer.Claim}
 	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 	fs.BoolVar(&o.Apply, "apply", false, "write the new journal, otherwise only show what it would hold")
+	fs.BoolVar(&o.Stopped, "stopped", false, "confirm that crq autoreview and crq autofix run on no machine any more")
 	fs.StringVar(&o.Into, "into", journalDir(), "directory for the new journal")
-	export := fs.String("state", "", "saved 2.x state to read in place of the one on GitHub")
+	export := fs.String("state", "", "saved 2.x state to preview in place of the one on GitHub")
 	fs.Func("journal", "directory of a crq-v3 writer to include, default is every one this machine routes to", func(dir string) error {
 		o.Journals = append(o.Journals, dir)
 		return nil
@@ -36,7 +38,7 @@ func migrate(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, args []s
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || o.Into == "" {
+	if fs.NArg() != 0 || o.Into == "" || *export != "" && o.Apply {
 		return errors.New(migrateUsage)
 	}
 	if len(o.Journals) == 0 {
@@ -57,7 +59,16 @@ func migrate(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, args []s
 	if *export != "" {
 		o.State, err = os.ReadFile(*export)
 	} else {
-		o.State, err = readV2State(ctx, cfg, client)
+		var sha string
+		sha, o.State, err = readV2State(ctx, cfg, client)
+		o.Unchanged = func() error {
+			if now, err := client.GetRef(ctx, cfg.GateRepo, cfg.StateRef); err != nil {
+				return err
+			} else if now != sha {
+				return errors.New("the 2.x state changed while it was read. Stop crq on every machine, then run this again")
+			}
+			return nil
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("read the 2.x state: %w", err)
@@ -80,27 +91,29 @@ func journalDir() string {
 	return filepath.Join(cmp.Or(os.Getenv("XDG_STATE_HOME"), filepath.Join(home, ".local", "state")), "crq", "v3")
 }
 
-// readV2State returns the state 2.x keeps in a git ref, byte for byte.
-func readV2State(ctx context.Context, cfg crq.Config, client *ghapi.GitHub) ([]byte, error) {
+// readV2State returns the state 2.x keeps in a git ref, byte for byte, and
+// the commit it is in.
+func readV2State(ctx context.Context, cfg crq.Config, client *ghapi.GitHub) (sha string, data []byte, err error) {
 	if err := cfg.RequireState(); err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	sha, err := client.GetRef(ctx, cfg.GateRepo, cfg.StateRef)
+	sha, err = client.GetRef(ctx, cfg.GateRepo, cfg.StateRef)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	commit, err := client.GetCommit(ctx, cfg.GateRepo, sha)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	tree, err := client.GetTree(ctx, cfg.GateRepo, commit.Tree.SHA)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	for _, entry := range tree.Tree {
 		if entry.Path == "state.json" {
-			return client.GetBlob(ctx, cfg.GateRepo, entry.SHA)
+			data, err = client.GetBlob(ctx, cfg.GateRepo, entry.SHA)
+			return sha, data, err
 		}
 	}
-	return nil, fmt.Errorf("%s has no state.json on %s", cfg.GateRepo, cfg.StateRef)
+	return "", nil, fmt.Errorf("%s has no state.json on %s", cfg.GateRepo, cfg.StateRef)
 }

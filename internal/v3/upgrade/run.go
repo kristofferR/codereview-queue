@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
@@ -27,6 +26,14 @@ type Options struct {
 	Journals []string
 	Into     string
 	Apply    bool
+	// Stopped is the operator's word that 2.x runs nowhere any more, for
+	// services that were seen moments ago.
+	Stopped bool
+	// Unchanged confirms, right before Into is written, that State is still
+	// what 2.x has. Without it there is only a preview.
+	Unchanged func() error
+	// Claim lets the writer act from Into once the journal is there.
+	Claim func(dir string) error
 }
 
 // Plan says what the new journal keeps and what stands in the way.
@@ -74,8 +81,10 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	} else if len(entries) > 0 {
 		plan.Blockers = append(plan.Blockers, o.Into+" is not empty, choose a new directory")
 	}
-	if st.Leader.ExpiresAt.After(now) {
-		plan.Blockers = append(plan.Blockers, fmt.Sprintf("crq autoreview is still running (%s), stop it first", st.Leader.Owner))
+	if !o.Stopped {
+		for _, service := range st.services(now) {
+			plan.Blockers = append(plan.Blockers, service+" may still be running. Stop it, then pass --stopped")
+		}
 	}
 
 	var sources []Source
@@ -91,7 +100,7 @@ func Run(o Options, now time.Time) (*Plan, error) {
 		sources = append(sources, Source{dir, state})
 		plan.Journals = append(plan.Journals, dir)
 	}
-	hist, err := readHistory(st, set, env(o.Env).or("CRQ_BOT", dialect.CodeRabbitLogin), now)
+	hist, err := readHistory(st, set, now)
 	if err != nil {
 		return nil, err
 	}
@@ -124,10 +133,19 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	if len(plan.Changes) > 0 {
 		return plan, fmt.Errorf("%d decisions would change, nothing was written", len(plan.Changes))
 	}
+	if o.Unchanged == nil {
+		return plan, errors.New("a saved 2.x state can only be previewed")
+	}
+	if err := o.Unchanged(); err != nil {
+		return plan, err
+	}
 	// after went through Compare, so start from the untouched snapshot.
 	store, err := journal.Create(o.Into, snap)
 	if err != nil {
 		return plan, err
+	}
+	if err := o.Claim(o.Into); err != nil {
+		return plan, errors.Join(fmt.Errorf("the journal is written but not usable, remove %s and run this again: %w", o.Into, err), store.Close())
 	}
 	plan.Applied = true
 	record, err := json.MarshalIndent(plan, "", "  ")
@@ -150,6 +168,9 @@ func (p *Plan) describe(snap *v3.Snapshot, now time.Time) {
 			k.ToVerify = append(k.ToVerify, key)
 		} else {
 			k.Holds[key] = reason
+		}
+		if why := snap.Prior[key].HoldReason; uncertain && why != "" {
+			k.Holds[key] = why // in force again once that is verified
 		}
 	}
 	for _, j := range snap.Jobs {

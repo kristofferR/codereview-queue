@@ -690,6 +690,9 @@ func (s *State) SummaryAllowed(key string, c ReviewSummary, after time.Time) boo
 // receipt. Never promote reactions, commands, or an unavailable reviewer.
 func (s *State) priorAnswer(j *Job, name string) Witness {
 	best := j.Pull.Prior[name]
+	if old := s.prior(j.Pull.Key()).Answered[name]; old.Observed.After(best.Observed) {
+		best = old
+	}
 	for _, c := range j.Pull.PriorSummaries {
 		if c.Reviewer == name && (c.Completed.After(best.Observed) || c.Completed.Equal(best.Observed) && c.Head < best.Head) &&
 			s.SummaryAllowed(j.Pull.Key(), c, time.Time{}) {

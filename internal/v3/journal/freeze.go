@@ -14,11 +14,21 @@ import (
 // called no writer can open it. busy says a writer already has it, and then
 // the state is only what the file held a moment ago.
 func Freeze(dir string) (state *v3.State, busy bool, release func() error, err error) {
-	f, err := os.Open(filepath.Join(dir, journalName))
+	path := filepath.Join(dir, journalName)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, nil, err
 	}
-	if err = lock(f); errors.Is(err, errBusy) {
+	if err = lock(f); err == nil {
+		// Its writer may have replaced the file since it was opened.
+		var info, current os.FileInfo
+		if info, err = f.Stat(); err == nil {
+			if current, err = os.Stat(path); err == nil && !os.SameFile(info, current) {
+				err = errBusy
+			}
+		}
+	}
+	if errors.Is(err, errBusy) {
 		busy, err = true, nil
 	}
 	var data []byte

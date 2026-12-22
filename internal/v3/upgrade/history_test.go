@@ -30,11 +30,11 @@ func history(t *testing.T, st object) (*History, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set := &Settings{Reviewers: catalog.Reviewers(), Repos: []v3.RepoSettings{{Repo: "o/r"}, {Repo: "o/moved"}}, Transferred: map[string]string{"o/moved": "v3-m"}}
+	set := &Settings{Primary: "coderabbit", Reviewers: catalog.Reviewers(), Repos: []v3.RepoSettings{{Repo: "o/r"}, {Repo: "o/moved"}}, Transferred: map[string]string{"o/moved": "v3-m"}}
 	rabbit := set.Reviewers["coderabbit"]
 	rabbit.Lease = v3.Duration(15 * time.Minute)
 	set.Reviewers["coderabbit"] = rabbit
-	return readHistory(old, set, "coderabbitai[bot]", at(60))
+	return readHistory(old, set, at(60))
 }
 
 func round(pr int, phase string, extra object) object {
@@ -87,6 +87,11 @@ func TestHistoryKeepsWhatWasAsked(t *testing.T) {
 			round(1, "reviewing", object{"co_only": true, "command_id": 12, "fired_at": at(20), "cobots": object{"chatgpt-codex-connector": object{"command_id": 12, "commanded_at": at(20)}}}),
 			v3.ImportedJob{Head: "abcdef123", Commands: []v3.ImportedCommand{asked("codex", 12, 20)}},
 		},
+		"answered, then the commit changed": {
+			round(1, "queued", object{"primary_answered_by": "coderabbitai", "primary_answered_at": at(7), "cobots": object{"cursor": object{"answered_at": at(8)}}}),
+			v3.ImportedJob{Head: "abcdef123", Queued: true, Sequence: 4, KnownActive: []string{"bugbot"},
+				Answered: map[string]v3.Witness{"coderabbit": {Head: "abcdef123", Observed: at(7)}, "bugbot": {Head: "abcdef123", Observed: at(8)}}},
+		},
 		"a clock ahead of ours": {
 			round(1, "reviewing", object{"command_id": 11, "fired_at": at(65)}),
 			v3.ImportedJob{Head: "abcdef123", Commands: []v3.ImportedCommand{asked("coderabbit", 11, 60)}},
@@ -107,8 +112,10 @@ func TestHistoryKeepsWhatWasAsked(t *testing.T) {
 func TestHistoryOutlivesTheRound(t *testing.T) {
 	merged := round(3, "abandoned", object{"note": "merged", "cobots": object{"cursor": object{"answered_at": at(1)}}})
 	h, err := history(t, object{
-		"rounds":            object{"o/r#1": round(1, "completed", nil), "p/other#9": object{"repo": "p/other", "pr": 9, "head": "x", "phase": "fired"}},
-		"archive":           []object{round(1, "abandoned", object{"head": "1111111", "command_id": 20, "fired_at": at(2)}), merged},
+		"rounds": object{"o/r#1": round(1, "completed", nil), "p/other#9": object{"repo": "p/other", "pr": 9, "head": "x", "phase": "fired"}},
+		"archive": []object{round(1, "abandoned", object{"head": "1111111", "command_id": 20, "fired_at": at(2)}), merged,
+			round(6, "abandoned", object{"cobots": object{"cursor": object{"claimed_at": at(1)}}}),
+			round(7, "abandoned", object{"note": "merged", "cobots": object{"cursor": object{"claimed_at": at(1)}}})},
 		"written_commands":  object{"o/r#1": []object{{"id": 20, "bot": "coderabbitai", "at": at(3)}, {"id": 21, "bot": "coderabbitai", "at": at(4)}}},
 		"tidied_commands":   object{"o/r#2": []object{{"id": 30, "bot": "cursor[bot]", "at": at(5)}}},
 		"reviewed_heads":    object{"o/r#1": []string{"2222222", "1111111", "2222222"}},
@@ -133,8 +140,12 @@ func TestHistoryOutlivesTheRound(t *testing.T) {
 	if !reflect.DeepEqual(one.Commands, want) || one.Uncertain || !slices.Equal(one.ReviewedHeads, []string{"1111111", "2222222"}) {
 		t.Fatalf("archived requests: %+v", one)
 	}
-	if two := h.Jobs["o/r#2"]; !two.Uncertain || !slices.Equal(two.KnownActive, []string{"bugbot"}) {
+	if two := h.Jobs["o/r#2"]; !two.Uncertain || !slices.Equal(two.KnownActive, []string{"bugbot"}) || !two.Answered["bugbot"].Observed.Equal(at(6)) {
 		t.Fatalf("a request with no round behind it: %+v", two)
+	}
+	// Its round was replaced while a trigger was being sent.
+	if !h.Jobs["o/r#6"].Uncertain || h.Jobs["o/r#7"].Uncertain {
+		t.Fatalf("interrupted trigger %+v, on a merged one %+v", h.Jobs["o/r#6"], h.Jobs["o/r#7"])
 	}
 	if len(h.Jobs["o/r#3"].KnownActive) != 0 || !h.Jobs["o/r#4"].Uncertain {
 		t.Fatalf("merged %+v, interrupted write %+v", h.Jobs["o/r#3"], h.Jobs["o/r#4"])
@@ -155,6 +166,9 @@ func TestHistoryOutlivesTheRound(t *testing.T) {
 	}
 	if back := []v3.Outage{{Reviewer: "bugbot", Owner: "o", Back: at(41)}}; !reflect.DeepEqual(h.Returns, back) {
 		t.Fatalf("accounts back: %+v", h.Returns)
+	}
+	if !h.InService["macroscope/o"].Equal(at(40)) || !h.InService["greptile/o"].Equal(at(20)) {
+		t.Fatalf("accounts in service: %+v", h.InService)
 	}
 }
 
@@ -201,8 +215,13 @@ func TestHistoryWaitsForRunningWork(t *testing.T) {
 	}
 	h, err := history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "p/other#1": object{"expires_at": at(90)}},
 		"rounds": object{"o/r#2": round(2, "completed", object{"dismissed": object{"f1": "wrong", "f2": "fine"}}), "o/r#3": round(3, "abandoned", object{"dismissed": object{"f1": "wrong"}})}})
-	if err != nil || len(h.Blockers) != 0 || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "o/r#2: 2 findings") {
+	if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#2 has 2 findings") {
 		t.Errorf("expired, foreign and dismissed: %+v, %v", h, err)
+	}
+	// Nothing happens on a held one until somebody looks at it.
+	h, err = history(t, object{"holds": object{"o/r#2": object{"reason": "later"}}, "rounds": object{"o/r#2": round(2, "completed", object{"dismissed": object{"f1": "wrong"}})}})
+	if err != nil || len(h.Blockers) != 0 {
+		t.Errorf("held and dismissed: %+v, %v", h, err)
 	}
 }
 

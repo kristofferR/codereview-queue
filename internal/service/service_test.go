@@ -51,11 +51,39 @@ func TestMacService(t *testing.T) {
 	if got := strings.Join(doc.Dict.Array.Strings, " "); got != "/opt/crq serve --addr <all>" {
 		t.Fatalf("runs %q", got)
 	}
+	for _, want := range []string{"<key>WorkingDirectory</key><string>/Users/me &amp; co</string>", "/Users/me &amp; co/.local/state/crq/serve.log</string>", "/Users/me &amp; co/.local/state/crq/serve.err</string>"} {
+		if !strings.Contains(p.definition(), want) {
+			t.Errorf("missing %s in\n%s", want, p.definition())
+		}
+	}
 	if !strings.Contains(p.Steps[len(p.Steps)-1], "'/Users/me & co/Library/LaunchAgents/no.kristofferr.crq-serve.plist'") {
 		t.Fatalf("steps %v", p.Steps)
 	}
 	if !absent([]string{"launchctl", "bootout", "x"}, "Boot-out failed: 3: No such process") || absent([]string{"launchctl", "bootstrap", "x"}, "no such process") {
 		t.Fatal("confused a missing job with a failed start")
+	}
+}
+
+// Folders of the shell that installs it, or of the agent in it, stay out.
+func TestServicePath(t *testing.T) {
+	const system = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+	agent, tools := t.TempDir(), t.TempDir()
+	for _, file := range []string{filepath.Join(agent, "rm"), filepath.Join(tools, "gh")} {
+		if err := os.WriteFile(file, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CRQ_CONFIG", filepath.Join(t.TempDir(), "env"))
+	want := map[string]string{agent: system, agent + ":" + tools: tools + ":" + system, "": system}
+	if _, err := os.Stat("/usr/bin/gh"); err == nil { // the one this shell uses goes before another in /usr/local/bin
+		want["/usr/bin"] = "/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin"
+	}
+	for path, want := range want {
+		t.Setenv("PATH", path)
+		p, err := Install(t.Context(), Options{DryRun: true})
+		if err != nil || !strings.Contains(p.definition(), "PATH="+want+`"`) && !strings.Contains(p.definition(), "<string>"+want+"</string>") {
+			t.Errorf("from %q: %v\n%s", path, err, p.definition())
+		}
 	}
 }
 
@@ -74,6 +102,18 @@ func TestInstallKeepsSecretsOut(t *testing.T) {
 	if err != nil || strings.Contains(p.definition(), "hunter2") || len(p.NotCarried) == 0 || p.NotCarried[len(p.NotCarried)-1] != "CRQ_SERVER_TOKEN" {
 		t.Fatalf("%+v, %v", p, err)
 	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	gh := filepath.Join(t.TempDir(), "gh")
+	if err := os.WriteFile(gh, []byte("#!/bin/sh\ntest \"$(pwd -P)\" = \"$(cd \"$HOME\" && pwd -P)\" && test -z \"$GH_TOKEN\" && echo token\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	none := os.Getenv("PATH")
+	t.Setenv("PATH", filepath.Dir(gh))
+	if err := authenticates(t.Context()); err != nil {
+		t.Fatalf("gh was not asked the way the service does: %v", err)
+	}
+	t.Setenv("PATH", none)
 	if err := authenticates(t.Context()); err == nil || !strings.Contains(err.Error(), "no GitHub credential") {
 		t.Fatalf("this shell's token counted: %v", err)
 	}

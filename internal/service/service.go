@@ -71,7 +71,7 @@ func Install(ctx context.Context, o Options) (Plan, error) {
 		account = u.Username
 	}
 	p := plan(runtime.GOOS, home, account, append([]string{self, "serve"}, o.Args...))
-	p.Config, p.DryRun, p.path = config.Path(), o.DryRun, os.Getenv("PATH")
+	p.Config, p.DryRun, p.path = config.Path(), o.DryRun, servicePath()
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
 		if strings.HasPrefix(key, "CRQ_") && key != "CRQ_CONFIG" {
@@ -110,6 +110,18 @@ func Install(ctx context.Context, o Options) (Plan, error) {
 	}
 	p.Started = true
 	return p, nil
+}
+
+// servicePath is where the service finds gh, the only program it runs. The PATH
+// of this shell can have folders that belong to one session or to an agent.
+func servicePath() string {
+	dirs := []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
+	if gh, err := exec.LookPath("gh"); err == nil {
+		if dir := filepath.Dir(gh); filepath.IsAbs(dir) { // first, so it is the same gh
+			dirs = append([]string{dir}, slices.DeleteFunc(dirs, func(d string) bool { return d == dir })...)
+		}
+	}
+	return strings.Join(dirs, ":")
 }
 
 func plan(platform, home, account string, command []string) Plan {
@@ -177,12 +189,13 @@ func (p Plan) definition() string {
 	<key>ProgramArguments</key><array>%s</array>
 	<key>EnvironmentVariables</key><dict>
 %s	</dict>
+	<key>WorkingDirectory</key><string>%s</string>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>StandardOutPath</key><string>%s.log</string>
-	<key>StandardErrorPath</key><string>%[4]s.err</string>
+	<key>StandardErrorPath</key><string>%[5]s.err</string>
 </dict></plist>
-`, label, argv.String(), vars.String(), html.EscapeString(log))
+`, label, argv.String(), vars.String(), html.EscapeString(p.home), html.EscapeString(log))
 	}
 	var vars strings.Builder
 	for _, e := range env {
@@ -242,7 +255,8 @@ func authenticates(ctx context.Context) error {
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
-	cmd.Env = append(os.Environ(), "GITHUB_TOKEN=", "GH_TOKEN=")
+	cmd.Env = append(os.Environ(), "GITHUB_TOKEN=", "GH_TOKEN=", "PATH="+servicePath())
+	cmd.Dir, _ = os.UserHomeDir() // a checkout can have a gh of its own
 	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
 		return nil
 	}

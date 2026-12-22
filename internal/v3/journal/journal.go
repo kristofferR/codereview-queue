@@ -16,10 +16,14 @@ import (
 )
 
 type Store struct {
-	mu    sync.RWMutex
-	file  *os.File
-	state *v3.State
-	err   error
+	mu     sync.RWMutex
+	dir    string
+	file   *os.File
+	state  *v3.State
+	err    error
+	size   int64  // of the file
+	trimAt int64  // size at which to start a new file
+	from   uint64 // sequence the file starts after
 }
 
 // Open holds the writer lock through recovery and until Close.
@@ -28,12 +32,26 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := restore(file)
-	if err != nil {
+	s := &Store{dir: dir, file: file}
+	if err := s.recover(); err != nil {
 		file.Close()
 		return nil, fmt.Errorf("recover %s: %w", file.Name(), err)
 	}
-	return &Store{file: file, state: state}, nil
+	return s, nil
+}
+
+func (s *Store) recover() (err error) {
+	if s.state, err = restore(s.file); err != nil {
+		return err
+	}
+	info, err := s.file.Stat()
+	if err != nil {
+		return err
+	}
+	s.size = info.Size()
+	from, snapshot, err := start(io.NewSectionReader(s.file, 0, s.size))
+	s.setStart(from, snapshot)
+	return err
 }
 
 func restore(file *os.File) (*v3.State, error) {
@@ -63,6 +81,11 @@ func restore(file *os.File) (*v3.State, error) {
 			return nil, errors.New("oversized journal tail")
 		}
 		if err := v3.Decode(tail, &v3.Event{}); errors.Is(err, io.ErrUnexpectedEOF) {
+			// A snapshot is only moved into place complete. Dropping a
+			// damaged one would forget every receipt it stands for.
+			if bytes.Contains(tail[:min(len(tail), 128)], []byte(`"restore":`)) {
+				return nil, errors.New("damaged snapshot, restore a backup")
+			}
 			end -= int64(len(tail))
 		}
 	}
@@ -147,6 +170,9 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 	if err := v3.Decode(data, &record); err != nil {
 		return 0, err
 	}
+	if record.Restore != nil {
+		return 0, errors.New("a snapshot only starts a journal")
+	}
 	if err := s.state.Check(record); err != nil {
 		return 0, err
 	}
@@ -159,9 +185,13 @@ func (s *Store) update(e v3.Event, fn func(*v3.State, time.Time) (v3.Event, erro
 		s.err = fmt.Errorf("journal write failed, reopen before continuing: %w", err)
 		return 0, s.err
 	}
+	s.size += int64(len(data)) + 1
 	seq := s.state.Accept(record)
 	if read != nil {
 		read(s.state)
+	}
+	if s.size >= s.trimAt {
+		s.trim()
 	}
 	return seq, nil
 }

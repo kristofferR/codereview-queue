@@ -42,13 +42,14 @@ func (j *journal) record(events ...Event) {
 	}
 }
 
+// both returns the live state, the replayed one, and one trimmed on the way.
 func (j *journal) both() []*State {
 	j.t.Helper()
 	replayed, err := Replay(bytes.NewReader(j.log.Bytes()))
 	if err != nil {
 		j.t.Fatal(err)
 	}
-	return []*State{j.s, replayed}
+	return []*State{j.s, replayed, trimmed(j.t, j.s)}
 }
 
 func reviewer(d Decision, name string) ReviewerStatus {

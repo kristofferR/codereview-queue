@@ -769,6 +769,16 @@ func TestRenameMovesEverythingAtOnce(t *testing.T) {
 	}
 }
 
+func TestFollowedOwnerSurvivesASnapshot(t *testing.T) {
+	j, _ := nativeJournal(t)
+	j.record(Event{Repo: &RepoSettings{Repo: "o/*", Autofix: true}})
+	for _, s := range j.both() {
+		if owners := s.Owners(); len(owners) != 1 || !owners[0].Autofix || len(s.Repos()) != 2 {
+			t.Fatal("lost a followed owner", owners, s.Repos())
+		}
+	}
+}
+
 func TestRenameCarriesPullRequests(t *testing.T) {
 	j, p := nativeJournal(t)
 	hour := Duration(time.Hour)

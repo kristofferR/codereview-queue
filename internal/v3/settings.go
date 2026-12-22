@@ -382,7 +382,11 @@ func (s *State) moveJobs(from, to string) {
 	}
 	for key, j := range s.Jobs {
 		if j.Pull.Repo == from {
-			moved[Key(to, j.Pull.PR)] = s.handOver(j, moved[Key(to, j.Pull.PR)])
+			if now := Key(to, j.Pull.PR); j.Pull.Merged {
+				delete(moved, now) // done for good
+			} else {
+				moved[now] = s.handOver(j, moved[now])
+			}
 			delete(s.Jobs, key)
 		}
 	}
@@ -391,6 +395,7 @@ func (s *State) moveJobs(from, to string) {
 			s.Prior[key] = old
 		}
 	}
+	maps.DeleteFunc(s.inFlight, func(r Request, end time.Time) bool { return r.Repo == from && end.IsZero() })
 	maps.DeleteFunc(s.pending, func(_ uint64, r Request) bool { return r.Repo == from })
 	maps.DeleteFunc(s.latestCommand, func(r Request, _ uint64) bool { return r.Repo == from })
 	maps.DeleteFunc(s.commands, func(_ uint64, c Command) bool { return c.Repo == from })

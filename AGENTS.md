@@ -6,6 +6,9 @@ The production architecture below describes v2. The experimental
 [`crq-v3` command](docs/v3.md) has its own journal and Unix control socket.
 `internal/v3` owns the deterministic projection, policy and decisions.
 Only `journal` writes state. Live commands and replay share validation.
+The journal trims itself by starting over from a `Snapshot`, so every field
+added to the projection must also be added to `internal/v3/snapshot.go`.
+A test fails until it is.
 Only replay can recover an old handoff under unversioned admission rules.
 `github` and `intake` observe through the configured gateway,
 `catalog` maps authenticated evidence through `internal/dialect`, and

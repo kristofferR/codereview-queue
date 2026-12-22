@@ -29,6 +29,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 	"github.com/kristofferR/codereview-queue/internal/v3/migrate"
 )
 
@@ -117,6 +118,7 @@ Offline commands need no server or GitHub credentials.
   replay TRACE [--at TIME] [POLICY | --rule ID REPO ... | --remove ID]
                                Preview policy at the end and inspect at TIME (RFC3339)
   replay TRACE --why REPO PR   Stream that PR's decisions at each journal record
+                               TRACE is a journal, a segment or a writer's directory
   migrate SNAPSHOT BASELINE [--primary LOGIN] Preview a v2 export using an explicit host baseline
   rehearse SNAPSHOT BASELINE TRACE [--primary LOGIN] Check rollback against a v3 journal
 
@@ -425,7 +427,7 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 	}
 	trace := in
 	if args[0] != "-" {
-		f, err := os.Open(args[0])
+		f, err := journal.Trace(args[0]) // also a segment, or a writer's whole directory
 		if err != nil {
 			return err
 		}
@@ -438,11 +440,12 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 			return err
 		}
 		enc := json.NewEncoder(out)
-		key := v3.Key(repo, pr)
-		s, err := v3.ReplayEach(trace, func(s *v3.State) error {
+		key, seen := v3.Key(repo, pr), false
+		_, err = v3.ReplayEach(trace, func(s *v3.State) error {
 			if s.Jobs[key] == nil {
-				return nil
+				return nil // not yet, or trimmed long after it merged
 			}
+			seen = true
 			d, err := s.Why(repo, pr, s.Now)
 			if err != nil {
 				return err
@@ -453,7 +456,7 @@ func replay(args []string, in io.Reader, out io.Writer) error {
 				v3.Decision
 			}{s.Seq, s.Now, d})
 		})
-		if err == nil && s.Jobs[key] == nil {
+		if err == nil && !seen {
 			return fmt.Errorf("unknown job %s", key)
 		}
 		return err

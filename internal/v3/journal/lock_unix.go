@@ -26,7 +26,7 @@ func openLocked(dir string) (*os.File, error) {
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, fmt.Errorf("%s must be an owner-only directory (0700)", dir)
 	}
-	path := filepath.Join(dir, "events.jsonl")
+	path := filepath.Join(dir, journalName)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
@@ -36,9 +36,13 @@ func openLocked(dir string) (*os.File, error) {
 		err = errors.New("journal must be an owner-only regular file")
 	}
 	if err == nil {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			err = errors.New("journal already has a writer")
+		err = lock(f)
+	}
+	if err == nil {
+		// A snapshot may have replaced the file between opening and locking it.
+		var current os.FileInfo
+		if current, err = os.Lstat(path); err == nil && !os.SameFile(info, current) {
+			err = errBusy
 		}
 	}
 	if err == nil {
@@ -52,6 +56,16 @@ func openLocked(dir string) (*os.File, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return f, nil
+}
+
+var errBusy = errors.New("journal already has a writer")
+
+func lock(f *os.File) error {
+	err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return errBusy
+	}
+	return err
 }
 
 // Another opener or a failed sync may have left existing directories unsynced.

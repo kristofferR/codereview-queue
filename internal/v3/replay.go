@@ -6,14 +6,18 @@ import (
 	"io"
 )
 
-const MaxRecordSize = 16 << 20
+const (
+	MaxRecordSize   = 16 << 20
+	MaxSnapshotSize = 64 << 20 // the one record that stands for many
+)
 
 // Version 18 admits a manual claim past the deadline of a delivered command
 // that has no review running. Version 19 follows the fleet record: reviewer
 // account outages, and a fleet rule that alone selects reviewers on a
 // transferred repository. Version 20 records when an account came back, and
 // which check runs reported an account that could not review. Version 21 can
-// own its settings: repositories, reviewers, filters and account status.
+// own its settings: repositories, reviewers, filters and account status. It
+// can also start from a Snapshot, and records which pull requests merged.
 const JournalVersion = 21
 
 // Replay uses only recorded inputs and time. No config, credentials or
@@ -23,7 +27,9 @@ func Replay(r io.Reader) (*State, error) {
 }
 
 // ReplayEach additionally visits each accepted record in order. The
-// projection passed to visit is borrowed until the next record.
+// projection passed to visit is borrowed until the next record. A trimmed
+// journal starts with a snapshot, so its first visit already sees the state
+// that snapshot was taken at.
 func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 	s := New()
 	// Before confirmation existed, a dismissal left stage answers and
@@ -32,11 +38,14 @@ func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 	var original *State
 	view := s
 	scan := bufio.NewScanner(r)
-	scan.Buffer(make([]byte, 16<<10), MaxRecordSize+1)
+	scan.Buffer(make([]byte, 16<<10), MaxSnapshotSize+1)
 	for scan.Scan() {
 		var event Event
 		if err := Decode(scan.Bytes(), &event); err != nil {
 			return nil, fmt.Errorf("record %d: %w", s.Seq+1, err)
+		}
+		if event.Restore == nil && len(scan.Bytes()) > MaxRecordSize {
+			return nil, fmt.Errorf("record %d: oversized", s.Seq+1)
 		}
 		if event.Version < s.version {
 			return nil, fmt.Errorf("record %d: journal version went backwards", s.Seq+1)

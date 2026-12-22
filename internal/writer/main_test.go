@@ -47,6 +47,9 @@ func startWith(t *testing.T, dir string, configure func(*control)) (*control, fu
 	if configure != nil {
 		configure(c)
 	}
+	if err := c.prepare(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- c.run(ctx, local, nil) }()

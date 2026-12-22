@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -129,8 +130,22 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 	for i := 0; direct.Load() == 0 && i < 100; i++ {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if direct.Load() == 0 {
-		t.Fatal("the writer never looked at GitHub")
+	if rows := client.Requests(0).Rows; direct.Load() == 0 || !slices.ContainsFunc(rows, func(r ghapi.RequestRow) bool { return r.Caller == "v3-discovery" }) {
+		t.Fatalf("the writer never looked at GitHub: %+v", rows)
+	}
+
+	// A journal has one writer. The loser gives its address back.
+	second, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := serveJournal(ctx, cfg, client, second, nil, dir, opts); err == nil {
+		t.Fatal("two writers share a journal")
+	}
+	if again, err := net.Listen("tcp", second.Addr().String()); err != nil {
+		t.Fatalf("the address is still taken: %v", err)
+	} else {
+		again.Close()
 	}
 
 	stop()

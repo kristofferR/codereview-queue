@@ -48,7 +48,7 @@ func TestDailyGatewayTraffic(t *testing.T) {
 		// The peak straddles a clock-hour boundary. Minute zero is out
 		// of that window and must not be counted in it.
 		time.Sleep(time.Minute)
-		send(live, repo, "201")
+		send("v3-poll", repo, "201") // a writer in the gateway's own process
 		send("crq-v3-shadow-extra@host", repo, "200")
 		send(shadow, "/graphql", outcomeLimited)
 		send(live, "/graphql", "503")

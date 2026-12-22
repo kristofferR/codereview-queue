@@ -160,7 +160,9 @@ func run(ctx context.Context, args []string) int {
 	store := crq.NewGitStateStore(cfg, gh, stderrLogger{})
 	defer store.Close()
 	service := crq.NewService(cfg, gh, store, stderrLogger{})
-	args = resolveRenamedRepos(ctx, service, args)
+	if args[0] != "serve" { // its arguments are addresses and directories
+		args = resolveRenamedRepos(ctx, service, args)
+	}
 	if code, routed := routeResolvedV3Inspection(ctx, args, direct); routed {
 		return code
 	}
@@ -704,6 +706,20 @@ func run(ctx context.Context, args []string) int {
 			// net/http treats an empty address as :http. Keep an accidentally
 			// expanded-empty shell variable on the documented loopback listener.
 			*addr = "127.0.0.1:7777"
+		}
+		if *journalDir == "" {
+			var only []string
+			own := flag.NewFlagSet("", flag.ContinueOnError)
+			new(writer.Options).Register(own)
+			fs.Visit(func(f *flag.Flag) {
+				if own.Lookup(f.Name) != nil {
+					only = append(only, "--"+f.Name)
+				}
+			})
+			if len(only) > 0 {
+				fatal(fmt.Errorf("%s needs --journal", strings.Join(only, ", ")))
+				return 1
+			}
 		}
 		if install && *journalDir != "" {
 			fatal(errors.New("crq serve install cannot set up --journal yet, run it by hand"))

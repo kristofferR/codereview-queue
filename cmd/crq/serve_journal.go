@@ -17,7 +17,8 @@ import (
 // serveJournal runs the GitHub gateway, the review writer and its dashboard
 // in one process. They share one GitHub client, so one cache and one backoff.
 func serveJournal(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, listen net.Listener, allowHosts []string, dir string, opts writer.Options) error {
-	ctx, cancel := context.WithCancel(ghapi.WithCaller(ctx, "crq@"+cfg.Host))
+	defer listen.Close()
+	ctx, cancel := context.WithCancel(ghapi.WithCaller(ctx, "crq-v3@"+cfg.Host))
 	defer cancel()
 	review, err := writer.Open(ctx, dir, opts, func(string) (*ghapi.GitHub, crq.Config, error) { return client, cfg, nil })
 	if err != nil {
@@ -51,15 +52,26 @@ func serveJournal(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, lis
 	stderrLogger{}.Printf("serving on http://%s", listen.Addr())
 
 	// Neither half is useful alone. Whichever ends first ends the other, and
-	// the service manager restarts both.
-	err = <-stopped
+	// the service manager restarts both. Nothing new is let in while the
+	// writer finishes what it has started.
+	var first error
+	running := 2
+	select {
+	case <-ctx.Done():
+	case first = <-stopped:
+		running--
+	}
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stop()
 	if server.Shutdown(shutdown) != nil {
 		server.Close()
 	}
-	return errors.Join(ended(err), ended(<-stopped))
+	first = ended(first)
+	for range running {
+		first = errors.Join(first, ended(<-stopped))
+	}
+	return first
 }
 
 func ended(err error) error {

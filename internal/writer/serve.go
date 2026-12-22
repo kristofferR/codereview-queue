@@ -187,6 +187,9 @@ func open(ctx context.Context, dir string, o Options, own bool, active, watch st
 	if err := c.configurePropagation(o.propagation); err != nil {
 		return nil, err
 	}
+	if err := c.prepare(); err != nil {
+		return nil, err
+	}
 	local, err := listenLocal(dir)
 	if err != nil {
 		return nil, err
@@ -245,7 +248,9 @@ func (c *control) pages() http.Handler {
 	})
 }
 
-func (c *control) run(parent context.Context, local, web net.Listener) error {
+// prepare must finish before anyone can read the journal. Until then an old
+// observation would still pass for a current one.
+func (c *control) prepare() error {
 	if err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		if s.Seq > 0 {
 			return v3.Event{}, errUnchanged
@@ -259,11 +264,12 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	}
 	// A missing watch flag after a restart must not convert an old GitHub
 	// snapshot into authoritative manual input.
-	if err := c.invalidate(func(j *v3.Job) bool {
+	return c.invalidate(func(j *v3.Job) bool {
 		return j.HasSnapshot() || c.intake != nil && c.intake.Watches(j.Pull.Repo)
-	}); err != nil {
-		return err
-	}
+	})
+}
+
+func (c *control) run(parent context.Context, local, web net.Listener) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	var group sync.WaitGroup

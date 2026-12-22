@@ -31,6 +31,7 @@ func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
 		return nil, cfg, err
 	}
 	client.EnableRequestLog(caller + "@" + cfg.Host)
+	client.LimitThrottleWait(5 * time.Second)
 	return client, cfg, nil
 }
 
@@ -43,7 +44,6 @@ func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFu
 	if err != nil {
 		return err
 	}
-	client.LimitThrottleWait(5 * time.Second)
 	c.shadowSkip = cfg.ReviewExclusion
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {

@@ -24,15 +24,26 @@ func TestReviewerActivityWindowReplay(t *testing.T) {
 	}
 }
 
+// apply records an event in its written form, as the journal does, and checks
+// that a snapshot of the result loses nothing.
 func apply(t *testing.T, s *State, e Event) uint64 {
 	t.Helper()
 	if e.At.IsZero() {
 		e.At = s.Now.Add(time.Second)
 	}
-	seq, err := s.Apply(e)
+	data, err := json.Marshal(e)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var record Event
+	if err := Decode(data, &record); err != nil {
+		t.Fatal(err)
+	}
+	seq, err := s.Apply(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored(t, s)
 	return seq
 }
 

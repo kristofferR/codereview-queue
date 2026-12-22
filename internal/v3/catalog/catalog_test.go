@@ -262,6 +262,23 @@ func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
 	}
 }
 
+// A review can consist of architecture findings alone. It is still an answer.
+func TestSubmittedArchitectureFindingsAnswerTheRequest(t *testing.T) {
+	policy := v3.Policy{Reviewers: Reviewers()}
+	target := v3.Target{Repo: "org/app", PR: 7, Head: strings.Repeat("a", 40)}
+	review := gh.Review{ID: 9, CommitID: target.Head, State: "COMMENTED", SubmittedAt: time.Now(),
+		Body: string(corpus(t, "coderabbit/findings-layout-architecture.md"))}
+	review.User.Login, review.User.Type = policy.Reviewers["coderabbit"].Login, "Bot"
+	got, ok := Submitted(policy, target, review)
+	ids := map[string]bool{}
+	for _, f := range got.Findings {
+		ids[f.ID] = true
+	}
+	if !ok || got.Unbound || got.Result != "findings" || len(ids) != 7 {
+		t.Fatalf("an architecture review was not an answer: %v %+v", ok, got)
+	}
+}
+
 func TestSubmittedCoverageCannotContradictTheGitHubCommit(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	target := v3.Target{Head: strings.Repeat("a", 40)}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -464,6 +465,46 @@ func TestCodeRabbitSubmittedFindings(t *testing.T) {
 				if got[i].Line != line {
 					t.Errorf("finding %d line = %d, want %d", i, got[i].Line, line)
 				}
+			}
+		})
+	}
+}
+
+// The layout CodeRabbit moved to in December 2026 posts these findings only in
+// the review body. The second capture also has an architecture row inside an
+// inline comment, which that comment's thread already covers.
+func TestCodeRabbitLayoutFindings(t *testing.T) {
+	type finding struct {
+		path     string
+		line     int
+		severity string
+		title    string
+	}
+	for file, want := range map[string][]finding{
+		"coderabbit/findings-layout-architecture.md": {
+			{"", 0, "major", "A page-mounted warning now authorizes a shared DNS policy change."},
+			{"", 0, "major", "The extension background owns the effective command, but the tab displays cached intent."},
+			{"", 0, "major", "Configuration writers do not publish the resolver, duration, and group scope as one durable choice."},
+			{"", 0, "major", "A successful userscript removal does not revoke command authority from notifications already open in other tabs."},
+			{"", 0, "minor", "The extension validates the configured destination but allows that endpoint to redirect privileged requests beyond it."},
+			{"", 0, "minor", "Saving Blocky in extension options can grant browser-level access whose lifetime is independent of that configuration."},
+			{"", 0, "minor", "Blocky owns the policy change, so losing the HTTP response is not proof that the change failed."},
+		},
+		"coderabbit/findings-layout-outside-diff.md": {
+			{"custom_components/fraimic/backend_voice.py", 269, "minor", "Do not report `uncertain` when the provider call never started."},
+			{"custom_components/fraimic/backend_voice.py", 215, "minor", "Set the forwarded state only after the journal write succeeds."},
+		},
+	} {
+		t.Run(file, func(t *testing.T) {
+			var got []finding
+			for _, f := range ParseCodeRabbitSubmittedFindings(readGolden(t, file), ReviewMeta{}) {
+				if f.Source != "review_body" || f.Body == "" || strings.ContainsAny(f.Body, "<>") {
+					t.Errorf("finding is not plain review text: %+v", f)
+				}
+				got = append(got, finding{f.Path, f.Line, f.Severity, f.Title})
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("got %+v\nwant %+v", got, want)
 			}
 		})
 	}

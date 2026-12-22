@@ -9,8 +9,8 @@ always leaves publication to the operator.
 
 ## Prepare the Linux host
 
-The runner requires Bubblewrap, unprivileged namespaces and the reviewed
-`/usr/bin/codex` build (0.177.4). Use a separate login for this worker.
+The runner requires Bubblewrap, unprivileged namespaces and a reviewed
+`/usr/bin/codex` build (0.177.4 or 0.179.0). Use a separate login for this worker.
 Create an empty directory outside the checkout, writer directory and your
 normal Codex home, with permissions `0700`. Use an absolute, canonical path.
 

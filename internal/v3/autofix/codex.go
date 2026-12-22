@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -103,12 +105,20 @@ func codexCommand(ctx context.Context, home, schema string, online bool, args ..
 	return cmd
 }
 
+// reviewedCodex lists the builds that passed TestCodexOfflineAdapter, which
+// drives the installed CLI against a loopback model without a login. Run it
+// with CRQ_V3_TEST_CODEX_SANDBOX=1 before adding another one.
+var reviewedCodex = []string{"0.177.4", "0.179.0"}
+
+func reviewedBuild(version string) bool {
+	number, ok := strings.CutPrefix(strings.TrimSpace(version), "codex-cli ")
+	return ok && slices.Contains(reviewedCodex, number)
+}
+
 func checkCodexSandbox(ctx context.Context) error {
 	out, err := codexCommand(ctx, "", "", false, "--version").Output()
-	// This build was exercised offline against a loopback model fixture.
-	// A version change needs a fresh capability check before unattended use.
-	if err != nil || strings.TrimSpace(string(out)) != "codex-cli 0.177.4" {
-		return errors.New("expected the reviewed Linux /usr/bin/codex 0.177.4 in Bubblewrap")
+	if err != nil || !reviewedBuild(string(out)) {
+		return fmt.Errorf("expected a reviewed Linux /usr/bin/codex (%s) in Bubblewrap", strings.Join(reviewedCodex, " or "))
 	}
 	home, err := os.MkdirTemp("", "crq-profile-")
 	if err != nil {

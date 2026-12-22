@@ -59,6 +59,7 @@ type Decision struct {
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
 	AutofixRunner     string            `json:"autofix_runner,omitempty"`
+	AutoMerge         string            `json:"auto_merge,omitempty"` // supplied by the live writer
 	ProposalBlocked   string            `json:"proposal_blocked,omitempty"`
 	Reason            string            `json:"reason"`
 	StartedAt         time.Time         `json:"started_at,omitzero"`
@@ -210,6 +211,9 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 	d := s.evaluate(j, now, used)
 	if s.busyCommand(j.Pull.Target) && !j.Pull.Closed && j.Hold == "" {
 		d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
+	}
+	if j.mergedHead() && !j.Pull.Closed {
+		d.Action, d.Reason = "wait", "merging this commit automatically"
 	}
 	if d.Action == "fix" {
 		if err := s.canFix(j, d, j.Pull.Target, "t3", JournalVersion); err != nil {

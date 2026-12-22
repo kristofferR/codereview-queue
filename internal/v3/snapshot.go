@@ -82,6 +82,7 @@ type SnapshotJob struct {
 	Pull          Pull                          `json:"pull"`
 	Hold          string                        `json:"hold,omitzero"`
 	V2Repaired    bool                          `json:"v2_repaired,omitzero"`
+	Merge         *MergeRecord                  `json:"merge,omitzero"`
 	Propagated    map[string]bool               `json:"propagated,omitzero"`
 	Work          *SnapshotWork                 `json:"work,omitzero"`
 	LastStack     *SnapshotWork                 `json:"last_stack,omitzero"`
@@ -266,7 +267,7 @@ func compareRequests(a, b Request) int {
 
 func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 	n := SnapshotJob{
-		Pull: j.Pull, Hold: j.Hold, V2Repaired: j.v2Repaired, Propagated: j.propagated,
+		Pull: j.Pull, Hold: j.Hold, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
 		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
 		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
 		History: j.History, Resolutions: j.Resolutions, Threads: j.threads, Reopened: j.reopened,
@@ -418,7 +419,7 @@ const rerunLimit = 30 * 24 * time.Hour
 func (n *Snapshot) outstanding() map[string]bool {
 	owed := map[string]bool{}
 	for _, j := range n.Jobs {
-		if j.Unverified || j.Hold != "" || j.ChildGrant != "" || j.Work != nil && !j.Work.Acknowledged {
+		if j.Unverified || j.Hold != "" || j.ChildGrant != "" || j.Work != nil && !j.Work.Acknowledged || j.Merge != nil && j.Merge.Pending() {
 			owed[j.Pull.Key()] = true
 		}
 	}
@@ -611,6 +612,11 @@ func (n *SnapshotJob) validate(seq uint64) error {
 	} else if n.WorkIsStack {
 		return errors.New("lost its stack grant")
 	}
+	if m := n.Merge; m != nil {
+		if last = max(last, m.Receipt); m.Key() != n.Pull.Key() || m.Receipt == 0 {
+			return errors.New("an automatic merge belongs to another pull request")
+		}
+	}
 	if last > seq {
 		return fmt.Errorf("sequence %d is past the snapshot", last)
 	}
@@ -705,7 +711,7 @@ func keep[M ~map[K]V, K comparable, V any](dst *M, src M) {
 
 func (n *SnapshotJob) job() *Job {
 	j := &Job{
-		Pull: n.Pull, Hold: n.Hold, v2Repaired: n.V2Repaired, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
+		Pull: n.Pull, Hold: n.Hold, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
 		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
 		History: n.History, Resolutions: n.Resolutions, reopened: n.Reopened,

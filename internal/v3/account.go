@@ -141,39 +141,43 @@ func (s *State) acceptOutage(o Outage) {
 }
 
 // askAgain reopens reviewer's part of the current round if its account came
-// back before it answered. A request from before then is retired: the account
-// could not review when it arrived, and nobody promises to pick it up later.
-// Its charge stays. The response window starts over, because the reviewer
-// could not have used the old one.
+// back before it answered. Its response window starts over, because it could
+// not have used the old one.
 func (s *State) askAgain(j *Job, reviewer string, back time.Time) {
 	round := j.Rounds[j.Pull.Head]
 	mode := s.Policy.resolve(j.Pull, s.Now).reviewers[reviewer].Mode
-	if round == nil || mode == "" || mode == "off" {
+	if j.Pull.Closed || round == nil || mode == "" || mode == "off" || !round.attempts[reviewer].current.answered.IsZero() {
 		return
 	}
-	a := round.attempts[reviewer]
-	if reviewEvidence(a.current) {
-		return
-	}
-	req := Request{j.Pull.Target, reviewer}
-	if c, ok := s.commands[a.handoff]; ok && !c.Unconfirmed() && !a.requested.IsZero() && !a.requested.After(back) {
-		// A silent request may have had a second comment. Both are retired.
-		for id, pending := range s.pending {
-			if pending == req && !s.commands[id].Unconfirmed() {
-				delete(s.pending, id)
-			}
-		}
-		delete(s.inFlight, req)
-		a.requested = time.Time{}
-	}
-	s.reduce(req, &a)
-	round.attempts[reviewer] = a
 	if round.returned == nil {
 		round.returned = map[string]time.Time{}
 	}
 	round.returned[reviewer] = s.Now
 	// A refused request waits for the pull request to change. This is one.
 	j.Revision = s.Seq
+	s.retireUnanswered(j, reviewer, back)
+}
+
+// retireUnanswered gives up on a request from before the account came back.
+// The account could not review when it arrived, and nobody promises to pick
+// it up later. Its charge stays.
+func (s *State) retireUnanswered(j *Job, reviewer string, back time.Time) {
+	req := Request{j.Pull.Target, reviewer}
+	round := j.Rounds[req.Head]
+	a := round.attempts[reviewer]
+	last, queued := s.commands[s.latestCommand[req]] // a silent request may have had a second comment
+	if reviewEvidence(a.current) || queued && (last.Unconfirmed() || last.Outcome.CreatedAt.After(back)) || a.requested.After(back) {
+		return
+	}
+	for id, pending := range s.pending {
+		if pending == req {
+			delete(s.pending, id)
+		}
+	}
+	delete(s.inFlight, req)
+	a.requested = time.Time{}
+	s.reduce(req, &a)
+	round.attempts[reviewer] = a
 }
 
 // FleetRuleID names the rule a transferred writer derives from the fleet

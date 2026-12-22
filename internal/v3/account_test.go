@@ -293,41 +293,83 @@ func TestReturnedAccountIsAskedAgain(t *testing.T) {
 	why(t, j.s, p.Target, j.s.Now.Add(time.Hour), "blocked")
 }
 
-func TestReturnLeavesOtherWorkAlone(t *testing.T) {
-	m, p := accountFixture(Selection{Mode: "optional"}, gate)
+func TestReturnRetiresOnlyWhatItMust(t *testing.T) {
+	seed, p := accountFixture(Selection{Mode: "optional"}, gate)
 	req := Request{p.Target, "greptile"}
-	start := func(reviews ...Review) *journal {
-		j := &journal{t: t, s: New()}
-		j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true}, Event{Reserve: &req},
-			Event{Delivery: &Delivery{Status: "posted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}})
-		if reviews != nil {
-			j.record(Event{Pull: &p, Snapshot: true, Reviews: reviews})
-		}
-		return j
+	posted := Event{Delivery: &Delivery{Status: "posted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}}
+	seen := func(result string) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: req, Result: result, Observed: base.Add(5 * time.Second)}}}
 	}
-	status := func(j *journal) string {
-		d, err := j.s.Why(p.Repo, p.PR, j.s.Now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return reviewer(d, "greptile").Status
+	closed := p
+	closed.Closed = true
+	hour := base.Add(time.Hour)
+	for _, tc := range []struct {
+		name   string
+		events []Event
+		status string
+		asked  int // requests still outstanding
+	}{
+		{"asked after the return", []Event{posted, back(base.Add(2 * time.Second))}, "requested", 1},
+		{"already reviewing", []Event{posted, seen("running"), back(hour)}, "running", 1},
+		{"already answered", []Event{posted, seen("clean"), back(hour)}, "clean", 0},
+		{"closed", []Event{posted, {Pull: &closed, Snapshot: true}, back(hour)}, "timed_out", 1},
+		{"reply lost until later", []Event{{Delivery: &Delivery{Status: "uncertain", Handoff: 3, Reason: "lost reply"}}, back(hour),
+			{Delivery: &Delivery{Status: "adopted", Handoff: 3, CommentID: 17, CreatedAt: base.Add(4 * time.Second), Actor: "operator"}}}, "ready", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := &journal{t: t, s: New()}
+			j.record(Event{Import: &seed}, Event{Pull: &p, Snapshot: true}, Event{Reserve: &req})
+			for _, e := range tc.events {
+				if e.Outage != nil && e.Outage.Back.Equal(hour) {
+					j.at = 2 * time.Hour
+				}
+				j.record(e)
+			}
+			for _, s := range j.both() {
+				d, err := s.Why(p.Repo, p.PR, s.Now)
+				if g := reviewer(d, "greptile"); err != nil || g.Status != tc.status || len(s.PendingReviews()) != tc.asked {
+					t.Fatalf("got %s with %d outstanding: %s %v", g.Status, len(s.PendingReviews()), d.Reason, err)
+				}
+			}
+		})
 	}
+}
 
-	late := start()
-	late.record(back(base.Add(2 * time.Second)))
-	if len(late.s.PendingReviews()) != 1 || status(late) != "requested" {
-		t.Fatal("retired a request made after the account came back")
+// The second comment of a silent request can be newer than the return.
+func TestReturnKeepsANewerRetry(t *testing.T) {
+	events, p, req := silentCommand()
+	j := &journal{t: t, s: New()}
+	for _, e := range events {
+		j.record(e)
 	}
-	running := start(Review{Request: req, Result: "running", Observed: base.Add(5 * time.Second)})
-	running.record(back(base.Add(5 * time.Second)))
-	if status(running) != "running" {
-		t.Fatal("asked a reviewer that is already reviewing", status(running))
+	first := j.s.commands[3].Outcome.CreatedAt
+	j.at = 20 * time.Minute
+	j.record(Event{Reserve: &req})
+	second := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 900, CreatedAt: second, Actor: "operator"}},
+		Event{Outage: &Outage{Reviewer: req.Reviewer, Owner: "o", Back: first.Add(time.Minute)}})
+	for _, s := range j.both() {
+		if d := why(t, s, p.Target, s.Now, "wait"); d.Reviewers[0].Status != "requested" || len(s.PendingReviews()) != 1 {
+			t.Fatalf("retired a retry made after the return: %+v", d.Reviewers)
+		}
 	}
-	answered := start(Review{Request: req, Result: "clean", Observed: base.Add(5 * time.Second)})
-	revision := answered.s.Jobs[p.Key()].Revision
-	answered.record(back(base.Add(5 * time.Second)))
-	if status(answered) != "clean" || answered.s.Jobs[p.Key()].Revision != revision {
-		t.Fatal("reopened an answered review", status(answered))
+}
+
+// A request v2 made is known by its comment, not by a v3 receipt.
+func TestReturnRetiresAnImportedRequest(t *testing.T) {
+	m, p := accountFixture(Selection{Mode: "optional"}, gate)
+	m.Jobs[p.Key()] = ImportedJob{Commands: []ImportedCommand{{Reviewer: "greptile", Head: p.Head, ID: 9, At: base.Add(-time.Hour)}}}
+	j := &journal{t: t, s: New()}
+	j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true})
+	if d := why(t, j.s, p.Target, j.s.Now, "review"); reviewer(d, "greptile").Status != "requested" {
+		t.Fatal("the fixture has no imported request", d.Reviewers)
+	}
+	j.record(back(base.Add(time.Second)))
+	for _, s := range j.both() {
+		why(t, s, p.Target, s.Now, "review")
+		if s.NextCommand("greptile", s.Now) == nil {
+			t.Fatal("a request imported from v2 was never asked again")
+		}
 	}
 }
 

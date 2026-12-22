@@ -229,7 +229,7 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	}
 	// GitHub timestamps are only precise to the second. A command created
 	// inside the cutoff second cannot be proven fresh on recovery.
-	if !j.fresh(now.Truncate(time.Second)) {
+	if second := now.Truncate(time.Second); !j.fresh(second) || !second.After(j.AccountBack) {
 		next := now.Truncate(time.Second).Add(time.Second)
 		return Result{Status: Blocked, RetryAt: &next, Reason: "waiting for a distinct command timestamp"}
 	}

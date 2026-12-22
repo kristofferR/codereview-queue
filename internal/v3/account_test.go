@@ -335,23 +335,45 @@ func TestReturnRetiresOnlyWhatItMust(t *testing.T) {
 	}
 }
 
-// The second comment of a silent request can be newer than the return.
-func TestReturnKeepsANewerRetry(t *testing.T) {
-	events, p, req := silentCommand()
-	j := &journal{t: t, s: New()}
-	for _, e := range events {
-		j.record(e)
-	}
-	first := j.s.commands[3].Outcome.CreatedAt
-	j.at = 20 * time.Minute
-	j.record(Event{Reserve: &req})
-	second := j.s.Now
-	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 900, CreatedAt: second, Actor: "operator"}},
-		Event{Outage: &Outage{Reviewer: req.Reviewer, Owner: "o", Back: first.Add(time.Minute)}})
-	for _, s := range j.both() {
-		if d := why(t, s, p.Target, s.Now, "wait"); d.Reviewers[0].Status != "requested" || len(s.PendingReviews()) != 1 {
-			t.Fatalf("retired a retry made after the return: %+v", d.Reviewers)
-		}
+// A silent request may have had a second comment. It counts by its own time,
+// even if GitHub's reply was lost until after the return.
+func TestReturnAndASilentRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after time.Duration // the return, relative to the second comment
+		lost  bool
+		asked int
+	}{
+		{"newer than the return", -time.Minute, false, 1},
+		{"older than the return", time.Minute, false, 0},
+		{"older, reply lost", time.Minute, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events, p, req := silentCommand()
+			j := &journal{t: t, s: New()}
+			j.record(events...)
+			j.at = 20 * time.Minute
+			j.record(Event{Reserve: &req})
+			id, second := j.s.Seq, j.s.Now
+			posted := Event{Delivery: &Delivery{Status: "posted", Handoff: id, CommentID: 900, CreatedAt: second, Actor: "operator"}}
+			returned := Event{Outage: &Outage{Reviewer: req.Reviewer, Owner: "o", Back: second.Add(tc.after)}}
+			if tc.lost {
+				posted.Delivery.Status = "adopted"
+				j.record(Event{Delivery: &Delivery{Status: "uncertain", Handoff: id, Reason: "lost reply"}})
+				j.at = 30 * time.Minute
+				j.record(returned, posted)
+			} else {
+				j.record(posted)
+				j.at = 30 * time.Minute
+				j.record(returned)
+			}
+			for _, s := range j.both() {
+				if got := len(s.PendingReviews()); got != tc.asked || (s.NextCommand(req.Reviewer, s.Now) == nil) != (tc.asked == 1) {
+					d, _ := s.Why(p.Repo, p.PR, s.Now)
+					t.Fatalf("%d requests outstanding: %+v", got, d.Reviewers)
+				}
+			}
+		})
 	}
 }
 
@@ -359,14 +381,17 @@ func TestReturnKeepsANewerRetry(t *testing.T) {
 func TestReturnRetiresAnImportedRequest(t *testing.T) {
 	m, p := accountFixture(Selection{Mode: "optional"}, gate)
 	m.Jobs[p.Key()] = ImportedJob{Commands: []ImportedCommand{{Reviewer: "greptile", Head: p.Head, ID: 9, At: base.Add(-time.Hour)}}}
+	seen, returned := Event{Pull: &p, Snapshot: true}, back(base.Add(time.Second))
 	j := &journal{t: t, s: New()}
-	j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true})
+	j.record(Event{Import: &m}, seen)
 	if d := why(t, j.s, p.Target, j.s.Now, "review"); reviewer(d, "greptile").Status != "requested" {
 		t.Fatal("the fixture has no imported request", d.Reviewers)
 	}
-	j.record(back(base.Add(time.Second)))
-	for _, s := range j.both() {
-		why(t, s, p.Target, s.Now, "review")
+	j.record(returned)
+	// A new writer can learn of the return before its first look at a PR.
+	early := &journal{t: t, s: New()}
+	early.record(Event{Import: &m}, returned, seen)
+	for _, s := range append(j.both(), early.both()...) {
 		if s.NextCommand("greptile", s.Now) == nil {
 			t.Fatal("a request imported from v2 was never asked again")
 		}

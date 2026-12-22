@@ -370,6 +370,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 		// The two comments ask for one review. Keep the original slot,
 		// answer cutoff and any evidence that raced this delivery.
 		delete(s.pending, c.Handoff)
+		s.settleReturned(j, c)
 		j.Revision = s.Seq
 		return
 	}
@@ -399,10 +400,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	round.attempts[req.Reviewer] = a
 	s.settlePrior(j)
 	s.settleDeliveredRefusal(j, c)
-	if c.ReservedAt.Before(round.returned[req.Reviewer]) && j.Pull.Head == req.Head {
-		// A lost reply surfaced after the reviewer's account came back.
-		s.retireUnanswered(j, req.Reviewer, s.AccountBack(req.Reviewer, req.Repo))
-	}
+	s.settleReturned(j, c)
 	j.Revision = s.Seq
 }
 

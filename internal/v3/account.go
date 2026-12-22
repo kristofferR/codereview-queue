@@ -180,6 +180,14 @@ func (s *State) retireUnanswered(j *Job, reviewer string, back time.Time) {
 	round.attempts[reviewer] = a
 }
 
+// settleReturned retires a command whose lost reply only surfaced after the
+// reviewer's account came back.
+func (s *State) settleReturned(j *Job, c Command) {
+	if j.Pull.Head == c.Head && c.ReservedAt.Before(j.Rounds[c.Head].returned[c.Reviewer]) {
+		s.retireUnanswered(j, c.Reviewer, s.AccountBack(c.Reviewer, c.Repo))
+	}
+}
+
 // FleetRuleID names the rule a transferred writer derives from the fleet
 // record's reviewer requirements for repo. Nothing else may use the prefix.
 // A rule a person gave that name before version 19 keeps it, and the fleet

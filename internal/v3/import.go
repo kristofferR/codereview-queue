@@ -271,6 +271,11 @@ func (s *State) newRound(j *Job, head string) *Round {
 		fallback = s.Now
 	}
 	r.importRequests(old, head, s.Imported.Primary, fallback)
+	for name, a := range r.attempts {
+		if !a.requested.After(s.AccountBack(name, j.Pull.Repo)) {
+			delete(r.attempts, name) // asked while the account could not review
+		}
+	}
 	return r
 }
 

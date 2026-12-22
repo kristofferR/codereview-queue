@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/report"
@@ -72,17 +71,15 @@ func (c *control) configureReports(ctx context.Context, summaries, cleanup, reru
 type reportRequest struct {
 	Repo    string `json:"repo"`
 	PR      int    `json:"pr"`
-	Model   string `json:"model,omitempty"`
 	Apply   string `json:"apply,omitempty"`
 	Confirm string `json:"confirm,omitempty"`
 }
 
 type reportOption struct {
 	v3.ReportGrant
-	Enabled       bool   `json:"enabled"`
-	RequiresModel bool   `json:"requires_model,omitempty"`
-	Body          string `json:"body,omitempty"`
-	BotBody       string `json:"bot_body,omitempty"`
+	Enabled bool   `json:"enabled"`
+	Body    string `json:"body,omitempty"`
+	BotBody string `json:"bot_body,omitempty"`
 }
 
 type reportView struct {
@@ -113,16 +110,11 @@ func (q reportRequest) validate() error {
 			return errors.New("invalid report digest")
 		}
 	}
-	if q.Model != "" {
-		if _, err := summary.Note(q.Model); err != nil || strings.ToLower(q.Model) == q.Model || strings.Contains(strings.ToLower(q.Model), "manually approved") {
-			return errors.New("--model needs the actual model's full display name including its variant")
-		}
-	}
 	return nil
 }
 
 func reportCommand(ctx context.Context, dir string, args []string, out io.Writer) error {
-	usage := errors.New("usage: crq-v3 report REPO PR [--model NAME] [--apply DIGEST | --confirm DIGEST]")
+	usage := errors.New("usage: crq-v3 report REPO PR [--apply DIGEST | --confirm DIGEST]")
 	if len(args) < 2 || len(args)%2 != 0 {
 		return usage
 	}
@@ -131,7 +123,7 @@ func reportCommand(ctx context.Context, dir string, args []string, out io.Writer
 		return err
 	}
 	q := reportRequest{Repo: repo, PR: pr}
-	fields := map[string]*string{"--model": &q.Model, "--apply": &q.Apply, "--confirm": &q.Confirm}
+	fields := map[string]*string{"--apply": &q.Apply, "--confirm": &q.Confirm}
 	for i := 2; i < len(args); i += 2 {
 		field := fields[args[i]]
 		if field == nil || *field != "" || args[i+1] == "" {

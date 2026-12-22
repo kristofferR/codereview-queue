@@ -861,7 +861,7 @@ func TestAgentPushesWhileRequirementsAreUnapplied(t *testing.T) {
 	if r := f.report("", "feedback", "o/r", "1"); r.Converged || r.Status != "waiting" {
 		t.Fatalf("feedback converged under old requirements: %+v", r)
 	}
-	if s := cli(t, f.dir, "summary", "o/r", "1"); !strings.Contains(s, "**wait**") || strings.Contains(s, "**done**") {
+	if s := cli(t, f.dir, "summary", "o/r", "1"); strings.Contains(s, "Ready to merge") || !strings.Contains(s, "**Not ready to merge yet.**") {
 		t.Fatalf("the summary reported done under old requirements: %s", s)
 	}
 	f.c.noteFollowed("o/r", nil)

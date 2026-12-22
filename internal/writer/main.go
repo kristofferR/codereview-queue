@@ -57,7 +57,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   work FILE                    Claim, reconcile or acknowledge a local fix
   propagate REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]
                                Inspect or settle a stack update from the local fixer
-  report REPO PR [--model NAME] [--apply DIGEST | --confirm DIGEST]
+  report REPO PR [--apply DIGEST | --confirm DIGEST]
                                Preview, authorize or reconcile one report action
   autofix REPO PR --head SHA --source PATH [--runner t3|codex] --provider NAME --model NAME
                                Start a local fix with an optional --effort or --prompt FILE

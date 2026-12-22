@@ -28,7 +28,7 @@ func PreviewReport(ctx context.Context, client ReportClient, live report.Snapsho
 
 func commentActions(live report.Snapshot, p report.Proposal) ([]report.Action, error) {
 	if p.Action == report.Unavailable {
-		if !live.Complete || live.Actor == "" || p.SummaryID != 0 || p.Body != "" || len(p.Cleanup) > 0 || p.ArchiveComplete {
+		if !live.Complete || live.Actor == "" || p.SummaryID != 0 || p.Body != "" || len(p.Cleanup) > 0 {
 			return nil, errors.New("unexpected comments in a checks-only proposal")
 		}
 		return nil, nil
@@ -46,7 +46,7 @@ func commentActions(live report.Snapshot, p report.Proposal) ([]report.Action, e
 	case report.Create, report.Update:
 		base.Kind, base.PreviousBody = p.Action, owned.Body
 		actions = append(actions, base)
-	case "unchanged":
+	case report.Unchanged:
 		if owned.ID == 0 || owned.Body != p.Body {
 			return nil, errors.New("published summary does not match proposal")
 		}
@@ -54,8 +54,8 @@ func commentActions(live report.Snapshot, p report.Proposal) ([]report.Action, e
 		return nil, errors.New("unknown summary proposal")
 	}
 	if len(p.Cleanup) > 0 {
-		if p.Action != "unchanged" || !p.ArchiveComplete {
-			return nil, errors.New("cleanup requires a complete published archive")
+		if p.Action != report.Unchanged {
+			return nil, errors.New("cleanup requires a published archive")
 		}
 		bots := map[int64]report.Comment{}
 		for _, c := range live.Comments {
@@ -112,7 +112,7 @@ func appendChecks(ctx context.Context, client ReportClient, live report.Snapshot
 		return cmp.Or(strings.Compare(a.CheckName, b.CheckName), strings.Compare(a.CheckID, b.CheckID))
 	})
 	for i, a := range actions {
-		if !operation(a).ValidPreview() {
+		if !operation(a).Valid() {
 			return nil, errors.New("invalid report operation")
 		}
 		actions[i] = a.Seal()

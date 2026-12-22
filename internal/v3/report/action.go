@@ -13,6 +13,7 @@ const (
 	Minimize    = "minimize"
 	Delete      = "delete"
 	Rerun       = "rerun"
+	Unchanged   = "unchanged"
 	Unavailable = "unavailable"
 
 	Confirmed = "confirmed"

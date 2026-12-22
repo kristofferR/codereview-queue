@@ -818,6 +818,39 @@ func TestRenameCarriesPullRequests(t *testing.T) {
 	}
 }
 
+// Whoever is fixing a pull request keeps the claim, and what was published
+// about a merged one still has its job when the journal is trimmed.
+func TestRenameKeepsClaimsAndReports(t *testing.T) {
+	j, p := nativeJournal(t)
+	failing := p
+	failing.PR, failing.Merge, failing.Reason = 2, "fix", "CI failed"
+	clean := func(p Pull) Event {
+		return Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: base}}}
+	}
+	j.record(clean(p), clean(failing), Event{Work: &WorkEvent{Target: failing.Target, Action: "claim", Host: "mac", Runner: "manual"}})
+	receipt := j.s.Seq
+	g := approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "create", Actor: "owner", BodyDigest: reportHash("summary")})
+	j.record(Event{Report: &g})
+	j.record(Event{Reported: &ReportOutcome{Receipt: j.s.Seq, Digest: g.Digest, Status: "confirmed", SummaryID: 17}})
+	merged := p
+	merged.Closed, merged.Merged = true, true
+	j.record(clean(merged), Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	failing.Repo, failing.HeadRepo = "o/new", "o/new"
+	j.record(clean(failing))
+	for _, s := range j.both() {
+		if w := s.Jobs[failing.Key()].Work; w == nil || w.Receipt != receipt || w.Acknowledged || w.Repo != "o/new" || w.PolicyRevision != s.PolicyFor("o/new") {
+			t.Fatal("a rename took the work from whoever is doing it", w)
+		}
+		if s.ReportSummaryID("o/new#1") != 17 || s.ReportSummaryID("o/r#1") != 0 {
+			t.Fatal("a rename lost the published summary")
+		}
+		n, err := s.Snapshot()
+		if err != nil || n.Validate() != nil {
+			t.Fatal("the journal cannot be trimmed after a rename", err)
+		}
+	}
+}
+
 func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
 	j, p := nativeJournal(t)
 	last := gate

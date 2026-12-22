@@ -471,9 +471,15 @@ func (n *Snapshot) Trim() {
 		jobs = append(jobs, j)
 	}
 	n.Jobs = jobs
+	n.drop(gone)
+}
+
+// drop leaves out everything about some pull requests.
+func (n *Snapshot) drop(gone map[string]bool) {
 	if len(gone) == 0 {
 		return
 	}
+	n.Jobs = slices.DeleteFunc(slices.Clone(n.Jobs), func(j SnapshotJob) bool { return gone[j.Pull.Key()] })
 	n.InFlight = slices.DeleteFunc(slices.Clone(n.InFlight), func(l SnapshotLease) bool { return gone[l.Key()] })
 	n.Pending = slices.DeleteFunc(slices.Clone(n.Pending), func(p PendingReview) bool { return gone[p.Key()] })
 	n.Commands = slices.DeleteFunc(slices.Clone(n.Commands), func(c SnapshotCommand) bool { return gone[c.Key()] })
@@ -565,8 +571,7 @@ func (n *Snapshot) Validate() error {
 		pending[p.Handoff] = p.Request
 	}
 	for _, l := range n.InFlight {
-		// Under a former repository name it only holds its slot until it ends.
-		if err := known(l.Request, 0); err != nil && (n.Repos == nil || l.Until.IsZero()) {
+		if err := known(l.Request, 0); err != nil {
 			return err
 		}
 	}

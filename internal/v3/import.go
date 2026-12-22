@@ -215,37 +215,6 @@ func (s *State) acceptImport(m *Import) {
 // import. It is not an administrative hold or a reviewer verdict.
 const ImportedCommandHold = "verify outstanding v2 commands before releasing"
 
-// handOver keeps what matters about an open pull request when its repository
-// gets another name: the hold, the commits already reviewed and the requests
-// already made. GitHub still has what the reviewers said.
-func (s *State) handOver(j *Job, old ImportedJob) ImportedJob {
-	key, out := j.Pull.Key(), old
-	out.Head, out.Queued, out.Finalized = j.Pull.Head, false, false
-	out.Hold, out.HoldReason = j.Hold != "", j.Hold
-	out.ConfirmationAfter = j.Rounds[j.Pull.Head].ConfirmationAfter
-	out.ReviewedHeads, out.Commands = slices.Clone(out.ReviewedHeads), slices.Clone(out.Commands)
-	out.KnownActive = slices.Clone(out.KnownActive)
-	for head, r := range j.Rounds {
-		if r.reviewed && !slices.Contains(out.ReviewedHeads, head) {
-			out.ReviewedHeads = append(out.ReviewedHeads, head)
-		}
-	}
-	for _, r := range j.History {
-		if !slices.Contains(out.KnownActive, r.Reviewer) {
-			out.KnownActive = append(out.KnownActive, r.Reviewer)
-		}
-	}
-	for _, c := range s.commands {
-		if c.Key() == key && c.Outcome != nil && c.Outcome.CommentID != 0 {
-			out.Commands = append(out.Commands, ImportedCommand{Reviewer: c.Reviewer, Head: c.Head, ID: c.Outcome.CommentID, At: c.Outcome.CreatedAt})
-		}
-	}
-	slices.Sort(out.ReviewedHeads)
-	slices.Sort(out.KnownActive)
-	slices.SortFunc(out.Commands, func(a, b ImportedCommand) int { return cmp.Compare(a.ID, b.ID) })
-	return out
-}
-
 func (s *State) importJob(j *Job, p Pull) {
 	if s.Imported == nil && s.Prior == nil {
 		return

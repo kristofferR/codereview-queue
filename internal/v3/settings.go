@@ -2,12 +2,14 @@ package v3
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -243,10 +245,11 @@ func (s *State) checkSettings(e Event) error {
 		if e.Rename.From == e.Rename.To {
 			return errors.New("that is its name already")
 		}
-		if err := s.checkSettled(e.Rename.To); err != nil {
+		if err := errors.Join(s.checkSettled(e.Rename.To), s.checkSettled(e.Rename.From)); err != nil {
 			return err
 		}
-		return s.checkSettled(e.Rename.From)
+		_, err := s.renamedJobs(e.Rename.From, e.Rename.To)
+		return err
 	case e.ReviewerEdit != nil:
 		p := s.withReviewer(*e.ReviewerEdit)
 		if err := s.validatePolicy(p); err != nil {
@@ -346,12 +349,6 @@ func (s *State) rename(from, to string) {
 		rules = append(rules, rule)
 	}
 	s.Policy.Rules = rules
-	for _, j := range s.Jobs {
-		if j.Pull.Repo == to {
-			j.Revision = s.Seq
-		}
-	}
-	s.moveJobs(from, to)
 	if s.renames == nil {
 		s.renames = map[string]string{}
 	}
@@ -362,47 +359,111 @@ func (s *State) rename(from, to string) {
 	}
 	s.renames[from] = to
 	delete(s.renames, to)
-	s.repolicy(from)
+	delete(s.repoPolicy, from)
+	s.moveJobs(from, to)
 	s.repolicy(to)
 }
 
-// moveJobs hands every pull request over to the new name and forgets the old
-// one, so another repository that takes it starts from nothing. Requests that
-// are still out keep their slots until their leases end.
+// moveJobs gives every pull request its new name, with claims, holds, history,
+// requests and reports. It goes through the snapshot, which holds everything
+// a restart needs, so nothing can be left behind for whatever takes the old
+// name. A pull request already read under the new name keeps that record.
 func (s *State) moveJobs(from, to string) {
-	if s.Prior == nil {
-		s.Prior = map[string]ImportedJob{}
+	n, err := s.renamedJobs(from, to)
+	if err != nil {
+		panic(err) // checkSettings has just done the same
 	}
-	moved := map[string]ImportedJob{}
-	for key, old := range s.Prior {
-		if repo, pr, _ := strings.Cut(key, "#"); repo == from {
-			moved[to+"#"+pr] = old
-			delete(s.Prior, key)
+	version := s.version
+	*s = *n.state()
+	s.version = version
+	for _, j := range s.Jobs {
+		if j.Pull.Repo == to {
+			j.Revision, j.Unverified = s.Seq, true // read it again under its new name
 		}
 	}
-	for key, j := range s.Jobs {
-		if j.Pull.Repo == from {
-			if now := Key(to, j.Pull.PR); j.Pull.Merged {
-				delete(moved, now) // done for good
-			} else {
-				moved[now] = s.handOver(j, moved[now])
+}
+
+func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
+	n, err := s.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	known, gone := map[string]bool{}, map[string]bool{}
+	for _, j := range n.Jobs {
+		known[j.Pull.Key()] = true
+	}
+	for _, j := range n.Jobs {
+		if j.Pull.Repo == from && known[Key(to, j.Pull.PR)] {
+			gone[j.Pull.Key()] = true
+		}
+	}
+	n.drop(gone)
+	// The copy keeps readers of the old state safe from the edits below.
+	data, err := json.Marshal(n)
+	if err != nil {
+		return nil, err
+	}
+	n = new(Snapshot)
+	if err := json.Unmarshal(data, n); err != nil {
+		return nil, err
+	}
+	v := reflect.ValueOf(n).Elem()
+	for i := range v.NumField() {
+		switch v.Type().Field(i).Name {
+		case "Imported", "Policy", "FleetRules", "Repos", "RepoPolicy", "Renames": // settings, moved by rename
+		default:
+			renameRefs(v.Field(i), from, to)
+		}
+	}
+	return n, n.Validate()
+}
+
+// renameRefs replaces a repository name, and pull request keys under it,
+// wherever they are a whole value or map key.
+func renameRefs(v reflect.Value, from, to string) {
+	now := func(s string) string {
+		if repo, pr, isKey := strings.Cut(s, "#"); repo == from {
+			if !isKey {
+				return to
 			}
-			delete(s.Jobs, key)
+			if _, err := strconv.Atoi(pr); err == nil {
+				return to + "#" + pr
+			}
 		}
+		return s
 	}
-	for key, old := range moved {
-		if _, known := s.Prior[key]; !known && s.Jobs[key] == nil {
-			s.Prior[key] = old
+	switch v.Kind() {
+	case reflect.String:
+		if s := now(v.String()); s != v.String() {
+			v.SetString(s)
 		}
-	}
-	maps.DeleteFunc(s.inFlight, func(r Request, end time.Time) bool { return r.Repo == from && end.IsZero() })
-	maps.DeleteFunc(s.pending, func(_ uint64, r Request) bool { return r.Repo == from })
-	maps.DeleteFunc(s.latestCommand, func(r Request, _ uint64) bool { return r.Repo == from })
-	maps.DeleteFunc(s.commands, func(_ uint64, c Command) bool { return c.Repo == from })
-	maps.DeleteFunc(s.receipts, func(_ string, r Receipt) bool { return r.Repo == from })
-	for i := range s.reports {
-		if s.reports[i].Grant.Repo == from {
-			s.reports[i].Grant.Repo = to // its summary comment is still there to edit
+	case reflect.Pointer:
+		if !v.IsNil() {
+			renameRefs(v.Elem(), from, to)
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				renameRefs(v.Field(i), from, to)
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			renameRefs(v.Index(i), from, to)
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			value := reflect.New(v.Type().Elem()).Elem()
+			value.Set(v.MapIndex(key))
+			renameRefs(value, from, to)
+			if key.Kind() == reflect.String && now(key.String()) != key.String() {
+				v.SetMapIndex(key, reflect.Value{})
+				key = reflect.ValueOf(now(key.String())).Convert(v.Type().Key())
+				if v.MapIndex(key).IsValid() {
+					continue // the new name has its own
+				}
+			}
+			v.SetMapIndex(key, value)
 		}
 	}
 }

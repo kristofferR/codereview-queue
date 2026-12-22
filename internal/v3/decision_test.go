@@ -532,12 +532,6 @@ func TestInvalidationRequiresCompleteObservation(t *testing.T) {
 	if _, changed := s.Observation(p, reviews); changed {
 		t.Fatal("identical verified observation was not skipped")
 	}
-	// The billing marker never reaches the journal, so it is not new evidence.
-	marked := slices.Clone(reviews)
-	marked[0].AccountOut = true
-	if _, changed := s.Observation(p, marked); changed {
-		t.Fatal("a marker the journal drops was journaled again on every refresh")
-	}
 }
 
 func TestSlotExpiresAfterDeadlineExemption(t *testing.T) {

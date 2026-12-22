@@ -48,33 +48,40 @@ func fleetSelections(policy v3.Policy, m *v3.Import, cfg crq.Config, repo string
 	return want
 }
 
-// fleetOutages are the out accounts of this writer's reviewers under the
-// owners of its repositories, keyed as the journal keys them.
-func fleetOutages(policy v3.Policy, m *v3.Import, st crq.State) map[string]v3.Outage {
+// fleetAccounts are the accounts of this writer's reviewers under the owners
+// of its repositories that are out, or have been and are back. They are keyed
+// as the journal keys them.
+func fleetAccounts(policy v3.Policy, m *v3.Import, st crq.State) map[string]v3.Outage {
 	owners := map[string]bool{}
 	for _, repo := range m.Repos {
 		owner, _, _ := strings.Cut(repo, "/")
 		owners[owner] = true
 	}
-	out := map[string]v3.Outage{}
-	for _, account := range crq.Accounts(st) {
-		if !owners[account.Account] {
-			continue
+	accounts := map[string]v3.Outage{}
+	add := func(login, owner string, o v3.Outage) {
+		if !owners[owner] {
+			return
 		}
 		for name, bot := range policy.Reviewers {
-			if bot.Login == "" || dialect.NormalizeBotName(strings.ToLower(bot.Login)) != dialect.NormalizeBotName(strings.ToLower(account.Login)) {
-				continue
+			if bot.Login != "" && dialect.NormalizeBotName(strings.ToLower(bot.Login)) == dialect.NormalizeBotName(strings.ToLower(login)) {
+				o.Reviewer, o.Owner = name, owner
+				accounts[o.Key()] = o
 			}
-			o := v3.Outage{Reviewer: name, Owner: account.Account, Since: account.Since.UTC(), Means: account.Means}
-			if account.Source == "manual" {
-				o.Manual = true
-			} else {
-				o.Evidence = account.Evidence
-			}
-			out[o.Key()] = o
 		}
 	}
-	return out
+	for _, back := range crq.AccountReturns(st) {
+		add(back.Login, back.Account, v3.Outage{Back: back.At})
+	}
+	for _, account := range crq.Accounts(st) {
+		o := v3.Outage{Since: account.Since.UTC(), Means: account.Means}
+		if account.Source == "manual" {
+			o.Manual = true
+		} else {
+			o.Evidence = account.Evidence
+		}
+		add(account.Login, account.Account, o)
+	}
+	return accounts
 }
 
 // followFleet brings the journal in line with the fleet record. Each change
@@ -111,20 +118,29 @@ func (c *control) followFleet(ctx context.Context) error {
 		for key := range s.Outages() {
 			keys = append(keys, key)
 		}
-		for key := range fleetOutages(s.Policy, a.scope, st) {
+		for key := range fleetAccounts(s.Policy, a.scope, st) {
 			keys = append(keys, key)
 		}
 	})
 	slices.Sort(keys)
 	for _, key := range slices.Compact(keys) {
-		err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			want, out := fleetOutages(s.Policy, a.scope, st)[key]
+		err := c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
+			want, known := fleetAccounts(s.Policy, a.scope, st)[key]
 			cur, was := s.Outages()[key]
+			owned := want.Owner + "/x"
 			switch {
-			case out && (!was || !sameOutage(cur, want)):
+			case known && want.Back.IsZero():
+				if was && sameOutage(cur, want) {
+					return v3.Event{}, errUnchanged
+				}
 				return v3.Event{Outage: &want}, nil
-			case !out && was:
-				return v3.Event{Outage: &v3.Outage{Reviewer: cur.Reviewer, Owner: cur.Owner}}, nil
+			case known && want.Back.After(s.AccountBack(want.Reviewer, owned)):
+				if want.Back.After(now) {
+					return v3.Event{}, errUnchanged // GitHub's clock is ahead
+				}
+				return v3.Event{Outage: &want}, nil
+			case was: // the fleet record no longer knows this account
+				return v3.Event{Outage: &v3.Outage{Reviewer: cur.Reviewer, Owner: cur.Owner, Back: now}}, nil
 			}
 			return v3.Event{}, errUnchanged
 		})

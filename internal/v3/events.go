@@ -142,9 +142,9 @@ type Review struct {
 	Body           string     `json:"body,omitempty"`
 	URL            string     `json:"url,omitempty"`
 	// AccountOut marks a check run saying the reviewer's account cannot
-	// review at all, such as a billing failure. Only the writer's account
-	// record reads it, so it is never journaled.
-	AccountOut bool `json:"-"`
+	// review at all, such as a billing failure. It stops counting once the
+	// account is back.
+	AccountOut bool `json:"account_out,omitempty"`
 }
 
 type Resolution struct {
@@ -217,6 +217,9 @@ type Round struct {
 	reviewed          bool
 	attempts          map[string]attempt
 	importRuns        []ImportedRun
+	// returned is when the writer learned that a reviewer's account was
+	// back, for each one that had not answered this round yet.
+	returned map[string]time.Time
 }
 
 type attempt struct {
@@ -237,6 +240,7 @@ type reviewUpdate struct {
 	since        time.Time
 	datedSummary bool
 	check        bool
+	accountOut   bool
 }
 
 func (u reviewUpdate) after(cutoff time.Time) bool {
@@ -281,7 +285,11 @@ func (s *State) reduce(req Request, a *attempt) {
 	var v verdict
 	var workerRunning, previousCompletion bool
 	after := s.Jobs[req.Key()].Rounds[req.Head].ConfirmationAfter
+	back := s.AccountBack(req.Reviewer, req.Repo)
 	for _, u := range a.updates {
+		if u.accountOut && !u.at.After(back) {
+			continue // the account has come back since
+		}
 		// Overlapping runs may finish out of order. An older one
 		// cannot settle a newer check that is still running.
 		if s.version >= 2 && v.result == "running" && !u.since.IsZero() && v.observed.After(u.since) {
@@ -421,12 +429,8 @@ func (j *Job) recorded(r Review) bool {
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
 	e := Event{Pull: &p, Version: JournalVersion}
-	live := slices.Clone(reviews)
-	for i := range live {
-		live[i].AccountOut = false // never journaled, so j.observed has lost it
-	}
 	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
-		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(live, j.observed)
+		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
@@ -498,7 +502,8 @@ type State struct {
 	latestCommand  map[Request]uint64
 	commentRetryAt time.Time // shared GitHub throttle, separate from vendor allowance
 	outages        map[string]Outage
-	fleetRules     map[string]bool // rule IDs accepted as fleet rules, from version 19
+	returns        map[string]time.Time // when each account last came back
+	fleetRules     map[string]bool      // rule IDs accepted as fleet rules, from version 19
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -510,7 +515,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -544,6 +549,9 @@ func (s *State) validatePolicy(p Policy) error {
 }
 
 func (s *State) validateReview(r Review, at time.Time, pull *Pull, snapshot bool, version uint8) error {
+	if r.AccountOut && (version < 20 || !snapshot || r.Result != "unavailable") {
+		return fmt.Errorf("an account failure needs an observed check run and journal version 20 or later")
+	}
 	if r.SummaryOnly && (!snapshot || r.Result != "notice" || r.CommentID <= 0) {
 		return fmt.Errorf("a summary-only plan requires an authenticated comment notice")
 	}
@@ -757,7 +765,7 @@ func (s *State) Check(e Event) error {
 			return s.checkV2Reconciliation(j, h)
 		}
 	case e.Outage != nil:
-		return s.checkOutage(*e.Outage, e.Version)
+		return s.checkOutage(*e.Outage, e.Version, e.At)
 	case e.RuleEdit != nil:
 		if e.RuleEdit.Set != nil {
 			if err := e.RuleEdit.Set.checkVersion(e.Version); err != nil {
@@ -1420,7 +1428,7 @@ func (s *State) acceptReview(r Review, external bool) {
 	// A same-second GitHub response may predate a live comment. It can
 	// surface findings but cannot certify or settle this command.
 	u := reviewUpdate{at: r.Observed, result: r.Result, github: external, since: since,
-		datedSummary: r.DatedSummary && r.Result == "clean", check: r.CheckID != ""}
+		datedSummary: r.DatedSummary && r.Result == "clean", check: r.CheckID != "", accountOut: r.AccountOut}
 	if c, ok := s.commands[a.handoff]; external && ok && !c.Unconfirmed() && !u.after(c.Outcome.CreatedAt) {
 		return
 	}

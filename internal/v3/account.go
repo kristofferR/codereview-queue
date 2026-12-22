@@ -26,6 +26,10 @@ type Outage struct {
 	Means string `json:"means,omitempty"`
 	// Evidence is the pull request whose notice marked it out.
 	Evidence string `json:"evidence,omitempty"`
+	// Back is when the account could review again. Nothing the reviewer said
+	// about its account up to then still counts, and a request it left
+	// unanswered is asked once more.
+	Back time.Time `json:"back,omitzero"`
 }
 
 func outageKey(reviewer, owner string) string { return reviewer + "/" + owner }
@@ -84,15 +88,30 @@ func (s *State) outage(reviewer, repo string) *Outage {
 	return nil
 }
 
-func (s *State) checkOutage(o Outage, version uint8) error {
+// AccountBack is when reviewer's account under repo's owner last came back.
+func (s *State) AccountBack(reviewer, repo string) time.Time {
+	return s.returns[outageKey(reviewer, repoOwner(repo))]
+}
+
+func (s *State) checkOutage(o Outage, version uint8, now time.Time) error {
 	if version < 19 {
 		return errors.New("reviewer accounts require journal version 19 or later")
 	}
 	if _, known := s.Policy.Reviewers[o.Reviewer]; !known || !ValidRepo(o.Owner+"/x") {
 		return errors.New("an account needs a known reviewer and a lowercase owner")
 	}
-	_, out := s.outages[o.Key()]
+	cur, out := s.outages[o.Key()]
+	if !o.Back.IsZero() {
+		// The writer may only learn of an outage once it is over.
+		if version < 20 || !o.Since.IsZero() || o.Manual || o.Means != "" || o.Evidence != "" ||
+			o.Back.After(now) || o.Back.Before(cur.Since) || !o.Back.After(s.returns[o.Key()]) {
+			return errors.New("a return needs journal version 20 and a new time after the outage began")
+		}
+		return nil
+	}
 	switch {
+	case o.Since.IsZero() && version >= 20:
+		return errors.New("an account that comes back needs the time it did")
 	case o.Since.IsZero() && (!out || o.Manual || o.Means != "" || o.Evidence != ""):
 		return errors.New("only an account that is out can come back")
 	case !o.Since.IsZero() && (o.Manual && o.Evidence != "" || strings.TrimSpace(o.Means) == ""):
@@ -107,10 +126,65 @@ func (s *State) acceptOutage(o Outage) {
 	} else {
 		s.outages[o.Key()] = o
 	}
+	if !o.Back.IsZero() {
+		s.returns[o.Key()] = o.Back
+	}
 	for _, j := range s.Jobs {
-		if repoOwner(j.Pull.Repo) == o.Owner {
-			s.activate(j)
+		if repoOwner(j.Pull.Repo) != o.Owner {
+			continue
 		}
+		if !o.Back.IsZero() {
+			s.askAgain(j, o.Reviewer, o.Back)
+		}
+		s.activate(j)
+	}
+}
+
+// askAgain reopens reviewer's part of the current round if its account came
+// back before it answered. Its response window starts over, because it could
+// not have used the old one.
+func (s *State) askAgain(j *Job, reviewer string, back time.Time) {
+	round := j.Rounds[j.Pull.Head]
+	mode := s.Policy.resolve(j.Pull, s.Now).reviewers[reviewer].Mode
+	if j.Pull.Closed || round == nil || mode == "" || mode == "off" || !round.attempts[reviewer].current.answered.IsZero() {
+		return
+	}
+	if round.returned == nil {
+		round.returned = map[string]time.Time{}
+	}
+	round.returned[reviewer] = s.Now
+	// A refused request waits for the pull request to change. This is one.
+	j.Revision = s.Seq
+	s.retireUnanswered(j, reviewer, back)
+}
+
+// retireUnanswered gives up on a request from before the account came back.
+// The account could not review when it arrived, and nobody promises to pick
+// it up later. Its charge stays.
+func (s *State) retireUnanswered(j *Job, reviewer string, back time.Time) {
+	req := Request{j.Pull.Target, reviewer}
+	round := j.Rounds[req.Head]
+	a := round.attempts[reviewer]
+	last, queued := s.commands[s.latestCommand[req]] // a silent request may have had a second comment
+	if reviewEvidence(a.current) || queued && (last.Unconfirmed() || last.Outcome.CreatedAt.After(back)) || a.requested.After(back) {
+		return
+	}
+	for id, pending := range s.pending {
+		if pending == req {
+			delete(s.pending, id)
+		}
+	}
+	delete(s.inFlight, req)
+	a.requested = time.Time{}
+	s.reduce(req, &a)
+	round.attempts[reviewer] = a
+}
+
+// settleReturned finishes what askAgain had to leave alone: a command still
+// being sent, or whose reply was lost, when the reviewer's account came back.
+func (s *State) settleReturned(j *Job, c Command) {
+	if j.Pull.Head == c.Head && c.ReservedAt.Before(j.Rounds[c.Head].returned[c.Reviewer]) {
+		s.retireUnanswered(j, c.Reviewer, s.AccountBack(c.Reviewer, c.Repo))
 	}
 }
 

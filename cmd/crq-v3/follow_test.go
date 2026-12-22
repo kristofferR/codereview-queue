@@ -141,6 +141,26 @@ func TestWriterFollowsTheFleetRecord(t *testing.T) {
 	if g := greptileStatus(); g.Status == "waived" || g.Account != nil {
 		t.Fatalf("a restored account is still waived: %+v", g)
 	}
+	var seq uint64
+	c.store.Read(func(s *v3.State) {
+		if s.AccountBack("greptile", "o/r").Before(at) {
+			t.Fatal("the writer did not journal the return")
+		}
+		seq = s.Seq
+	})
+	// Later answers move the fleet record on, not the moment of return.
+	if _, err := f.store.Update(ctx, func(st *crq.State) error {
+		st.NoteCoAnswerSeen(greptile, "o/other", 3, time.Now().UTC().Add(-time.Millisecond))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	follow()
+	c.store.Read(func(s *v3.State) {
+		if s.Seq != seq {
+			t.Fatal("an ordinary answer was journaled as another return")
+		}
+	})
 	if st, err := f.load(ctx); err != nil || func() bool { _, out := st.AccountOut(greptile, "o/r"); return out }() {
 		t.Fatal("an old notice marked the account out again", err)
 	}

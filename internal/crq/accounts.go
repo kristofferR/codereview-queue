@@ -96,6 +96,26 @@ func Accounts(st State) []AccountView {
 	return out
 }
 
+// AccountReturn is a reviewer account that was out and can review again.
+type AccountReturn struct {
+	Login   string
+	Account string
+	At      time.Time
+}
+
+// AccountReturns lists every account that has been out and is back.
+func AccountReturns(st State) []AccountReturn {
+	var back []AccountReturn
+	for _, login := range mapKeys(st.CoUnable) {
+		for _, owner := range mapKeys(st.CoUnable[login]) {
+			if at := st.CoUnable[login][owner].Back(); !at.IsZero() {
+				back = append(back, AccountReturn{Login: login, Account: owner, At: at.UTC()})
+			}
+		}
+	}
+	return back
+}
+
 func mapKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

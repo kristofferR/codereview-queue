@@ -757,6 +757,28 @@ func TestClearingTheLastKnownFieldKeepsACarriedMember(t *testing.T) {
 
 // A note a newer binary wrote with an extra member keeps it through this
 // binary's read and write, as every record nested in State must.
+// Only a moment that stays put may say when an account came back.
+// AnsweredAt moves with every answer.
+func TestCoUnableNoteBack(t *testing.T) {
+	at := time.Date(2026, 12, 19, 15, 0, 0, 0, time.UTC)
+	hour := func(n int) time.Time { return at.Add(time.Duration(n) * time.Hour) }
+	for name, tc := range map[string]struct {
+		note CoUnableNote
+		want time.Time
+	}{
+		"still out":                 {CoUnableNote{At: at}, time.Time{}},
+		"never out":                 {CoUnableNote{AnsweredAt: at}, time.Time{}},
+		"recorded":                  {CoUnableNote{At: at, BackAt: hour(1), AnsweredAt: hour(9)}, hour(1)},
+		"restored by an old binary": {CoUnableNote{At: at, RestoredAt: hour(2), AnsweredAt: hour(9)}, hour(2)},
+		"answered to an old binary": {CoUnableNote{At: at, AnsweredAt: hour(9)}, at},
+		"an earlier outage":         {CoUnableNote{At: at, BackAt: hour(-5), AnsweredAt: hour(9)}, at},
+	} {
+		if got := tc.note.Back(); !got.Equal(tc.want) {
+			t.Errorf("%s: back at %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
 func TestCoUnableNoteKeepsUnknownMembers(t *testing.T) {
 	foreign := `{"co_unable": {"greptile-apps": {"o": {
 	  "at": "2026-11-27T10:05:00Z", "repo": "o/r", "pr": 7, "future_note_flag": {"tier": "apex"}

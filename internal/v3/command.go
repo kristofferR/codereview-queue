@@ -351,6 +351,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 			s.commentRetryAt = *r.RetryAt
 		}
 		delete(s.pending, c.Handoff)
+		s.settleReturned(s.Jobs[req.Key()], c)
 		return
 	}
 	if first {
@@ -370,6 +371,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 		// The two comments ask for one review. Keep the original slot,
 		// answer cutoff and any evidence that raced this delivery.
 		delete(s.pending, c.Handoff)
+		s.settleReturned(j, c)
 		j.Revision = s.Seq
 		return
 	}
@@ -399,6 +401,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 	round.attempts[req.Reviewer] = a
 	s.settlePrior(j)
 	s.settleDeliveredRefusal(j, c)
+	s.settleReturned(j, c)
 	j.Revision = s.Seq
 }
 

@@ -68,7 +68,7 @@ func (t trigger) prior(j Job, v github.DispatchView) Result {
 	}
 	for _, c := range v.Comments {
 		command, suffix, tagged := strings.Cut(strings.TrimSpace(c.Body), "\n\n")
-		if !j.fresh(c.CreatedAt) || j.RetryOf != nil && c.ID == j.RetryOf.Outcome.CommentID {
+		if !j.fresh(c.CreatedAt) || !c.CreatedAt.After(j.AccountBack) || j.RetryOf != nil && c.ID == j.RetryOf.Outcome.CommentID {
 			continue
 		}
 		if j.RetryOf != nil && !c.Bot && dialect.V3CompetingRequest(t.source.Login, c.Body) {
@@ -205,6 +205,9 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 		case !r.Unbound && r.Observed.After(answered):
 			answered = r.Observed
 		case r.Result == "notice" && j.fresh(r.Observed) && !r.Observed.Before(v.CommittedAt):
+			if dialect.V3AccountOut(j.ReviewerConfig.Login, r.Body) && !r.Observed.After(j.AccountBack) {
+				continue // the account has come back since
+			}
 			if j.RetryOf != nil && dialect.IsCodexReviewError(r.Body) && !dialect.IsCodexUsageLimit(r.Body) {
 				continue // only the original silence timer can authorize the retry
 			}
@@ -226,7 +229,7 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 	}
 	// GitHub timestamps are only precise to the second. A command created
 	// inside the cutoff second cannot be proven fresh on recovery.
-	if !j.fresh(now.Truncate(time.Second)) {
+	if second := now.Truncate(time.Second); !j.fresh(second) || !second.After(j.AccountBack) {
 		next := now.Truncate(time.Second).Add(time.Second)
 		return Result{Status: Blocked, RetryAt: &next, Reason: "waiting for a distinct command timestamp"}
 	}

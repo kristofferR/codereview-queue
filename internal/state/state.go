@@ -1585,6 +1585,9 @@ type CoUnableNote struct {
 	Reason     string    `json:"reason,omitempty"`
 	RestoredAt time.Time `json:"restored_at,omitempty"`
 	RestoredBy string    `json:"restored_by,omitempty"`
+	// BackAt is when the account last came back: the first answer after the
+	// notice, or a person's word. AnsweredAt keeps moving after that.
+	BackAt time.Time `json:"back_at,omitempty"`
 
 	// unknown carries members a newer binary added inside a note; "co_unable"
 	// is a member this binary recognises, so the State carrier cannot.
@@ -1593,6 +1596,21 @@ type CoUnableNote struct {
 
 // Unable reports whether the account is out: nothing has brought it back since.
 func (n CoUnableNote) Unable() bool { return n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) }
+
+// Back is when an account that has been out came back, or zero. An older
+// writer does not record the moment, and a notice read after a newer answer
+// never marked the account out. The account outlived that notice either way.
+func (n CoUnableNote) Back() time.Time {
+	switch {
+	case n.At.IsZero() || n.Unable():
+		return time.Time{}
+	case n.BackAt.After(n.At):
+		return n.BackAt
+	case n.RestoredAt.After(n.At):
+		return n.RestoredAt
+	}
+	return n.At
+}
 
 // Evidence names the notice that marked the account out, or "" when a
 // person did.
@@ -1659,7 +1677,7 @@ func (s *State) RestoreAccount(login, owner, by string, now time.Time) bool {
 	if !ok || !cur.Unable() || !now.After(cur.At) {
 		return false
 	}
-	cur.RestoredAt, cur.RestoredBy = now.UTC(), by
+	cur.RestoredAt, cur.RestoredBy, cur.BackAt = now.UTC(), by, now.UTC()
 	s.CoUnable[login][owner] = cur
 	s.askAgain(login, owner, "", now)
 	return true
@@ -1713,6 +1731,9 @@ func (s *State) NoteCoAnswerSeen(login, repo string, pr int, at time.Time) bool 
 	}
 	out := cur.Unable()
 	cur.AnsweredAt = at.UTC()
+	if out && !cur.Unable() {
+		cur.BackAt = cur.AnsweredAt
+	}
 	s.CoUnable[login][owner] = cur
 	if out && !cur.Unable() {
 		s.askAgain(login, owner, Key(repo, pr), at)

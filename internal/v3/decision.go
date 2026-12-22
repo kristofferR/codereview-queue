@@ -179,7 +179,7 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		if s.Native() {
 			// As for a command, a reviewer still owed an answer can work
 			// while another one's findings wait for a fix.
-			if owner := s.workOwner(j.Pull); owner != nil && (owner.Runner != "manual" || owner.Target != j.Pull.Target) {
+			if !s.mayAsk(j) {
 				continue
 			}
 			if d := s.reviewDecision(j, now, used); d.Action != "review" && d.Action != "fix" || !d.ready(name) {

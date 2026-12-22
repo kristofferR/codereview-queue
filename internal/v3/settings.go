@@ -263,12 +263,16 @@ func (s *State) checkSettled(repo string) error {
 
 // tier orders rules from the widest scope to the narrowest. A rule for one
 // pull request beats one for its label, which beats its repository's, no
-// matter which was added last.
+// matter which was added last. A label in one repository beats that label
+// everywhere.
 func (s Scope) tier() int {
+	picky := s.Stack != "" || s.Label != "" || s.Branch != "" || s.Author != ""
 	switch {
 	case len(s.PRs) > 0:
+		return 4
+	case picky && s.Repo != "":
 		return 3
-	case s.Stack != "" || s.Label != "" || s.Branch != "" || s.Author != "":
+	case picky:
 		return 2
 	case s.Repo != "":
 		return 1
@@ -345,11 +349,15 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 func (s *State) nativeStart(j *Job, at time.Time, e effective) time.Time {
 	var first time.Time
 	stage := -1
+	used := s.occupied(at)
 	for name, sel := range e.reviewers {
 		if sel.Mode != "required" || s.outage(name, j.Pull.Repo) != nil || stage >= 0 && sel.Stage > stage {
 			continue
 		}
 		until := s.availableAt(name)
+		if n := s.Policy.Reviewers[name].Slots; n > 0 && used[name].count >= n && used[name].until.After(until) {
+			until = used[name].until
+		}
 		if until.Before(at) {
 			until = at
 		}
@@ -397,7 +405,7 @@ func (s *State) noteAccounts(p Pull, reviews []Review) {
 		switch {
 		case !out && notice.After(answer) && notice.After(s.returns[key]):
 			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Since: notice, Evidence: p.Key()})
-		case out && answer.After(cur.Since) && answer.After(notice):
+		case out && !answer.Before(cur.Since) && !answer.Before(notice): // an answer wins a tie
 			s.acceptOutage(Outage{Reviewer: name, Owner: owner, Back: answer})
 		}
 	}

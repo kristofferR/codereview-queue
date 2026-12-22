@@ -191,6 +191,20 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 	return c.Outcome
 }
 
+// mayAsk reports a pull request whose current commit can be sent to a
+// reviewer now: verified, open to review, and not reserved by an unattended
+// fix or a report. A person fixing it does not stop a review.
+func (s *State) mayAsk(j *Job) bool {
+	p := j.Pull
+	if !s.Owns(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
+		j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
+		j.Rounds[p.Head].repeatedDismissal || s.PendingReport(p.Key()) != nil {
+		return false
+	}
+	owner := s.workOwner(p)
+	return owner == nil || owner.Runner == "manual" && owner.Target == p.Target
+}
+
 // A required stage may still need dispatch while another reviewer's
 // findings await a fix. Optional commands never start a round by themselves.
 func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetry bool) *Command {
@@ -213,12 +227,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 	var first *Command
 	for _, j := range s.Jobs {
 		p := j.Pull
-		if !s.Owns(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
-			j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
-			j.Rounds[p.Head].repeatedDismissal || s.PendingReport(p.Key()) != nil || first != nil && !s.ahead(j, first.Target) {
-			continue
-		}
-		if owner := s.workOwner(p); owner != nil && (owner.Runner != "manual" || owner.Target != p.Target) {
+		if !s.mayAsk(j) || first != nil && !s.ahead(j, first.Target) {
 			continue
 		}
 		d := s.reviewDecision(j, now, used)

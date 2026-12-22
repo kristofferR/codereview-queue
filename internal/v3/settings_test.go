@@ -47,6 +47,7 @@ func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
 	j, p := nativeJournal(t)
 	j.record(
 		set(Rule{ID: "these", Scope: Scope{Repo: "o/r", PRs: []int{1}}, Reviewers: map[string]Selection{"cubic": gate}}),
+		set(Rule{ID: "own-docs", Scope: Scope{Repo: "o/two", Label: "docs"}, Reviewers: map[string]Selection{"cubic": gate}}),
 		set(Rule{ID: "docs", Scope: Scope{Label: "docs"}, Reviewers: map[string]Selection{"rabbit": {Mode: "off"}, "cubic": {Mode: "off"}}}),
 		set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate, "cubic": {Mode: "optional"}}}),
 	)
@@ -54,7 +55,9 @@ func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
 	docs.PR, docs.Labels = 2, []string{"Docs"}
 	other := p
 	other.Repo, other.PR, other.HeadRepo = "o/two", 3, "o/two"
-	j.record(Event{Pull: &docs, Snapshot: true}, Event{Pull: &other, Snapshot: true})
+	own := other
+	own.PR, own.Labels = 4, []string{"docs"}
+	j.record(Event{Pull: &own, Snapshot: true}, Event{Pull: &docs, Snapshot: true}, Event{Pull: &other, Snapshot: true})
 	for _, s := range j.both() {
 		for _, tc := range []struct {
 			pull Pull
@@ -63,6 +66,7 @@ func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
 			{p, "codex:required cubic:required rabbit:required"},
 			{docs, "codex:required"},
 			{other, "codex:required"},
+			{own, "codex:required cubic:required"},
 		} {
 			d, err := s.Why(tc.pull.Repo, tc.pull.PR, s.Now)
 			if err != nil || modes(d) != tc.want {
@@ -73,7 +77,7 @@ func TestNarrowerRulesWinWhateverTheirAge(t *testing.T) {
 		for _, r := range s.Policy.Rules {
 			order = append(order, r.ID)
 		}
-		if !slices.Equal(order, []string{"all", "repo", "docs", "these"}) {
+		if !slices.Equal(order, []string{"all", "repo", "docs", "own-docs", "these"}) {
 			t.Fatal("rules are not in order of scope", order)
 		}
 	}
@@ -278,6 +282,22 @@ func TestAccountStatusIgnoresReadingOrder(t *testing.T) {
 			t.Fatalf("reading in the order %v lost the newest notice", order)
 		}
 	}
+	for _, order := range [][]int{{30, -30}, {-30, 30}} {
+		j, p := nativeJournal(t)
+		j.at = time.Hour
+		for i, m := range order {
+			pull := p
+			pull.PR = i + 1
+			r := Review{Request: Request{pull.Target, "cubic"}, Result: "clean", Observed: at(30)}
+			if m > 0 {
+				r.Unbound, r.Result, r.Notice, r.AccountOut = true, "notice", "out of credits", true
+			}
+			j.record(Event{Pull: &pull, Snapshot: true, Reviews: []Review{r}})
+		}
+		if j.s.outage("cubic", "o/r") != nil {
+			t.Fatalf("reading in the order %v decided a tie", order)
+		}
+	}
 }
 
 func TestManualVerdictsNeverReachALiveWriter(t *testing.T) {
@@ -301,6 +321,22 @@ func TestRoundWaitsForItsFirstStage(t *testing.T) {
 	d := why(t, j.s, next.Target, until.Add(29*time.Minute), "review")
 	if reviewer(d, "rabbit").Status != "ready" || d.Deadline == nil || !d.Deadline.Equal(until.Add(30*time.Minute)) {
 		t.Fatal("a later stage spent the window of a reviewer nobody could ask", d.Deadline, d.Reviewers)
+	}
+}
+
+func TestRoundWaitsForAFreeSlot(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "rabbit": gate}}))
+	req := Request{p.Target, "rabbit"}
+	j.record(Event{Reserve: &req})
+	sent := j.s.Now
+	j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: 5, CreatedAt: sent, Actor: "me"}})
+	next := p
+	next.PR = 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	d := why(t, j.s, next.Target, sent.Add(20*time.Minute), "review")
+	if d.Deadline == nil || d.Deadline.Before(sent.Add(45*time.Minute)) {
+		t.Fatal("waiting for a slot used up the response window", d.Deadline)
 	}
 }
 
@@ -347,6 +383,12 @@ func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
 	j.record(Event{Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "mac", Runner: "manual"}})
 	if j.s.Next("local", j.s.Now) == nil {
 		t.Fatal("a person fixing the same pull request stopped the review")
+	}
+	behind := p
+	behind.Behind, behind.Merge = true, "fix"
+	j.record(Event{Pull: &behind, Snapshot: true})
+	if j.s.Next("local", j.s.Now) != nil {
+		t.Fatal("asked for a review of a branch that needs an update first")
 	}
 }
 

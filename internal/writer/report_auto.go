@@ -31,7 +31,7 @@ var defaultReportPace = reportPace{interval: 2 * time.Minute, settle: 3 * time.S
 // already match GitHub, and how long to leave a failing PR alone.
 type reportKeeper struct {
 	reportPace
-	settled map[string]string // PR key to the view that needed no write
+	settled map[string]string // PR key to the state that needed no write
 	failed  map[string]reportFailure
 }
 
@@ -43,8 +43,10 @@ type reportFailure struct {
 type reportJob struct {
 	v3.Target
 	view    string
+	state   string // the view, and whether a comment waits to be folded away
 	pending string // digest of an action without a known outcome
 	last    time.Time
+	edit    time.Time // when the summary may change again
 }
 
 func (k *reportKeeper) fail(job reportJob, now time.Time) {
@@ -70,6 +72,7 @@ func (k *reportKeeper) next(s *v3.State, now time.Time, adjust report.Adjust) *r
 		if last.ReportedAt.After(job.last) {
 			job.last = last.ReportedAt
 		}
+		job.edit = job.last.Add(k.interval)
 		if pending != nil {
 			if pending.Auto {
 				job.pending = pending.Digest
@@ -77,15 +80,20 @@ func (k *reportKeeper) next(s *v3.State, now time.Time, adjust report.Adjust) *r
 			}
 			continue
 		}
-		if !j.VerifiedHead() || p.ObservationOnly || published && now.Before(job.last.Add(k.interval)) ||
-			s.ReportSummaryID(key) == 0 && (p.Closed || p.Draft || p.SkipReason != "") ||
+		done := published && last.Outcome.Status == report.Confirmed
+		tidy := done && s.CleanupDue(key, now)
+		if !j.VerifiedHead() || p.ObservationOnly || s.ReportSummaryID(key) == 0 && (p.Closed || p.Draft || p.SkipReason != "") ||
 			// Nothing observes a closed PR again after its last report.
-			p.Closed && last.Outcome != nil && last.Outcome.Status == report.Confirmed && last.JobRevision == j.Revision {
+			p.Closed && done && last.JobRevision == j.Revision && !tidy {
 			continue
 		}
 		var err error
-		if job.view, err = report.View(s, p.Repo, p.PR, now, adjust); err != nil || job.view == k.settled[key] ||
-			last.Grant.View == job.view && last.Outcome.Status == report.Confirmed {
+		if job.view, err = report.View(s, p.Repo, p.PR, now, adjust); err != nil {
+			continue
+		}
+		done = done && last.Grant.View == job.view
+		job.state = fmt.Sprint(job.view, tidy)
+		if job.state == k.settled[key] || done && !tidy || !done && published && now.Before(job.edit) {
 			continue
 		}
 		due = append(due, job)
@@ -150,13 +158,18 @@ func (c *control) keepReport(parent context.Context, client github.ReportClient,
 	}
 	p, actions, err := c.prepareReport(ctx, client, job.Target, true)
 	if len(actions) == 0 && (err == nil || errors.Is(err, report.ErrSummary)) {
-		k.settled[key] = job.view
+		k.settled[key] = job.state
 		delete(k.failed, key)
 		return err
 	}
 	if err != nil {
 		k.fail(job, time.Now())
 		return err
+	}
+	if a := actions[0]; a.CommentID == 0 && time.Now().Before(job.edit) {
+		// It came to fold a comment away, but the text changed as well.
+		k.failed[key] = reportFailure{until: job.edit}
+		return nil
 	}
 	view, err := c.applyReport(ctx, client, p, actions[0])
 	return k.outcome(job, view, err)

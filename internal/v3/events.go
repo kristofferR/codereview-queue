@@ -802,7 +802,7 @@ func (s *State) Check(e Event) error {
 		if e.Version < 21 && (e.Report.Auto || e.Report.View != "") {
 			return fmt.Errorf("automatic reports require journal version 21 or later")
 		}
-		return s.checkReport(*e.Report, e.At, 0)
+		return s.checkReport(*e.Report, e.At, 0, e.Version)
 	case e.Reported != nil:
 		return s.checkReported(*e.Reported, e.At, e.Version)
 	case e.Merge != nil:

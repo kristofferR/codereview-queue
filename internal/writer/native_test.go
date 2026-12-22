@@ -393,12 +393,13 @@ func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
 		{"add o/r --keep-requests", "autofix squash keep"},
 		{"add o/r --commands", "autofix squash keep commands"},
 		{"add o/r --auto-report", "autofix squash keep commands report"},
-		{"add o/r", "autofix squash keep commands report"},
-		{"add o/r --autofix=false", "squash keep commands report"},
-		{"add o/r --merge off", "keep commands report"},
-		{"add o/r --merge rebase --auto-report=false", "rebase keep commands"},
+		{"add o/r --auto-cleanup", "autofix squash keep commands report fold"},
+		{"add o/r", "autofix squash keep commands report fold"},
+		{"add o/r --autofix=false", "squash keep commands report fold"},
+		{"add o/r --merge off", "keep commands report fold"},
+		{"add o/r --merge rebase --auto-report=false --auto-cleanup=false", "rebase keep commands"},
 		{"add o/r --keep-requests=false --commands=false", "rebase"},
-		{"add o/r --keep-requests --commands --auto-report", "rebase keep commands report"},
+		{"add o/r --keep-requests --commands --auto-report --auto-cleanup", "rebase keep commands report fold"},
 		{"remove o/r --reason later", ""},
 		{"add o/r", ""}, // starts over after a removal
 	} {
@@ -406,7 +407,7 @@ func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
 		c.store.Read(func(s *v3.State) {
 			r, _ := s.RepoSettings("o/r")
 			got := []string{r.Merge}
-			for name, on := range map[string]bool{"autofix": r.Autofix, "keep": r.KeepRequests, "commands": r.Commands, "report": r.AutoReport} {
+			for name, on := range map[string]bool{"autofix": r.Autofix, "keep": r.KeepRequests, "commands": r.Commands, "report": r.AutoReport, "fold": r.AutoCleanup} {
 				if on {
 					got = append(got, name)
 				}

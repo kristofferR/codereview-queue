@@ -264,6 +264,7 @@ func TestPlanWaitsForCompletePublishedArchive(t *testing.T) {
 		t.Fatalf("initial proposal: %#v, %v", p, err)
 	}
 	live.SummaryID = 100
+	body0 := p.Body
 	live.Comments = []Comment{{ID: 100, Author: live.Actor, Body: p.Body}, {ID: 101, Author: "other", Body: p.Body}}
 	for i, name := range []string{"one", "two", "three", "human", "one", "one"} {
 		id := int64(i + 1)
@@ -283,8 +284,32 @@ func TestPlanWaitsForCompletePublishedArchive(t *testing.T) {
 	}
 	live.Comments[0].Body = p.Body
 	p, err = Plan(s, live, s.Now.Add(time.Second))
-	if err != nil || p.Action != "unchanged" || !slices.Equal(p.Cleanup, []Cleanup{{1, "minimize"}}) {
+	if err != nil || p.Action != "unchanged" || !slices.Equal(p.Cleanup, []Cleanup{{1, "minimize"}, {2, "minimize"}}) {
 		t.Fatalf("unexpected cleanup: %#v, %v", p, err)
+	}
+	// Automatic reports without automatic cleanup archive nothing new by
+	// themselves. They keep what is there, and approving by hand still works.
+	native, policy := v3.New(), s.Policy
+	seen := []v3.Review{}
+	for i, name := range []string{"one", "two"} {
+		seen = append(seen, v3.Review{Request: v3.Request{Target: target, Reviewer: name}, CommentID: int64(i + 1), Result: "clean", Body: "Archived", Observed: s.Now})
+	}
+	for _, e := range []v3.Event{{Policy: &policy}, {Repo: &v3.RepoSettings{Repo: target.Repo, AutoReport: true}},
+		{Pull: &v3.Pull{Target: target, Merge: "ready"}, Snapshot: true, Reviews: seen}} {
+		e.Version, native.Now = v3.JournalVersion, s.Now
+		record(t, native, e)
+	}
+	byHand, bySelf := live, live
+	bySelf.Auto = true
+	hand, err := Plan(native, byHand, native.Now)
+	self, selfErr := Plan(native, bySelf, native.Now)
+	if err != nil || selfErr != nil || len(hand.Cleanup) != 2 || self.Action != Unchanged || len(self.Cleanup) != 0 || hand.View != self.View {
+		t.Fatalf("by hand %+v, %v\nby itself %+v, %v", hand, err, self, selfErr)
+	}
+	bySelf.Comments = slices.Clone(live.Comments)
+	bySelf.Comments[0].Body = body0
+	if self, err = Plan(native, bySelf, native.Now); err != nil || strings.Contains(self.Body, "<pre>") {
+		t.Fatalf("archived a comment that stays: %v\n%s", err, self.Body)
 	}
 
 	for name, mutate := range map[string]func(*Snapshot){
@@ -324,7 +349,7 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 	}
 	live.Comments = append(live.Comments, Comment{ID: 10, Author: live.Actor, Body: body})
 	p, err := Plan(s, live, s.Now)
-	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}}) {
+	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}, {2, "minimize"}}) {
 		t.Fatalf("only the old head's evidence can be deleted, got %+v, %v", p.Cleanup, err)
 	}
 	// After another push the same summary can still carry a once-per-PR
@@ -339,7 +364,7 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, err = Plan(s, live, s.Now)
-	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}}) {
+	if err != nil || !slices.Equal(p.Cleanup, []Cleanup{{1, "delete"}, {2, "minimize"}}) {
 		t.Fatalf("the second comment still answers this PR, got %+v, %v", p.Cleanup, err)
 	}
 }

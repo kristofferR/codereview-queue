@@ -57,7 +57,16 @@ func Summary(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) 
 }
 
 func preview(s *v3.State, d v3.Decision) string {
-	return render(s, d, Snapshot{}, nil, v3.CleanupCandidates(d, s.Jobs[d.Pull.Key()], s.Policy))
+	return render(s, d, Snapshot{}, nil, automatic(s, d))
+}
+
+// automatic leaves out the comments an automatic report may not fold away. It
+// does not archive them either. A person can still approve each by hand.
+func automatic(s *v3.State, d v3.Decision) map[int64]v3.CleanupCandidate {
+	if repo := d.Pull.Repo; s.AutoReports(repo) && !s.AutoCleanup(repo) {
+		return nil
+	}
+	return s.CleanupCandidates(d)
 }
 
 // View identifies what Summary shows, to notice a change without reading

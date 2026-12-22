@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -370,6 +371,112 @@ func TestEarlierReportsStillHoldBackReviews(t *testing.T) {
 		apply(t, s, Event{Version: version, Report: &g})
 		if held := s.NextCommand("bot", s.Now) == nil; held != (version == 20) {
 			t.Errorf("version %d held back a review: %t", version, held)
+		}
+	}
+}
+
+func TestOnlyFinishedCommentsAreFoldedAway(t *testing.T) {
+	j, p := nativeJournal(t)
+	set := func(name, cleanup string) Event {
+		cfg := j.s.Policy.Reviewers[name]
+		cfg.Cleanup = cleanup
+		return Event{ReviewerEdit: &ReviewerEdit{Name: name, Set: cfg}}
+	}
+	j.refuses(Event{Repo: &RepoSettings{Repo: p.Repo, AutoCleanup: true}}, "needs auto_report")
+	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true, AutoCleanup: true}}, set("codex", "delete"), set("cubic", "minimize"))
+	comment := func(name string, id int64, body string, findings ...Finding) Review {
+		r := Review{Request: Request{p.Target, name}, Result: "clean", CommentID: id, Body: body, Observed: j.s.Now}
+		if len(findings) > 0 {
+			r.Result, r.Findings = "findings", findings
+		}
+		return r
+	}
+	want := func(actions map[int64]string) {
+		t.Helper()
+		// Trimming drops the text of a closed PR. What was not folded away by
+		// then stays, so leave the trimmed state out.
+		for _, s := range j.both()[:2] {
+			got := map[int64]string{}
+			d, err := s.Why(p.Repo, p.PR, s.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for id, c := range s.CleanupCandidates(d) {
+				got[id] = c.Action
+			}
+			if !maps.Equal(got, actions) || s.CleanupDue(p.Key(), s.Now) != (len(actions) > 0) {
+				t.Fatalf("got %v (due %t), want %v", got, s.CleanupDue(p.Key(), s.Now), actions)
+			}
+		}
+	}
+	p.Merge = "wait"
+	first := []Review{comment("codex", 1, "receipt"), comment("codex", 2, "status, commit 1"), comment("rabbit", 3, "walkthrough"),
+		comment("cubic", 4, "open problem", Finding{ID: "comment:4", Title: "open problem"}), comment("cubic", 5, "settled problem", Finding{ID: "comment:5", Title: "gone", Head: p.Head})}
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: first})
+	want(map[int64]string{}) // the round still runs, all of it is current
+
+	p.Head = strings.Repeat("e", 40)
+	second := comment("codex", 2, "status, commit 2")
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{second}})
+	want(map[int64]string{1: "delete", 5: "minimize"})
+
+	// Nothing moves under a review, a hold or a draft.
+	req := Request{p.Target, "cubic"}
+	j.record(Event{RuleEdit: &RuleEdit{ID: "cubic", Set: &Rule{ID: "cubic", Scope: Scope{Repo: p.Repo}, Reviewers: map[string]Selection{"cubic": gate}}}}, Event{Reserve: &req})
+	if j.s.CleanupDue(p.Key(), j.s.Now) {
+		t.Fatal("tidied up while a reviewer was being asked")
+	}
+	j.record(Event{Delivery: &Delivery{Handoff: j.s.latestCommand[req], Status: "posted", CommentID: 90, Actor: "owner", CreatedAt: j.s.Now}}, Event{Tick: true})
+	answer := comment("cubic", 6, "all good")
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{second, answer}}, Event{Resolve: &Resolution{Target: p.Target, ID: "comment:4", Reason: "settled"}}, Event{Hold: &Hold{Target: p.Target, Reason: "wait"}})
+	if j.s.CleanupDue(p.Key(), j.s.Now) {
+		t.Fatal("tidied up on a held pull request")
+	}
+	j.record(Event{Hold: &Hold{Target: p.Target, Release: true}})
+	p.Closed = true
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{second, answer}})
+	want(map[int64]string{1: "delete", 2: "minimize", 4: "minimize", 5: "minimize", 6: "minimize"})
+
+	g := approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "delete", Actor: "owner", SummaryID: 9, BodyDigest: reportHash("report"),
+		CommentID: 1, BotLogin: "codex[bot]", BotDigest: reportHash("receipt"), Auto: true})
+	for _, edit := range []func(*ReportGrant){
+		func(g *ReportGrant) { g.CommentID, g.BotDigest = 2, reportHash("status, commit 2") }, // may only be minimized
+		func(g *ReportGrant) {
+			g.CommentID, g.BotLogin, g.BotDigest = 3, "rabbit[bot]", reportHash("walkthrough")
+		},
+	} {
+		bad := g
+		edit(&bad)
+		bad = approvedReport(j.s, bad)
+		j.refuses(Event{Report: &bad}, "cleanup requires")
+	}
+	j.record(Event{Report: &g}, Event{Reported: &ReportOutcome{Receipt: j.s.Seq + 1, Digest: g.Digest, Status: "confirmed", SummaryID: 9, CommentID: 1}})
+	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true}})
+	next := approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "minimize", Actor: "owner", SummaryID: 9, BodyDigest: reportHash("report"),
+		CommentID: 5, BotLogin: "cubic[bot]", BotDigest: reportHash("settled problem"), Auto: true})
+	j.refuses(Event{Report: &next}, "off for this repository")
+	next.Auto = false // a person can still approve the same one
+	next = approvedReport(j.s, next)
+	j.record(Event{Report: &next})
+}
+
+func TestEarlierDeletionsStillReplay(t *testing.T) {
+	m, p := dispatchFixture()
+	m.Policy.Reviewers["bot"] = Reviewer{Login: "chatgpt-codex-connector[bot]", Command: "review", Slots: 1, EstimateCents: m.Policy.Reviewers["bot"].EstimateCents, Cleanup: "delete"}
+	const status = "<!-- codex-review-state:v1 {} -->"
+	for _, version := range []uint8{20, 21} {
+		s := New()
+		apply(t, s, Event{Version: version, At: base, Import: &m})
+		for i, head := range []string{strings.Repeat("d", 40), p.Head} {
+			next := p
+			next.Head = head
+			r := Review{Request: Request{next.Target, "bot"}, Result: "clean", Observed: s.Now, CommentID: int64(42 + i), Body: status}
+			apply(t, s, Event{Version: version, Pull: &next, Snapshot: true, Reviews: []Review{r}})
+		}
+		g := approvedReport(s, ReportGrant{Target: p.Target, Kind: "delete", Actor: "owner", SummaryID: 18, BodyDigest: reportHash("archive"),
+			CommentID: 42, BotLogin: "chatgpt-codex-connector[bot]", BotDigest: reportHash(status)})
+		if err := s.Check(Event{Version: version, At: s.Now, Report: &g}); (err == nil) != (version == 20) {
+			t.Errorf("version %d: %v", version, err)
 		}
 	}
 }

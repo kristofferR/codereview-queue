@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/kristofferR/codereview-queue/internal/dialect"
 )
 
 // ReportGrant is the body-free identity of one explicitly approved action.
@@ -77,10 +79,16 @@ type ReportRecord struct {
 const ReportLapse = 15 * time.Minute
 
 func (g ReportGrant) summary() bool { return g.Kind == "create" || g.Kind == "update" }
+func (g ReportGrant) cleanup() bool { return g.Kind == "minimize" || g.Kind == "delete" }
 
 // AutoReports is the repository's standing permission to keep its reports up
 // to date.
 func (s *State) AutoReports(repo string) bool { return s.Owns(repo) && s.repos[repo].AutoReport }
+
+// AutoCleanup also lets the writer fold away archived bot comments.
+func (s *State) AutoCleanup(repo string) bool {
+	return s.AutoReports(repo) && s.repos[repo].AutoCleanup
+}
 
 func (r ReportRecord) Pending() bool { return r.Outcome == nil || r.Outcome.Status == "uncertain" }
 
@@ -209,7 +217,7 @@ var (
 func (g ReportGrant) ValidReceipt() bool {
 	if !ValidRepo(g.Repo) || g.PR <= 0 || !commitRE.MatchString(g.Head) && !reportDigest.MatchString(g.Head) ||
 		!reportActor.MatchString(g.Actor) || g.Digest != g.ComputeDigest() ||
-		(g.Auto || g.View != "") && !g.summary() || g.View != "" && !reportDigest.MatchString(g.View) {
+		g.View != "" && !g.summary() || g.Auto && !g.summary() && !g.cleanup() || g.View != "" && !reportDigest.MatchString(g.View) {
 		return false
 	}
 	noBot := g.CommentID == 0 && g.BotLogin == "" && g.BotDigest == ""
@@ -293,10 +301,10 @@ func (s *State) CanReport(digest string, now time.Time) error {
 	if j := s.Jobs[r.Grant.Key()]; j == nil || j.Revision != r.JobRevision {
 		return errors.New("report evidence changed after reservation")
 	}
-	return s.checkReport(r.Grant, now, r.Receipt)
+	return s.checkReport(r.Grant, now, r.Receipt, JournalVersion)
 }
 
-func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
+func (s *State) checkReport(g ReportGrant, now time.Time, except uint64, version uint8) error {
 	if !g.ValidReceipt() {
 		return errors.New("invalid report approval")
 	}
@@ -312,7 +320,7 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 	if j == nil || j.Pull.Target != g.Target || !j.VerifiedHead() || j.Pull.ObservationOnly {
 		return errors.New("report needs a verified head in an administered repository")
 	}
-	if g.Auto && !s.AutoReports(g.Repo) {
+	if g.Auto && (!s.AutoReports(g.Repo) || g.cleanup() && !s.AutoCleanup(g.Repo)) {
 		return errors.New("automatic reports are off for this repository")
 	}
 	if g.summary() {
@@ -323,19 +331,14 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 		}
 		return s.checkSummary(g)
 	}
-	if j.HasImportedRuns() || j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" || s.workOwner(j.Pull) != nil {
-		return errors.New("report needs a verified, eligible open head without active work")
-	}
-	for _, p := range s.PendingReviews() {
-		if p.Key() == key {
-			return errors.New("review activity still pending")
-		}
+	if err := s.cleanupReady(j); err != nil {
+		return err
 	}
 	d := s.decide(j, now, s.occupied(now))
-	if d.Unverified {
-		return errors.New("report needs a verified decision")
-	}
 	if g.Kind == "rerun" {
+		if j.Pull.Closed || d.Unverified {
+			return errors.New("a rerun needs a verified decision on an open pull request")
+		}
 		for i := range s.reports {
 			r := &s.reports[i]
 			if r.Receipt != except && r.Grant.RunID == g.RunID && (r.Outcome == nil || r.Outcome.Status != "blocked") {
@@ -352,9 +355,10 @@ func (s *State) checkReport(g ReportGrant, now time.Time, except uint64) error {
 	if err := s.checkSummary(g); err != nil {
 		return err
 	}
-	if g.Kind == "delete" || g.Kind == "minimize" {
-		c, ok := CleanupCandidates(d, j, s.Policy)[g.CommentID]
-		if !ok || c.Action != g.Kind || !strings.EqualFold(c.Login, g.BotLogin) ||
+	if g.cleanup() {
+		c, ok := s.CleanupCandidates(d)[g.CommentID]
+		// Earlier journals deleted comments that are only minimized now.
+		if !ok || c.Action != g.Kind && version >= 21 || !strings.EqualFold(c.Login, g.BotLogin) ||
 			fmt.Sprintf("%x", sha256.Sum256([]byte(c.Review.Body))) != g.BotDigest {
 			return errors.New("cleanup requires matching review evidence and policy")
 		}
@@ -386,9 +390,17 @@ type CleanupCandidate struct {
 
 // CleanupCandidates applies the same evidence rules during preview and
 // replay. The gateway also requires the exact live comment and its archive.
-func CleanupCandidates(d Decision, j *Job, policy Policy) map[int64]CleanupCandidate {
-	if j == nil || j.Pull.Target != d.Pull.Target || d.Action != "done" || len(d.Findings) != 0 {
+// A round is finished once a newer commit replaced it, the current one is
+// done or the PR is closed. A comment with an open finding always stays.
+func (s *State) CleanupCandidates(d Decision) map[int64]CleanupCandidate {
+	j, policy := s.Jobs[d.Pull.Key()], s.Policy
+	if j == nil || j.Pull.Target != d.Pull.Target || j.Unverified {
 		return nil
+	}
+	finished := d.Pull.Closed || d.Action == "done" && len(d.Findings) == 0
+	open := map[findingKey]bool{}
+	for _, f := range d.Findings {
+		open[findingKey{f.Head, f.ID}] = true
 	}
 	once := map[string]string{}
 	for _, r := range d.Reviewers {
@@ -405,6 +417,7 @@ func CleanupCandidates(d Decision, j *Job, policy Policy) map[int64]CleanupCandi
 		}
 	}
 	latest := map[int64]*Review{}
+	edited, actionable := map[int64]bool{}, map[int64]bool{}
 	for i := range j.History {
 		r := &j.History[i]
 		if r.CommentID <= 0 {
@@ -413,20 +426,59 @@ func CleanupCandidates(d Decision, j *Job, policy Policy) map[int64]CleanupCandi
 		if r.Head == d.Pull.Head || r.Head == once[r.Reviewer] {
 			current[r.CommentID] = true
 		}
-		if old := latest[r.CommentID]; old == nil || !r.Observed.Before(old.Observed) {
+		for _, f := range r.Findings {
+			actionable[r.CommentID] = actionable[r.CommentID] || open[findingKey{f.Head, f.ID}]
+		}
+		old := latest[r.CommentID]
+		edited[r.CommentID] = edited[r.CommentID] || old != nil && old.Body != r.Body
+		if old == nil || !r.Observed.Before(old.Observed) {
 			latest[r.CommentID] = r
 		}
 	}
 	out := make(map[int64]CleanupCandidate)
 	for id, r := range latest {
 		bot := policy.Reviewers[r.Reviewer]
-		if r.Handoff != 0 || r.Body == "" || r.Result != "clean" && r.Result != "findings" ||
-			!strings.HasSuffix(strings.ToLower(bot.Login), "[bot]") {
+		if r.Handoff != 0 || r.Body == "" || r.Result != "clean" && r.Result != "findings" || actionable[id] ||
+			r.Head == d.Pull.Head && !finished || !strings.HasSuffix(strings.ToLower(bot.Login), "[bot]") {
 			continue
 		}
-		if bot.Cleanup == "minimize" || bot.Cleanup == "delete" && !current[id] {
-			out[id] = CleanupCandidate{bot.Cleanup, bot.Login, r}
+		action := bot.Cleanup
+		// A minimized comment still counts as evidence and stays editable.
+		if action == "delete" && (current[id] || edited[id] || dialect.V3Reused(bot.Login, r.Body)) {
+			action = "minimize"
+		}
+		if action == "minimize" || action == "delete" {
+			out[id] = CleanupCandidate{action, bot.Login, r}
 		}
 	}
 	return out
+}
+
+// cleanupReady keeps the evidence still while anybody works from it.
+func (s *State) cleanupReady(j *Job) error {
+	if j.HasImportedRuns() || j.Pull.Draft || j.Pull.SkipReason != "" || j.Hold != "" || s.workOwner(j.Pull) != nil {
+		return errors.New("report needs a verified, eligible head without active work")
+	}
+	for _, p := range s.PendingReviews() {
+		if p.Key() == j.Pull.Key() {
+			return errors.New("review activity still pending")
+		}
+	}
+	return nil
+}
+
+// CleanupDue reports a finished comment that automatic cleanup has not dealt
+// with yet, as far as the journal knows.
+func (s *State) CleanupDue(key string, now time.Time) bool {
+	j := s.Jobs[key]
+	if j == nil || !s.AutoCleanup(j.Pull.Repo) || !j.VerifiedHead() || s.cleanupReady(j) != nil {
+		return false
+	}
+	due := s.CleanupCandidates(s.decide(j, now, s.occupied(now)))
+	for _, r := range s.reports {
+		if r.Grant.Key() == key && r.Outcome != nil && r.Outcome.Status == "confirmed" {
+			delete(due, r.Outcome.CommentID)
+		}
+	}
+	return len(due) > 0
 }

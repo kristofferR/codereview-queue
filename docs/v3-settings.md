@@ -30,6 +30,7 @@ crq-v3 repos remove example/app --reason "archived"
 | `--keep-requests`, `--keep-requests=false` | leave [answered review requests](v3-tidy.md) instead of deleting them |
 | `--commands`, `--commands=false` | let people with write access post [`/crq` commands](v3-pr-commands.md) |
 | `--auto-report`, `--auto-report=false` | keep one [report comment](v3-reports.md#keep-it-up-to-date) on each pull request up to date |
+| `--auto-cleanup`, `--auto-cleanup=false` | [fold finished bot comments](v3-reports.md#fold-away-finished-bot-comments) into that report |
 
 Removing a repository keeps its history and stops new requests. Adding it
 again picks up where it left off.
@@ -96,6 +97,7 @@ pushing.
 | `--lease` | how long an unanswered request keeps its slot, an hour unless set |
 | `--self-start` | time to let the bot begin by itself before asking it. An optional one is then only asked where it has already taken part |
 | `--command` | the comment that asks for a review |
+| `--cleanup` | what [`--auto-cleanup`](v3-reports.md#fold-away-finished-bot-comments) does with its finished comments: `keep`, `minimize` or `delete` |
 | `--model`, `--effort` | a [local reviewer](v3-local-review.md) that runs on your subscription |
 
 ## Accounts

@@ -39,6 +39,7 @@ func serveJournal(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, lis
 		GateRepo: cfg.GateRepo,
 		// The writer decides which repositories it answers for.
 		AgentDir: func(string) (string, error) { return dir, nil },
+		Writer:   review.Remote(ctx),
 	})
 	mux := http.NewServeMux()
 	gate.Register(mux)

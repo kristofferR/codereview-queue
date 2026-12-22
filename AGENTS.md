@@ -35,9 +35,10 @@ reads a deleted request from the journal as if its comment were still there.
 input: `internal/v3/prcommand` reads only the first line, GitHub says who
 may act, and one journal record uses up the comment and applies the effect.
 Under `crq serve`, only explicitly shared agent routes can use the
-authenticated HTTPS gateway from another host. `crq serve --journal` has one
-journal and no routes to share: whoever has its token can use the agent routes
-of every repository in it. Keep administrative and worker operations local.
+authenticated HTTPS gateway from another host. `crq serve --journal` also
+passes on the routes in `internal/writer/remote.go`, which cover settings,
+holds and priorities. Keep raw events, workers, reports and journal repair on
+the private socket.
 
 ## Contributor pull requests
 

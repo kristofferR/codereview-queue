@@ -2,13 +2,10 @@ package crq
 
 import (
 	"errors"
-	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"strings"
-	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gateway"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 )
 
@@ -51,57 +48,12 @@ func gatewaySettings() (string, string, error) {
 	return url, strings.TrimSpace(token), nil
 }
 
-// AgentGateway carries only the interactive agent protocol. The CLI checks
-// its checkout locally. Only the remote Unix writer can commit an intent.
-type AgentGateway struct {
-	endpoint  *url.URL
-	token     string
-	transport *http.Transport
-}
-
-func NewAgentGateway() (*AgentGateway, error) {
+// NewWriterClient reaches the review writer behind the configured server. An
+// older server only passes on the agent protocol.
+func NewWriterClient(agentOnly bool) (*gateway.Client, error) {
 	endpoint, token, err := gatewaySettings()
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || token == "" {
-		return nil, errors.New("remote agent access needs an HTTPS CRQ_SERVER_URL and its CRQ_SERVER_TOKEN")
-	}
-	return &AgentGateway{endpoint: u, token: token, transport: &http.Transport{
-		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 3 * time.Minute,
-	}}, nil
-}
-
-func (g *AgentGateway) CloseIdleConnections() { g.transport.CloseIdleConnections() }
-
-func (g *AgentGateway) RoundTrip(req *http.Request) (*http.Response, error) {
-	switch req.Method + " " + req.URL.Path {
-	case "GET /api/agent", "GET /api/agent/inspect", "GET /api/agent/wait", "POST /api/agent", "POST /api/agent/verify":
-	default:
-		return nil, errors.New("agent gateway does not support this operation")
-	}
-	dst := *g.endpoint
-	dst.Path = strings.TrimRight(dst.Path, "/") + "/api/gateway" + strings.TrimPrefix(req.URL.Path, "/api")
-	dst.RawQuery = req.URL.RawQuery
-	out := req.Clone(req.Context())
-	out.Host, out.URL = dst.Host, &dst
-	out.Header = make(http.Header)
-	out.Header.Set("Authorization", "Bearer "+g.token)
-	out.Header.Set("X-CRQ-Client", "1")
-	out.Header.Set("Content-Type", "application/json")
-	// A RoundTripper never follows a redirect with the gateway credential.
-	resp, err := g.transport.RoundTrip(out)
-	if err != nil {
-		return nil, err
-	}
-	if req.Method == http.MethodGet && req.URL.Path == "/api/agent/wait" &&
-		resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("X-CRQ-Agent") == "restarting" {
-		return resp, nil
-	}
-	if resp.Header.Get("X-CRQ-Agent") != "1" || resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		resp.Body.Close()
-		return nil, fmt.Errorf("no authenticated v3 agent reply from the configured gateway (HTTP %d)", resp.StatusCode)
-	}
-	return resp, nil
+	return gateway.NewClient(endpoint, token, agentOnly)
 }

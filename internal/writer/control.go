@@ -364,6 +364,7 @@ func (c *control) local() http.Handler {
 	c.reportRoutes(mux)
 	c.stackRoutes(mux)
 	c.settingsRoutes(mux)
+	c.steeringRoutes(mux)
 	mux.HandleFunc("POST /api/reviewer", func(w http.ResponseWriter, r *http.Request) {
 		var req reviewerIntent
 		if !decodeRequest(w, r, &req) {

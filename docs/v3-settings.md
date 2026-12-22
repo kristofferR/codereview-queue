@@ -12,6 +12,21 @@ The first start ties the journal to this machine and directory. A copy
 elsewhere cannot act on GitHub. If you move the journal and the original is
 gone, start it once with `--take-over`.
 
+## From another machine
+
+`crq serve --journal "$dir"` runs the writer and the gateway in one process.
+On another machine, set `CRQ_SERVER_URL` to its HTTPS address and
+`CRQ_SERVER_TOKEN` to its token. `--server` then sends a command there:
+
+```sh
+crq-v3 --server repos
+crq-v3 --server hold example/app 12 --reason "waiting for the design"
+crq-v3 --server next example/app 12
+```
+
+Whoever has the token can change every repository's settings. Raw events, local
+fixes, reports and journal repair only work on the machine crq runs on.
+
 ## Repositories
 
 ```sh
@@ -108,6 +123,26 @@ repository of that owner. Any later answer brings it back.
 ```sh
 crq-v3 reviewers lift greptile --reason "no credits"
 crq-v3 reviewers restore greptile
+```
+
+## One pull request
+
+```sh
+crq-v3 hold example/app 12 --reason "waiting for the design"   # until unhold, across pushes
+crq-v3 unhold example/app 12
+crq-v3 prioritize example/app 12                               # before the others
+```
+
+Add the commit after the number to refuse the change if the pull request has
+moved on.
+
+`resolve` closes review threads on GitHub. `decline` answers them with a reason
+first, and only in repositories you administer. Both take the `thread_id` of a
+finding.
+
+```sh
+crq-v3 resolve "$thread"
+crq-v3 decline "$thread" --reason "This path is unreachable"   # --keep-open to leave it open
 ```
 
 ## Filters

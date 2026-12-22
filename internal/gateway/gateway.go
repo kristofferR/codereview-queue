@@ -36,6 +36,9 @@ type Options struct {
 	// AgentDir resolves an explicitly shared repository to a private local
 	// writer. It is asked on every request, so access can be withdrawn at once.
 	AgentDir func(repo string) (string, error)
+	// Writer is the review writer in this process, as another machine may use
+	// it. Nil when there is none.
+	Writer http.Handler
 }
 
 type Server struct{ opts Options }
@@ -63,6 +66,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/gateway/merge", s.handleMergeOnce)
 	mux.HandleFunc("/api/gateway/agent", s.handleV3Agent)
 	mux.HandleFunc("/api/gateway/agent/", s.handleV3Agent)
+	mux.HandleFunc("/api/gateway/writer/{path...}", s.handleWriter)
 	mux.HandleFunc("GET /api/requests", s.handleRequests)
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		mux.HandleFunc(method+" /api/github/{path...}", s.handleGitHub)

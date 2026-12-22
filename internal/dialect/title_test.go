@@ -133,6 +133,19 @@ func TestCodeRabbitDataIntegrityRubricIsNotATitle(t *testing.T) {
 	}
 }
 
+// Captured from https://github.com/kristofferR/ha-adjustable-bed/pull/1830#discussion_r4982609903.
+// The icon and labels above the title are bold too.
+func TestCodeRabbitIconLabelsAreNotATitle(t *testing.T) {
+	body := readGolden(t, "coderabbit/thread-icon-labels.md")
+	const want = "Preserve an Off report received during the On write."
+	if got := ReviewTitleFor(CodeRabbitLogin, body); got != want {
+		t.Errorf("thread title = %q", got)
+	}
+	if got := TitleFromDetailedBlock(body); got != want {
+		t.Errorf("review body title = %q", got)
+	}
+}
+
 func TestReviewLabelsKeepEachBotsNativeScale(t *testing.T) {
 	codex := ReviewLabelsFor("chatgpt-codex-connector[bot]",
 		`**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow)</sub></sub> Preserve fallback ordering**`)

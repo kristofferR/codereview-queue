@@ -37,7 +37,10 @@ func IsSeverity(severity string) bool {
 }
 
 var (
-	boldTitleRE   = regexp.MustCompile(`(?m)^\*\*([^*\n]+)\*\*`)
+	boldTitleRE = regexp.MustCompile(`(?m)^\*\*([^*\n]+)\*\*`)
+	// CodeRabbit opens a finding with its labels, also in bold:
+	// "**<icon> Minor** · **Functional Correctness** · **Quick win**".
+	crLabelsRE    = regexp.MustCompile(`(?m)^\*\*<picture>[^\n]*</picture> [A-Z][a-z]+\*\* · .*$`)
 	crCommentRE   = regexp.MustCompile(`<!--\s*cr-comment:v1:([a-f0-9]+)\s*-->`)
 	htmlCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
 	rootFileRE    = regexp.MustCompile(`^[A-Za-z0-9._+-]+$`)
@@ -107,7 +110,7 @@ func TitleOf(body string) string {
 }
 
 func TitleFromDetailedBlock(body string) string {
-	if match := boldTitleRE.FindStringSubmatch(body); match != nil {
+	if match := boldTitleRE.FindStringSubmatch(crLabelsRE.ReplaceAllString(body, "")); match != nil {
 		return strings.TrimSpace(match[1])
 	}
 	return ""

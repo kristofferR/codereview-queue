@@ -468,6 +468,24 @@ func TestArchiveOutlivesItsEvidenceWithinTheLimit(t *testing.T) {
 	}
 }
 
+func TestModelTextOpensWithItsAttribution(t *testing.T) {
+	s := fixture(t)
+	live := Snapshot{Target: target, Complete: true, Actor: "owner", Verified: true, Change: &Change{Base: "main", Files: 1, Paths: []File{{Path: "a.go"}}}}
+	plain, err := Plan(s, live, s.Now)
+	if err != nil || !strings.HasPrefix(plain.Body, marker) {
+		t.Fatalf("attributed a report no model wrote: %v", err)
+	}
+	record(t, s, v3.Event{Version: v3.JournalVersion, ChangeText: &v3.ChangeText{Target: target, Model: "GPT-6-Astra", Before: "It called @team.", After: "It stays <b>quiet</b>.", Points: []string{"See #12."}, Seen: 2, Files: 3}})
+	p, err := Plan(s, live, s.Now)
+	if err != nil || !strings.HasPrefix(p.Body, "> [!NOTE]\n> 🤖 **GPT-6-Astra responding on behalf of Kristoffer**\n\n"+marker) || p.View == plain.View {
+		t.Fatalf("model text without attribution, %v:\n%.300s", err, p.Body)
+	}
+	const want = summary.Described + "\n\n**Before:** It called &#64;\u200bteam.\n\n**After:** It stays &#60;b&#62;quiet&#60;/b&#62;.\n\n- See &#35;\u200b12.\n\nIt saw the diff of 2 of 3 changed files.\n\nCompared with `main`"
+	if !strings.Contains(p.Body, want) {
+		t.Fatalf("missing %q in\n%s", want, p.Body)
+	}
+}
+
 func TestReportFitsWithAFullArchive(t *testing.T) {
 	s := fixture(t)
 	var findings []v3.Finding

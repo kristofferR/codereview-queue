@@ -82,9 +82,10 @@ func (op ReportOperation) Valid() bool {
 		return false
 	}
 	key := fmt.Sprintf("%s#%d", op.Repo, op.PR)
-	_, payload, ok := summary.Parse(key, op.SummaryBody)
+	note, payload, ok := summary.Parse(key, op.SummaryBody)
 	heading := fmt.Sprintf("## Review status · [`%s`](https://github.com/%s/commit/%s)\n", op.Head[:12], op.Repo, op.Head)
-	if !ok || !strings.HasPrefix(payload, heading) {
+	// Model-written text needs its attribution, and nothing else has one.
+	if !ok || !strings.HasPrefix(payload, heading) || strings.Contains(payload, summary.Described) == (note == "") {
 		return false
 	}
 	switch op.Action {

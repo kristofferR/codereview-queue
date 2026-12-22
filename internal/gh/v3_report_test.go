@@ -89,15 +89,20 @@ func TestReportUpdateNeverLosesArchivedText(t *testing.T) {
 	if op.Valid() {
 		t.Fatal("accepted an update dropping the only public copy of a comment")
 	}
-	for _, prologue := range []string{"", note} {
-		op.SummaryBody = summary.Stamp("o/r#1", prologue, heading+"new\n"+archive)
+	for prologue, text := range map[string]string{"": "new\n", note: summary.Described + "\n"} {
+		op.SummaryBody = summary.Stamp("o/r#1", prologue, heading+text+archive)
 		if !op.Valid() {
 			t.Fatalf("retained archive rejected after %q", prologue)
 		}
+		other := map[string]string{"": note, note: ""}[prologue]
+		if op.SummaryBody = summary.Stamp("o/r#1", other, heading+text+archive); op.Valid() {
+			t.Fatalf("accepted %q with the prologue %q", text, other)
+		}
 	}
+	op.SummaryBody = summary.Stamp("o/r#1", "", heading+"new\n"+archive)
 	for _, hidden := range []string{"<!--\n" + archive + "\n-->", "<!--" + archive + "-->", "<script>\n" + archive + "\n</script>", "```\n" + archive + "\n```", "<details>\n<summary>\n" + archive + "\n</summary>\n</details>"} {
 		bad := op
-		bad.SummaryBody = summary.Stamp("o/r#1", note, heading+hidden)
+		bad.SummaryBody = summary.Stamp("o/r#1", "", heading+hidden)
 		if bad.Valid() {
 			t.Errorf("hid the only archive during an update in %q", hidden)
 		}

@@ -444,7 +444,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.Merge != nil ||
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.ChangeText != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {

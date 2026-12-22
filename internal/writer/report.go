@@ -169,6 +169,13 @@ func reportCommand(ctx context.Context, dir string, args []string, out io.Writer
 }
 
 func (c *control) reportRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("PUT /api/describe", func(w http.ResponseWriter, r *http.Request) {
+		var text v3.ChangeText
+		if !decodeRequest(w, r, &text) {
+			return
+		}
+		ack(w, c.write(func(*v3.State, time.Time) (v3.Event, error) { return v3.Event{ChangeText: &text}, nil }))
+	})
 	mux.HandleFunc("POST /api/report", func(w http.ResponseWriter, r *http.Request) {
 		var q reportRequest
 		if !decodeRequest(w, r, &q) {

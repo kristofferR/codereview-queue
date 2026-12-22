@@ -81,6 +81,7 @@ func View(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (st
 // hold private details. It words the public state itself instead.
 func render(s *v3.State, d v3.Decision, live Snapshot, archived []summary.Block, fold map[int64]v3.CleanupCandidate) string {
 	job := s.Jobs[d.Pull.Key()]
+	text := job.Described()
 	found, private := issues(d, job, s.Policy)
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Review status · %s\n\n%s\n", commit(d.Pull.Target), headline(d))
@@ -103,7 +104,7 @@ func render(s *v3.State, d v3.Decision, live Snapshot, archived []summary.Block,
 	size := b.Len() + len(archive)
 	for _, part := range []section{
 		{fmt.Sprintf("%d more open findings", len(found)-shown), rest(found[shown:])},
-		live.Change.section(d.Pull.Target), proof(d, job), history(d, job),
+		changeSection(d.Pull.Target, live.Change, text), proof(d, job), history(d, job),
 	} {
 		if part.body == "" {
 			continue
@@ -116,7 +117,11 @@ func render(s *v3.State, d v3.Decision, live Snapshot, archived []summary.Block,
 		b.WriteString(text)
 	}
 	b.WriteString(archive)
-	return summary.Stamp(d.Pull.Key(), "", b.String())
+	var note string
+	if text != nil && strings.Contains(b.String(), summary.Described) {
+		note, _ = summary.Note(text.Model) // the journal only takes a valid name
+	}
+	return summary.Stamp(d.Pull.Key(), note, b.String())
 }
 
 // A section is collapsed. One without a body is not shown.

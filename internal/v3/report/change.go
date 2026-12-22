@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
@@ -47,11 +48,24 @@ const (
 	maxNamed   = 5
 )
 
-func (c *Change) section(t v3.Target) section {
-	if c == nil {
-		return section{}
-	}
+func changeSection(t v3.Target, c *Change, text *v3.ChangeText) section {
 	var b strings.Builder
+	if text != nil {
+		fmt.Fprintf(&b, "%s\n\n**Before:** %s\n\n**After:** %s\n", summary.Described, inline(text.Before), inline(text.After))
+		for i, point := range text.Points {
+			if i == 0 {
+				b.WriteString("\n")
+			}
+			fmt.Fprintf(&b, "- %s\n", inline(point))
+		}
+		if text.Seen < text.Files {
+			fmt.Fprintf(&b, "\nIt saw the diff of %d of %d changed files.\n", text.Seen, text.Files)
+		}
+		b.WriteString("\n")
+	}
+	if c == nil {
+		return section{"What changed", b.String()}
+	}
 	fmt.Fprintf(&b, "Compared with %s ([full diff](https://github.com/%s/pull/%d/files)). %s.", code(c.Base), t.Repo, t.PR, c.kinds())
 	for _, list := range []struct{ kind, label string }{{"ADDED", "New"}, {"DELETED", "Removed"}, {"RENAMED", "Renamed"}} {
 		var names []string

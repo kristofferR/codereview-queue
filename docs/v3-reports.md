@@ -20,7 +20,7 @@ The rest is collapsed:
 
 * **What changed** compares the commit with its base: size, new, removed and
   renamed files, the areas with the most changed lines, and the latest commits.
-  It comes from the diff, not from a model.
+  It comes from the diff. A model can [add a before and after](#let-a-model-describe-the-change).
 * **Checks on this commit** lists every check GitHub ran on this exact commit,
   failures first. It also says when crq's fixer validated the commit before
   pushing it.
@@ -110,6 +110,34 @@ always stay as they are:
 commit or a once-per-PR rule, and for one the bot comes back to. Codex keeps
 its review state in its status comment, and CodeRabbit and Greptile edit their
 summaries in place. Of the known bots, only Codex's plain receipts are deleted.
+
+## Let a model describe the change
+
+The change summary can open with a short account of how the software behaved
+before and how it behaves now. It is optional, and nothing asks a model for it
+unless you run this command on the writer's host:
+
+```sh
+crq-v3 --dir "$dir" describe example/app 12 --source . --head "$head" --check
+crq-v3 --dir "$dir" describe example/app 12 --source . --head "$head" --model gpt-6-astra
+```
+
+`--check` lists what the model would and would not see, without calling it. The
+call uses the same tool-free Codex worker and ChatGPT subscription login as
+[`crq-v3 review`](v3-local-review.md), never a paid API. In a test on four pull
+requests with 4 to 19 files it took 5 to 8 seconds each.
+
+The model sees the diff with some lines around each change. It does not see the
+pull request text, the journal or anything else on the host. Hidden files,
+names that sound like a secret and binary files are left out. So is what does
+not fit in 64 files and 160 KB of diff, tests and large files first. The report
+then says how many of the changed files the model saw.
+
+The text belongs to that one commit. After a push the report goes back to the
+summary made from the diff until you run the command again. A report with model
+text opens with a note naming the model, and the gateway refuses one without
+it. A report without model text has no such note. The text is escaped and
+limited in length, and it never influences a decision.
 
 ## Apply one action
 

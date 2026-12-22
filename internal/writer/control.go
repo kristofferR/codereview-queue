@@ -38,6 +38,13 @@ type control struct {
 	// requirements are not in the journal yet. Until they are, no PR there
 	// may report done under the old ones.
 	unfollowed map[string]string
+	// reload applies this journal's own settings to a running native writer.
+	reload func()
+	// owners lists what an "owner/*" record covers, and adopt asks for it now.
+	owners ownerLister
+	adopt  chan struct{}
+	// applying keeps an older settings snapshot from replacing a newer one.
+	applying sync.Mutex
 }
 
 type refusal struct {
@@ -81,7 +88,7 @@ func (c *control) noteDispatch(name string, err error, now time.Time) {
 }
 
 func newControl(store *journal.Store) *control {
-	return &control{store: store, changed: make(chan struct{})}
+	return &control{store: store, changed: make(chan struct{}), adopt: make(chan struct{}, 1)}
 }
 
 type snapshot struct {
@@ -230,7 +237,7 @@ func (c *control) rule(id string, rule *v3.Rule) error {
 	if v3.IsFleetRule(id) && rule != nil {
 		return errors.New("fleet rules follow the fleet record, change reviewers with crq reviewers set")
 	}
-	err := c.write(func(*v3.State, time.Time) (v3.Event, error) {
+	err := c.whenSent(func(*v3.State, time.Time) (v3.Event, error) {
 		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
 	})
 	// A PR named by an agent may have just opened. Don't wait for the
@@ -303,7 +310,9 @@ func (c *control) reads(mux *http.ServeMux) {
 			view.FixRunners = c.fixRunners
 			view.Propagation = c.propagate
 			if c.active != nil {
-				view.Active = c.active.scope.Repos
+				for _, r := range s.Repos() {
+					view.Active = append(view.Active, r.Repo)
+				}
 			}
 			for i := range view.Jobs {
 				d := &view.Jobs[i]
@@ -347,6 +356,7 @@ func (c *control) local() http.Handler {
 	c.agentRoutes(mux)
 	c.reportRoutes(mux)
 	c.stackRoutes(mux)
+	c.settingsRoutes(mux)
 	mux.HandleFunc("POST /api/reviewer", func(w http.ResponseWriter, r *http.Request) {
 		var req reviewerIntent
 		if !decodeRequest(w, r, &req) {
@@ -430,7 +440,7 @@ func (c *control) local() http.Handler {
 		}
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
-			event.Repo != nil || event.ReviewerEdit != nil || event.Filters != nil ||
+			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return

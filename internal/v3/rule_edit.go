@@ -67,6 +67,9 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 	if m.Policy.ruleIndex(edit.ID) >= 0 {
 		return fmt.Errorf("imported rule %q is fixed for this transfer, choose a new id", edit.ID)
 	}
+	if r != nil && r.Only {
+		return errors.New("a transferred writer takes its reviewers from the fleet record")
+	}
 	fleet := version >= 19 && IsFleetRule(edit.ID)
 	if r != nil {
 		if i >= 0 && s.Policy.Rules[i].Scope.Repo != r.Scope.Repo {

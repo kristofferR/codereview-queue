@@ -52,9 +52,9 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 	localBind := e.Action == "bind" && e.ThreadID == ""
 	if e.Action == "claim" || e.Action == "auto_claim" || e.Action == "start" || e.Action == "auto_start" || localBind {
 		var fenced bool
-		c.store.Read(func(s *v3.State) { fenced = s.Imported != nil && s.Imported.FenceID != "" })
+		c.store.Read(func(s *v3.State) { fenced = s.Live() })
 		if fenced && (!c.agentEnabled(e.Repo) || e.Runner == "manual") {
-			return v3.Decision{}, errors.New("a fenced journal needs an active writer, use next for manual claims")
+			return v3.Decision{}, errors.New("this journal needs an active writer, use next for manual claims")
 		}
 	}
 	if e.Action == "auto_claim" || e.Action == "auto_start" {

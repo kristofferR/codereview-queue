@@ -15,9 +15,13 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
-// All modes observe through the existing gateway. Ordinary shadow observation
-// needs no access to the v2 state repository.
-func observationClient(active bool) (*gh.GitHub, crq.Config, error) {
+// gatewayFunc opens a GitHub client under a caller's name, so the process
+// that owns the gateway can hand out its own.
+type gatewayFunc func(caller string) (*gh.GitHub, crq.Config, error)
+
+// gatewayClient reaches the configured crq gateway. Ordinary shadow
+// observation needs no access to the v2 state repository.
+func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
 	cfg, err := crq.LoadGatewayConfig()
 	if err != nil {
 		return nil, cfg, err
@@ -26,20 +30,20 @@ func observationClient(active bool) (*gh.GitHub, crq.Config, error) {
 	if err != nil {
 		return nil, cfg, err
 	}
+	client.EnableRequestLog(caller + "@" + cfg.Host)
+	return client, cfg, nil
+}
+
+func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFunc) error {
 	caller := "crq-v3-shadow"
 	if active {
 		caller = "crq-v3"
 	}
-	client.EnableRequestLog(caller + "@" + cfg.Host)
-	client.LimitThrottleWait(5 * time.Second)
-	return client, cfg, nil
-}
-
-func (c *control) startIntake(opts intake.Config, active bool) error {
-	client, cfg, err := observationClient(active)
+	client, cfg, err := connect(caller)
 	if err != nil {
 		return err
 	}
+	client.LimitThrottleWait(5 * time.Second)
 	c.shadowSkip = cfg.ReviewExclusion
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {
@@ -61,8 +65,15 @@ func (c *control) startIntake(opts intake.Config, active bool) error {
 			}
 		})
 		coverage, err := github.Discover(ctx, client, repos, func(repo string, pr int) {
-			delete(outstanding, v3.Key(repo, pr))
-			visit(repo, pr)
+			key := v3.Key(repo, pr)
+			delete(outstanding, key)
+			var known bool
+			c.store.Read(func(s *v3.State) { known = s.Jobs[key] != nil })
+			// Someone may be waiting for a new pull request. Rereading the
+			// ones already known can wait its turn behind it.
+			if known || !c.intake.Discovered(repo, pr) {
+				visit(repo, pr)
+			}
 		})
 		for _, repo := range repos {
 			scan, ok := coverage[repo]
@@ -148,11 +159,19 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	var policyRev, jobRev uint64
 	var pending []v3.Command
 	var original, retry v3.Command
+	var filters v3.Filters
+	skip := c.shadowSkip
+	if c.active != nil {
+		skip = c.active.skip
+	}
 	key := v3.Key(repo, pr)
 	started := time.Now().UTC()
 	c.store.Read(func(s *v3.State) {
 		// Policies are replaced as immutable values by the journal.
 		policy, policyRev = s.Policy, s.PolicyRevision
+		if filters = s.Filters(); s.Native() {
+			skip = exclusion(filters)
+		}
 		if job := s.Jobs[key]; job != nil {
 			jobRev = job.Revision
 			pending = s.PendingCommands(key)
@@ -166,10 +185,6 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 	})
 	failed := func(err error) error {
 		return errors.Join(err, c.invalidate(func(j *v3.Job) bool { return j.Revision == jobRev && j.Pull.Key() == key }))
-	}
-	skip := c.shadowSkip
-	if c.active != nil {
-		skip = c.active.skip
 	}
 	opts := github.ObservationOptions{Skip: skip, Pending: pending, SummaryTiming: func(r v3.Review) (cutoff, recovered time.Time) {
 		c.store.Read(func(s *v3.State) { cutoff, recovered = s.SummaryTiming(r) })
@@ -194,7 +209,7 @@ func (c *control) observe(ctx context.Context, client github.Observer, repo stri
 			return v3.Event{}, errUnchanged // a newer observation is already queued
 		}
 		job := s.Jobs[key]
-		if policyRev != s.PolicyRevision || job != nil && job.Revision != jobRev {
+		if policyRev != s.PolicyRevision || !sameJSON(filters, s.Filters()) || job != nil && job.Revision != jobRev {
 			if c.intake != nil {
 				c.intake.Hint(repo, pr)
 			}

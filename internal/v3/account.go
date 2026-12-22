@@ -93,6 +93,11 @@ func (s *State) AccountBack(reviewer, repo string) time.Time {
 }
 
 func (s *State) checkOutage(o Outage, version uint8, now time.Time) error {
+	if s.Native() && o.Manual {
+		if err := s.checkSending(func(r Request) bool { return r.Reviewer == o.Reviewer && repoOwner(r.Repo) == o.Owner }); err != nil {
+			return err
+		}
+	}
 	if version < 19 {
 		return errors.New("reviewer accounts require journal version 19 or later")
 	}
@@ -200,10 +205,12 @@ func (s *State) settleReturned(j *Job, c Command) {
 // record's reviewer requirements for repo. Nothing else may use the prefix.
 // A rule a person gave that name before version 19 keeps it, and the fleet
 // rule takes the ID with the next free "-N" suffix instead.
-func FleetRuleID(repo string) string {
-	id := "fleet-" + strings.ReplaceAll(repo, "/", ".")
+func FleetRuleID(repo string) string { return repoRuleID("fleet-", repo) }
+
+func repoRuleID(prefix, repo string) string {
+	id := prefix + strings.ReplaceAll(repo, "/", ".")
 	if len(id) > 72 || !nameRE.MatchString(id) { // leave room for a suffix
-		id = fmt.Sprintf("fleet-%x", sha256.Sum256([]byte(repo)))[:38]
+		id = prefix + fmt.Sprintf("%x", sha256.Sum256([]byte(repo)))[:32]
 	}
 	return id
 }

@@ -1,9 +1,11 @@
 package v3
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -16,9 +18,13 @@ import (
 // reviews them and which accounts can. A journal transferred from v2 keeps
 // following that transfer instead.
 
-// RepoSettings is one repository. An event replaces the whole record.
+// RepoSettings is one repository, or "owner/*" for every repository of an
+// owner, which the writer then adds one by one. An event replaces the whole
+// record.
 type RepoSettings struct {
 	Repo string `json:"repo"`
+	// ID is GitHub's own, which survives a rename. Zero is not known yet.
+	ID int64 `json:"id,omitempty"`
 	// Removed keeps the repository's history but asks for nothing more.
 	Removed bool   `json:"removed,omitempty"`
 	Reason  string `json:"reason,omitempty"`
@@ -31,6 +37,18 @@ type RepoSettings struct {
 type ReviewerEdit struct {
 	Name string   `json:"name"`
 	Set  Reviewer `json:"set"`
+}
+
+// Rename moves a repository's settings and rules to the name GitHub uses now.
+// Its pull requests are read again there, with what the bots said on them.
+type Rename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (r RepoSettings) everything() bool {
+	owner, all := strings.CutSuffix(r.Repo, "/*")
+	return all && ValidRepo(owner+"/x")
 }
 
 // Filters keep a pull request out of review wherever it is.
@@ -47,6 +65,9 @@ func (s *State) fenced() bool { return s.Imported != nil && s.Imported.FenceID !
 
 // live writers act on GitHub, so only GitHub's own evidence may change them.
 func (s *State) live() bool { return s.Native() || s.fenced() }
+
+// Live reports a journal whose writer acts on GitHub.
+func (s *State) Live() bool { return s.live() }
 
 // Owns reports whether this writer may act on repo.
 func (s *State) Owns(repo string) bool {
@@ -69,17 +90,53 @@ func (s *State) Repos() []RepoSettings {
 		return out
 	}
 	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
-		if r := s.repos[repo]; !r.Removed {
+		if r := s.repos[repo]; !r.Removed && !r.everything() {
 			out = append(out, r)
 		}
 	}
 	return out
 }
 
+// Owners lists the "owner/*" records whose repositories the writer adds.
+func (s *State) Owners() []RepoSettings {
+	var out []RepoSettings
+	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
+		if r := s.repos[repo]; !r.Removed && r.everything() {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// RemovedRepos lists the repositories this queue used to review.
+func (s *State) RemovedRepos() []RepoSettings {
+	var out []RepoSettings
+	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
+		if r := s.repos[repo]; r.Removed {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// AccountOut reports that reviewer cannot review for repo's owner now.
+func (s *State) AccountOut(reviewer, repo string) bool { return s.outage(reviewer, repo) != nil }
+
 // RepoSettings returns repo's record, including a removed one.
 func (s *State) RepoSettings(repo string) (RepoSettings, bool) {
 	r, known := s.repos[repo]
 	return r, known
+}
+
+// RepoWithID finds the record of a repository by GitHub's ID, whatever it
+// was called when it was added.
+func (s *State) RepoWithID(id int64) string {
+	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
+		if id != 0 && s.repos[repo].ID == id {
+			return repo
+		}
+	}
+	return ""
 }
 
 // Filters returns the exclusions this journal owns.
@@ -98,6 +155,17 @@ func (s *State) prior(key string) ImportedJob {
 		return j
 	}
 	return s.Imported.Jobs[key]
+}
+
+// AlreadyPosted reports a comment that some request already owns, here or
+// in an earlier installation.
+func (s *State) AlreadyPosted(key string, id int64) bool {
+	for _, c := range s.commands {
+		if c.Outcome != nil && c.Outcome.CommentID == id {
+			return true
+		}
+	}
+	return s.prior(key).HasCommand(id)
 }
 
 // v2Primary is the reviewer whose old retries belong to v2's own queue.
@@ -151,11 +219,14 @@ func (s *State) checkSettings(e Event) error {
 	switch {
 	case e.Repo != nil:
 		r := e.Repo
-		if !ValidRepo(r.Repo) {
-			return errors.New("use a lowercase owner/repo")
+		if !ValidRepo(r.Repo) && !r.everything() {
+			return errors.New("use a lowercase owner/repo or owner/*")
 		}
 		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && r.Autofix {
 			return errors.New("removing a repository needs a reason and nothing else")
+		}
+		if s.learnsID(*r) {
+			return nil
 		}
 		if !s.Native() && len(s.Jobs) > 0 {
 			// Those jobs hold verdicts somebody typed in.
@@ -165,10 +236,24 @@ func (s *State) checkSettings(e Event) error {
 			return fmt.Errorf("%s is not in the queue", r.Repo)
 		}
 		return s.checkSettled(r.Repo)
+	case e.Rename != nil:
+		if _, known := s.repos[e.Rename.From]; !known || !ValidRepo(e.Rename.From) || !ValidRepo(e.Rename.To) {
+			return errors.New("a rename needs a repository in the queue and its new name")
+		}
+		if e.Rename.From == e.Rename.To {
+			return errors.New("that is its name already")
+		}
+		if err := s.checkSettled(e.Rename.To); err != nil {
+			return err
+		}
+		return s.checkSettled(e.Rename.From)
 	case e.ReviewerEdit != nil:
 		p := s.withReviewer(*e.ReviewerEdit)
 		if err := s.validatePolicy(p); err != nil {
 			return err
+		}
+		if _, known := s.Policy.Reviewers[e.ReviewerEdit.Name]; !known {
+			return nil // no rule can name it yet
 		}
 		return s.checkSettled("")
 	case e.Filters != nil:
@@ -179,12 +264,25 @@ func (s *State) checkSettings(e Event) error {
 				}
 			}
 		}
+		return s.checkSending(func(Request) bool { return true })
 	}
 	return nil
 }
 
+// learnsID reports a record that only adds GitHub's ID. It changes nothing
+// for the pull requests there.
+func (s *State) learnsID(r RepoSettings) bool {
+	cur, known := s.repos[r.Repo]
+	cur.ID = r.ID
+	return known && cur == r
+}
+
 func (s *State) acceptSettings(e Event) {
 	switch {
+	case e.Repo != nil && s.learnsID(*e.Repo):
+		s.repos[e.Repo.Repo] = *e.Repo
+	case e.Rename != nil:
+		s.rename(e.Rename.From, e.Rename.To)
 	case e.Repo != nil:
 		if !s.Native() {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
@@ -197,6 +295,7 @@ func (s *State) acceptSettings(e Event) {
 			}
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
+		delete(s.renames, e.Repo.Repo) // the name is in use again
 		for _, j := range s.Jobs {
 			if j.Pull.Repo == e.Repo.Repo {
 				j.Revision = s.Seq
@@ -204,8 +303,10 @@ func (s *State) acceptSettings(e Event) {
 			}
 		}
 	case e.ReviewerEdit != nil:
-		s.Policy = s.withReviewer(*e.ReviewerEdit)
-		s.repolicy("")
+		_, known := s.Policy.Reviewers[e.ReviewerEdit.Name]
+		if s.Policy = s.withReviewer(*e.ReviewerEdit); known {
+			s.repolicy("")
+		}
 	case e.Filters != nil:
 		s.filters = *e.Filters
 		// Whether a pull request is excluded was decided when it was read.
@@ -214,6 +315,100 @@ func (s *State) acceptSettings(e Event) {
 			s.activate(j)
 		}
 	}
+}
+
+// rename leaves nothing under the old name, which another repository may
+// take. What a person already said about the new name wins.
+func (s *State) rename(from, to string) {
+	r := s.repos[from]
+	delete(s.repos, from)
+	if cur, known := s.repos[to]; known {
+		cur.ID = cmp.Or(r.ID, cur.ID)
+		r = cur
+	}
+	r.Repo = to
+	s.repos[to] = r
+	list, taken := ReviewersRuleID(to), s.Policy.ruleIndex(ReviewersRuleID(to)) >= 0
+	var rules []Rule
+	for _, rule := range s.Policy.Rules {
+		if rule.Scope.Repo == from {
+			rule.Scope.Repo = to
+			if rule.ID == ReviewersRuleID(from) && !taken {
+				rule.ID = list
+			} else if rule.ID == ReviewersRuleID(from) {
+				// The new name was given its own list. Keep the rest.
+				rule.Reviewers, rule.Only = nil, false
+				if reflect.DeepEqual(rule, Rule{ID: rule.ID, Scope: rule.Scope}) {
+					continue
+				}
+			}
+		}
+		rules = append(rules, rule)
+	}
+	s.Policy.Rules = rules
+	for _, j := range s.Jobs {
+		if j.Pull.Repo == to {
+			j.Revision = s.Seq
+		}
+	}
+	s.moveJobs(from, to)
+	if s.renames == nil {
+		s.renames = map[string]string{}
+	}
+	for old, now := range s.renames {
+		if now == from {
+			s.renames[old] = to
+		}
+	}
+	s.renames[from] = to
+	delete(s.renames, to)
+	s.repolicy(from)
+	s.repolicy(to)
+}
+
+// moveJobs hands every pull request over to the new name and forgets the old
+// one, so another repository that takes it starts from nothing. Requests that
+// are still out keep their slots until their leases end.
+func (s *State) moveJobs(from, to string) {
+	if s.Prior == nil {
+		s.Prior = map[string]ImportedJob{}
+	}
+	moved := map[string]ImportedJob{}
+	for key, old := range s.Prior {
+		if repo, pr, _ := strings.Cut(key, "#"); repo == from {
+			moved[to+"#"+pr] = old
+			delete(s.Prior, key)
+		}
+	}
+	for key, j := range s.Jobs {
+		if j.Pull.Repo == from {
+			moved[Key(to, j.Pull.PR)] = s.handOver(j, moved[Key(to, j.Pull.PR)])
+			delete(s.Jobs, key)
+		}
+	}
+	for key, old := range moved {
+		if _, known := s.Prior[key]; !known && s.Jobs[key] == nil {
+			s.Prior[key] = old
+		}
+	}
+	maps.DeleteFunc(s.pending, func(_ uint64, r Request) bool { return r.Repo == from })
+	maps.DeleteFunc(s.latestCommand, func(r Request, _ uint64) bool { return r.Repo == from })
+	maps.DeleteFunc(s.commands, func(_ uint64, c Command) bool { return c.Repo == from })
+	maps.DeleteFunc(s.receipts, func(_ string, r Receipt) bool { return r.Repo == from })
+	for i := range s.reports {
+		if s.reports[i].Grant.Repo == from {
+			s.reports[i].Grant.Repo = to // its summary comment is still there to edit
+		}
+	}
+}
+
+// CurrentRepo is what a repository is called now. Checkouts keep using the
+// old name, because GitHub redirects it.
+func (s *State) CurrentRepo(repo string) string {
+	if now, renamed := s.renames[repo]; renamed {
+		return now
+	}
+	return repo
 }
 
 func (s *State) withReviewer(e ReviewerEdit) Policy {
@@ -248,6 +443,9 @@ func (s *State) repolicy(repo string) {
 	}
 }
 
+// ErrSending asks for another try once the request being sent has an outcome.
+var ErrSending = errors.New("settle unconfirmed review dispatch before changing policy")
+
 // checkSettled refuses a policy change under work that cannot notice it:
 // an unattended fix, a pending report or a request being sent. An empty
 // repo covers all of them.
@@ -264,12 +462,25 @@ func (s *State) checkSettled(repo string) error {
 			return fmt.Errorf("settle the report on %s before changing policy", key)
 		}
 	}
+	return s.checkSending(func(r Request) bool { return repo == "" || r.Repo == repo })
+}
+
+func (s *State) checkSending(affected func(Request) bool) error {
 	for id, req := range s.pending {
-		if c, ok := s.commands[id]; ok && c.Unconfirmed() && (repo == "" || req.Repo == repo) {
-			return errors.New("settle unconfirmed review dispatch before changing policy")
+		if c, ok := s.commands[id]; ok && c.Unconfirmed() && affected(req) {
+			return ErrSending
 		}
 	}
 	return nil
+}
+
+// ReviewersRuleID names the rule that lists a repository's reviewers, or
+// everyone's when repo is empty.
+func ReviewersRuleID(repo string) string {
+	if repo == "" {
+		return "reviewers"
+	}
+	return repoRuleID("reviewers-", repo)
 }
 
 // CompareScopes orders rules from the widest scope to the narrowest. A rule

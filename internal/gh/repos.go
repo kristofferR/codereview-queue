@@ -25,6 +25,8 @@ type RepoState struct {
 	// Name is the repository's current owner/name. GitHub follows a rename or a
 	// transfer, so it differs from the name asked for when the repository moved.
 	Name string
+	// ID is GitHub's own and survives a rename.
+	ID int64
 	// Missing means GitHub does not resolve the name for this credential: the
 	// repository was deleted, or it is no longer visible. The two look the same.
 	Missing  bool
@@ -70,6 +72,7 @@ type repoLookup struct {
 }
 
 type repoNode struct {
+	DatabaseID     int64  `json:"databaseId"`
 	NameWithOwner  string `json:"nameWithOwner"`
 	IsArchived     bool   `json:"isArchived"`
 	Visibility     string
@@ -228,7 +231,7 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 				variables[fmt.Sprintf("c%d", i)] = lookup.cursor
 			}
 		}
-		fmt.Fprintf(&selected, "r%d:repository(owner:$o%d,name:$n%d){nameWithOwner isArchived%s}\n", i, i, i, fields)
+		fmt.Fprintf(&selected, "r%d:repository(owner:$o%d,name:$n%d){databaseId nameWithOwner isArchived%s}\n", i, i, i, fields)
 	}
 	query := "query(" + strings.TrimSuffix(declared.String(), ",") + "){\n" + selected.String() + "}"
 	body, err := marshalBody(map[string]any{"query": query, "variables": variables})
@@ -307,7 +310,7 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			out[lookup.repo] = RepoState{Err: fmt.Errorf("github returned nothing for %s", lookup.repo)}
 			continue
 		}
-		state := RepoState{Name: node.NameWithOwner, Archived: node.IsArchived}
+		state := RepoState{ID: node.DatabaseID, Name: node.NameWithOwner, Archived: node.IsArchived}
 		if lookup.discovery && state.Archived {
 			out[lookup.repo] = state
 			continue

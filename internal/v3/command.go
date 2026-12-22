@@ -259,23 +259,22 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 			continue
 		}
 		a := j.Rounds[p.Head].attempts[name]
-		active := slices.Contains(s.prior(p.Key()).KnownActive, name) || s.priorAnswer(j, name).Head != ""
-		if !active {
-			for _, r := range j.History {
-				if r.Reviewer == name && !r.Unbound && (r.Result == "clean" || r.Result == "findings" || r.Result == "running") {
-					active = true
-					break
-				}
-			}
-		}
 		first = &Command{Receipt: Receipt{Offer: Offer{Request: Request{p.Target, name}, ReviewerConfig: cfg}},
 			ReservedAt: now, JobRevision: j.Revision, PolicyRevision: s.PolicyFor(p.Repo), StartedAt: start, After: s.prior(p.Key()).AfterCommand(name, a.current.observed),
-			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: active, budgets: d.Budgets}
+			ConfirmationAfter: d.ConfirmationAfter, Deadline: deadline, Once: once, SeenActive: s.takesPart(j, name), budgets: d.Budgets}
 		if retryOf != 0 {
 			first.RetryOf, first.After = retryOf, a.requested
 		}
 	}
 	return first
+}
+
+// takesPart reports a reviewer that has reviewed this pull request before.
+func (s *State) takesPart(j *Job, name string) bool {
+	return slices.Contains(s.prior(j.Pull.Key()).KnownActive, name) || s.priorAnswer(j, name).Head != "" ||
+		slices.ContainsFunc(j.History, func(r Review) bool {
+			return r.Reviewer == name && !r.Unbound && (r.Result == "clean" || r.Result == "findings" || r.Result == "running")
+		})
 }
 
 func (s *State) NextCommand(name string, now time.Time) *Command {

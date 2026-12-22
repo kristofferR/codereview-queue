@@ -38,6 +38,7 @@ var checkoutContract []byte
 const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
 
   serve [--listen 127.0.0.1:7788] [--watch owner/repo,...] [--active ID] [--allow-autofix owner/repo@host[:t3|codex]]
+  serve --own [--take-over]    Act on what this journal holds. --take-over accepts a journal that was moved here
                                Own the journal and optionally permit local fixes
   status [REPO PR] [--line]    Fleet health or one PR's current decision
   status --suggestions [REPO]  Show reviewer matches from the latest repository scans
@@ -49,6 +50,20 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
       --deadline none | DURATION [--on-timeout skip|halt] [--deadline-for REVIEWER]
     --suggest-check APP:NAME --paths file,dir/  Recommend checks by changed path
   rule remove ID               Remove one rule
+  repos                        List the repositories this journal reviews
+  repos add REPO|OWNER/* [--autofix]
+                               Review a repository, or everything an owner has
+  repos remove REPO --reason TEXT
+  reviewers [REPO]             Who reviews, which rules say so, and whose account is out
+  reviewers set REPO|* --require NAMES [--optional NAMES] [--once NAMES] [--stage N]
+                               List a repository's reviewers, or everyone's default
+  reviewers clear REPO|*       Go back to the wider rules
+  reviewers edit NAME [--cents N] [--slots N] [--interval D] [--lease D] [--self-start D]
+                      [--command TEXT] [--login BOT | --model NAME --effort LEVEL]
+                               Change or add a reviewer
+  reviewers lift|restore NAME [--account OWNER] [--reason TEXT]
+                               Mark a reviewer's account out, or back
+  filters [set --skip-authors NAMES --skip-labels NAMES --skip-marker TEXT]
   event FILE                   Submit one pull, review, resolution or priority
   hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
   unhold REPO PR HEAD          Lift a PR hold at its current head
@@ -288,7 +303,7 @@ func run(ctx context.Context, args []string, in io.Reader, out io.Writer) error 
 		return errWriterDir
 	}
 	if cmd == "serve" {
-		return serve(ctx, *dir, args)
+		return serve(ctx, *dir, args, gatewayClient)
 	}
 	if cmd == "cutover" {
 		return cutoverCommand(ctx, *dir, args, in, out)
@@ -487,6 +502,8 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 	switch cmd {
 	case "reconcile-v2":
 		return reconcileV2Command(args)
+	case "repos", "reviewers", "filters":
+		return settingsCommand(cmd, args)
 	case "status", "policy":
 		if len(args) == 0 {
 			if cmd == "status" {

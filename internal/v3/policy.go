@@ -135,18 +135,20 @@ const (
 )
 
 type Rule struct {
-	ID              string               `json:"id"`
-	Scope           Scope                `json:"scope"`
-	Expires         *time.Time           `json:"expires,omitempty"`
-	Reviewers       map[string]Selection `json:"reviewers,omitempty"`
-	Deadline        *Duration            `json:"deadline,omitempty"`
-	DeadlineFor     string               `json:"deadline_for,omitempty"`
-	OnTimeout       TimeoutAction        `json:"on_timeout,omitempty"`
-	BudgetCents     *int64               `json:"budget_cents,omitempty"`
-	MaxReviewRounds *int                 `json:"max_review_rounds,omitempty"`
-	OnePass         *bool                `json:"one_pass,omitempty"`
-	RetryChecks     []CheckRef           `json:"retry_checks,omitempty"`
-	SuggestChecks   []CheckSuggestion    `json:"suggest_checks,omitempty"`
+	ID        string               `json:"id"`
+	Scope     Scope                `json:"scope"`
+	Expires   *time.Time           `json:"expires,omitempty"`
+	Reviewers map[string]Selection `json:"reviewers,omitempty"`
+	// Only drops every reviewer a wider rule chose and this one does not.
+	Only            bool              `json:"only,omitempty"`
+	Deadline        *Duration         `json:"deadline,omitempty"`
+	DeadlineFor     string            `json:"deadline_for,omitempty"`
+	OnTimeout       TimeoutAction     `json:"on_timeout,omitempty"`
+	BudgetCents     *int64            `json:"budget_cents,omitempty"`
+	MaxReviewRounds *int              `json:"max_review_rounds,omitempty"`
+	OnePass         *bool             `json:"one_pass,omitempty"`
+	RetryChecks     []CheckRef        `json:"retry_checks,omitempty"`
+	SuggestChecks   []CheckSuggestion `json:"suggest_checks,omitempty"`
 }
 
 func (r *Rule) UnmarshalJSON(data []byte) error {
@@ -261,6 +263,9 @@ func (p Policy) Validate() error {
 }
 
 func (r Rule) checkVersion(version uint8) error {
+	if version < 21 && r.Only {
+		return fmt.Errorf("a complete reviewer list requires journal version 21 or later")
+	}
 	if version < 14 && len(r.SuggestChecks) > 0 {
 		return fmt.Errorf("check suggestions require journal version 14 or later")
 	}
@@ -313,6 +318,9 @@ func (r Rule) validate(known map[string]Reviewer) error {
 				return fmt.Errorf("expected a literal repository file or directory prefix, got %q", pattern)
 			}
 		}
+	}
+	if r.Only && len(r.Reviewers) == 0 {
+		return fmt.Errorf("a complete reviewer list needs at least one reviewer")
 	}
 	if len(r.Reviewers) == 0 && r.Deadline == nil && r.BudgetCents == nil && r.MaxReviewRounds == nil && len(r.RetryChecks) == 0 && len(r.SuggestChecks) == 0 && r.OnePass == nil {
 		return fmt.Errorf("empty rule")
@@ -436,7 +444,8 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 		}
 		// A transferred repository usually has one matching reviewer rule.
 		// Borrow its immutable selections until a second rule needs a merge.
-		if e.reviewers == nil {
+		if e.reviewers == nil || rule.Only {
+			e.reviewerOverrides = nil
 			e.reviewers, e.firstReviewerRule = rule.Reviewers, rule.ID
 			continue
 		}
@@ -449,6 +458,25 @@ func (p Policy) resolve(pr Pull, now time.Time) effective {
 		}
 	}
 	return e
+}
+
+// Choice is one reviewer the rules select, and the rule that did.
+type Choice struct {
+	Name string `json:"name"`
+	Selection
+	Rule string `json:"rule"`
+}
+
+// Choices are the reviewers p selects on a pull request like this one.
+func (p Policy) Choices(pull Pull, now time.Time) []Choice {
+	e := p.resolve(pull, now)
+	out := []Choice{}
+	for _, name := range slices.Sorted(maps.Keys(e.reviewers)) {
+		if sel := e.reviewers[name]; sel.Mode != "off" {
+			out = append(out, Choice{name, sel, e.reviewerRule(name)})
+		}
+	}
+	return out
 }
 
 // UnconfiguredOSS excludes even scoped and explicitly disabled reviewers.

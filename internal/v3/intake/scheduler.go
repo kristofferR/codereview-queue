@@ -54,6 +54,8 @@ type Coverage struct {
 	Open        int            `json:"open"`
 	Issue       string         `json:"issue,omitempty"`
 	Archived    bool           `json:"archived,omitempty"`
+	RenamedTo   string         `json:"renamed_to,omitempty"`
+	ID          int64          `json:"id,omitempty"`
 	previous    gh.RepoSignals
 	previousAt  time.Time
 }
@@ -89,9 +91,15 @@ func ReadProblem(err error) string {
 func (s *Scheduler) RecordScan(repo string, listing github.Listing) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := s.status.Repositories[repo]
+	c, watched := s.status.Repositories[repo]
+	if !watched {
+		return // removed while it was being scanned
+	}
 	c.previous, c.previousAt = c.Signals, c.ScannedAt
-	c.ScannedAt, c.Open, c.Archived = time.Now().UTC(), listing.Open, listing.Archived
+	c.ScannedAt, c.Open, c.Archived, c.RenamedTo = time.Now().UTC(), listing.Open, listing.Archived, listing.RenamedTo
+	if listing.ID != 0 {
+		c.ID = listing.ID
+	}
 	c.Signals = gh.RepoSignals{}
 	c.Issue = ReadProblem(listing.Err)
 	if listing.RenamedTo != "" {
@@ -149,7 +157,8 @@ func (q *queue) remove(t target) {
 
 type Scheduler struct {
 	config      Config
-	allowed     map[string]bool
+	watched     atomic.Pointer[watchlist]
+	resweep     chan struct{}
 	discover    func(context.Context, []string, func(string, int)) error
 	observe     func(context.Context, string, int) error
 	wake, space chan struct{}
@@ -167,6 +176,65 @@ type Scheduler struct {
 	deliveries map[string]bool
 	order      []string
 }
+
+// watchlist is replaced as a whole when the writer's repositories change.
+type watchlist struct {
+	repos   []string
+	allowed map[string]bool
+}
+
+func newWatchlist(names []string) (*watchlist, error) {
+	w := &watchlist{allowed: make(map[string]bool)}
+	for _, repo := range names {
+		repo = strings.ToLower(repo)
+		if !v3.ValidRepo(repo) {
+			return nil, errors.New("expected owner/repo in intake allowlist")
+		}
+		if !w.allowed[repo] {
+			w.repos = append(w.repos, repo)
+			w.allowed[repo] = true
+		}
+	}
+	return w, nil
+}
+
+// SetRepos changes what a running scheduler watches. A new repository is
+// scanned at once. Reads already queued for a removed one are dropped.
+func (s *Scheduler) SetRepos(names []string) error {
+	w, err := newWatchlist(names)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	added := false
+	for _, repo := range w.repos {
+		if _, known := s.status.Repositories[repo]; !known {
+			s.status.Repositories[repo], added = Coverage{}, true
+		}
+	}
+	for repo := range s.status.Repositories {
+		if !w.allowed[repo] {
+			delete(s.status.Repositories, repo)
+		}
+	}
+	for _, q := range []*queue{&s.hooks, &s.polls} {
+		for t := range q.pending {
+			if !w.allowed[t.repo] && s.checks[t] == nil {
+				q.remove(t)
+				signal(s.space)
+			}
+		}
+	}
+	s.watched.Store(w)
+	if added {
+		signal(s.resweep)
+	}
+	return nil
+}
+
+// Resweep scans every repository again without waiting for the interval.
+func (s *Scheduler) Resweep() { signal(s.resweep) }
 
 type observation struct {
 	target
@@ -191,8 +259,8 @@ func (s *Scheduler) BeginRead(repo string, pr int) func() bool {
 }
 
 func New(c Config, discover func(context.Context, []string, func(string, int)) error, observe func(context.Context, string, int) error) (*Scheduler, error) {
-	if len(c.Repos) == 0 || discover == nil || observe == nil {
-		return nil, errors.New("intake needs a repository allowlist, discovery and observation")
+	if discover == nil || observe == nil {
+		return nil, errors.New("intake needs discovery and observation")
 	}
 	if len(c.Secret) > 0 && c.Invalidate == nil {
 		return nil, errors.New("signed webhook intake needs a durable invalidator")
@@ -209,37 +277,30 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 	if c.PollPerHour == 0 {
 		c.PollPerHour = 120
 	}
-	allowed := make(map[string]bool)
-	repos := make([]string, 0, len(c.Repos))
-	for _, repo := range c.Repos {
-		repo = strings.ToLower(repo)
-		if !v3.ValidRepo(repo) {
-			return nil, errors.New("expected owner/repo in intake allowlist")
-		}
-		if !allowed[repo] {
-			repos = append(repos, repo)
-			allowed[repo] = true
-		}
+	watched, err := newWatchlist(c.Repos)
+	if err != nil {
+		return nil, err
 	}
-	c.Repos = repos
 	c.Secret = append([]byte(nil), c.Secret...)
 	status := Status{Repositories: map[string]Coverage{}, ReadFailures: map[string]string{}}
-	for _, repo := range repos {
+	for _, repo := range watched.repos {
 		status.Repositories[repo] = Coverage{}
 	}
-	return &Scheduler{
+	s := &Scheduler{
 		status: status,
-		config: c, allowed: allowed, discover: discover, observe: observe,
+		config: c, discover: discover, observe: observe, resweep: make(chan struct{}, 1),
 		wake: make(chan struct{}, 1), space: make(chan struct{}, 1),
 		hooks: newQueue(c.WebhookPerHour), polls: newQueue(c.PollPerHour),
 		checks:     make(map[target]*verification),
 		deliveries: make(map[string]bool),
-	}, nil
+	}
+	s.watched.Store(watched)
+	return s, nil
 }
 
 // Watches reports whether the repository is in the configured allowlist.
 func (s *Scheduler) Watches(repo string) bool {
-	return s.allowed[strings.ToLower(repo)]
+	return s.watched.Load().allowed[strings.ToLower(repo)]
 }
 
 func (s *Scheduler) Status() Status {
@@ -303,6 +364,35 @@ func (s *Scheduler) Hint(repo string, pr int) bool {
 	return s.enqueue(target{strings.ToLower(repo), pr}, true)
 }
 
+// Discovered queues a pull request nobody has read yet ahead of routine
+// rereads, within the same budget. In a full queue it replaces the last of
+// them, which the next sweep finds again.
+func (s *Scheduler) Discovered(repo string, pr int) bool {
+	if !s.Watches(repo) || pr <= 0 {
+		return false
+	}
+	t := target{strings.ToLower(repo), pr}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.polls.pending) >= maxPending && s.polls.pending[t] == nil && s.hooks.pending[t] == nil {
+		last := s.polls.items.Back()
+		for last != nil && s.checks[last.Value.(target)] != nil { // someone waits for it
+			last = last.Prev()
+		}
+		if last == nil {
+			return false
+		}
+		s.polls.remove(last.Value.(target))
+	}
+	if !s.enqueue(t, false) {
+		return false
+	}
+	if item := s.polls.pending[t]; item != nil {
+		s.polls.items.MoveToFront(item)
+	}
+	return true
+}
+
 // Refresh must see a read that began after the request. It shares the
 // normal priority budget and never attaches to an in-flight observation.
 func (s *Scheduler) Refresh(ctx context.Context, repo string, pr int) error {
@@ -318,7 +408,7 @@ func (s *Scheduler) RefreshOnce(ctx context.Context, repo string, pr int) error 
 func (s *Scheduler) refresh(ctx context.Context, repo string, pr int, retry bool) error {
 	t := target{strings.ToLower(repo), pr}
 	s.mu.Lock()
-	if !s.allowed[t.repo] || t.pr <= 0 || time.Now().Before(s.status.BlockedUntil) {
+	if !s.Watches(t.repo) || t.pr <= 0 || time.Now().Before(s.status.BlockedUntil) {
 		s.mu.Unlock()
 		return errors.New("live verification unavailable, check intake allowlist, quota and queue capacity")
 	}
@@ -378,7 +468,7 @@ func (s *Scheduler) enqueue(t target, hook bool) bool {
 // Dropping items after maxPending would revisit the same prefix every sweep.
 func (s *Scheduler) discovered(ctx context.Context, repo string, pr int) {
 	t := target{strings.ToLower(repo), pr}
-	if !s.allowed[t.repo] || pr <= 0 {
+	if !s.Watches(t.repo) || pr <= 0 {
 		return
 	}
 	for ctx.Err() == nil {
@@ -460,7 +550,10 @@ func (s *Scheduler) sweep(ctx context.Context) {
 		s.mu.Lock()
 		s.status.NextSweep = time.Time{}
 		s.mu.Unlock()
-		err := s.discover(gh.WithCaller(ctx, "v3-discovery"), s.config.Repos, func(repo string, pr int) { s.discovered(ctx, repo, pr) })
+		var err error
+		if repos := s.watched.Load().repos; len(repos) > 0 {
+			err = s.discover(gh.WithCaller(ctx, "v3-discovery"), repos, func(repo string, pr int) { s.discovered(ctx, repo, pr) })
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -473,8 +566,11 @@ func (s *Scheduler) sweep(ctx context.Context) {
 		s.mu.Lock()
 		s.status.NextSweep = time.Now().UTC().Add(s.config.SweepInterval)
 		s.mu.Unlock()
-		if gh.SleepCtx(ctx, s.config.SweepInterval) != nil {
+		select {
+		case <-ctx.Done():
 			return
+		case <-s.resweep:
+		case <-time.After(s.config.SweepInterval):
 		}
 	}
 }

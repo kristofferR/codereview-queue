@@ -124,7 +124,7 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 	default:
 		return errors.New("unknown cutover operation")
 	}
-	f, err := openFleet()
+	f, err := openFleet(gatewayClient)
 	if err != nil {
 		return err
 	}
@@ -135,10 +135,12 @@ func cutoverCommand(ctx context.Context, dir string, args []string, in io.Reader
 			slices.Sort(t.NewRepos)
 		}
 		if scan != nil {
-			scan.client, _, err = observationClient(false)
+			client, _, err := gatewayClient("crq-v3-shadow")
 			if err != nil {
 				return err
 			}
+			client.LimitThrottleWait(5 * time.Second)
+			scan.client = client
 		}
 		result, err := f.takeScoped(ctx, dir, mode == "check", baseline, *primary, t, scan)
 		if err != nil {

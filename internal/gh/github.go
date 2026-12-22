@@ -1838,6 +1838,7 @@ func refPath(ref string) string {
 // Repo is one repository as the dashboard's repository picker needs it: enough
 // to recognize and to judge whether it is worth enrolling, and nothing more.
 type Repo struct {
+	ID       int64  `json:"id"`
 	FullName string `json:"full_name"`
 	Private  bool   `json:"private"`
 	Archived bool   `json:"archived"`
@@ -1848,6 +1849,10 @@ type Repo struct {
 	OpenIssues int       `json:"open_issues_count"`
 	PushedAt   time.Time `json:"pushed_at"`
 	Language   string    `json:"language"`
+	// Permissions are the token user's own.
+	Permissions struct {
+		Admin bool `json:"admin"`
+	} `json:"permissions"`
 }
 
 // ListOwnerRepos lists the repositories an owner has, following pagination up

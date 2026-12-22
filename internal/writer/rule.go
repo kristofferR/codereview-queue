@@ -44,6 +44,7 @@ func parseRule(args []string) (v3.Rule, error) {
 	optional := fs.String("optional", "", "optional reviewers")
 	once := fs.String("once", "", "review once per PR, for reviewers enabled by this rule")
 	skip := fs.String("skip", "", "disable reviewers")
+	fs.BoolVar(&r.Only, "only", false, "drop every reviewer this rule does not name")
 	check := fs.String("suggest-check", "", "advisory CI check, app-slug:check name")
 	paths := fs.String("paths", "", "comma-separated files or directory prefixes for --suggest-check")
 	if err := fs.Parse(args[2:]); err != nil {

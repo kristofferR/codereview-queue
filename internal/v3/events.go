@@ -161,8 +161,9 @@ type Event struct {
 	Policy   *Policy   `json:"policy,omitempty"`
 	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
 	Outage   *Outage   `json:"outage,omitempty"`
-	// These three belong to a native journal.
+	// These four belong to a native journal.
 	Repo         *RepoSettings `json:"repo,omitempty"`
+	Rename       *Rename       `json:"rename,omitempty"`
 	ReviewerEdit *ReviewerEdit `json:"reviewer_edit,omitempty"`
 	Filters      *Filters      `json:"filters,omitempty"`
 	Pull         *Pull         `json:"pull,omitempty"`
@@ -514,6 +515,7 @@ type State struct {
 
 	repos      map[string]RepoSettings // nil until the journal owns its settings
 	filters    Filters
+	renames    map[string]string    // former repository names, and what they became
 	policyBase uint64               // last change to rules for every repository
 	repoPolicy map[string]uint64    // and for one
 	answered   map[string]time.Time // newest answer per account
@@ -720,7 +722,7 @@ func (s *State) Check(e Event) error {
 	}
 	n := 0
 	for _, present := range []bool{e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
-		e.Repo != nil, e.ReviewerEdit != nil, e.Filters != nil,
+		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -783,7 +785,7 @@ func (s *State) Check(e Event) error {
 		}
 	case e.Outage != nil:
 		return s.checkOutage(*e.Outage, e.Version, e.At)
-	case e.Repo != nil || e.ReviewerEdit != nil || e.Filters != nil:
+	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
 		return s.checkSettings(e)
 	case e.RuleEdit != nil:
 		if e.RuleEdit.Set != nil {
@@ -985,7 +987,7 @@ func (s *State) Accept(e Event) uint64 {
 		s.activate(j)
 	case e.Outage != nil:
 		s.acceptOutage(*e.Outage)
-	case e.Repo != nil || e.ReviewerEdit != nil || e.Filters != nil:
+	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
 		s.acceptSettings(e)
 	case e.RuleEdit != nil && s.Native():
 		s.acceptRule(*e.RuleEdit)

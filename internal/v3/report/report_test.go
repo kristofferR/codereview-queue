@@ -1,6 +1,7 @@
 package report
 
 import (
+	"fmt"
 	"html"
 	"slices"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
@@ -47,49 +49,174 @@ func TestSummarySuggestedChecks(t *testing.T) {
 	p := v3.Pull{Target: target, Merge: "ready", ChangedPaths: []string{"private/source"}, Checks: []v3.Check{{Name: "Layout", AppSlug: "github-actions", State: "pass"}}}
 	p.Checks = append(p.Checks, v3.Check{Name: "Smoke", AppSlug: "github-actions", State: "pass", PassReason: "skipped"})
 	record(t, s, v3.Event{Version: 14, Pull: &p})
-	d, err := s.Why(target.Repo, target.PR, s.Now)
-	if err != nil {
-		t.Fatal(err)
+	got, err := Summary(s, target.Repo, target.PR, s.Now)
+	if err != nil || !strings.Contains(got, "Checks on this commit · 1 passed, 1 skipped") || !strings.Contains(got, "Smoke, skipped") ||
+		!strings.Contains(got, "1 suggested check for these files did not run here") || strings.Contains(got, "private") || strings.Contains(got, "ui") {
+		t.Fatalf("wrong check advice, %v:\n%s", err, got)
 	}
-	for _, publish := range []bool{false, true} {
-		got, ok := render(d, s.Jobs[target.Key()], "", publish)
-		if !ok || !strings.Contains(got, "Checks (1/2 passed)") || !strings.Contains(got, "Smoke · skipped") ||
-			!strings.Contains(got, "Layout (github-actions) · pass") || strings.Contains(got, "private/") ||
-			strings.Contains(got, "private suite") == publish || strings.Contains(got, "no result yet · 1") != publish {
-			t.Fatal(got)
+}
+
+func TestReportShowsStateFindingsAndHistory(t *testing.T) {
+	s := fixture(t)
+	const link = "https://github.com/o/r/pull/19#"
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	first := v3.Target{Repo: "o/r", PR: 19, Head: "feedfeedfeedfeed"}
+	observe := func(p v3.Pull, reviews ...v3.Review) string {
+		t.Helper()
+		for i := range reviews {
+			reviews[i].Target, reviews[i].Observed = p.Target, at
+		}
+		e := v3.Event{At: at, Version: v3.JournalVersion, Pull: &p, Snapshot: true, Reviews: reviews}
+		if _, err := s.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+		at = at.Add(time.Hour)
+		body, err := Summary(s, p.Repo, p.PR, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	by := func(name, anchor string, findings ...v3.Finding) v3.Review {
+		r := v3.Review{Request: v3.Request{Reviewer: name}, Result: "clean", URL: link + anchor, Body: "review text"}
+		if len(findings) > 0 {
+			r.Result, r.Findings = "findings", findings
+		}
+		return r
+	}
+	body := observe(v3.Pull{Target: first, Merge: "fix", Conflict: true, BaseBranch: "main", Checks: []v3.Check{
+		{Name: "Build", AppSlug: "ci", State: "fail", URL: "https://github.com/o/r/runs/7"},
+		{Name: "Deploy", State: "pending", URL: "https://evil.invalid/x"},
+	}, Threads: map[string]bool{"thread:a": false, "thread:b": false, "thread:c": false, "thread:d": false}},
+		by("one", "discussion_r1", v3.Finding{ID: "thread:a", Title: "Close the reader | @actor\n### [x](evil)", Path: "lib/api.go", Line: 12, URL: link + "discussion_r1"}),
+		by("two", "discussion_r2", v3.Finding{ID: "thread:b", Title: "Reader leaks on error", Path: "lib/api.go", Line: 12, URL: link + "discussion_r2"}),
+		by("two", "discussion_r3", v3.Finding{ID: "thread:c", Title: "Unrelated problem", Path: "lib/api.go", Line: 40, URL: link + "x)[bad](https://evil.invalid)"}),
+		by("one", "discussion_r4", v3.Finding{ID: "thread:d", Title: "<picture> </picture> Minor", Path: "@user/<details>.go", URL: link + "discussion_r4"}))
+	for _, want := range []string{
+		"## Review status · [`feedfeedfeed`](https://github.com/o/r/commit/feedfeedfeedfeed)\n\n**Changes needed.**\n",
+		"- 3 open findings to fix\n- Merge conflict with `main`\n- Failed check: [Build](https://github.com/o/r/runs/7)\n- Checks are still running\n",
+		"One | 🔧 2 open findings | [2026-12-01 09:00 UTC](" + link + "discussion_r1)",
+		"### Open findings (3)",
+		"`lib/api.go:12` · [One](" + link + "discussion_r1), also [Two](" + link + "discussion_r2) as “Reader leaks on error”",
+		"- Unrelated problem · `lib/api.go:40` · Two\n",
+		"- Minor finding · &#64;\u200buser/&#60;details&#62;.go · [One](" + link + "discussion_r4)",
+		"Checks on this commit · 1 failed, 1 running", "- ⏳ Deploy, running",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(body, "@") || strings.Contains(body, "evil.invalid") || strings.Contains(body, "[x](evil)") || strings.Contains(body, "History") || strings.Contains(body, "review text") {
+		t.Errorf("unsafe or premature text in\n%s", body)
+	}
+
+	next := target
+	next.Head = "deadbeef"
+	settled := map[string]bool{"thread:a": true, "thread:b": true, "thread:c": true, "thread:d": true}
+	body = observe(v3.Pull{Target: next, Merge: "ready", Threads: settled, Prior: map[string]v3.Witness{"three": {Head: "cafe", Observed: at.Add(-time.Minute)}}},
+		by("one", "issuecomment-5"))
+	for _, want := range []string{
+		"**Ready to merge.**", "One | ✅ No findings | [2026-12-01 10:00 UTC](" + link + "issuecomment-5)",
+		"History · 2 earlier commits reviewed", "Commit | Last answer | One | Three | Two\n",
+		"[`cafe`](https://github.com/o/r/commit/cafe) | 2026-12-01 09:59 UTC | – | Reviewed | –",
+		"2026-12-01 09:00 UTC | 🔧 [2 findings](" + link + "discussion_r1) | – | 🔧 [2 findings](" + link + "discussion_r2)",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(body, "Open findings") || strings.Contains(body, "\n- ") {
+		t.Errorf("a finished review still lists work in\n%s", body)
+	}
+}
+
+func TestSameLineMeansTheSameProblemOnlyOnOneCommit(t *testing.T) {
+	at := func(name, title string, line int, earlier bool) issue {
+		return issue{title: title, path: "a.go", line: line, earlier: earlier, reports: []reported{{reviewer: name, title: title}}}
+	}
+	old := at("one", "Localize the interpolated label", 12, false)
+	for _, test := range []struct {
+		next issue
+		want bool
+	}{
+		{at("two", "Reschedule text stays English", 12, false), true},
+		{at("two", "Reschedule text stays English", 12, true), false}, // a line number from another commit
+		{at("two", "Reschedule text stays English", 14, false), false},
+		{at("two", "Interpolated label is not translated", 14, true), true},
+		{at("two", "Interpolated label is not translated", 30, false), false},
+		{at("one", "Reschedule text stays English", 12, false), false},
+		{at("one", "Localize the interpolated label", 90, true), true},
+		{at("one", "Localize the interpolated label", 90, false), false},
+	} {
+		if got := test.next.same(old); got != test.want {
+			t.Errorf("%s %q on line %d (earlier %t): merged %t", test.next.reports[0].reviewer, test.next.title, test.next.line, test.next.earlier, got)
 		}
 	}
 }
 
-func TestSummaryKeepsHistoryLiteralAndGrouped(t *testing.T) {
-	s := fixture(t)
-	const hostile = "</code></pre>\n</details>\n\n<!-- crq:v3:summary bad -->\n@team review\n& &#64; [go](https://evil.invalid)\n"
-	r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: 12, Result: "running", Body: "Running"}
-	record(t, s, v3.Event{Review: &r})
-	r.Body, r.Result = hostile, "findings"
-	r.Findings = []v3.Finding{
-		{ID: "1", Title: "One | @actor\n### [link](evil)", URL: "https://github.com/O/R/pull/19#discussion_r123"},
-		{ID: "2", Title: "Two", URL: "https://github.com/o/r/pull/19#note)[bad](https://evil.invalid)"},
+func TestReportExplainsMissingReviewers(t *testing.T) {
+	for _, test := range []struct {
+		edit func(*v3.Decision)
+		want string
+	}{
+		{func(d *v3.Decision) { d.Action, d.Hold = "blocked", "private text" }, "**Needs a decision.**\n\n- Reviews are on hold\n"},
+		{func(d *v3.Decision) { d.Action, d.Reviewers[0].Status = "wait", "running" }, "**Review in progress.**\n\n- One is reviewing this commit\n"},
+		{func(d *v3.Decision) { d.Action, d.Reviewers[0].Status = "advance", "timed_out" }, "- One did not answer before the deadline\n"},
+		{func(d *v3.Decision) {
+			d.Action, d.Reviewers[0].Status, d.Reviewers[0].Mode = "done", "skipped", "optional"
+		},
+			"**Ready to merge.** GitHub allows the merge.\n\n- One did not answer before the deadline, continuing without it\n"},
+		{func(d *v3.Decision) { d.Action, d.Reviewers, d.Reason = "blocked", nil, "private text" }, "- No required reviewer is set"},
+		{func(d *v3.Decision) {
+			d.Action, d.Reviewers[0].AnsweredHead, d.Reason = "wait", target.Head, "private text"
+		},
+			"**Not ready to merge yet.**\n\n- Waiting for a fresh check of this pull request\n"},
+		{func(d *v3.Decision) { d.Pull.Closed = true }, "**Closed.**\n\nReviewer"},
+		{func(d *v3.Decision) { d.Action, d.Pull.Draft = "blocked", true }, "**Draft.** Reviews start once the pull request is ready.\n\nReviewer"},
+		{func(d *v3.Decision) {
+			d.Action, d.Pull.SkipReason, d.Pull.Checks = "blocked", "private text", []v3.Check{{Name: "Build", State: "fail"}}
+		}, "**Not reviewed.** Reviews are turned off for this pull request.\n\n- Failed check: Build\n\nReviewer"},
+		{func(d *v3.Decision) {
+			d.Action, d.Pull.Merge, d.Reviewers[0].Status, d.Reviewers[0].Mode = "wait", "wait", "waived", "optional"
+		}, "- Waiting for GitHub to confirm that it can merge\n- One is not available, continuing without it\n"},
+		{func(d *v3.Decision) {
+			d.Action, d.Pull.Merge, d.Pull.ReviewBlocked, d.Pull.Reason = "blocked", "blocked", true, "private text"
+			d.Pull.Checks = []v3.Check{{Name: "Build", State: "pending"}}
+		}, "- Checks are still running\n- GitHub does not allow the merge yet, check approvals and branch rules\n"},
+	} {
+		body, err := Summary(fixture(t), target.Repo, target.PR, time.Now(), test.edit)
+		if err != nil || !strings.Contains(body, test.want) || strings.Contains(body, "private text") {
+			t.Errorf("want %q, %v, in\n%s", test.want, err, body)
+		}
 	}
-	record(t, s, v3.Event{Review: &r})
-	record(t, s, v3.Event{Review: &r}) // Reobserving an unchanged comment adds no second copy.
-	next := target
-	next.Head = "deadbeef"
-	record(t, s, v3.Event{Pull: &v3.Pull{Target: next}})
-	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: next, Reviewer: "one"}, Result: "clean", Body: "New review"}})
+}
 
-	body, err := Summary(s, target.Repo, target.PR, s.Now)
+func TestChangeSummary(t *testing.T) {
+	s := fixture(t)
+	live := Snapshot{Target: target, Complete: true, Actor: "owner", Verified: true, Change: &Change{Base: "main", Files: 103, Additions: 90, Deletions: 12, Commits: 12,
+		Latest: []Commit{{Head: "aaa", Title: "feat: start"}, {Head: target.Head, Title: "fix: call @bot <b>now</b> www.evil.invalid"}},
+		Paths: []File{{Path: "src/app/a.go", Kind: "MODIFIED", Additions: 40, Deletions: 10}, {Path: "src/app/deep/b.go", Kind: "ADDED", Additions: 30},
+			{Path: "src/app/a_test.go", Kind: "MODIFIED", Additions: 15, Deletions: 1}, {Path: "README.md", Kind: "MODIFIED", Additions: 5, Deletions: 1}}}}
+	p, err := Plan(s, live, s.Now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"**fix**", "Open findings (2)", "- **one** · One", "commit/" + target.Head, "commit/" + next.Head, "[source](https://github.com/o/r/pull/19#discussion_r123)", "Running"} {
-		if !strings.Contains(body, text) {
-			t.Errorf("missing %q in %s", text, body)
+	for _, want := range []string{
+		"What changed · 103 files, +90 −12", "Compared with `main` ([full diff](https://github.com/o/r/pull/19/files))",
+		"Touches 2 source files, 1 test file, 1 doc. New: `src/app/deep/b.go`.",
+		"`src/app/a.go` | 1 | +40 | −10\n`src/app/deep/` | 1 | +30 | −0\n", "99 more files not listed.",
+		"12 commits, newest first:\n\n- [`abc123abc123`](https://github.com/o/r/commit/abc123abc123abcdef) fix&#58; call &#64;\u200bbot &#60;b&#62;now&#60;/b&#62; www&#46;evil.invalid", "- 10 older commits",
+	} {
+		if !strings.Contains(p.Body, want) {
+			t.Errorf("missing %q in\n%s", want, p.Body)
 		}
 	}
-	if strings.Count(body, marker) != 1 || strings.Count(body, "<details>") != 2 || strings.Count(body, "</details>") != 2 ||
-		strings.Count(html.UnescapeString(body), hostile) != 1 || strings.Contains(body, "@") || strings.Contains(body, "[bad](") || strings.Contains(body, "One |") {
-		t.Fatalf("unescaped, lost or duplicated evidence:\n%s", body)
+	files := make([]File, 40)
+	for i := range files {
+		files[i] = File{Path: strings.Repeat("d", i+1) + "/x.go", Additions: i}
+	}
+	if list := areas(files); len(list) != maxAreas || list[maxAreas-1].name != "" || len(list[maxAreas-1].files) != 33 {
+		t.Fatalf("areas not capped: %+v", list)
 	}
 }
 
@@ -97,7 +224,7 @@ func TestPlanWaitsForCompletePublishedArchive(t *testing.T) {
 	s := fixture(t)
 	live := Snapshot{Target: target, Complete: true, Actor: "owner"}
 	p, err := Plan(s, live, s.Now)
-	if err != nil || p.Action != "create" {
+	if err != nil || p.Action != Create {
 		t.Fatalf("initial proposal: %#v, %v", p, err)
 	}
 	live.SummaryID = 100
@@ -181,25 +308,24 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 	}
 }
 
-func TestKeepCommentsWithOpenOrIncompleteEvidence(t *testing.T) {
-	for _, overflow := range []bool{false, true} {
+func TestKeepCommentsWithOpenOrOversizedEvidence(t *testing.T) {
+	for _, oversized := range []bool{false, true} {
 		s := fixture(t)
 		r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: 1, Result: "findings", Body: "Needs work",
 			Findings: []v3.Finding{{ID: "f", Title: "Open issue"}}}
-		if overflow {
-			r.Body = strings.Repeat("🧪", 20_000)
-			r.Findings, r.Result = nil, "clean"
+		if oversized {
+			r.Body, r.Findings, r.Result = strings.Repeat("🧪", 20_000), nil, "clean"
 		}
 		record(t, s, v3.Event{Review: &r})
 		body, err := Summary(s, target.Repo, target.PR, s.Now)
-		if err != nil || len(body) > 65_000 || !utf8.ValidString(body) || strings.Contains(body, "Summary incomplete") != overflow {
-			t.Fatalf("overflow %t, size %d, %v", overflow, len(body), err)
+		if err != nil || strings.Contains(body, "<pre>") {
+			t.Fatalf("oversized %t: archived a comment that has to stay, %v", oversized, err)
 		}
 		live := Snapshot{Target: target, Complete: true, Actor: "owner", Comments: []Comment{
 			{ID: 10, Author: "owner", Body: body}, {ID: 1, Author: "one[bot]", Body: r.Body},
 		}}
-		if p, err := Plan(s, live, s.Now); err != nil || p.Action != "unchanged" || p.ArchiveComplete == overflow || len(p.Cleanup) != 0 {
-			t.Fatalf("overflow %t: %#v, %v", overflow, p, err)
+		if p, err := Plan(s, live, s.Now); err != nil || p.Action != Unchanged || len(p.Cleanup) != 0 {
+			t.Fatalf("oversized %t: %#v, %v", oversized, p, err)
 		}
 	}
 }
@@ -225,7 +351,7 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 	parent := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 14, Head: child.BaseHead}, Branch: "parent", Stack: "5", BaseBranch: "main", DefaultBranch: "main", BaseHead: "root"}
 	record(t, s, v3.Event{Pull: &parent})
 	plan, err := Plan(s, live, s.Now)
-	if err != nil || len(plan.RetryChecks) != 1 || plan.RetryChecks[0].ID != "run" || !strings.Contains(plan.Body, "Checks (1/5 passed)") {
+	if err != nil || len(plan.RetryChecks) != 1 || plan.RetryChecks[0].ID != "run" || !strings.Contains(plan.Body, "Checks on this commit · 3 failed, 1 running, 1 passed") {
 		t.Fatalf("wrong check suggestions: %+v %v", plan, err)
 	}
 	child.Behind = true
@@ -248,68 +374,105 @@ func TestCheckAndStackAdviceRequireMatchingEvidence(t *testing.T) {
 	}
 }
 
-func TestPlanAsPreservesLegacyOwnershipAndProtectsAttribution(t *testing.T) {
+func TestArchiveOutlivesItsEvidenceWithinTheLimit(t *testing.T) {
 	s := fixture(t)
-	live := Snapshot{Target: target, Actor: "owner", Complete: true}
-	plain, err := Plan(s, live, s.Now)
-	if err != nil || !strings.HasPrefix(plain.Body, marker) {
-		t.Fatalf("legacy plan changed: %v", err)
-	}
-	live.Comments = []Comment{{ID: 1, Author: live.Actor, Body: plain.Body}}
-	model, err := PlanAs(s, live, s.Now, "Example Model")
-	if err != nil || model.Action != Update || model.SummaryID != 1 || !strings.HasPrefix(model.Body, "> [!NOTE]\n> 🤖 **Example Model responding on behalf of Kristoffer**\n\n"+marker) {
-		t.Fatalf("legacy ownership lost: %v", err)
-	}
-	live.Comments[0].Body = model.Body
-	if p, err := PlanAs(s, live, s.Now, "Example Model"); err != nil || p.Action != "unchanged" {
-		t.Fatalf("unchanged attribution not recognized: %v", err)
-	}
-	if _, err := PlanAs(s, live, s.Now, "Example Model\n@bot review"); err == nil {
-		t.Fatal("untrusted attribution accepted")
-	}
-	live.Comments[0].Body = strings.Replace(model.Body, "Example Model", "Other", 1)
-	if _, err := Plan(s, live, s.Now); err == nil {
-		t.Fatal("edited attribution overwritten")
-	}
-}
-
-func TestPlanDoesNotEvictEvidenceOnOverflow(t *testing.T) {
-	s := fixture(t)
-	r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: 1, Result: "clean", Body: "Archived copy"}
-	record(t, s, v3.Event{Review: &r})
-	live := Snapshot{Target: target, Actor: "owner", Complete: true}
-	p, err := Plan(s, live, s.Now)
-	if err != nil || !p.ArchiveComplete {
-		t.Fatal("initial archive missing")
-	}
-	live.Comments = []Comment{{ID: 2, Author: live.Actor, Body: p.Body}}
-	r.CommentID, r.Body = 3, strings.Repeat("x", bodyLimit)
-	record(t, s, v3.Event{Review: &r})
-	if _, err := Plan(s, live, s.Now); err == nil {
-		t.Fatal("published evidence would be dropped on overflow")
-	}
-}
-
-func TestFindingLocations(t *testing.T) {
-	s := fixture(t)
-	const link = "https://github.com/o/r/pull/19#pullrequestreview-31"
-	record(t, s, v3.Event{Review: &v3.Review{
-		Request: v3.Request{Target: target, Reviewer: "one"}, Result: "findings", URL: link,
-		Findings: []v3.Finding{
-			{ID: "a", Title: "Check error", Path: "lib/api.go", Line: 12, URL: link},
-			{ID: "b", Title: "Check error", Path: "lib/api.go", Line: 93, URL: link},
-			{ID: "c", Title: "Rename", Path: "@user/<details>.go", URL: link},
-		},
-	}})
-	for _, verified := range []bool{false, true} {
-		p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Verified: verified}, s.Now)
-		if err != nil {
-			t.Fatal(err)
+	live := Snapshot{Target: target, Actor: "owner", Complete: true, Comments: []Comment{{ID: 90, Author: "owner"}}}
+	hostile := "</code></pre>\n</details>\n\n<!-- crq:v3:summary bad -->\n@team review\n& &#64; [go](https://evil.invalid)\n"
+	for i := range 9 {
+		r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: int64(i + 1), Result: "clean", Body: hostile + strings.Repeat("x", 8_000) + strings.Repeat("!", i)}
+		record(t, s, v3.Event{Review: &r})
+		live.Comments = append(live.Comments, Comment{ID: r.CommentID, Author: "one[bot]", Body: r.Body})
+		if live.Comments[0].Body == "" {
+			live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now)
 		}
-		for _, location := range []string{"lib/api.go:12", "lib/api.go:93", "&#64;\u200buser/&#60;details&#62;.go"} {
-			if !strings.Contains(p.Body, location+" · [source]("+link+")") {
-				t.Errorf("missing reported location %q in %s", location, p.Body)
-			}
+		p, err := Plan(s, live, s.Now)
+		if err != nil || len(p.Body) > bodyLimit || !utf8.ValidString(p.Body) || strings.Contains(p.Body, "@") {
+			t.Fatalf("round %d, %d bytes, %v", i, len(p.Body), err)
+		}
+		live.Comments[0].Body = p.Body
+	}
+	body := live.Comments[0].Body
+	if !strings.Contains(body, "Archived bot comments · 4") || strings.Count(html.UnescapeString(body), hostile) != 4 {
+		t.Fatalf("expected a bounded archive of literal comments, %d bytes", len(body))
+	}
+	// The evidence behind the archive can disappear. Its copy cannot.
+	next := target
+	next.Head = "deadbeef"
+	record(t, s, v3.Event{Pull: &v3.Pull{Target: next, Merge: "wait"}})
+	live.Target = next
+	p, err := Plan(s, live, s.Now)
+	if err != nil || p.Action != Update || !strings.Contains(p.Body, "Archived bot comments · 4") || !strings.Contains(p.Body, "**Review in progress.**") {
+		t.Fatalf("lost the published archive after a push: %v\n%.400s", err, p.Body)
+	}
+}
+
+func TestReportFitsWithAFullArchive(t *testing.T) {
+	s := fixture(t)
+	var findings []v3.Finding
+	for i := range 60 {
+		findings = append(findings, v3.Finding{ID: fmt.Sprint(i), Title: strings.Repeat("#[", 200) + fmt.Sprint(i), Path: strings.Repeat("@", 300) + fmt.Sprint(i), Line: 9})
+	}
+	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, Result: "findings", CommentID: 3, Body: "text", Findings: findings}})
+	for _, size := range []int{archiveLimit, 45_000, 59_000} { // the last two only from another version
+		full := summary.Block{Caption: "One", Payload: strings.Repeat("x", size-100)}
+		old := summary.Stamp(target.Key(), "", "## Review status\n"+details(section{"Archived bot comments · 1", full.String()}))
+		p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Comments: []Comment{{ID: 5, Author: "owner", Body: old}}}, s.Now)
+		if err != nil || p.Action != Update || len(p.Body) > 65_536 || !strings.Contains(p.Body, full.Payload) || !strings.Contains(p.Body, "Open findings (60)") ||
+			!strings.Contains(p.Body, "more open findings: left out, the report is at GitHub's size limit.") {
+			t.Fatalf("%s of %d bytes with %d archived, %v", p.Action, len(p.Body), size, err)
+		}
+	}
+}
+
+func TestArchiveOnlyWhatIsStillOnGitHub(t *testing.T) {
+	s := fixture(t)
+	r := v3.Review{Request: v3.Request{Target: target, Reviewer: "one"}, CommentID: 3, Result: "clean", Body: "First wording"}
+	record(t, s, v3.Event{Review: &r})
+	for name, now := range map[string][]Comment{"edited": {{ID: 3, Author: "one[bot]", Body: "Second wording"}}, "deleted": nil, "already hidden": {{ID: 3, Author: "one[bot]", Body: r.Body, Minimized: true}}} {
+		p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Comments: now}, s.Now)
+		if err != nil || strings.Contains(p.Body, "wording") {
+			t.Errorf("republished a comment that was %s, %v", name, err)
+		}
+	}
+}
+
+func TestSecondLookReplacesTheFirstAnswer(t *testing.T) {
+	s := fixture(t)
+	const link = "https://github.com/o/r/pull/19#pullrequestreview-"
+	next := target
+	next.Head = "feedfeedfeed"
+	see := func(result string, resolved bool, id string, more ...v3.Review) {
+		t.Helper()
+		r := v3.Review{Request: v3.Request{Target: next, Reviewer: "one"}, Result: result, Observed: s.Now.Add(time.Second), URL: link + id}
+		if result == "findings" {
+			r.Findings = []v3.Finding{{ID: "thread:a", Title: "Fix this", URL: link + id}}
+		}
+		record(t, s, v3.Event{Version: v3.JournalVersion, Pull: &v3.Pull{Target: next, Merge: "ready", Threads: map[string]bool{"thread:a": resolved}}, Snapshot: true, Reviews: append(more, r)})
+	}
+	see("findings", false, "1")
+	see("findings", true, "1")
+	body, _ := Summary(s, next.Repo, next.PR, s.Now)
+	if !strings.Contains(body, "One | ⏳ Not asked yet | –") {
+		t.Fatalf("the dismissed review still speaks for the commit:\n%s", body)
+	}
+	// A check from before the request can still finish after it.
+	late := v3.Review{Request: v3.Request{Target: next, Reviewer: "one"}, Result: "clean", CheckID: "CR_1", CheckStartedAt: s.Now.Add(-time.Hour),
+		Observed: s.Now.Add(time.Millisecond), URL: link + "1"}
+	see("clean", true, "2", late)
+	if body, _ = Summary(s, next.Repo, next.PR, s.Now); !strings.Contains(body, "One | ✅ No findings | [") || !strings.Contains(body, link+"2)") || strings.Contains(body, link+"1)") {
+		t.Fatalf("the second look is not linked:\n%s", body)
+	}
+}
+
+// GitHub's own renderer showed that each of these needs breaking up.
+func TestUntrustedTextStaysLiteral(t *testing.T) {
+	for in, want := range map[string]string{
+		"- item": "&#45; item", "+ item": "&#43; item", "12. item": "12&#46; item", "1.5 times": "1.5 times", "-O2 flag": "-O2 flag",
+		"see #12": "see &#35;\u200b12", "gh-12 again": "gh-\u200b12 again", "@team": "&#64;\u200bteam", "go www.x.y": "go www&#46;x.y",
+		"a | `b` <c>": "a &#124; &#96;b&#96; &#60;c&#62;",
+	} {
+		if got := inline(in); got != want {
+			t.Errorf("%q became %q, want %q", in, got, want)
 		}
 	}
 }
@@ -321,9 +484,8 @@ func TestPublishedReportOmitsLocalCommentsAndRulings(t *testing.T) {
 	record(t, s, v3.Event{Review: &v3.Review{Request: v3.Request{Target: target, Reviewer: "one"},
 		Result: "findings", Body: private, Findings: []v3.Finding{{ID: "old", Title: private}, {ID: "open", Title: private, Path: "local.go", Line: 21}}}})
 	record(t, s, v3.Event{Resolve: &v3.Resolution{Target: target, ID: "old", Reason: private}})
-	live := Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true}
-	p, err := PlanAs(s, live, s.Now, "Example Model Pro")
-	if err != nil || strings.Contains(p.Body, private) || strings.Contains(p.Body, "local.go") || !strings.Contains(p.Body, "Open findings (1)") {
+	p, err := Plan(s, Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true}, s.Now)
+	if err != nil || strings.Contains(p.Body, private) || strings.Contains(p.Body, "local.go") || !strings.Contains(p.Body, "Open findings (1)\n\n- 1 finding from a local review, not shown here") {
 		t.Fatalf("published a local diagnostic or lost open work: %v %s", err, p.Body)
 	}
 }

@@ -21,12 +21,18 @@ type ReportClient interface {
 	FindAttemptJob(ctx context.Context, repo, head string, runID int64, attempt int, name string) (gh.ActionsJob, error)
 }
 
-const reportQuery = `query ReportComments($owner:String!, $name:String!, $number:Int!, $Comments:String) {
+const reportQuery = `query ReportComments($owner:String!, $name:String!, $number:Int!, $Comments:String, $skipChange:Boolean = false) {
   viewer { login }
   repository(owner:$owner, name:$name) {
     nameWithOwner isArchived viewerPermission
     pullRequest(number:$number) {
       number headRefOid state isDraft updatedAt
+      baseRefName @skip(if:$skipChange)
+      changedFiles @skip(if:$skipChange)
+      additions @skip(if:$skipChange)
+      deletions @skip(if:$skipChange)
+      files(first:100) @skip(if:$skipChange) { nodes { path changeType additions deletions } }
+      commits(last:20) @skip(if:$skipChange) { totalCount nodes { commit { oid messageHeadline } } }
       comments(first:100, after:$Comments) {
         totalCount pageInfo { hasNextPage endCursor }
         nodes { fullDatabaseId author { login __typename } viewerDidAuthor body isMinimized }
@@ -42,8 +48,45 @@ type reportComment struct {
 	Body                         *string
 }
 
-// ReadReport only reads PR issue comments. Neither review bodies nor inline
-// discussions can become mutation targets, even if they carry a marker.
+type reportChange struct {
+	BaseRefName                        string
+	ChangedFiles, Additions, Deletions int
+	Files                              *struct {
+		Nodes []struct {
+			Path, ChangeType     string
+			Additions, Deletions int
+		}
+	}
+	Commits struct {
+		TotalCount int
+		Nodes      []struct {
+			Commit struct{ OID, MessageHeadline string }
+		}
+	}
+}
+
+// The diff is advisory. Without a commit ending at this head it may
+// describe another one, so leave it out rather than fail the read.
+func (c reportChange) change(head string) *report.Change {
+	n := len(c.Commits.Nodes)
+	if n == 0 || c.Commits.Nodes[n-1].Commit.OID != head || c.BaseRefName == "" {
+		return nil
+	}
+	out := &report.Change{Base: c.BaseRefName, Files: c.ChangedFiles, Additions: c.Additions, Deletions: c.Deletions, Commits: c.Commits.TotalCount}
+	if c.Files != nil {
+		for _, f := range c.Files.Nodes {
+			out.Paths = append(out.Paths, report.File{Path: f.Path, Kind: f.ChangeType, Additions: f.Additions, Deletions: f.Deletions})
+		}
+	}
+	for _, node := range c.Commits.Nodes {
+		out.Latest = append(out.Latest, report.Commit{Head: node.Commit.OID, Title: node.Commit.MessageHeadline})
+	}
+	return out
+}
+
+// ReadReport only reads PR issue comments and the size of the change. Neither
+// review bodies nor inline discussions can become mutation targets, even if
+// they carry a marker.
 func ReadReport(ctx context.Context, client Observer, target v3.Target) (report.Snapshot, error) {
 	return readReport(ctx, client, target, false)
 }
@@ -55,6 +98,7 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 	owner, name, _ := strings.Cut(target.Repo, "/")
 	vars := map[string]any{"owner": owner, "name": name, "number": target.PR}
 	var all connection[reportComment]
+	var change *report.Change
 	var updated time.Time
 	var head, viewer string
 	cursors := map[string]bool{}
@@ -69,7 +113,8 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 					HeadRefOID, State string
 					IsDraft           *bool
 					UpdatedAt         time.Time
-					Comments          connection[reportComment]
+					reportChange
+					Comments connection[reportComment]
 				}
 			}
 		}
@@ -92,6 +137,10 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 			return report.Snapshot{}, errors.New("report snapshot changed during pagination")
 		}
 		viewer, updated, head = data.Viewer.Login, p.UpdatedAt, p.HeadRefOID
+		if vars["skipChange"] != true {
+			change = p.change(head)
+			vars["skipChange"] = true
+		}
 		if err := collect(vars, "Comments", &all, p.Comments); err != nil {
 			return report.Snapshot{}, err
 		}
@@ -104,7 +153,7 @@ func readReport(ctx context.Context, client Observer, target v3.Target, recovery
 		}
 	}
 
-	live := report.Snapshot{Target: target, Actor: viewer, Complete: true, Verified: !recovery}
+	live := report.Snapshot{Target: target, Actor: viewer, Complete: true, Verified: !recovery, Change: change}
 	seen := map[int64]bool{}
 	for _, c := range all.Nodes {
 		id, err := c.FullDatabaseID.Int64()

@@ -1,4 +1,43 @@
-# Apply one v3 report action
+# The pull request report
+
+crq v3 can keep one comment per pull request that says where it stands. The
+comment is edited in place. It never repeats itself further down the page.
+
+## What it shows
+
+The part that is always visible answers three questions:
+
+* **Can this merge?** One line with the verdict, then what is in the way right
+  now: open findings, a conflict, a branch behind its base, failed or running
+  checks, and each required reviewer that has not answered.
+* **Who reviewed this commit?** One row per reviewer with its result and a link.
+* **What is left to fix?** The open findings of every bot, worst first, with
+  file and line. Two bots on the same line, or using similar words within five
+  lines of each other, share one entry. Both wordings and links stay visible.
+  After ten findings the rest are collapsed.
+
+The rest is collapsed:
+
+* **What changed** compares the commit with its base: size, new, removed and
+  renamed files, the areas with the most changed lines, and the latest commits.
+  It comes from the diff, not from a model.
+* **Checks on this commit** lists every check GitHub ran on this exact commit,
+  failures first. It also says when crq's fixer validated the commit before
+  pushing it.
+* **History** has one row per earlier commit and one column per reviewer, each
+  linked to the original review.
+* **Archived bot comments** holds the full text of comments crq cleaned up.
+
+The report never includes a hold text, a dismissal reason, a rule name, a local
+path, a hostname or a worker's notes. It only counts findings from a local
+review. Text from bots, commits and file names is escaped, so it cannot add
+mentions, markup or links to other pages and issues. A section that would
+exceed GitHub's comment size is left out whole, and the report says so.
+
+`crq-v3 summary REPO PR` prints the report from the journal alone, without the
+change summary.
+
+## Apply one action
 
 Use `crq-v3 --dir "$dir" report REPO PR` on the active writer's host. A
 plain invocation reads GitHub and previews possible actions. It never sends a
@@ -25,14 +64,8 @@ or active fix can prevent a grant.
 
 ## Preview and apply
 
-Use the actual model's full display name, including its variant. The writer
-uses the supplied name verbatim in the attribution note. It cannot infer the
-model from the caller. A preview without `--model` can show the proposed
-summary, but creating or updating it requires a fresh preview with the model.
-No manual approval claim is added.
-
 ```sh
-crq-v3 --dir "$dir" report example/app 12 --model "$model"
+crq-v3 --dir "$dir" report example/app 12
 ```
 
 Read `actions`. Check the actor, head, operation, exact body or target and
@@ -41,7 +74,7 @@ enabled action. The caller remains responsible for permission to post the
 exact text.
 
 ```sh
-crq-v3 --dir "$dir" report example/app 12 --model "$model" --apply "$digest"
+crq-v3 --dir "$dir" report example/app 12 --apply "$digest"
 ```
 
 The writer refreshes the stack and head, checks ownership, reads all issue
@@ -53,19 +86,17 @@ number and the operation's result.
 
 ## Cleanup and CI
 
-Cleanup and reruns do not require a model. Preview them without `--model`
-to retain the attribution on an existing summary.
-
 [Path-based check suggestions](v3.md#suggest-checks-for-changed-files) show
 the observed results for this change. Published summaries omit paths and
 count unseen checks without naming them. Suggesting a check grants no
 permission to run it.
 
-* Cleanup needs a finished review, a complete visible archive and an exact
-  match on the bot's login, comment ID and body. The reviewer policy defaults
-  to `keep`. Deletion cannot remove evidence still used on the current head
-  or for a once-per-PR answer. Editing the summary to drop archived text is
-  refused. Inline threads and review submissions are never cleanup targets.
+* Cleanup needs a finished review, a published copy of the comment in the
+  report and an exact match on the bot's login, comment ID and body. The
+  reviewer policy defaults to `keep`. Deletion cannot remove evidence still
+  used on the current head or for a once-per-PR answer. The report never drops
+  archived text. Once the archive holds 36 KB, further comments stay as they
+  are. Inline threads and review submissions are never cleanup targets.
 * A repository-scoped rule can list
   `"retry_checks":[{"app_slug":"github-actions","name":"Lint"}]`.
   The gateway verifies the failing check, job, workflow run and attempt.

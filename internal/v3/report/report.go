@@ -5,6 +5,7 @@ package report
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -16,9 +17,17 @@ import (
 
 const (
 	marker = summary.Marker
-	// Leave room for the marker and an explicit overflow notice. Never cut
-	// the Markdown in the middle of a finding, UTF-8 sequence or details tag.
+	// GitHub accepts 65,536 characters. Leave room for the envelope. A
+	// section that does not fit is left out whole, never cut in the middle.
 	bodyLimit = 60_000
+	// Archived comments can be the last public copy, so they stay forever.
+	// Always keep room next to them for the current state.
+	archiveLimit = 36_000
+
+	// Findings above the fold, by number and by size. More are collapsed.
+	maxVisible   = 10
+	visibleLimit = 12_000
+	maxListed    = 60 // rows in any other list
 )
 
 // Adjust changes a decision before it is rendered, for what only the writer
@@ -36,165 +45,533 @@ func decide(s *v3.State, repo string, pr int, now time.Time, adjust []Adjust) (v
 	return d, nil
 }
 
-// Summary renders an advisory comment. Its text is stable while the decision
-// and evidence stay the same, even as the clock advances.
+// Summary renders the comment from the journal alone, without the change
+// summary that needs a live read. Its text is stable while the decision and
+// evidence stay the same, even as the clock advances.
 func Summary(s *v3.State, repo string, pr int, now time.Time, adjust ...Adjust) (string, error) {
 	d, err := decide(s, repo, pr, now, adjust)
 	if err != nil {
 		return "", err
 	}
-	text, _ := render(d, s.Jobs[d.Pull.Key()], "", false)
-	return text, nil
+	return render(s, d, nil, nil, v3.CleanupCandidates(d, s.Jobs[d.Pull.Key()], s.Policy)), nil
 }
 
-func render(d v3.Decision, job *v3.Job, prologue string, publish bool) (string, bool) {
-	p := d.Pull
+// render never includes a hold text, a dismissal reason, a rule name, a
+// worker's own notes or the free-text reason of a decision. All of those can
+// hold private details. It words the public state itself instead.
+func render(s *v3.State, d v3.Decision, change *Change, archived []summary.Block, fold map[int64]v3.CleanupCandidate) string {
+	job := s.Jobs[d.Pull.Key()]
+	found, private := issues(d, job, s.Policy)
 	var b strings.Builder
-	reason := d.Reason
-	if d.Hold != "" {
-		reason = "review on hold"
-	} else if d.Work != nil && !d.Work.Acknowledged {
-		reason = "local fix " + d.Work.Phase + ", waiting for reconciliation"
+	fmt.Fprintf(&b, "## Review status · %s\n\n%s\n", commit(d.Pull.Target), headline(d))
+	if list := blockers(d, len(found)+private); len(list) > 0 {
+		b.WriteString("\n- " + strings.Join(list, "\n- ") + "\n")
 	}
-	fmt.Fprintf(&b, "## Review status · %s\n\n**%s**", commit(p.Target), inline(d.Action))
-	if !publish {
-		fmt.Fprintf(&b, " · %s", inline(reason))
-	}
-	fmt.Fprintf(&b, "\n\nMerge gate · %s", inline(cmp.Or(p.Merge, "unknown")))
-	if !publish && p.Reason != "" && p.Reason != d.Reason {
-		fmt.Fprintf(&b, " · %s", inline(p.Reason))
-	}
-	if d.RestackOnto != nil {
-		fmt.Fprintf(&b, "\n\nRestack onto [#%d](https://github.com/%s/pull/%d) at %s.",
-			d.RestackOnto.PR, p.Repo, d.RestackOnto.PR, commit(*d.RestackOnto))
-	}
-	if len(p.Checks) > 0 {
-		passed := 0
-		for _, c := range p.Checks {
-			if c.Outcome() == "pass" {
-				passed++
-			}
+	b.WriteString(reviewers(d, job, found))
+	archive := archiveSection(archived, fold)
+	room, shown := min(visibleLimit, bodyLimit-len(archive)), 0
+	if len(d.Findings) > 0 {
+		fmt.Fprintf(&b, "\n### Open findings (%d)\n\n", len(found)+private)
+		for ; shown < min(len(found), maxVisible) && b.Len() < room; shown++ {
+			fmt.Fprintf(&b, "- %s\n", found[shown])
 		}
-		fmt.Fprintf(&b, "\n\n### Checks (%d/%d passed)\n", passed, len(p.Checks))
-		for _, c := range p.Checks {
-			if c.Outcome() != "pass" {
-				fmt.Fprintf(&b, "\n- %s · %s", inline(c.Name), inline(c.Outcome()))
-				if b.Len() > bodyLimit {
-					break
-				}
-			}
-		}
-		for _, retry := range d.RetryChecks {
-			fmt.Fprintf(&b, "\n- Suggested rerun · %s (rule %s)", inline(retry.Name), inline(retry.Rule))
-			if b.Len() > bodyLimit {
-				break
-			}
-		}
-	}
-	if len(d.SuggestedChecks) > 0 {
-		b.WriteString("\n\n### Suggested checks for this change\n")
-		if d.SuggestedChecks[0].Reason == "incomplete_diff" {
-			b.WriteString("\nFile list incomplete. Showing all checks suggested by matching rules.\n")
-		}
-		unseen := 0
-		for _, c := range d.SuggestedChecks {
-			if publish && c.State == "not_seen" {
-				// A private rule can name a check not yet visible on GitHub.
-				unseen++
-				continue
-			}
-			fmt.Fprintf(&b, "\n- %s (%s) · %s", inline(c.Name), inline(c.AppSlug), inline(strings.ReplaceAll(c.State, "_", " ")))
-			if b.Len() > bodyLimit {
-				break
-			}
-		}
-		if unseen > 0 {
-			fmt.Fprintf(&b, "\n- Suggested checks with no result yet · %d", unseen)
-		}
-	}
-	if d.Deadline != nil {
-		fmt.Fprintf(&b, "\n\nDefault review deadline · %s", d.Deadline.UTC().Format(time.RFC3339))
-	}
-	if !d.ConfirmationAfter.IsZero() {
-		fmt.Fprintf(&b, "\n\nConfirmation requires fresh answers after %s.", d.ConfirmationAfter.UTC().Format(time.RFC3339))
-	}
-	if len(d.Reviewers) > 0 {
-		b.WriteString("\n\nReviewer | Stage | Policy | Status | Rule\n--- | --- | --- | --- | ---\n")
-		for _, r := range d.Reviewers {
-			mode, status := r.Mode, r.Status
-			if r.NoDeadline {
-				mode += " (no deadline)"
-			} else if r.OnTimeout != "" && (r.Mode == "required" || r.Status == "skipped") {
-				mode = "required (" + string(r.OnTimeout) + " on timeout)"
-			} else if r.MustAnswer {
-				mode += " (must answer)"
-			}
-			if r.Deadline != nil {
-				mode += " · " + r.Deadline.UTC().Format(time.RFC3339)
-			}
-			if !publish && r.Reason != "" {
-				status += " · " + r.Reason
-			}
-			if !publish && r.Notice != nil {
-				status += " · Unconfirmed notice · " + r.Notice.Message
-			}
-			fmt.Fprintf(&b, "%s | %d | %s | %s | %s\n", inline(r.Name), r.Stage, inline(mode), inline(status), inline(r.Rule))
-			if b.Len() > bodyLimit {
-				break
-			}
+		if private > 0 {
+			fmt.Fprintf(&b, "- %s from a local review, not shown here\n", count(private, "finding"))
 		}
 	}
 
-	fmt.Fprintf(&b, "\n\n### Open findings (%d)\n\n", len(d.Findings))
-	authors := map[v3.Finding]string{}
-	for _, review := range job.History {
-		if publish && !published(&review) {
+	size := b.Len() + len(archive)
+	for _, part := range []section{
+		{fmt.Sprintf("%d more open findings", len(found)-shown), rest(found[shown:])},
+		change.section(d.Pull.Target), proof(d, job), history(d, job),
+	} {
+		if part.body == "" {
 			continue
 		}
-		for _, f := range review.Findings {
-			authors[f] = review.Reviewer
+		text := details(part)
+		if size+len(text) > bodyLimit {
+			text = fmt.Sprintf("\n%s: left out, the report is at GitHub's size limit.\n", part.title)
 		}
+		size += len(text)
+		b.WriteString(text)
 	}
-	for _, f := range d.Findings {
-		if publish && authors[f] == "" {
-			continue
-		}
-		fmt.Fprintf(&b, "- **%s** · %s", inline(authors[f]), inline(f.Title))
-		if f.Path != "" {
-			fmt.Fprintf(&b, " · %s", inline(f.Path))
-			if f.Line > 0 {
-				fmt.Fprintf(&b, ":%d", f.Line)
-			}
-		}
-		fmt.Fprintln(&b, source(p.Target, f.URL))
-		if b.Len() > bodyLimit {
+	b.WriteString(archive)
+	return summary.Stamp(d.Pull.Key(), "", b.String())
+}
+
+// A section is collapsed. One without a body is not shown.
+type section struct{ title, body string }
+
+func details(s section) string {
+	return "\n<details>\n<summary>" + s.title + "</summary>\n\n" + strings.TrimRight(s.body, "\n") + "\n\n</details>\n"
+}
+
+func rest(found []issue) string {
+	var b strings.Builder
+	for i, f := range found {
+		if i == maxListed {
+			fmt.Fprintf(&b, "- %d more\n", len(found)-i)
 			break
 		}
+		fmt.Fprintf(&b, "- %s\n", f)
 	}
-	if !publish && len(d.Resolutions) > 0 {
-		b.WriteString("\n### Dismissals\n")
-		for _, r := range d.Resolutions {
-			fmt.Fprintf(&b, "\n- %s · %s · %s", commit(r.Target), inline(r.ID), inline(r.Reason))
-			if b.Len() > bodyLimit {
-				break
-			}
+	return b.String()
+}
+
+func headline(d v3.Decision) string {
+	switch {
+	case d.Pull.Closed:
+		return "**Closed.**"
+	case d.Action == "done" && slices.ContainsFunc(d.Reviewers, wentWithout):
+		return "**Ready to merge.** GitHub allows the merge."
+	case d.Action == "done":
+		return "**Ready to merge.** The required reviews are in and GitHub allows the merge."
+	case d.Pull.SkipReason != "":
+		return "**Not reviewed.** Reviews are turned off for this pull request."
+	case d.Pull.Draft:
+		return "**Draft.** Reviews start once the pull request is ready."
+	case d.Action == "fix" || len(d.Findings) > 0:
+		return "**Changes needed.**"
+	case d.Action == "blocked" || d.Action == "advance":
+		return "**Needs a decision.**"
+	case slices.ContainsFunc(d.Reviewers, func(r v3.ReviewerStatus) bool { return r.Mode == "required" && r.AnsweredHead == "" }):
+		return "**Review in progress.**"
+	}
+	return "**Not ready to merge yet.**"
+}
+
+// blockers lists what stands between this commit and a merge, the most
+// urgent first, and then the reviewers the round went on without.
+func blockers(d v3.Decision, findings int) []string {
+	p := d.Pull
+	var out []string
+	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	if p.Closed {
+		return nil
+	}
+	inReview := !p.Draft && p.SkipReason == ""
+	if d.Hold != "" {
+		add("Reviews are on hold")
+	}
+	if findings > 0 {
+		add("%s to fix", count(findings, "open finding"))
+	}
+	if d.Work != nil && !d.Work.Acknowledged && !d.Work.Pushed {
+		add("A fix is being prepared")
+	}
+	if p.Conflict {
+		add("Merge conflict with %s", code(p.BaseBranch))
+	}
+	if onto := d.RestackOnto; onto != nil {
+		add("Needs a restack onto [#%d](https://github.com/%s/pull/%d) at %s", onto.PR, p.Repo, onto.PR, commit(*onto))
+	} else if p.Behind {
+		add("Behind %s", code(p.BaseBranch))
+	}
+	var failed, running []v3.Check
+	for _, c := range p.Checks {
+		switch c.State {
+		case "fail":
+			failed = append(failed, c)
+		case "pending":
+			running = append(running, c)
 		}
 	}
-	if b.Len() > bodyLimit {
-		b.Reset()
-		fmt.Fprintf(&b, "## Review status · %s\n\n**%s** · %d reviewers · %d open findings\n", commit(p.Target), inline(d.Action), len(d.Reviewers), len(d.Findings))
-	} else if archive(&b, job, publish) {
-		return summary.Stamp(p.Key(), prologue, b.String()), true
+	for i, c := range failed {
+		if i == 5 {
+			add("%s", count(len(failed)-i, "more failed check"))
+			break
+		}
+		add("Failed check: %s", checkLink(p.Repo, c))
 	}
-	b.WriteString("\n\n**Summary incomplete.** The full record exceeds the comment budget. Check the journal for all evidence. Original comments must stay visible.")
-	return summary.Stamp(p.Key(), prologue, b.String()), false
+	var without []string
+	for _, r := range d.Reviewers {
+		if text := waiting(r); text != "" && wentWithout(r) {
+			without = append(without, text)
+		} else if text != "" && inReview {
+			add("%s", text)
+		}
+	}
+	if d.Action == "done" {
+		return append(out, without...)
+	}
+	if len(running) > 0 {
+		add("Checks are still running")
+	}
+	if packet := d.DecisionPacket; packet != nil && packet.Kind == "disputed_findings" {
+		add("The same findings were dismissed twice, so a maintainer has to decide")
+	}
+	if inReview && !slices.ContainsFunc(d.Reviewers, func(r v3.ReviewerStatus) bool {
+		return r.Mode == "required" || wentWithout(r)
+	}) {
+		add("No required reviewer is set")
+	}
+	if p.ReviewBlocked && p.Merge == "blocked" {
+		add("GitHub does not allow the merge yet, check approvals and branch rules")
+	}
+	switch {
+	case len(out) > 0 || !inReview:
+	case p.Merge == "wait":
+		add("Waiting for GitHub to confirm that it can merge")
+	default:
+		add("Waiting for a fresh check of this pull request")
+	}
+	return append(out, without...)
+}
+
+// wentWithout reports a required reviewer the round no longer waits for.
+func wentWithout(r v3.ReviewerStatus) bool { return r.Status == "skipped" || r.Status == "waived" }
+
+// waiting explains a required reviewer without an answer, or one the round
+// went on without.
+func waiting(r v3.ReviewerStatus) string {
+	name := title(r.Name)
+	switch r.Status {
+	case "skipped":
+		return name + " did not answer before the deadline, continuing without it"
+	case "waived":
+		return name + " is not available, continuing without it"
+	}
+	if r.Mode != "required" || r.AnsweredHead != "" {
+		return ""
+	}
+	switch r.Status {
+	case "running":
+		return name + " is reviewing this commit"
+	case "requested":
+		return name + " was asked to review this commit"
+	case "timed_out":
+		return name + " did not answer before the deadline"
+	case "stalled":
+		return name + " has not reacted to the review request"
+	case "unavailable":
+		return name + " cannot review this commit"
+	case "budget":
+		return name + " was not asked, the review limit is reached"
+	case "cooldown":
+		return name + " has to wait for its review allowance"
+	}
+	return name + " has not reviewed this commit yet"
+}
+
+func reviewers(d v3.Decision, job *v3.Job, found []issue) string {
+	if len(d.Reviewers) == 0 {
+		return ""
+	}
+	open := map[string]int{}
+	for _, f := range found {
+		seen := map[string]bool{}
+		for _, r := range f.reports {
+			if !seen[r.reviewer] {
+				open[r.reviewer]++
+			}
+			seen[r.reviewer] = true
+		}
+	}
+	answers := answered(d, job)
+	var b strings.Builder
+	b.WriteString("\nReviewer | This commit | Answered\n--- | --- | ---\n")
+	for _, r := range d.Reviewers {
+		name := title(r.Name)
+		if r.Mode != "required" {
+			name += " (optional)"
+		}
+		status, when := state(r, open[r.Name]), "–"
+		if a, ok := answers[answerKey{d.Pull.Head, r.Name}]; ok && r.AnsweredHead == d.Pull.Head {
+			when = stamp(a.at)
+			if a.url != "" {
+				when = "[" + when + "](" + a.url + ")"
+			}
+		} else if r.AnsweredHead != "" {
+			when = stamp(r.ObservedAt)
+		}
+		fmt.Fprintf(&b, "%s | %s | %s\n", name, status, when)
+	}
+	return b.String()
+}
+
+func state(r v3.ReviewerStatus, open int) string {
+	switch r.Status {
+	case "clean":
+		if open > 0 { // a thread from an earlier commit is still open
+			return "🔧 " + count(open, "open finding")
+		}
+		return "✅ No findings"
+	case "findings":
+		if open > 0 {
+			return "🔧 " + count(open, "open finding")
+		}
+		return "✅ Findings settled"
+	case "answered_once":
+		return "✅ Reviewed an earlier commit, asked once per pull request"
+	case "running":
+		return "⏳ Reviewing"
+	case "requested":
+		return "⏳ Asked"
+	case "timed_out":
+		return "⚠️ Missed the deadline"
+	case "stalled":
+		return "⚠️ No reaction"
+	case "unavailable":
+		return "⚠️ Cannot review"
+	case "budget":
+		return "⚠️ Review limit reached"
+	case "skipped":
+		return "Skipped at the deadline"
+	case "waived":
+		return "Not available"
+	case "summary_only":
+		return "Posts summaries only"
+	case "cooldown":
+		return "⏳ Waiting for its allowance"
+	}
+	if open > 0 {
+		return "🔧 " + count(open, "open finding")
+	}
+	if r.Mode != "required" {
+		return "No answer"
+	}
+	return "⏳ Not asked yet"
+}
+
+// proof lists what ran on this exact commit. GitHub binds every check to it.
+// The same check can run twice, once for the branch and once for the PR.
+func proof(d v3.Decision, job *v3.Job) section {
+	var b strings.Builder
+	counts := map[string]int{}
+	checks := slices.Clone(d.Pull.Checks)
+	rank := map[string]int{"fail": 0, "pending": 1, "pass": 2}
+	slices.SortStableFunc(checks, func(a, c v3.Check) int {
+		return cmp.Or(cmp.Compare(rank[a.State], rank[c.State]), cmp.Compare(len(a.PassReason), len(c.PassReason)))
+	})
+	var lines []string
+	runs, links := map[string]int{}, map[string]string{}
+	for _, c := range checks {
+		icon, label := "✅", "passed"
+		switch {
+		case c.State == "fail":
+			icon, label = "❌", "failed"
+		case c.State == "pending":
+			icon, label = "⏳", "running"
+		case c.PassReason != "":
+			icon, label = "➖", c.PassReason
+		}
+		counts[label]++
+		key := c.Name + "\x00" + c.AppSlug + "\x00" + label
+		if runs[key]++; runs[key] == 1 {
+			lines = append(lines, key)
+			links[key] = fmt.Sprintf("- %s %s, %s", icon, checkLink(d.Pull.Repo, c), label)
+		}
+	}
+	for i, key := range lines {
+		if i == maxListed {
+			fmt.Fprintf(&b, "- %s\n", count(len(lines)-i, "more check"))
+			break
+		}
+		b.WriteString(links[key])
+		if runs[key] > 1 {
+			fmt.Fprintf(&b, " in %d runs", runs[key])
+		}
+		b.WriteString("\n")
+	}
+	// The fixer only publishes a commit after the repository's validator
+	// passed on it, and records that grant for this exact commit.
+	if w := job.Work; w != nil && w.Pushed && w.Commit == d.Pull.Head && !w.PublishUntil.IsZero() && v3.AutomatedRunner(w.Runner) {
+		b.WriteString("- ✅ crq validated this commit before pushing it\n")
+		counts["passed"]++
+	}
+	unseen := 0
+	for _, c := range d.SuggestedChecks {
+		// A private rule can name a check that is not visible on GitHub.
+		if c.State == "not_seen" {
+			unseen++
+		}
+	}
+	if unseen > 0 {
+		fmt.Fprintf(&b, "- ⏳ %s for these files did not run here\n", count(unseen, "suggested check"))
+	}
+	var parts []string
+	for _, label := range []string{"failed", "running", "passed", "skipped", "neutral"} {
+		if n := counts[label]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, label))
+		}
+	}
+	return section{"Checks on this commit · " + cmp.Or(strings.Join(parts, ", "), "none"), b.String()}
+}
+
+type answerKey struct{ head, reviewer string }
+
+type answer struct {
+	at       time.Time
+	url      string
+	findings map[string]bool
+	verdict  bool // false when only GitHub's record of the submission is left
+}
+
+// answered keeps each reviewer's result per commit, across its comments. An
+// answer from before a requested second look no longer speaks for this commit.
+func answered(d v3.Decision, job *v3.Job) map[answerKey]answer {
+	out := map[answerKey]answer{}
+	for i := range job.History {
+		r := &job.History[i]
+		if r.Unbound || r.Result != "clean" && r.Result != "findings" || !published(r) ||
+			r.Head == d.Pull.Head && !d.ConfirmationAfter.IsZero() && !startedAfter(r, d.ConfirmationAfter) {
+			continue
+		}
+		key := answerKey{r.Head, r.Reviewer}
+		a := out[key]
+		if a.findings == nil {
+			a.findings, a.verdict = map[string]bool{}, true
+		}
+		for _, f := range r.Findings {
+			a.findings[f.ID] = true
+		}
+		// Prefer the first answer over a status comment the bot keeps editing.
+		link := source(r.Target, r.URL)
+		if a.at.IsZero() || a.url == "" && link != "" || r.Observed.Before(a.at) && (link != "" || a.url == "") {
+			a.at, a.url = r.Observed, link
+		}
+		out[key] = a
+	}
+	record := func(name, head string, at time.Time) {
+		key := answerKey{head, name}
+		if _, ok := out[key]; !ok && head != "" {
+			out[key] = answer{at: at}
+		}
+	}
+	for name, w := range job.Pull.Prior {
+		record(name, w.Head, w.Observed)
+		for head, at := range w.OtherHeads {
+			record(name, head, at)
+		}
+	}
+	for _, c := range job.Pull.PriorSummaries {
+		record(c.Reviewer, c.Head, c.Completed)
+	}
+	return out
+}
+
+// startedAfter accepts only evidence that is certain to be a second look. A
+// check or a comment that was already there can finish or be edited after the
+// request. The engine can still accept one, and then only its time is shown.
+func startedAfter(r *v3.Review, at time.Time) bool {
+	start := cmp.Or(r.SummaryStartedAt, r.CheckStartedAt, r.CommentCreatedAt)
+	return r.Observed.After(at) && !r.DatedSummary && (start.IsZero() || start.After(at))
+}
+
+func history(d v3.Decision, job *v3.Job) section {
+	last := map[string]time.Time{}
+	names := map[string]bool{}
+	answers := answered(d, job)
+	for key, a := range answers {
+		if key.head == d.Pull.Head {
+			continue
+		}
+		names[key.reviewer] = true
+		if a.at.After(last[key.head]) {
+			last[key.head] = a.at
+		}
+	}
+	if len(last) == 0 {
+		return section{}
+	}
+	columns := slices.Sorted(maps.Keys(names))
+	heads := slices.SortedFunc(maps.Keys(last), func(a, b string) int {
+		return cmp.Or(last[b].Compare(last[a]), strings.Compare(a, b))
+	})
+	var b strings.Builder
+	b.WriteString("Commit | Last answer")
+	for _, name := range columns {
+		b.WriteString(" | " + title(name))
+	}
+	b.WriteString("\n--- | ---" + strings.Repeat(" | ---", len(columns)) + "\n")
+	for i, head := range heads {
+		if i == maxListed {
+			break
+		}
+		fmt.Fprintf(&b, "%s | %s", commit(v3.Target{Repo: d.Pull.Repo, Head: head}), stamp(last[head]))
+		for _, name := range columns {
+			b.WriteString(" | " + answers[answerKey{head, name}].String())
+		}
+		b.WriteString("\n")
+	}
+	if n := len(heads) - maxListed; n > 0 {
+		fmt.Fprintf(&b, "\n%s not listed.\n", count(n, "older commit"))
+	}
+	return section{"History · " + count(len(heads), "earlier commit") + " reviewed", b.String()}
+}
+
+func (a answer) String() string {
+	var text string
+	switch {
+	case a.at.IsZero():
+		return "–"
+	case !a.verdict:
+		return "Reviewed"
+	case len(a.findings) > 0:
+		text = "🔧 " + count(len(a.findings), "finding")
+	default:
+		text = "✅ No findings"
+	}
+	if a.url != "" {
+		icon, words, _ := strings.Cut(text, " ")
+		text = icon + " [" + words + "](" + a.url + ")"
+	}
+	return text
+}
+
+// archiveSection carries every published copy forward unchanged and adds
+// the comments that may be cleaned up next. One that does not fit is not
+// archived, and the gateway refuses to clean up anything without a copy.
+func archiveSection(published []summary.Block, fold map[int64]v3.CleanupCandidate) string {
+	blocks := slices.Clone(published)
+	size := 0
+	for _, b := range blocks {
+		size += len(b.String()) + 1
+	}
+	for _, id := range slices.Sorted(maps.Keys(fold)) {
+		r := fold[id].Review
+		next := summary.Block{Payload: summary.Archived(r.Body),
+			Caption: fmt.Sprintf("%s · %s · %s", title(r.Reviewer), commit(r.Target), stamp(r.Observed))}
+		if slices.ContainsFunc(blocks, func(b summary.Block) bool { return b.Payload == next.Payload }) ||
+			size+len(next.String())+1 > archiveLimit {
+			continue
+		}
+		size += len(next.String()) + 1
+		blocks = append(blocks, next)
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, block := range blocks {
+		b.WriteString(block.String() + "\n")
+	}
+	return details(section{fmt.Sprintf("Archived bot comments · %d", len(blocks)), b.String()})
+}
+
+func stamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") }
+
+// Policy names are lowercase identifiers. Everything else about a reviewer
+// comes from its evidence.
+func title(name string) string {
+	if name == "coderabbit" {
+		return "CodeRabbit"
+	}
+	if name == "" {
+		return "Reviewer"
+	}
+	return inline(strings.ToUpper(name[:1]) + name[1:])
 }
 
 func commit(t v3.Target) string {
 	return fmt.Sprintf("[`%s`](https://github.com/%s/commit/%s)", t.Head[:min(12, len(t.Head))], t.Repo, t.Head)
 }
 
-var anchor = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+var (
+	anchor    = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+	runPath   = regexp.MustCompile(`^(?:actions/)?runs/[0-9]+(?:/job/[0-9]+)?$`)
+	plainPath = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_./+:\- ]*$`)
+)
 
 // Only link fragments on this exact PR. A finding from a worker may contain
 // an arbitrary URL, including Markdown delimiters or a different repository.
@@ -202,74 +579,58 @@ func source(t v3.Target, raw string) string {
 	base := fmt.Sprintf("https://github.com/%s/pull/%d", t.Repo, t.PR)
 	u, fragment, found := strings.Cut(raw, "#")
 	if found && strings.EqualFold(u, base) && anchor.MatchString(fragment) {
-		return " · [source](" + base + "#" + fragment + ")"
+		return base + "#" + fragment
 	}
 	return ""
 }
 
+// A status can point anywhere. Only link a run in this repository.
+func checkLink(repo string, c v3.Check) string {
+	name, base := inline(clip(c.Name, 120)), "https://github.com/"+repo+"/"
+	if len(c.URL) > len(base) && strings.EqualFold(c.URL[:len(base)], base) {
+		if run, _, _ := strings.Cut(c.URL[len(base):], "?"); runPath.MatchString(run) {
+			return "[" + name + "](" + base + run + ")"
+		}
+	}
+	return name
+}
+
+// code formats a file or branch name, or escapes one that could end the span.
+func code(s string) string {
+	if plainPath.MatchString(s) && len(s) <= 200 {
+		return "`" + s + "`"
+	}
+	return inline(clip(s, 200))
+}
+
+var (
+	listMarker = regexp.MustCompile(`^([0-9]*)([-+.])( |$)`)
+	issueKey   = regexp.MustCompile(`(?i)\b(GH-)([0-9])`)
+)
+
+// inline shows untrusted text literally. GitHub resolves mentions and issue
+// numbers after decoding entities, so those need an invisible break as well.
 func inline(s string) string {
 	var b strings.Builder
 	for _, r := range strings.Join(strings.Fields(s), " ") {
-		if b.Len() > bodyLimit {
-			break // render replaces the whole over-limit section
-		}
 		switch {
-		case r == '@':
-			b.WriteString("&#64;\u200b")
-		case strings.ContainsRune("&<>#|[]()\\`*_~!:", r):
+		case r == '@' || r == '#':
+			fmt.Fprintf(&b, "&#%d;\u200b", r)
+		case strings.ContainsRune("&<>|[]()\\`*_~!:", r):
 			fmt.Fprintf(&b, "&#%d;", r)
 		default:
 			b.WriteRune(r)
 		}
 	}
-	return b.String()
+	out := listMarker.ReplaceAllStringFunc(b.String(), func(m string) string {
+		return strings.NewReplacer("-", "&#45;", "+", "&#43;", ".", "&#46;").Replace(m)
+	})
+	out = issueKey.ReplaceAllString(out, "$1\u200b$2")
+	return strings.ReplaceAll(out, "www.", "www&#46;") // a bare host name
 }
 
 // Worker reports and local rulings may contain private diagnostics. Only
 // carry forward evidence already published on this pull request.
 func published(r *v3.Review) bool {
-	return r.Handoff == 0 && (r.CommentID > 0 || source(r.Target, r.URL) != "")
-}
-
-func archive(b *strings.Builder, job *v3.Job, publish bool) bool {
-	var reviews []*v3.Review
-	last := map[int64]*v3.Review{}
-	for i := range job.History {
-		r := &job.History[i]
-		if publish && !published(r) {
-			continue
-		}
-		if r.CommentID > 0 {
-			old := last[r.CommentID]
-			last[r.CommentID] = r
-			if old != nil && old.Request == r.Request && old.Result == r.Result && old.Body == r.Body {
-				continue
-			}
-		}
-		if r.Body != "" {
-			reviews = append(reviews, r)
-		}
-	}
-	slices.SortStableFunc(reviews, func(a, b *v3.Review) int {
-		return cmp.Or(cmp.Compare(job.Rounds[b.Head].Sequence, job.Rounds[a.Head].Sequence), strings.Compare(a.Reviewer, b.Reviewer))
-	})
-	for len(reviews) > 0 {
-		first := reviews[0]
-		var section strings.Builder
-		fmt.Fprintf(&section, "\n\n<details>\n<summary>%s · %s</summary>\n\n%s\n", inline(first.Reviewer), first.Head, commit(first.Target))
-		for len(reviews) > 0 && reviews[0].Request == first.Request {
-			r := reviews[0]
-			if b.Len()+section.Len()+len(r.Body) > bodyLimit {
-				return false
-			}
-			fmt.Fprintf(&section, "\n%s · %s%s\n\n<pre><code>%s</code></pre>\n", r.Observed.UTC().Format(time.RFC3339), inline(r.Result), source(r.Target, r.URL), summary.Archived(r.Body))
-			reviews = reviews[1:]
-		}
-		section.WriteString("\n</details>")
-		if b.Len()+section.Len() > bodyLimit {
-			return false
-		}
-		b.WriteString(section.String())
-	}
-	return true
+	return r.Handoff == 0 && (r.CommentID > 0 || r.CheckID != "" || source(r.Target, r.URL) != "")
 }

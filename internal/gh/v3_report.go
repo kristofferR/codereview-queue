@@ -67,12 +67,8 @@ func validCommentBody(body string) bool {
 	return len(body) <= 65536 && utf8.ValidString(body) && strings.TrimSpace(body) != "" && !strings.ContainsRune(body, 0)
 }
 
-// A preview can show the summary before the operator supplies attribution.
-// Both gateway hops require the attributed version for publication.
-func (op ReportOperation) ValidPreview() bool { return op.valid(false) }
-func (op ReportOperation) Valid() bool        { return op.valid(true) }
-
-func (op ReportOperation) valid(publish bool) bool {
+// Valid runs on both gateway hops, before anything reaches GitHub.
+func (op ReportOperation) Valid() bool {
 	if !validReportRepo(op.Repo) || op.PR <= 0 || !reportHead.MatchString(op.Head) || !reportLogin.MatchString(op.Actor) {
 		return false
 	}
@@ -86,12 +82,9 @@ func (op ReportOperation) valid(publish bool) bool {
 		return false
 	}
 	key := fmt.Sprintf("%s#%d", op.Repo, op.PR)
-	note, payload, ok := summary.Parse(key, op.SummaryBody)
+	_, payload, ok := summary.Parse(key, op.SummaryBody)
 	heading := fmt.Sprintf("## Review status · [`%s`](https://github.com/%s/commit/%s)\n", op.Head[:12], op.Repo, op.Head)
 	if !ok || !strings.HasPrefix(payload, heading) {
-		return false
-	}
-	if publish && (op.Action == "create" || op.Action == "update") && note == "" {
 		return false
 	}
 	switch op.Action {
@@ -106,7 +99,6 @@ func (op ReportOperation) valid(publish bool) bool {
 		bot, ok := strings.CutSuffix(strings.ToLower(op.BotLogin), "[bot]")
 		return ok && reportLogin.MatchString(bot) && validCommentBody(op.BotBody) && op.PreviousBody == "" &&
 			op.SummaryID > 0 && op.CommentID > 0 && op.SummaryID != op.CommentID &&
-			!strings.Contains(payload, "**Summary incomplete.**") &&
 			summary.HasArchive(payload, op.BotBody)
 	}
 	return false

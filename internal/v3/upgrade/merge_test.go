@@ -95,7 +95,7 @@ func settings(journals ...*transferred) *Settings {
 }
 
 func none() *History {
-	return &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Primary: "coderabbit"}
+	return &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Accounts: map[string]bool{}, Primary: "coderabbit"}
 }
 
 func join(t *testing.T, hist *History, journals ...*transferred) (*v3.Snapshot, *v3.State) {
@@ -220,11 +220,11 @@ func TestMergeKeepsWhatRulesDecide(t *testing.T) {
 	for _, r := range snap.Policy.Rules {
 		ids = append(ids, r.ID)
 	}
-	// o/a needs no rule of its own, it is what the default says.
-	if want := []string{"default", "slow", "repo-o.b", "one", "slow-2", "two"}; !slices.Equal(ids, want) {
+	// o/a needs neither of its own, it is what the default says.
+	if want := []string{"reviewers", "limits", "slow", "reviewers-o.b", "limits-o.b", "one", "slow-2", "two"}; !slices.Equal(ids, want) {
 		t.Fatalf("rules %v, want %v", ids, want)
 	}
-	if r := snap.Policy.Rules[3]; len(r.Reviewers) != 0 || *r.Deadline != v3.Duration(2*time.Hour) {
+	if r := snap.Policy.Rules[5]; len(r.Reviewers) != 0 || *r.Deadline != v3.Duration(2*time.Hour) {
 		t.Fatalf("an overridden choice came back: %+v", r)
 	}
 }
@@ -269,5 +269,135 @@ func TestMergeRefusals(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", want, err)
 		}
+	}
+}
+
+// Sol reproduced each of these against the first version: the comparison saw
+// no difference, and the new journal then did something the old would not.
+func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
+	codex := func() v3.Rule { return v3.Rule{ID: "base", Reviewers: required("codex")} }
+	first := func(t *testing.T, after *v3.State, repo string, pr, head int) (*transferred, v3.Decision) {
+		j := &transferred{t: t, repo: repo, state: after, now: at(31)}
+		j.see(pr, head)
+		d, err := after.Why(repo, pr, j.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j, d
+	}
+	t.Run("an account only a journal knows is out", func(t *testing.T) {
+		a := newJournal(t, "o/a", nil, codex())
+		a.apply(v3.Event{Outage: &v3.Outage{Reviewer: "codex", Owner: "o", Since: at(0), Manual: true, Means: "no credits"}})
+		_, after := join(t, none(), a)
+		if j, d := first(t, after, "o/a", 1, 1); after.NextCommand("codex", j.now) != nil || d.Reviewers[0].Status != "unavailable" {
+			t.Fatalf("asks a reviewer without credits: %+v", d.Reviewers)
+		}
+	})
+	t.Run("2.x saw that account answer since", func(t *testing.T) {
+		a := newJournal(t, "o/a", nil, codex())
+		a.apply(v3.Event{Outage: &v3.Outage{Reviewer: "codex", Owner: "o", Since: at(0), Means: "no credits"}})
+		hist := none()
+		hist.Accounts["codex/o"], hist.Answered["codex/o"] = true, at(20)
+		snap, err := Merge([]Source{a.source()}, settings(a), hist, at(30))
+		if err != nil || len(snap.Outages) != 0 || !snap.Returns["codex/o"].Equal(at(20)) {
+			t.Fatalf("outages %+v, returns %+v, %v", snap.Outages, snap.Returns, err)
+		}
+	})
+	t.Run("a weekly allowance that is used up", func(t *testing.T) {
+		a := newJournal(t, "o/a", nil, v3.Rule{ID: "base", Reviewers: required("coderabbit")})
+		a.state.Imported.WeeklyLimit = ref(1)
+		snap, err := a.state.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap.WeeklyFires = []time.Time{at(-60)}
+		if a.state, err = snap.Restore(); err != nil {
+			t.Fatal(err)
+		}
+		_, after := join(t, none(), a)
+		if j, _ := first(t, after, "o/a", 1, 1); after.NextCommand("coderabbit", j.now) != nil || after.NextCommand("coderabbit", at(-60).Add(7*24*time.Hour+time.Minute)) == nil {
+			t.Fatal("the allowance opened too early or never")
+		}
+	})
+	t.Run("a reviewer somebody switched off", func(t *testing.T) {
+		rule := codex()
+		rule.Reviewers["cubic"] = v3.Selection{Mode: "off"}
+		a := newJournal(t, "o/a", nil, rule)
+		snap, _ := join(t, none(), a)
+		if (v3.Policy{Reviewers: snap.Policy.Reviewers, Rules: snap.Policy.Rules}).UnconfiguredOSS("o/a", at(31))["cubic"] != nil {
+			t.Fatal("suggests a reviewer that was switched off")
+		}
+	})
+	t.Run("one rule with a deadline and a budget", func(t *testing.T) {
+		rule := codex()
+		rule.BudgetCents, rule.Deadline, rule.DeadlineFor = ref(int64(50)), ref(v3.Duration(time.Hour)), "codex"
+		snap, _ := join(t, none(), newJournal(t, "o/a", nil, rule))
+		for _, r := range snap.Policy.Rules {
+			if r.BudgetCents != nil && r.ID != "base" {
+				t.Fatalf("the budget lost its name: %+v", r)
+			}
+		}
+	})
+}
+
+func TestMergeRefusesWhatWouldChange(t *testing.T) {
+	codex := func(id string) v3.Rule { return v3.Rule{ID: id, Reviewers: required("codex")} }
+	capped := func(repo string) *transferred {
+		r := codex("cap")
+		r.BudgetCents = ref(int64(20))
+		return newJournal(t, repo, nil, r)
+	}
+	tidy := newJournal(t, "o/b", nil, codex("base"))
+	custom := tidy.state.Policy.Reviewers["codex"]
+	custom.Cleanup = "minimize"
+	tidy.state.Policy.Reviewers = maps.Clone(tidy.state.Policy.Reviewers)
+	tidy.state.Policy.Reviewers["codex"] = custom
+	seen := newJournal(t, "o/a", nil, codex("base"))
+	seen.see(1, 1)
+	for want, tc := range map[string]struct {
+		hist     func(*History)
+		journals []*transferred
+	}{
+		"was told to hold o/a#1":       {func(h *History) { h.Holds["o/a#1"] = "maintenance" }, []*transferred{seen}},
+		`budget "cap" is used in both`: {nil, []*transferred{capped("o/a"), capped("o/b")}},
+		"another price or cleanup":     {nil, []*transferred{newJournal(t, "o/a", nil, codex("base")), tidy}},
+		"holds the metered account":    {func(h *History) { h.PrimaryOwner = "v3-elsewhere" }, []*transferred{seen}},
+	} {
+		hist, sources := none(), []Source{}
+		if tc.hist != nil {
+			tc.hist(hist)
+		}
+		for _, j := range tc.journals {
+			sources = append(sources, j.source())
+		}
+		if _, err := Merge(sources, settings(tc.journals...), hist, at(30)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", want, err)
+		}
+	}
+	// The journal that holds the account may bring it along.
+	hist := none()
+	hist.PrimaryOwner = seen.state.Imported.FenceID
+	if _, err := Merge([]Source{seen.source()}, settings(seen), hist, at(30)); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestMergeCarriesWholeOwners(t *testing.T) {
+	set := settings()
+	set.Owners, set.AutofixDefault = []string{"o"}, true
+	set.Excluded = map[string]string{"o/old": "archived", "p/else": "not ours"}
+	snap, err := Merge(nil, set, none(), at(30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := snap.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := after.Owners(); len(o) != 1 || o[0].Repo != "o/*" || !o[0].Autofix || len(after.Repos()) != 0 {
+		t.Fatalf("owners %+v, repositories %+v", o, after.Repos())
+	}
+	if gone := after.RemovedRepos(); len(gone) != 1 || gone[0].Repo != "o/old" || gone[0].Reason != "archived" {
+		t.Fatalf("exclusions: %+v", gone)
 	}
 }

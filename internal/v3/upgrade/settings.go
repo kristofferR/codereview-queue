@@ -23,12 +23,25 @@ type Settings struct {
 	Default v3.Rule
 	Rules   []v3.Rule
 	Filters v3.Filters
+	// AutofixDefault holds where a repository has no switch of its own.
+	AutofixDefault bool
 	// Transferred maps a repository to the journal that took it over from 2.x.
 	Transferred map[string]string
-	// Owners are accounts whose repositories were all reviewed without being
-	// listed. The caller has to look them up.
-	Owners []string
-	Notes  []string
+	// Owners are accounts whose repositories are all reviewed without being
+	// listed, except the ones in Excluded.
+	Owners   []string
+	Excluded map[string]string // repository to reason
+	Blockers []string
+	Notes    []string
+}
+
+// scope reports whether 2.x itself still reviews repo, and which journal took
+// it over if one did.
+func (s *Settings) scope(repo string) (reviewed bool, journal string) {
+	owner, _, _ := strings.Cut(repo, "/")
+	journal = s.Transferred[repo]
+	_, excluded := s.Excluded[repo]
+	return journal == "" && !excluded && (contains(s.Owners, owner) || slices.ContainsFunc(s.Repos, func(r v3.RepoSettings) bool { return r.Repo == repo })), journal
 }
 
 // bot is a login without case or the "[bot]" suffix, as 2.x compared them.
@@ -205,7 +218,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			e[key] = value
 		}
 	}
-	out := &Settings{Reviewers: catalog.Reviewers()}
+	out := &Settings{Reviewers: catalog.Reviewers(), AutofixDefault: st.autofix("")}
 	note := func(format string, args ...any) { out.Notes = append(out.Notes, fmt.Sprintf(format, args...)) }
 
 	base, err := hostChoice(e)
@@ -213,10 +226,18 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		return nil, err
 	}
 	fleet := base.with(st.Fleet.v2Reviewers)
+	modes := triggers{e, st.activity(), map[string]map[string]bool{}}
 	choices := map[string]choice{}
 	for _, repo := range slices.Sorted(maps.Keys(st.Repos)) {
-		choices[repo] = fleet.with(st.Repos[repo])
+		choices[repo] = modes.apply(repo, fleet.with(st.Repos[repo]))
 	}
+	// Elsewhere the fleet's choice differs only by which bots were seen.
+	for repo := range modes.seen {
+		if _, own := choices[repo]; !own {
+			choices[repo] = modes.apply(repo, fleet)
+		}
+	}
+	fleet = modes.apply("", fleet)
 
 	byBot := map[string]string{}
 	for name, r := range out.Reviewers {
@@ -228,7 +249,12 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 	}
 	for _, c := range used {
 		for _, name := range append([]string{c.primary}, c.required...) {
-			if byBot[name] != "" {
+			if id := byBot[name]; id != "" {
+				if _, asked := coReviewer(name); !asked && name != c.primary {
+					r := out.Reviewers[id] // 2.x only waited for it
+					r.Command, r.Slots, r.Interval = "", 0, 0
+					out.Reviewers[id] = r
+				}
 				continue
 			}
 			id := customName(name)
@@ -238,7 +264,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			byBot[name], out.Reviewers[id] = id, v3.Reviewer{Login: name + "[bot]", Cleanup: "keep"}
 		}
 	}
-	if err := out.commands(e, st, byBot, used, note); err != nil {
+	if err := out.commands(e, st, byBot, fleet.primary, modes.used, note); err != nil {
 		return nil, err
 	}
 
@@ -266,14 +292,13 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 	for _, r := range out.Repos {
 		ruled[r.Repo] = true
 	}
-	for _, repo := range slices.Concat(slices.Collect(maps.Keys(st.Repos)), slices.Collect(maps.Keys(st.RepoSolver))) {
-		owner, _, _ := strings.Cut(repo, "/")
-		if _, decided := st.Enrolled[repo]; !decided && contains(out.Owners, owner) {
+	for _, repo := range slices.Concat(slices.Collect(maps.Keys(choices)), slices.Collect(maps.Keys(st.RepoSolver))) {
+		if reviewed, _ := out.scope(repo); reviewed {
 			ruled[repo] = true
 		}
 	}
 	for _, repo := range slices.Sorted(maps.Keys(ruled)) {
-		rule := v3.Rule{ID: repoRuleID(repo), Scope: v3.Scope{Repo: repo}}
+		rule := v3.Rule{ID: v3.ReviewersRuleID(repo), Scope: v3.Scope{Repo: repo}}
 		if c, own := choices[repo]; own {
 			rule.Reviewers = c.selections(byBot)
 			for name := range out.Default.Reviewers {
@@ -292,6 +317,8 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			out.Rules = append(out.Rules, rule)
 		}
 	}
+
+	out.campaigns(st)
 
 	authors := split(e.set("CRQ_AUTOREVIEW_SKIP_AUTHORS", "dependabot[bot]"))
 	if sv := st.Fleet.Solver; sv.SetSkipAuthors {
@@ -315,11 +342,75 @@ func lower(list []string) []string {
 	return out
 }
 
-func repoRuleID(repo string) string { return "repo-" + strings.ReplaceAll(repo, "/", ".") }
+// triggers decides whom 2.x would really ask. It chose that per repository.
+// A native journal has one answer per reviewer, so one that 2.x would leave
+// alone somewhere is switched off there. Its findings still count.
+type triggers struct {
+	env  env
+	seen map[string]map[string]bool // bots at work, by repository
+	used map[string]map[string]bool // trigger modes in use, by bot
+}
 
-// commands carries over how each reviewer is asked. 2.x chose that per
-// repository from whether the reviewer was required, 3.0 has one answer.
-func (s *Settings) commands(e env, st *v2State, byBot map[string]string, used []choice, note func(string, ...any)) error {
+func (t triggers) mode(co dialect.CoReviewer, required bool) string {
+	switch mode := strings.ToLower(t.env.or("CRQ_COBOT_"+strings.ToUpper(co.Name)+"_TRIGGER", "")); {
+	case mode == "never" || mode == "selfheal" || mode == "always":
+		return mode
+	case required && co.RequiredTrigger != "":
+		return co.RequiredTrigger
+	}
+	return cmp.Or(co.DefaultTrigger, "selfheal")
+}
+
+func (t triggers) apply(repo string, c choice) choice {
+	enabled := c.enabled
+	c.enabled = nil
+	for _, name := range enabled {
+		co, _ := dialect.CoReviewerByName(name)
+		required := contains(c.required, name)
+		mode := t.mode(co, required)
+		// 2.x nudged a bot that starts by itself only where it had seen it.
+		// Asking one that was never installed would only leave a comment.
+		if name != c.primary && !required && (mode == "never" || mode == "selfheal" && !t.seen[repo][name]) {
+			continue
+		}
+		c.enabled = append(c.enabled, name)
+		if t.used[name] == nil {
+			t.used[name] = map[string]bool{}
+		}
+		t.used[name][mode] = true
+	}
+	return c
+}
+
+// activity lists the bots 2.x saw at work in each repository.
+func (st *v2State) activity() map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	see := func(key, login string) {
+		repo, _, _ := strings.Cut(key, "#")
+		if out[repo] == nil {
+			out[repo] = map[string]bool{}
+		}
+		out[repo][bot(login)] = true
+	}
+	for _, index := range []map[string]map[string]time.Time{st.CoActivity, st.CoAnswers} {
+		for key, bots := range index {
+			for login := range bots {
+				see(key, login)
+			}
+		}
+	}
+	for key, r := range st.Rounds {
+		for login, co := range r.CoBots {
+			if !co.SeenActiveAt.IsZero() || !co.AnsweredAt.IsZero() {
+				see(key, login)
+			}
+		}
+	}
+	return out
+}
+
+// commands carries over how each reviewer is asked and paced.
+func (s *Settings) commands(e env, st *v2State, byBot map[string]string, primary string, used map[string]map[string]bool, note func(string, ...any)) error {
 	duration := func(key, value string, fallback time.Duration) (v3.Duration, error) {
 		if value == "" {
 			return v3.Duration(fallback), nil
@@ -335,53 +426,38 @@ func (s *Settings) commands(e env, st *v2State, byBot map[string]string, used []
 		}
 		return v3.Duration(d), nil
 	}
-	primary := s.Reviewers[byBot[used[0].primary]]
+	metered := s.Reviewers[byBot[primary]]
 	var err error
-	if primary.Interval, err = duration("CRQ_MIN_INTERVAL", cmp.Or(strings.TrimSpace(st.Fleet.MinInterval), e.or("CRQ_MIN_INTERVAL", "")), 90*time.Second); err != nil {
+	if metered.Interval, err = duration("CRQ_MIN_INTERVAL", cmp.Or(strings.TrimSpace(st.Fleet.MinInterval), e.or("CRQ_MIN_INTERVAL", "")), 90*time.Second); err != nil {
 		return err
 	}
-	if primary.Lease, err = duration("CRQ_INFLIGHT_TIMEOUT", e.or("CRQ_INFLIGHT_TIMEOUT", ""), 15*time.Minute); err != nil {
+	if metered.Lease, err = duration("CRQ_INFLIGHT_TIMEOUT", e.or("CRQ_INFLIGHT_TIMEOUT", ""), 15*time.Minute); err != nil {
 		return err
 	}
-	primary.Slots, primary.Command = 1, e.or("CRQ_REVIEW_CMD", "@coderabbitai review")
-	s.Reviewers[byBot[used[0].primary]] = primary
+	metered.Slots, metered.Command = 1, e.or("CRQ_REVIEW_CMD", "@coderabbitai review")
+	s.Reviewers[byBot[primary]] = metered
 
 	for _, co := range dialect.KnownCoReviewers() {
 		login := bot(co.Login)
-		if login == used[0].primary {
+		if login == primary {
 			continue
 		}
-		name, key := byBot[login], "CRQ_COBOT_"+strings.ToUpper(co.Name)
+		name, key, modes := byBot[login], "CRQ_COBOT_"+strings.ToUpper(co.Name), used[login]
 		r := s.Reviewers[name]
 		r.Command = e.set(key+"_CMD", strings.TrimSpace(co.Command))
 		if _, own := e[key+"_CMD"]; !own && co.LegacyCommandEnv != "" {
 			r.Command = e.set(co.LegacyCommandEnv, r.Command)
 		}
-		trigger := strings.ToLower(e.or(key+"_TRIGGER", ""))
-		explicit := trigger == "never" || trigger == "selfheal" || trigger == "always"
-		modes := map[string]bool{}
-		for _, c := range used {
-			switch {
-			case !contains(c.enabled, login):
-			case explicit:
-				modes[trigger] = true
-			case contains(c.required, login) && co.RequiredTrigger != "":
-				modes[co.RequiredTrigger] = true
-			default:
-				modes[cmp.Or(co.DefaultTrigger, "selfheal")] = true
-			}
-		}
 		switch {
-		case len(modes) == 0 && !explicit || modes["always"]:
-			if modes["never"] || modes["selfheal"] {
-				note("%s is now asked the same way everywhere. 2.x left it alone in repositories where it is optional", name)
-			}
-		case modes["selfheal"] || trigger == "selfheal":
+		case modes["never"]:
+			r.Command = "" // required, but only its own reviews count
+		case modes["selfheal"]:
 			if r.SelfStart, err = duration(key+"_GRACE", e.or(key+"_GRACE", ""), 10*time.Minute); err != nil {
 				return err
 			}
-		default:
-			r.Command = "" // it reviews by itself, or not at all
+			if modes["always"] {
+				note("%s now gets %s to start by itself everywhere before it is asked. 2.x gave it that only where it was optional", name, time.Duration(r.SelfStart))
+			}
 		}
 		s.Reviewers[name] = r
 	}
@@ -394,7 +470,7 @@ const fencePrefix = "crq-v3:"
 
 func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) error {
 	listed := map[string]bool{}
-	s.Transferred = map[string]string{}
+	s.Transferred, s.Excluded = map[string]string{}, map[string]string{}
 	for _, repo := range split(strings.ToLower(e["CRQ_REPOS"])) {
 		listed[repo] = true
 	}
@@ -416,12 +492,22 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 			excluded = append(excluded, current)
 		}
 	}
-	for _, repo := range slices.Sorted(maps.Keys(listed)) {
-		if _, missing := st.Missing[repo]; missing {
-			note("%s was not found on GitHub and is left out", repo)
-			continue
+	for _, repo := range excluded {
+		if repo != "" && !listed[repo] {
+			listed[repo] = false
 		}
-		if !listed[repo] || contains(excluded, repo) {
+	}
+	for _, repo := range slices.Sorted(maps.Keys(listed)) {
+		switch _, missing := st.Missing[repo]; {
+		case missing:
+			note("%s was not found on GitHub and is left out", repo)
+			s.Excluded[repo] = "not found on GitHub"
+		case contains(excluded, repo):
+			s.Excluded[repo] = "excluded by CRQ_EXCLUDE in 2.x"
+		case !listed[repo]:
+			s.Excluded[repo] = cmp.Or(strings.TrimSpace(st.Enrolled[repo].Reason), "switched off in 2.x")
+		}
+		if s.Excluded[repo] != "" {
 			continue
 		}
 		if current := st.Aliases[repo]; current != "" {
@@ -433,6 +519,31 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 		s.Repos = append(s.Repos, v3.RepoSettings{Repo: repo, Autofix: st.autofix(repo)})
 	}
 	return nil
+}
+
+// campaigns stops the migration in the middle of a one-pass campaign. Its
+// progress has no counterpart, and forgetting it would buy a second review.
+func (s *Settings) campaigns(st *v2State) {
+	active := map[string]bool{}
+	for _, r := range s.Repos {
+		sv := st.RepoSolver[r.Repo]
+		if !sv.SetOnePass {
+			sv = st.Fleet.Solver
+		}
+		active[r.Repo] = sv.OnePass
+	}
+	for repo := range st.Campaigns {
+		active[repo] = true
+	}
+	for key := range st.OnePass {
+		repo, _, _ := strings.Cut(key, "#")
+		active[repo] = true
+	}
+	for _, repo := range slices.Sorted(maps.Keys(active)) {
+		if reviewed, _ := s.scope(repo); active[repo] && reviewed {
+			s.Blockers = append(s.Blockers, repo+" is in a one-pass campaign, finish it and run crq solver clear "+repo)
+		}
+	}
 }
 
 func (st *v2State) autofix(repo string) bool {

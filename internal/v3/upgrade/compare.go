@@ -88,7 +88,7 @@ func claim(d v3.Decision, err error) string {
 	if d.Work == nil {
 		return d.Action
 	}
-	return fmt.Sprintf("%s, receipt %d, assigned %t, covers findings %t, %s", d.Action, d.Work.Receipt, d.Work.Assigned, d.Work.CoversFindings, d.Reason)
+	return fmt.Sprintf("%s, receipt %d, assigned %t, covers findings %t", d.Action, d.Work.Receipt, d.Work.Assigned, d.Work.CoversFindings)
 }
 
 func moment(t *time.Time) string {
@@ -98,13 +98,10 @@ func moment(t *time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
+// compareDecision looks at facts only. Sentences may be worded differently.
 func compareDecision(old, d v3.Decision, note func(what string, before, now any)) {
 	note("action", old.Action, d.Action)
 	note("hold", old.Hold != "", d.Hold != "")
-	if old.Hold == d.Hold { // a hold now shows the reason people gave
-		note("reason", old.Reason, d.Reason)
-	}
-	note("deadline", moment(old.Deadline), moment(d.Deadline))
 	note("started", moment(&old.StartedAt), moment(&d.StartedAt))
 	note("unverified", old.Unverified, d.Unverified)
 	note("reviewed heads", old.ReviewedHeads, d.ReviewedHeads)
@@ -113,6 +110,7 @@ func compareDecision(old, d v3.Decision, note func(what string, before, now any)
 	note("confirmation", moment(&old.ConfirmationAfter), moment(&d.ConfirmationAfter))
 	note("findings", titles(old.Findings), titles(d.Findings))
 	note("dismissals", len(old.Resolutions), len(d.Resolutions))
+	note("suggestions", strings.Join(old.Suggestions, " "), strings.Join(d.Suggestions, " "))
 	note("reviewers", reviewerNames(old.Reviewers), reviewerNames(d.Reviewers))
 	for _, was := range old.Reviewers {
 		i := slices.IndexFunc(d.Reviewers, func(r v3.ReviewerStatus) bool { return r.Name == was.Name })
@@ -120,7 +118,13 @@ func compareDecision(old, d v3.Decision, note func(what string, before, now any)
 			continue // named above
 		}
 		is := d.Reviewers[i]
-		note(was.Name, reviewer(was, old), reviewer(is, d))
+		note(was.Name, reviewer(was), reviewer(is))
+		// Each reviewer now has its own window, which starts when it was
+		// asked and rests while it cannot be. It may only get longer.
+		before, now := was.Due(old.Deadline), is.Due(d.Deadline)
+		if was.AnsweredHead == "" && now != nil && (before == nil || now.Before(*before)) {
+			note(was.Name+" deadline", moment(before), moment(now))
+		}
 	}
 	if (old.Work == nil) != (d.Work == nil) {
 		note("claim", old.Work != nil, d.Work != nil)
@@ -155,9 +159,9 @@ func reviewerNames(list []v3.ReviewerStatus) string {
 	return strings.Join(out, " ")
 }
 
-// reviewer leaves out what only names a rule or a receipt.
-func reviewer(r v3.ReviewerStatus, d v3.Decision) string {
-	return fmt.Sprintf("%s stage=%d must=%t once=%t if_out=%s %s: %s, asked %s, observed %s, answered at %s, due %s, retry %s, slot %t",
-		r.Mode, r.Stage, r.MustAnswer, r.Once, r.IfOut, r.Status, r.Reason, moment(&r.RequestedAt), moment(&r.ObservedAt), r.AnsweredHead,
-		moment(r.Due(d.Deadline)), moment(&r.RetryAfter), r.InFlight)
+// reviewer leaves out what only explains, or names a rule or a receipt.
+func reviewer(r v3.ReviewerStatus) string {
+	return fmt.Sprintf("%s stage=%d must=%t once=%t if_out=%s %s, asked %s, observed %s, answered at %s, retry %s, slot %t",
+		r.Mode, r.Stage, r.MustAnswer, r.Once, r.IfOut, r.Status, moment(&r.RequestedAt), moment(&r.ObservedAt), r.AnsweredHead,
+		moment(&r.RetryAfter), r.InFlight)
 }

@@ -91,21 +91,11 @@ func Run(o Options, now time.Time) (*Plan, error) {
 		sources = append(sources, Source{dir, state})
 		plan.Journals = append(plan.Journals, dir)
 	}
-	wanted := map[string]bool{}
-	for _, r := range set.Repos {
-		wanted[r.Repo] = true
-	}
-	owners := map[string]bool{}
-	for _, owner := range set.Owners {
-		owners[owner] = true
-	}
-	hist, err := readHistory(st, set.Reviewers, env(o.Env).or("CRQ_BOT", dialect.CodeRabbitLogin), func(repo string) bool {
-		owner, _, _ := strings.Cut(repo, "/")
-		return wanted[repo] || owners[owner]
-	}, now)
+	hist, err := readHistory(st, set, env(o.Env).or("CRQ_BOT", dialect.CodeRabbitLogin), now)
 	if err != nil {
 		return nil, err
 	}
+	plan.Blockers = append(append(plan.Blockers, set.Blockers...), hist.Blockers...)
 	snap, err := Merge(sources, set, hist, now)
 	if err != nil {
 		return nil, err

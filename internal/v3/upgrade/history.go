@@ -1,6 +1,7 @@
 package upgrade
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"regexp"
@@ -17,8 +18,11 @@ import (
 // it is a verdict. It stops the new journal from asking twice.
 type History struct {
 	Jobs map[string]v3.ImportedJob
-	// Holds are the reasons people gave, by pull request.
+	// Holds are the reasons people gave, by pull request, also for
+	// repositories a journal took over.
 	Holds map[string]string
+	// PrimaryOwner is the journal that holds the metered account for itself.
+	PrimaryOwner string
 	// Last and Until are the metered reviewer's last request and cooldown.
 	Primary     string
 	Last, Until time.Time
@@ -27,10 +31,21 @@ type History struct {
 	// Answered and Noticed date each account's last answer and last notice
 	// that it cannot review, by account key.
 	Answered, Noticed map[string]time.Time
-	Notes             []string
+	// Accounts are the ones 2.x has any record of. Its word is newer than a
+	// journal's, which only followed it.
+	Accounts map[string]bool
+	Blockers []string
+	Notes    []string
 }
 
 const dispatchTTL = 10 * time.Minute
+
+// transferHold is how 2.x parked its own queue while a journal took it over.
+const transferHold = "queued work transferred to crq-v3"
+
+// takenForGood marks a slot 2.x gave away with the metered account. It is
+// ownership, not a cooldown.
+var takenForGood = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 
 var v2Head = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
@@ -45,12 +60,17 @@ func pullKey(key string) (repo string, ok bool) {
 	return repo, err == nil && n > 0 && v3.ValidRepo(repo) && key == v3.Key(repo, n)
 }
 
-// readHistory reads what is worth keeping for the repositories that wanted
-// selects. now bounds timestamps another machine may have written ahead of it.
-func readHistory(st *v2State, reviewers map[string]v3.Reviewer, primaryLogin string, wanted func(repo string) bool, now time.Time) (*History, error) {
-	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}}
+// readHistory reads what is worth keeping for the repositories 2.x still
+// reviews. A journal that took one over knows its history better. now bounds
+// timestamps another machine may have written ahead of it.
+func readHistory(st *v2State, set *Settings, primaryLogin string, now time.Time) (*History, error) {
+	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}, Accounts: map[string]bool{}}
+	wanted := func(repo string) bool {
+		reviewed, _ := set.scope(repo)
+		return reviewed
+	}
 	byBot := map[string]string{}
-	for name, r := range reviewers {
+	for name, r := range set.Reviewers {
 		if r.Login != "" {
 			byBot[bot(r.Login)] = name
 		}
@@ -72,32 +92,39 @@ func readHistory(st *v2State, reviewers map[string]v3.Reviewer, primaryLogin str
 		h.Jobs[key] = j
 	}
 
-	var live []string
-	busy := func(key string, d *v2Dispatch) {
+	busy := map[string]string{}
+	running := func(key string, d *v2Dispatch) {
 		if d != nil && selected(key) && now.Sub(d.Heartbeat) < dispatchTTL {
-			live = append(live, key+" on "+d.Host)
+			busy[key] = "a fix session on " + d.Host
 		}
 	}
 	for key, d := range st.Dispatches {
-		busy(key, &d)
+		running(key, &d)
 	}
 	for key, r := range st.Rounds {
-		busy(key, r.Dispatch)
+		running(key, r.Dispatch)
 	}
-	if len(live) > 0 {
-		slices.Sort(live)
-		return nil, fmt.Errorf("a fix session is still running, stop crq autofix and let it finish: %s", strings.Join(slices.Compact(live), ", "))
+	for _, r := range st.Archive { // it goes on after its push replaced the round
+		running(v3.Key(strings.ToLower(r.Repo), r.PR), r.Dispatch)
 	}
-	for _, key := range slices.Sorted(maps.Keys(st.WorkClaims)) {
-		if c := st.WorkClaims[key]; selected(key) && c.ExpiresAt.After(now) {
-			h.Notes = append(h.Notes, fmt.Sprintf("%s is being worked on (%s). That agent keeps its checkout and claims the pull request again with crq next", key, c.By))
+	for key, c := range st.WorkClaims {
+		if selected(key) && c.ExpiresAt.After(now) {
+			busy[key] = "an agent (" + c.By + ")"
 		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(busy)) {
+		h.Blockers = append(h.Blockers, fmt.Sprintf("%s is being worked on by %s, let it finish or run crq unclaim there", key, busy[key]))
 	}
 
 	for key, hold := range st.Holds {
-		if selected(key) {
-			edit(key, func(j *v3.ImportedJob) { j.Hold = true })
-			h.Holds[key] = strings.TrimSpace(hold.Reason)
+		repo, ok := pullKey(key)
+		reviewed, journal := set.scope(repo)
+		if !ok || !reviewed && journal == "" || hold.By == "crq-v3" && hold.Reason == transferHold {
+			continue
+		}
+		h.Holds[key] = cmp.Or(strings.TrimSpace(hold.Reason), "held in 2.x")
+		if reviewed {
+			edit(key, func(j *v3.ImportedJob) { j.Hold, j.HoldReason = true, h.Holds[key] })
 		}
 	}
 	for key, heads := range st.ReviewedHeads {
@@ -133,6 +160,10 @@ func readHistory(st *v2State, reviewers map[string]v3.Reviewer, primaryLogin str
 		}
 		if !v2Head.MatchString(r.Head) {
 			return nil, fmt.Errorf("%s has no usable commit", key)
+		}
+		if n := len(r.Dismissed); n > 0 && r.Phase != "abandoned" {
+			// 3.0 names a finding by where it stands, 2.x by what it says.
+			h.Notes = append(h.Notes, fmt.Sprintf("%s: %d findings dismissed at %s will be listed again if that is still its commit, dismiss them once more", key, n, r.Head))
 		}
 		edit(key, func(j *v3.ImportedJob) {
 			j.Head, j.ConfirmationAfter, j.LastAttemptAt = r.Head, past(r.ConfirmationAfter), past(r.LastAttemptAt)
@@ -217,32 +248,39 @@ func readHistory(st *v2State, reviewers map[string]v3.Reviewer, primaryLogin str
 		})
 	}
 
+	h.PrimaryOwner = st.PrimaryOwner
 	h.Last = past(st.LastFired)
-	hold := st.SlotHoldUntil
-	if st.FireSlot != nil && st.FireSlot.HoldUntil.After(hold) {
-		hold = st.FireSlot.HoldUntil
-	}
-	if !st.SlotLastFired.IsZero() {
+	if !st.SlotLastFired.IsZero() || st.LastFired.Equal(takenForGood) {
 		h.Last = past(st.SlotLastFired) // LastFired only mirrors the slot
 	}
-	for _, until := range []time.Time{st.Account.BlockedUntil, hold} {
-		if until.After(now) && until.After(h.Until) {
+	blocks := []time.Time{st.Account.BlockedUntil, st.SlotHoldUntil}
+	if slot := st.FireSlot; slot != nil {
+		blocks = append(blocks, slot.HoldUntil)
+		if r, ok := st.Rounds[slot.Key]; ok && (r.Phase == "fired" || r.Phase == "reserved") {
+			// Its review may still run, and only one may.
+			sent := slot.Since
+			if r.FiredAt.After(sent) {
+				sent = r.FiredAt
+			}
+			blocks = append(blocks, sent.Add(time.Duration(set.Reviewers[h.Primary].Lease)))
+		}
+	}
+	for _, until := range blocks {
+		if until.After(now) && until.After(h.Until) && !until.Equal(takenForGood) {
 			h.Until = until.UTC()
 		}
 	}
-	h.accounts(st, byBot, wanted, past)
+	h.accounts(st, set, byBot, past)
 	return h, nil
 }
 
-func (h *History) accounts(st *v2State, byBot map[string]string, wanted func(string) bool, past func(time.Time) time.Time) {
+func (h *History) accounts(st *v2State, set *Settings, byBot map[string]string, past func(time.Time) time.Time) {
 	owners := map[string]bool{}
-	for repo := range st.Enrolled {
-		if owner, _, _ := strings.Cut(repo, "/"); wanted(repo) {
-			owners[owner] = true
-		}
+	for _, owner := range set.Owners {
+		owners[owner] = true
 	}
-	for key := range h.Jobs {
-		owner, _, _ := strings.Cut(key, "/")
+	for _, r := range set.Repos {
+		owner, _, _ := strings.Cut(r.Repo, "/")
 		owners[owner] = true
 	}
 	for _, login := range slices.Sorted(maps.Keys(st.CoUnable)) {
@@ -253,6 +291,7 @@ func (h *History) accounts(st *v2State, byBot map[string]string, wanted func(str
 				continue
 			}
 			o := v3.Outage{Reviewer: name, Owner: owner}
+			h.Accounts[o.Key()] = true
 			later(h.Answered, o.Key(), past(n.AnsweredAt))
 			if n.At.IsZero() {
 				continue
@@ -273,14 +312,17 @@ func (h *History) accounts(st *v2State, byBot map[string]string, wanted func(str
 				h.Outages = append(h.Outages, o)
 				continue
 			}
-			o.Back = n.At
+			// Only a recorded return retires what was asked before it. A
+			// notice that was read after a newer answer never marked the
+			// account out.
 			for _, at := range []time.Time{n.RestoredAt, n.BackAt} {
-				if at.After(n.At) {
-					o.Back = at
+				if at.After(n.At) && at.After(o.Back) {
+					o.Back = past(at)
 				}
 			}
-			o.Back = past(o.Back)
-			h.Returns = append(h.Returns, o)
+			if !o.Back.IsZero() {
+				h.Returns = append(h.Returns, o)
+			}
 		}
 	}
 }

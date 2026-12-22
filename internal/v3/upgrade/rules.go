@@ -20,7 +20,7 @@ const (
 // A transferred journal lets the latest rule win. A native one lets the
 // narrowest win. repoPolicy is one repository's rules after that change.
 type repoPolicy struct {
-	reviewers map[string]v3.Selection // complete, without those that are off
+	reviewers map[string]v3.Selection // complete, also those switched off
 	window    v3.Duration
 	onTimeout v3.TimeoutAction
 	rounds    int
@@ -29,16 +29,9 @@ type repoPolicy struct {
 	narrow    []v3.Rule
 }
 
-func tier(r v3.Rule) int {
-	switch s := r.Scope; {
-	case len(s.PRs) > 0:
-		return 3
-	case s.Stack != "" || s.Label != "" || s.Branch != "" || s.Author != "":
-		return 2
-	case s.Repo != "":
-		return 1
-	}
-	return 0
+// wide reports a permanent rule for a whole repository.
+func wide(r v3.Rule) bool {
+	return r.Expires == nil && v3.CompareScopes(r.Scope, v3.Scope{Repo: r.Scope.Repo}) == 0
 }
 
 func empty(r v3.Rule) bool {
@@ -57,9 +50,9 @@ func collapse(rules []v3.Rule) (repoPolicy, error) {
 	windows := []v3.Rule{} // one per reviewer
 	kept := []v3.Rule{}
 	for _, r := range rules {
-		if r.Expires != nil || tier(r) > 1 {
+		if !wide(r) {
 			for _, old := range p.narrow {
-				if tier(old) > tier(r) && overlaps(old, r) {
+				if v3.CompareScopes(old.Scope, r.Scope) > 0 && overlaps(old, r) {
 					return p, fmt.Errorf("rule %s overrides the narrower rule %s today and would not in 3.0, remove one of them first", r.ID, old.ID)
 				}
 			}
@@ -97,19 +90,23 @@ func collapse(rules []v3.Rule) (repoPolicy, error) {
 		if r.MaxReviewRounds != nil {
 			p.rounds = *r.MaxReviewRounds
 		}
+		split := r.BudgetCents != nil || len(r.RetryChecks) > 0 || len(r.SuggestChecks) > 0
 		if r.Deadline != nil {
 			windows = slices.DeleteFunc(windows, func(w v3.Rule) bool { return r.DeadlineFor == "" || w.DeadlineFor == r.DeadlineFor })
 			if r.DeadlineFor == "" {
 				p.window, p.onTimeout = *r.Deadline, r.OnTimeout
 			} else {
-				windows = append(windows, v3.Rule{ID: r.ID, Scope: r.Scope, Deadline: r.Deadline, DeadlineFor: r.DeadlineFor, OnTimeout: r.OnTimeout})
+				id := r.ID
+				if split {
+					id += "-deadline" // the budget keeps the name it was spent under
+				}
+				windows = append(windows, v3.Rule{ID: id, Scope: r.Scope, Deadline: r.Deadline, DeadlineFor: r.DeadlineFor, OnTimeout: r.OnTimeout})
 			}
 		}
-		if r.BudgetCents != nil || len(r.RetryChecks) > 0 || len(r.SuggestChecks) > 0 {
+		if split {
 			kept = append(kept, v3.Rule{ID: r.ID, Scope: r.Scope, BudgetCents: r.BudgetCents, RetryChecks: r.RetryChecks, SuggestChecks: r.SuggestChecks})
 		}
 	}
-	maps.DeleteFunc(p.reviewers, func(_ string, sel v3.Selection) bool { return sel.Mode == "off" })
 	p.narrow = slices.DeleteFunc(p.narrow, empty)
 	p.extra = append(windows, kept...)
 	return p, nil
@@ -150,7 +147,6 @@ func mergeRules(set *Settings, transferred map[string][]v3.Rule) ([]v3.Rule, err
 		}
 		p := repoPolicy{reviewers: maps.Clone(def.Reviewers), window: *def.Deadline, onTimeout: def.OnTimeout, rounds: *def.MaxReviewRounds}
 		maps.Copy(p.reviewers, r.Reviewers)
-		maps.DeleteFunc(p.reviewers, func(_ string, sel v3.Selection) bool { return sel.Mode == "off" })
 		if r.MaxReviewRounds != nil {
 			p.rounds = *r.MaxReviewRounds
 		}
@@ -174,35 +170,33 @@ func mergeRules(set *Settings, transferred map[string][]v3.Rule) ([]v3.Rule, err
 		def.Deadline, def.OnTimeout = &common.duration, common.action
 	}
 
-	rules, narrow := []v3.Rule{def}, []v3.Rule{}
+	// crq reviewers set replaces the rule with this name, so the choice of
+	// reviewers stands alone in it.
+	rules := []v3.Rule{
+		{ID: v3.ReviewersRuleID(""), Reviewers: def.Reviewers, Only: true},
+		{ID: limitsRuleID(""), Deadline: def.Deadline, OnTimeout: def.OnTimeout, MaxReviewRounds: def.MaxReviewRounds},
+	}
 	for _, repo := range slices.Sorted(maps.Keys(repos)) {
-		p := repos[repo]
-		r := v3.Rule{ID: repoRuleID(repo), Scope: v3.Scope{Repo: repo}}
+		p, scope := repos[repo], v3.Scope{Repo: repo}
 		if !maps.Equal(p.reviewers, def.Reviewers) {
-			r.Reviewers = p.reviewers
-			for name := range def.Reviewers {
-				if _, on := r.Reviewers[name]; !on {
-					r.Reviewers[name] = v3.Selection{Mode: "off"}
-				}
-			}
+			rules = append(rules, v3.Rule{ID: v3.ReviewersRuleID(repo), Scope: scope, Reviewers: p.reviewers, Only: true})
 		}
+		limits := v3.Rule{ID: limitsRuleID(repo), Scope: scope}
 		if p.window != *def.Deadline || p.onTimeout != def.OnTimeout {
-			r.Deadline, r.OnTimeout = &p.window, p.onTimeout
+			limits.Deadline, limits.OnTimeout = &p.window, p.onTimeout
 		}
 		if p.rounds != *def.MaxReviewRounds {
-			r.MaxReviewRounds = &p.rounds
+			limits.MaxReviewRounds = &p.rounds
 		}
 		if p.onePass {
-			r.OnePass = &p.onePass
+			limits.OnePass = &p.onePass
 		}
-		if !empty(r) {
-			rules = append(rules, r)
+		if !empty(limits) {
+			rules = append(rules, limits)
 		}
-		rules = append(rules, p.extra...)
-		narrow = append(narrow, p.narrow...)
+		rules = append(append(rules, p.extra...), p.narrow...)
 	}
-	rules = append(rules, narrow...)
-	slices.SortStableFunc(rules, func(a, b v3.Rule) int { return tier(a) - tier(b) })
+	slices.SortStableFunc(rules, func(a, b v3.Rule) int { return v3.CompareScopes(a.Scope, b.Scope) })
 	taken := map[string]bool{}
 	for i := range rules {
 		id := rules[i].ID
@@ -215,4 +209,8 @@ func mergeRules(set *Settings, transferred map[string][]v3.Rule) ([]v3.Rule, err
 		taken[rules[i].ID] = true
 	}
 	return rules, nil
+}
+
+func limitsRuleID(repo string) string {
+	return "limits" + strings.TrimPrefix(v3.ReviewersRuleID(repo), "reviewers")
 }

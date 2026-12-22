@@ -35,10 +35,13 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	for _, r := range set.Repos {
 		out.Repos[r.Repo] = r
 	}
-	for key, reason := range hist.Holds {
-		j := out.Prior[key]
-		j.HoldReason = reason
-		out.Prior[key] = j
+	for _, owner := range set.Owners {
+		out.Repos[owner+"/*"] = v3.RepoSettings{Repo: owner + "/*", Autofix: set.AutofixDefault}
+		for repo, reason := range set.Excluded {
+			if strings.HasPrefix(repo, owner+"/") && v3.ValidRepo(repo) {
+				out.Repos[repo] = v3.RepoSettings{Repo: repo, Removed: true, Reason: reason}
+			}
+		}
 	}
 	for _, o := range hist.Outages {
 		out.Outages[o.Key()] = o
@@ -50,7 +53,10 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	later(out.Until, hist.Primary, hist.Until)
 
 	reviewers := maps.Clone(set.Reviewers)
-	owner := map[string]string{} // repository to the journal that has it
+	owner := map[string]string{}   // repository to the journal that has it
+	budgets := map[string]string{} // rule to the journal that spent on it
+	asked := map[string]v3.Reviewer{}
+	holdsAccount := hist.PrimaryOwner == ""
 	rules := map[string][]v3.Rule{}
 	for _, src := range sources {
 		m := src.State.Imported
@@ -82,8 +88,18 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			r.Repo, r.Autofix = repo, r.Autofix && !slices.Contains(m.AutofixDisabled, repo)
 			out.Repos[repo] = r
 		}
-		if err := merge(reviewers, snap.Policy.Reviewers); err != nil {
+		holdsAccount = holdsAccount || hist.PrimaryOwner == m.FenceID
+		if err := merge(reviewers, asked, snap.Policy.Reviewers); err != nil {
 			return nil, fmt.Errorf("%s: %w", src.Name, err)
+		}
+		if err := lateHolds(m, snap, hist); err != nil {
+			return nil, fmt.Errorf("%s: %w", src.Name, err)
+		}
+		for id := range budgetRules(snap) {
+			if budgets[id] != "" {
+				return nil, fmt.Errorf("budget %q is used in both %s and %s, rename one of the rules first", id, budgets[id], src.Name)
+			}
+			budgets[id] = src.Name
 		}
 		for _, rule := range snap.Policy.Rules {
 			if !m.Contains(rule.Scope.Repo) {
@@ -98,10 +114,14 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		renumber(reflect.ValueOf(snap).Elem(), out.Seq)
 		out.Seq = snap.Seq
 		for key, j := range m.Jobs {
-			if old := hist.Holds[key]; j.Hold {
-				j.HoldReason = old
+			if j.Hold {
+				j.HoldReason = hist.Holds[key]
 			}
 			out.Prior[key] = j
+		}
+		accounts(out, snap, hist)
+		if until := weeklyReset(m, snap); until.After(now) {
+			later(out.Until, m.Primary, until)
 		}
 		for i := range snap.Jobs {
 			j := &snap.Jobs[i]
@@ -124,12 +144,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			}
 			out.Receipts[id] = r
 		}
-		for id, spent := range snap.Usage {
-			if _, taken := out.Usage[id]; taken {
-				return nil, fmt.Errorf("%s spent on budget %q, and so did another journal. Rename one of the rules first", src.Name, id)
-			}
-			out.Usage[id] = spent
-		}
+		maps.Copy(out.Usage, snap.Usage)
 		for name, at := range snap.Last {
 			later(out.Last, name, at)
 		}
@@ -139,6 +154,9 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		if snap.CommentRetryAt.After(out.CommentRetryAt) {
 			out.CommentRetryAt = snap.CommentRetryAt
 		}
+	}
+	if !holdsAccount {
+		return nil, fmt.Errorf("journal %s holds the metered account, include that journal", hist.PrimaryOwner)
 	}
 	for _, repo := range slices.Sorted(maps.Keys(set.Transferred)) {
 		if _, reviewed := out.Repos[repo]; reviewed && owner[repo] == "" {
@@ -283,9 +301,11 @@ func answers(answered map[string]time.Time, j *v3.SnapshotJob) {
 }
 
 // merge adds a journal's reviewers. Evidence is filed under their names, so
-// one name has to mean the same reviewer everywhere.
-func merge(all, more map[string]v3.Reviewer) error {
-	for name, r := range more {
+// one name has to mean the same reviewer everywhere. asked holds what the
+// earlier journals said.
+func merge(all, asked, more map[string]v3.Reviewer) error {
+	for _, name := range slices.Sorted(maps.Keys(more)) {
+		r := more[name]
 		known, ok := all[name]
 		if !ok {
 			for other, have := range all {
@@ -293,19 +313,98 @@ func merge(all, more map[string]v3.Reviewer) error {
 					return fmt.Errorf("%s is called %q here and %q elsewhere", r.Login, name, other)
 				}
 			}
-			all[name] = r
+			all[name], asked[name] = r, r
 			continue
 		}
 		if !strings.EqualFold(known.Login, r.Login) || known.Model != r.Model || known.Effort != r.Effort || known.AppSlug != r.AppSlug ||
 			known.CheckName != r.CheckName || !slices.Equal(known.CleanReviews, r.CleanReviews) {
 			return fmt.Errorf("reviewer %q is somebody else in another journal", name)
 		}
+		if old, twice := asked[name]; twice && (old.Cleanup != r.Cleanup || !reflect.DeepEqual(old.EstimateCents, r.EstimateCents)) {
+			return fmt.Errorf("reviewer %q has another price or cleanup setting in another journal, make them agree first", name)
+		}
+		asked[name] = r
 		// How it is asked comes from the settings, which every journal
-		// followed. What it costs only the journals know.
-		known.EstimateCents = cmp.Or(known.EstimateCents, r.EstimateCents)
-		known.Cleanup = cmp.Or(r.Cleanup, known.Cleanup)
-		known.OSS = cmp.Or(known.OSS, r.OSS)
+		// followed. Only the journals know what it costs and what may
+		// happen to its comments.
+		known.EstimateCents, known.Cleanup = r.EstimateCents, r.Cleanup
+		known.OSS = cmp.Or(r.OSS, known.OSS)
 		all[name] = known
 	}
 	return nil
+}
+
+// lateHolds refuses a hold that somebody placed in 2.x after the journal took
+// over. The journal never heard of it.
+func lateHolds(m *v3.Import, snap *v3.Snapshot, hist *History) error {
+	held := map[string]bool{}
+	for key, j := range m.Jobs {
+		held[key] = j.Hold // already there, whatever became of it since
+	}
+	for _, j := range snap.Jobs {
+		held[j.Pull.Key()] = held[j.Pull.Key()] || j.Hold != ""
+	}
+	var late []string
+	for key := range hist.Holds {
+		if repo, ok := pullKey(key); ok && m.Contains(repo) && !held[key] {
+			late = append(late, key)
+		}
+	}
+	if len(late) == 0 {
+		return nil
+	}
+	slices.Sort(late)
+	return fmt.Errorf("2.x was told to hold %s after this journal took over. Hold it in the journal too, or lift it in 2.x", strings.Join(late, ", "))
+}
+
+// budgetRules are the rules money was or can still be spent on.
+func budgetRules(snap *v3.Snapshot) map[string]bool {
+	ids := map[string]bool{}
+	for _, r := range snap.Policy.Rules {
+		if r.BudgetCents != nil {
+			ids[r.ID] = true
+		}
+	}
+	for id := range snap.Usage {
+		ids[id] = true
+	}
+	for _, c := range snap.Commands {
+		for _, b := range c.Budgets {
+			ids[b.Rule] = true
+		}
+	}
+	return ids
+}
+
+// accounts keeps what a journal knows about reviewer accounts and 2.x has no
+// record of. Where 2.x has one, a journal that still says "out" missed that
+// the account came back.
+func accounts(out, snap *v3.Snapshot, hist *History) {
+	for key, back := range snap.Returns {
+		later(out.Returns, key, back)
+	}
+	for key, o := range snap.Outages {
+		if _, still := out.Outages[key]; still {
+			continue
+		}
+		if !hist.Accounts[key] {
+			out.Outages[key] = o
+		} else if at := hist.Answered[key]; at.After(o.Since) {
+			later(out.Returns, key, at)
+		}
+	}
+}
+
+// weeklyReset is when an old journal's binding weekly allowance opens again,
+// if it is used up now. 3.0 has no such cap, so it only delays the first
+// request.
+func weeklyReset(m *v3.Import, snap *v3.Snapshot) time.Time {
+	if m.WeeklyLimit == nil || *m.WeeklyLimit == 0 || !slices.ContainsFunc(m.Repos, func(repo string) bool { return m.Grants(repo, m.Primary) }) {
+		return time.Time{}
+	}
+	fires := snap.WeeklyFires
+	if len(fires) < *m.WeeklyLimit {
+		return time.Time{}
+	}
+	return fires[len(fires)-*m.WeeklyLimit].Add(7*24*time.Hour + time.Nanosecond)
 }

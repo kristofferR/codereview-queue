@@ -30,7 +30,11 @@ func history(t *testing.T, st object) (*History, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return readHistory(old, catalog.Reviewers(), "coderabbitai[bot]", func(repo string) bool { return repo == "o/r" }, at(60))
+	set := &Settings{Reviewers: catalog.Reviewers(), Repos: []v3.RepoSettings{{Repo: "o/r"}, {Repo: "o/moved"}}, Transferred: map[string]string{"o/moved": "v3-m"}}
+	rabbit := set.Reviewers["coderabbit"]
+	rabbit.Lease = v3.Duration(15 * time.Minute)
+	set.Reviewers["coderabbit"] = rabbit
+	return readHistory(old, set, "coderabbitai[bot]", at(60))
 }
 
 func round(pr int, phase string, extra object) object {
@@ -110,12 +114,14 @@ func TestHistoryOutlivesTheRound(t *testing.T) {
 		"reviewed_heads":    object{"o/r#1": []string{"2222222", "1111111", "2222222"}},
 		"co_answers":        object{"o/r#2": object{"cursor": at(6)}},
 		"v2_pending_writes": object{"w": object{"repo": "o/r", "pr": 4}},
-		"holds":             object{"o/r#5": object{"reason": " waiting on the API "}, "p/other#9": object{"reason": "elsewhere"}},
-		"work_claims":       object{"o/r#1": object{"by": "mac", "expires_at": at(90)}},
-		"last_fired":        at(50), "account": object{"blocked_until": at(75)},
+		"holds": object{"o/r#5": object{"reason": " waiting on the API "}, "p/other#9": object{"reason": "elsewhere"},
+			"o/moved#1": object{"reason": "queued work transferred to crq-v3", "by": "crq-v3"}, "o/moved#2": object{"by": "op"}},
+		"last_fired": at(50), "account": object{"blocked_until": at(75)},
 		"co_unable": object{
 			"greptile-apps": object{"o": object{"at": at(30), "answered_at": at(20), "manual": true, "reason": "no credits"}},
 			"cursor":        object{"o": object{"at": at(30), "answered_at": at(40), "back_at": at(41)}},
+			// Read after a newer answer, so it never marked the account out.
+			"macroscopeapp": object{"o": object{"at": at(30), "answered_at": at(40)}},
 		},
 	})
 	if err != nil {
@@ -133,11 +139,13 @@ func TestHistoryOutlivesTheRound(t *testing.T) {
 	if len(h.Jobs["o/r#3"].KnownActive) != 0 || !h.Jobs["o/r#4"].Uncertain {
 		t.Fatalf("merged %+v, interrupted write %+v", h.Jobs["o/r#3"], h.Jobs["o/r#4"])
 	}
-	if !h.Jobs["o/r#5"].Hold || h.Holds["o/r#5"] != "waiting on the API" || len(h.Holds) != 1 {
+	// A person's hold on a transferred repository is kept for the journal to
+	// answer for. The barrier 2.x put there itself is not.
+	if five := h.Jobs["o/r#5"]; !five.Hold || five.HoldReason != "waiting on the API" || len(h.Holds) != 2 || h.Holds["o/moved#2"] == "" {
 		t.Fatalf("holds: %+v", h.Holds)
 	}
-	if len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "o/r#1") {
-		t.Fatalf("notes: %v", h.Notes)
+	if len(h.Notes) != 0 || len(h.Blockers) != 0 {
+		t.Fatalf("notes: %v, blockers %v", h.Notes, h.Blockers)
 	}
 	if !h.Last.Equal(at(50)) || !h.Until.Equal(at(75)) {
 		t.Fatalf("pacing %v, cooldown %v", h.Last, h.Until)
@@ -150,9 +158,56 @@ func TestHistoryOutlivesTheRound(t *testing.T) {
 	}
 }
 
+// The metered reviewer takes one request at a time, and 2.x wrote that down
+// in more than one way.
+func TestHistoryReadsTheMeteredSlot(t *testing.T) {
+	forever := time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+	fired := object{"o/r#1": round(1, "fired", object{"command_id": 5, "fired_at": at(55)})}
+	for name, tc := range map[string]struct {
+		state       object
+		last, until time.Time
+		owner       string
+	}{
+		"a review in its slot":      {object{"rounds": fired, "last_fired": at(55), "fire_slot": object{"key": "o/r#1", "since": at(54)}}, at(55), at(70), ""},
+		"answered, slot released":   {object{"rounds": object{"o/r#1": round(1, "reviewing", object{"command_id": 5, "fired_at": at(55)})}, "last_fired": at(55), "fire_slot": object{"key": "o/r#1", "since": at(54)}}, at(55), time.Time{}, ""},
+		"held past its round":       {object{"last_fired": at(66), "fire_slot_hold_until": at(66), "fire_slot_hold_last_fired": at(51)}, at(51), at(66), ""},
+		"given to a journal":        {object{"last_fired": forever, "fire_slot_hold_until": forever, "v3_primary_owner": "v3-m"}, time.Time{}, time.Time{}, "v3-m"},
+		"given away, still blocked": {object{"last_fired": forever, "fire_slot_hold_until": forever, "v3_primary_owner": "v3-m", "account": object{"blocked_until": at(80)}}, time.Time{}, at(80), "v3-m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, err := history(t, tc.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !h.Last.Equal(tc.last) || !h.Until.Equal(tc.until) || h.PrimaryOwner != tc.owner {
+				t.Fatalf("last %v until %v owner %q", h.Last, h.Until, h.PrimaryOwner)
+			}
+		})
+	}
+}
+
+func TestHistoryWaitsForRunningWork(t *testing.T) {
+	alive := object{"host": "box", "heartbeat": at(55)}
+	for name, st := range map[string]object{
+		"a fix session":              {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": alive})}},
+		"one that already pushed":    {"archive": []object{round(1, "abandoned", object{"dispatch": alive})}},
+		"one without a round":        {"dispatches": object{"o/r#1": alive}},
+		"an agent between two calls": {"work_claims": object{"o/r#1": object{"by": "mac", "expires_at": at(90)}}},
+	} {
+		h, err := history(t, st)
+		if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#1") {
+			t.Errorf("%s: %+v, %v", name, h, err)
+		}
+	}
+	h, err := history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "p/other#1": object{"expires_at": at(90)}},
+		"rounds": object{"o/r#2": round(2, "completed", object{"dismissed": object{"f1": "wrong", "f2": "fine"}}), "o/r#3": round(3, "abandoned", object{"dismissed": object{"f1": "wrong"}})}})
+	if err != nil || len(h.Blockers) != 0 || len(h.Notes) != 1 || !strings.Contains(h.Notes[0], "o/r#2: 2 findings") {
+		t.Errorf("expired, foreign and dismissed: %+v, %v", h, err)
+	}
+}
+
 func TestHistoryRefusesWhatItCannotCarry(t *testing.T) {
 	for want, st := range map[string]object{
-		"still running":    {"rounds": object{"o/r#1": round(1, "completed", object{"dispatch": object{"host": "box", "heartbeat": at(55)}})}},
 		"contradicts":      {"rounds": object{"o/r#1": round(1, "completed", object{"command_id": 5, "fired_at": at(1)}), "o/r#2": round(2, "completed", object{"command_id": 5, "fired_at": at(1)})}},
 		"unknown state":    {"rounds": object{"o/r#1": round(1, "levitating", nil)}},
 		"another pull":     {"rounds": object{"o/r#2": round(1, "completed", nil)}},

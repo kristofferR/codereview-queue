@@ -26,6 +26,8 @@ type v2State struct {
 	SlotLastFired time.Time `json:"fire_slot_hold_last_fired"`
 	SlotHoldUntil time.Time `json:"fire_slot_hold_until"`
 	FireSlot      *struct {
+		Key       string    `json:"key"`
+		Since     time.Time `json:"since"`
 		HoldUntil time.Time `json:"hold_until"`
 	} `json:"fire_slot"`
 	Account struct {
@@ -37,7 +39,9 @@ type v2State struct {
 	} `json:"leader"`
 	Holds map[string]struct {
 		Reason string `json:"reason"`
+		By     string `json:"by"`
 	} `json:"holds"`
+	PrimaryOwner string `json:"v3_primary_owner"` // the journal with the metered account
 
 	Fleet struct {
 		v2Reviewers
@@ -53,6 +57,7 @@ type v2State struct {
 	Missing     map[string]struct{}    `json:"missing_repos"`
 	Aliases     map[string]string      `json:"repo_aliases"`
 	OnePass     map[string]struct{}    `json:"one_pass"`
+	Campaigns   map[string]struct{}    `json:"one_pass_evidence"`
 
 	CoActivity    map[string]map[string]time.Time `json:"co_activity"`
 	CoAnswers     map[string]map[string]time.Time `json:"co_answers"`
@@ -84,6 +89,7 @@ type v2Solver struct {
 	SkipAuthors     []string `json:"skip_authors"`
 	SetSkipAuthors  bool     `json:"set_skip_authors"`
 	OnePass         bool     `json:"one_pass"`
+	SetOnePass      bool     `json:"set_one_pass"`
 }
 
 type v2Switch struct {
@@ -116,6 +122,7 @@ type v2Round struct {
 	CoBots            map[string]v2CoBot `json:"cobots"`
 	Note              string             `json:"note"`
 	Dispatch          *v2Dispatch        `json:"dispatch"`
+	Dismissed         map[string]string  `json:"dismissed"`
 	// The queue state a running fix session hides.
 	HeldRetryAt time.Time `json:"dispatch_hold_retry_at"`
 	// Codex's fields from before every co-reviewer had its own record.

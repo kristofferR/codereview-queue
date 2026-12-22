@@ -14,13 +14,17 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
-// want is what 2.x itself resolves for repo, in native terms.
-func want(cfg crq.Config, s *Settings) map[string]v3.Selection {
+// want is what 2.x itself resolves for a repository, in native terms. An
+// optional bot it would never ask there is left out.
+func want(cfg crq.Config, s *Settings, seen map[string]bool) map[string]v3.Selection {
 	out := map[string]v3.Selection{}
 	has := func(list []string, login string) bool {
 		return slices.ContainsFunc(list, func(v string) bool { return bot(v) == bot(login) })
 	}
 	for _, r := range cfg.Reviewers {
+		if !r.Required && !r.Metered() && (r.Trigger == engine.TriggerNever || r.Trigger == engine.TriggerSelfHeal && !seen[bot(r.Login)]) {
+			continue
+		}
 		sel := v3.Selection{Mode: "optional", Once: has(cfg.OnceBots, r.Login)}
 		if r.Required {
 			sel.Mode, sel.MustAnswer = "required", true
@@ -90,7 +94,7 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 				continue // 2.x never looks there
 			}
 		}
-		if w, g := want(resolved, s), got(s, repo); !maps.Equal(w, g) {
+		if w, g := want(resolved, s, st.activity()[repo]), got(s, repo); !maps.Equal(w, g) {
 			t.Fatalf("%q: 2.x runs %+v, migrated %+v\nhost %v\nstate %s", repo, w, g, host, state)
 		}
 		limit := s.Default.MaxReviewRounds
@@ -115,10 +119,13 @@ func compare(t *testing.T, host map[string]string, state []byte, repos []string)
 				if r.Metered() || bot(now.Login) != bot(r.Login) {
 					continue
 				}
-				// One answer has to serve every repository, so it may only
-				// be more willing to ask than 2.x was here.
-				if r.Trigger == engine.TriggerAlways && (now.Command != r.Command || now.SelfStart != 0) ||
-					r.Trigger == engine.TriggerSelfHeal && now.Command != r.Command {
+				if _, here := got(s, repo)[name]; !here {
+					continue
+				}
+				// One answer has to serve every repository, so a bot may get
+				// more time to start by itself than 2.x gave it here.
+				if r.Trigger != engine.TriggerNever && now.Command != r.Command || r.Trigger == engine.TriggerNever && now.Command != "" ||
+					r.Trigger == engine.TriggerSelfHeal && now.SelfStart != v3.Duration(r.SelfHealGrace) {
 					t.Fatalf("%q: 2.x asks %s with %q (%s), migrated %+v", repo, name, r.Command, r.Trigger, now)
 				}
 			}
@@ -201,6 +208,17 @@ func TestSettingsMatchV2(t *testing.T) {
 				autofix[repo] = map[string]any{"enabled": rng.IntN(2) == 0}
 			}
 		}
+		activity := map[string]any{}
+		for i, repo := range repos {
+			if rng.IntN(2) == 0 {
+				bots := map[string]any{}
+				for _, login := range pick(co...) {
+					bots[bot(login)] = "2026-12-01T10:00:00Z"
+				}
+				activity[fmt.Sprintf("%s#%d", repo, i+1)] = bots
+			}
+		}
+		state["co_activity"] = activity
 		state["repos"], state["enrolled"], state["repo_solver"], state["repo_autofix"] = own, enrolled, solver, autofix
 		data, err := json.Marshal(state)
 		if err != nil {

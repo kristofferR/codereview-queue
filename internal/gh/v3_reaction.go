@@ -13,8 +13,12 @@ type reactionRequest struct {
 	Content   string `json:"content"`
 }
 
-// CheckReactionGateway verifies the authenticated route without reacting.
+// CheckReactionGateway verifies, without reacting, that this client can send a
+// reaction once, as CheckCommentGateway does for comments.
 func (g *GitHub) CheckReactionGateway(ctx context.Context) error {
+	if g.gatewayURL == "" {
+		return g.CheckCommentGateway(ctx)
+	}
 	_, err := g.commentGateway(ctx, http.MethodGet, "reaction", nil, http.StatusNoContent)
 	return err
 }
@@ -22,6 +26,9 @@ func (g *GitHub) CheckReactionGateway(ctx context.Context) error {
 // ReactOnce adds one reaction to an issue comment. Like a comment, it is sent
 // once and never retried after an ambiguous outcome.
 func (g *GitHub) ReactOnce(ctx context.Context, repo string, commentID int64, content string) error {
+	if g.gatewayURL == "" {
+		return g.ForwardReactionOnce(ctx, repo, commentID, content)
+	}
 	payload, err := json.Marshal(reactionRequest{repo, commentID, content})
 	if err != nil {
 		return err

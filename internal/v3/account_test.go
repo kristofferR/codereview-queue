@@ -341,12 +341,13 @@ func TestReturnAndASilentRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		after time.Duration // the return, relative to the second comment
-		lost  bool
+		sent  []string      // what the writer learned about it, before and after the return
 		asked int
 	}{
-		{"newer than the return", -time.Minute, false, 1},
-		{"older than the return", time.Minute, false, 0},
-		{"older, reply lost", time.Minute, true, 0},
+		{"newer than the return", -time.Minute, []string{"posted", ""}, 1},
+		{"older than the return", time.Minute, []string{"posted", ""}, 0},
+		{"older, reply lost", time.Minute, []string{"uncertain", "adopted"}, 0},
+		{"never sent", time.Minute, []string{"", "blocked"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			events, p, req := silentCommand()
@@ -355,18 +356,20 @@ func TestReturnAndASilentRetry(t *testing.T) {
 			j.at = 20 * time.Minute
 			j.record(Event{Reserve: &req})
 			id, second := j.s.Seq, j.s.Now
-			posted := Event{Delivery: &Delivery{Status: "posted", Handoff: id, CommentID: 900, CreatedAt: second, Actor: "operator"}}
-			returned := Event{Outage: &Outage{Reviewer: req.Reviewer, Owner: "o", Back: second.Add(tc.after)}}
-			if tc.lost {
-				posted.Delivery.Status = "adopted"
-				j.record(Event{Delivery: &Delivery{Status: "uncertain", Handoff: id, Reason: "lost reply"}})
-				j.at = 30 * time.Minute
-				j.record(returned, posted)
-			} else {
-				j.record(posted)
-				j.at = 30 * time.Minute
-				j.record(returned)
+			learn := func(status string) {
+				d := Delivery{Status: status, Handoff: id, Reason: "not sent"}
+				switch status {
+				case "":
+					return
+				case "posted", "adopted":
+					d = Delivery{Status: status, Handoff: id, CommentID: 900, CreatedAt: second, Actor: "operator"}
+				}
+				j.record(Event{Delivery: &d})
 			}
+			learn(tc.sent[0])
+			j.at = 30 * time.Minute
+			j.record(Event{Outage: &Outage{Reviewer: req.Reviewer, Owner: "o", Back: second.Add(tc.after)}})
+			learn(tc.sent[1])
 			for _, s := range j.both() {
 				if got := len(s.PendingReviews()); got != tc.asked || (s.NextCommand(req.Reviewer, s.Now) == nil) != (tc.asked == 1) {
 					d, _ := s.Why(p.Repo, p.PR, s.Now)

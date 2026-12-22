@@ -351,6 +351,7 @@ func (s *State) acceptDelivery(r *Delivery) {
 			s.commentRetryAt = *r.RetryAt
 		}
 		delete(s.pending, c.Handoff)
+		s.settleReturned(s.Jobs[req.Key()], c)
 		return
 	}
 	if first {

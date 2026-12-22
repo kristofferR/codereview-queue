@@ -1606,6 +1606,8 @@ func (n CoUnableNote) Back() time.Time {
 		return time.Time{}
 	case n.BackAt.After(n.At):
 		return n.BackAt
+	case n.RestoredAt.After(n.At):
+		return n.RestoredAt
 	}
 	return n.At
 }

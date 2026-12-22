@@ -92,6 +92,7 @@ type SnapshotJob struct {
 	ReadTimed     bool                          `json:"read_timed,omitzero"`
 	ReviewedHeads int                           `json:"reviewed_heads,omitzero"`
 	Updated       time.Time                     `json:"updated,omitzero"`
+	Changed       time.Time                     `json:"changed,omitzero"`
 	Revision      uint64                        `json:"revision,omitzero"`
 	Unverified    bool                          `json:"unverified,omitzero"`
 	History       []Review                      `json:"history,omitzero"`
@@ -267,7 +268,7 @@ func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 	n := SnapshotJob{
 		Pull: j.Pull, Hold: j.Hold, V2Repaired: j.v2Repaired, Propagated: j.propagated,
 		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
-		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Revision: j.Revision, Unverified: j.Unverified,
+		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
 		History: j.History, Resolutions: j.Resolutions, Threads: j.threads, Reopened: j.reopened,
 	}
 	if j.lastStack != nil {
@@ -399,6 +400,103 @@ func snapshotWork(w *Work) *SnapshotWork {
 		})
 	}
 	return n
+}
+
+// KeepMerged is how long a merged pull request stays after its last change.
+// It outlasts the weekly review allowance and leaves time to look back, to
+// settle with others what the journal already holds and to clean up checkouts.
+const KeepMerged = 14 * 24 * time.Hour
+
+// GitHub reruns a workflow for this long. Two pull requests can share the run.
+const rerunLimit = 30 * 24 * time.Hour
+
+// outstanding names every pull request that something is still owed on. Trim
+// never drops one. A new kind of claim or reservation belongs here.
+//
+// A delivered request that nobody answered is not one. Its charge is counted,
+// and on a merged pull request no answer could matter.
+func (n *Snapshot) outstanding() map[string]bool {
+	owed := map[string]bool{}
+	for _, j := range n.Jobs {
+		if j.Unverified || j.Hold != "" || j.ChildGrant != "" || j.Work != nil && !j.Work.Acknowledged {
+			owed[j.Pull.Key()] = true
+		}
+	}
+	for _, l := range n.InFlight {
+		if l.Until.IsZero() || l.Until.After(n.Now) {
+			owed[l.Key()] = true
+		}
+	}
+	// An account shared with v2 is settled there, which no record here says.
+	m := n.Imported
+	shared := m != nil && m.FenceID != "" && m.SharedPrimary
+	for _, c := range n.Commands {
+		if c.Unconfirmed() || shared && c.Reviewer == m.Primary {
+			owed[c.Key()] = true
+		}
+	}
+	for _, r := range n.Reports {
+		if r.Pending() || r.Grant.Kind == "rerun" && r.Outcome.Status == "confirmed" && n.Now.Before(r.ReservedAt.Add(rerunLimit)) {
+			owed[r.Grant.Key()] = true
+		}
+	}
+	return owed
+}
+
+// Trim leaves out what no later decision needs, so a journal that starts with
+// the snapshot stays small.
+//
+// A closed pull request can reopen. It keeps every fact that prevents a
+// repeat: who was asked and answered on which commit, receipts, rulings and
+// claims. Only text goes that the next GitHub read brings back.
+//
+// A merged one cannot reopen, so nothing can be asked, answered or claimed on
+// it again. After KeepMerged it goes entirely. What was spent stays, and so
+// does the reply to each request ID, or a late retry would take other work.
+func (n *Snapshot) Trim() {
+	owed, gone := n.outstanding(), map[string]bool{}
+	jobs := make([]SnapshotJob, 0, len(n.Jobs))
+	for _, j := range n.Jobs {
+		key, p := j.Pull.Key(), j.Pull
+		if p.Merged && !owed[key] && !n.Now.Before(j.Changed.Add(KeepMerged)) {
+			gone[key] = true
+			continue
+		}
+		// An open claim compares the text it was given with the current one.
+		claimed := j.Work != nil && !j.Work.Acknowledged
+		if p.Closed && !j.Unverified && !claimed && j.ObservedHead != "" {
+			j.dropText()
+		}
+		jobs = append(jobs, j)
+	}
+	n.Jobs = jobs
+	if len(gone) == 0 {
+		return
+	}
+	n.InFlight = slices.DeleteFunc(slices.Clone(n.InFlight), func(l SnapshotLease) bool { return gone[l.Key()] })
+	n.Pending = slices.DeleteFunc(slices.Clone(n.Pending), func(p PendingReview) bool { return gone[p.Key()] })
+	n.Commands = slices.DeleteFunc(slices.Clone(n.Commands), func(c SnapshotCommand) bool { return gone[c.Key()] })
+	n.Reports = slices.DeleteFunc(slices.Clone(n.Reports), func(r SnapshotReport) bool { return gone[r.Grant.Key()] })
+}
+
+func (j *SnapshotJob) dropText() {
+	j.Pull.Checks = nil
+	j.History = slices.Clone(j.History)
+	for i := range j.History {
+		// GitHub cannot bring back what a local worker reported. The findings
+		// stay either way, since reports count them for each earlier commit.
+		if r := &j.History[i]; r.Handoff == 0 {
+			r.Body = ""
+		}
+	}
+	j.Observed = slices.Clone(j.Observed)
+	for i, o := range j.Observed {
+		if o.Review != nil {
+			r := *o.Review
+			r.Body = ""
+			j.Observed[i].Review = &r
+		}
+	}
 }
 
 // Validate says why the snapshot cannot start a journal. It checks what the
@@ -609,7 +707,7 @@ func (n *SnapshotJob) job() *Job {
 	j := &Job{
 		Pull: n.Pull, Hold: n.Hold, v2Repaired: n.V2Repaired, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
-		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, Revision: n.Revision, Unverified: n.Unverified,
+		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
 		History: n.History, Resolutions: n.Resolutions, reopened: n.Reopened,
 		Rounds: map[string]*Round{}, open: map[findingKey]Finding{}, settled: map[findingKey]time.Time{},
 		threads: map[string]bool{}, seen: map[evidenceKey][]int{},

@@ -19,7 +19,7 @@ var trimPolicy = v3.Policy{
 
 func observe(pr int, head string, closed bool) v3.Event {
 	target := v3.Target{Repo: "owner/repo", PR: pr, Head: head}
-	return v3.Event{Pull: &v3.Pull{Target: target, Merge: "ready", Closed: closed}, Snapshot: true,
+	return v3.Event{Pull: &v3.Pull{Target: target, Merge: "ready", Closed: closed, Merged: closed}, Snapshot: true,
 		Reviews: []v3.Review{{Request: v3.Request{Target: target, Reviewer: "local"}, Result: "clean", Observed: time.Now().UTC(), Body: "Looks good at " + head}}}
 }
 

@@ -17,7 +17,7 @@ const (
 // transferred repository. Version 20 records when an account came back, and
 // which check runs reported an account that could not review. Version 21 can
 // own its settings: repositories, reviewers, filters and account status. It
-// can also start from a Snapshot.
+// can also start from a Snapshot, and records which pull requests merged.
 const JournalVersion = 21
 
 // Replay uses only recorded inputs and time. No config, credentials or
@@ -27,8 +27,8 @@ func Replay(r io.Reader) (*State, error) {
 }
 
 // ReplayEach additionally visits each accepted record in order. The
-// projection passed to visit is borrowed until the next record. In a
-// journal that starts with a snapshot, the first visit already sees the state
+// projection passed to visit is borrowed until the next record. A trimmed
+// journal starts with a snapshot, so its first visit already sees the state
 // that snapshot was taken at.
 func ReplayEach(r io.Reader, visit func(*State) error) (*State, error) {
 	s := New()

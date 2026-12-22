@@ -20,7 +20,7 @@ func Create(dir string, snap *v3.Snapshot) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.state.Seq != 0 {
+	if s.size != 0 {
 		err = errors.New("a snapshot needs a fresh journal")
 	} else {
 		err = s.startFrom(snap)
@@ -63,7 +63,8 @@ func (s *Store) startFrom(snap *v3.Snapshot) error {
 		return err
 	}
 	old := s.file
-	s.file, s.state = next, state
+	s.file, s.state, s.size = next, state, int64(len(record))+1
+	s.setStart(snap.Seq, s.size)
 	old.Close()
 	if err != nil {
 		// The new file is in place, but its name may not survive a power

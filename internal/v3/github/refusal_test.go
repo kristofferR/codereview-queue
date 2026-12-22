@@ -203,7 +203,10 @@ func TestClosedFailureNeedsAnExactPriorRun(t *testing.T) {
 				}
 				f.pageHistory(latest, run, original)
 			}
-			_, rs, err := ObserveWith(t.Context(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{c}})
+			pull, rs, err := ObserveWith(t.Context(), f, policy, "org/app", 7, at, ObservationOptions{Pending: []v3.Command{c}})
+			if pull.Merged != (test == "merged") {
+				t.Fatal("cannot tell a merge from a closure", pull.Merged)
+			}
 			if err != nil || len(rs) != 1 || rs[0].Result != "notice" || !rs[0].Unbound || rs[0].RetryAt != nil {
 				t.Fatal("cancellation became a review or a cooldown", err, rs)
 			}

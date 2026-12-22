@@ -190,6 +190,9 @@ func TestPropagationLosesStackMembership(t *testing.T) {
 	if s.workOwner(parent) != nil || s.workOwner(child) != nil {
 		t.Fatal("reconciled publication still holds a PR")
 	}
+	if !s.Jobs[parent.Key()].changed.Equal(s.Now) {
+		t.Fatal("settling the grant left the parent looking untouched")
+	}
 	if w, status := s.Jobs[child.Key()].StackPublication(); status != "disposed" || w.Receipt != grant.Receipt {
 		t.Fatal("missing operator disposition", status)
 	}

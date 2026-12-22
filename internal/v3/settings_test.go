@@ -812,8 +812,11 @@ func TestRenameCarriesPullRequests(t *testing.T) {
 		if r := reviewer(d, "cubic"); r.Status != "requested" || d.ReviewedHeads != 1 || s.NextCommand("cubic", s.Now) != nil || !s.AlreadyPosted(next.Key(), id) {
 			t.Fatal("a rename forgot a request or a review", r.Status, d.ReviewedHeads)
 		}
-		if !slices.ContainsFunc(s.Policy.Rules, func(r Rule) bool { return r.Scope.Repo == "o/new" && r.Deadline != nil && r.Reviewers == nil }) {
+		if i := s.Policy.ruleIndex(ReviewersRuleID("o/new") + "-2"); i < 0 || s.Policy.Rules[i].Deadline == nil || s.Policy.Rules[i].Reviewers != nil {
 			t.Fatal("a rename dropped the deadline together with the replaced reviewers", s.Policy.Rules)
+		}
+		if s.Policy.ruleIndex(ReviewersRuleID("o/r")) >= 0 || s.Policy.ruleIndex(ReviewersRuleID("o/mid")) >= 0 {
+			t.Fatal("a former name still has a rule another repository would edit", s.Policy.Rules)
 		}
 	}
 }
@@ -847,6 +850,23 @@ func TestRenameKeepsClaimsAndReports(t *testing.T) {
 		n, err := s.Snapshot()
 		if err != nil || n.Validate() != nil {
 			t.Fatal("the journal cannot be trimmed after a rename", err)
+		}
+	}
+}
+
+func TestRenameKeepsWhatWasSpent(t *testing.T) {
+	j, p := nativeJournal(t)
+	cents, limit := int64(60), int64(100)
+	j.edit("cubic", func(r *Reviewer) { r.EstimateCents = &cents })
+	j.record(set(Rule{ID: ReviewersRuleID("o/r"), Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Only: true, BudgetCents: &limit}))
+	j.ask(p, "cubic")
+	j.record(Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	next := p
+	next.Repo, next.HeadRepo, next.PR = "o/new", "o/new", 2
+	j.record(Event{Pull: &next, Snapshot: true})
+	for _, s := range j.both() {
+		if s.Usage[ReviewersRuleID("o/new")] != 60 || s.NextCommand("cubic", s.Now) != nil {
+			t.Fatal("a rename gave the budget back", s.Usage)
 		}
 	}
 }

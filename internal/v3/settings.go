@@ -337,19 +337,26 @@ func (s *State) rename(from, to string) {
 	}
 	r.Repo = to
 	s.repos[to] = r
-	list, taken := ReviewersRuleID(to), s.Policy.ruleIndex(ReviewersRuleID(to)) >= 0
 	var rules []Rule
 	for _, rule := range s.Policy.Rules {
 		if rule.Scope.Repo == from {
 			rule.Scope.Repo = to
-			if rule.ID == ReviewersRuleID(from) && !taken {
-				rule.ID = list
-			} else if rule.ID == ReviewersRuleID(from) {
-				// The new name was given its own list. Keep the rest.
-				rule.Reviewers, rule.Only = nil, false
-				if reflect.DeepEqual(rule, Rule{ID: rule.ID, Scope: rule.Scope}) {
-					continue
+			if rule.ID == ReviewersRuleID(from) {
+				id := ReviewersRuleID(to)
+				if s.Policy.ruleIndex(id) >= 0 { // the new name was given its own list
+					rule.Reviewers, rule.Only = nil, false
+					if reflect.DeepEqual(rule, Rule{ID: rule.ID, Scope: rule.Scope}) {
+						continue
+					}
+					for n := 2; s.Policy.ruleIndex(id) >= 0; n++ {
+						id = fmt.Sprintf("%s-%d", ReviewersRuleID(to), n)
+					}
 				}
+				if spent := s.Usage[rule.ID]; spent != 0 {
+					s.Usage[id] += spent // its budget is not new
+					delete(s.Usage, rule.ID)
+				}
+				rule.ID = id
 			}
 		}
 		rules = append(rules, rule)

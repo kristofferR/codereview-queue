@@ -1,7 +1,6 @@
 package autofix
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -53,20 +52,6 @@ type patchFile struct {
 	Diff string `json:"diff"`
 }
 
-// describable also takes documents and configuration, which a fix or a
-// review leaves alone. The same names stay out: hidden files and anything
-// that sounds like a secret.
-func describable(name string) bool {
-	if sourcePath(name) {
-		return true
-	}
-	switch ext := strings.ToLower(path.Ext(name)); ext {
-	case ".md", ".json", ".toml", ".yaml", ".yml", ".sh":
-		return sourcePath(strings.TrimSuffix(name, path.Ext(name)) + ".go")
-	}
-	return false
-}
-
 // PrepareDescription reads the diff of a commit. Unlike a review it may leave
 // files out, code before tests and small before large, and then says so.
 func PrepareDescription(ctx context.Context, source, repo, base, head string) (DescribeInput, error) {
@@ -84,7 +69,7 @@ func PrepareDescription(ctx context.Context, source, repo, base, head string) (D
 	input := DescribeInput{scope: DescribeScope{ReviewScope: ReviewScope{Base: base, Head: head, MergeBase: g.fork}}}
 	var names []string
 	for i := 0; i+1 < len(rows); i += 2 {
-		if name := rows[i+1]; regularChange.MatchString(rows[i]+"\x00") && describable(name) {
+		if name := rows[i+1]; reviewChange.MatchString(rows[i]) && utf8.ValidString(name) && !lockfiles[strings.ToLower(path.Base(name))] && !mayHoldSecrets(name) {
 			names = append(names, name)
 		} else {
 			input.scope.NotShown = append(input.scope.NotShown, name)
@@ -92,11 +77,13 @@ func PrepareDescription(ctx context.Context, source, repo, base, head string) (D
 	}
 	tests := func(name string) int { return min(1, strings.Count(strings.ToLower(name), "test")) }
 	slices.SortStableFunc(names, func(a, b string) int { return cmp.Compare(tests(a), tests(b)) })
+	patches := g.objectGit
+	patches.maxOutput = maxPatches // a larger one would be left out anyway
 	var files []patchFile
 	for i, name := range names {
 		var diff string
 		if i < 4*maxDescribed {
-			diff, err = g.git(ctx, "", "--literal-pathspecs", "diff-tree", "--no-commit-id", "-p", "-U8", "--no-renames",
+			diff, err = patches.git(ctx, "", "--literal-pathspecs", "diff-tree", "--no-commit-id", "-p", "-U8", "--no-renames",
 				"--no-color", "--no-ext-diff", "--no-textconv", g.fork, head, "--", name)
 			if ctx.Err() != nil {
 				return DescribeInput{}, ctx.Err()
@@ -140,15 +127,6 @@ func PrepareDescription(ctx context.Context, source, repo, base, head string) (D
 	}
 	input.scope.Digest = fmt.Sprintf("%x", sha256.Sum256(input.prompt))
 	return input, nil
-}
-
-// encode leaves <, > and & alone, since code is full of them.
-func encode(v any) []byte {
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v) // only strings
-	return b.Bytes()
 }
 
 // Describe uses the same tool-free subscription worker as a review. The

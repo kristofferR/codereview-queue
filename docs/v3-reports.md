@@ -128,10 +128,11 @@ call uses the same tool-free Codex worker and ChatGPT subscription login as
 requests with 4 to 19 files it took 5 to 8 seconds each.
 
 The model sees the diff with some lines around each change. It does not see the
-pull request text, the journal or anything else on the host. Hidden files,
-names that sound like a secret and binary files are left out. So is what does
-not fit in 64 files and 160 KB of diff, tests and large files first. The report
-then says how many of the changed files the model saw.
+pull request text, the journal or anything else on the host. Binary files,
+lockfiles and names that suggest secrets are left out, by the same rules as in a
+[local review](v3-local-review.md). So is what does not fit in 64 files and
+160 KB of diff, tests and large files first. The report then says how many of
+the changed files the model saw.
 
 The text belongs to that one commit. After a push the report goes back to the
 summary made from the diff until you run the command again. A report with model

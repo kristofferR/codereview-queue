@@ -104,7 +104,7 @@ func TestCodexLoopbackOnly(t *testing.T) {
 	cmd.Stderr = os.Stderr
 	data, err := runProposal(t.Context(), cmd, time.Now().Add(time.Minute))
 	if string(schema) == reviewSchema {
-		result, decodeErr := (ReviewInput{lines: []int{1}}).result("local", data)
+		result, decodeErr := (ReviewInput{seen: [][]span{{{1, 1}}}}).result("local", data)
 		if err != nil || !seen.Load() || decodeErr != nil || result.Result != "clean" {
 			t.Fatal("CLI did not return the expected review", err, decodeErr)
 		}

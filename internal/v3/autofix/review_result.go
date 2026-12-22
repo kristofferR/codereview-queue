@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -50,7 +51,7 @@ func (r ReviewInput) Review(ctx context.Context, m Model, reviewer string, until
 }
 
 func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) {
-	bad := errors.New("expected a complete review with findings only on supplied files")
+	bad := errors.New("expected a complete review with findings only on lines the model was shown")
 	var status string
 	var reviewed []int
 	var findings []json.RawMessage
@@ -62,12 +63,12 @@ func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) 
 	}
 	seen := make(map[int]bool)
 	for _, id := range reviewed {
-		if id < 1 || id > len(r.lines) || seen[id] {
+		if id < 1 || id > len(r.seen) || seen[id] {
 			return ReviewResult{}, bad
 		}
 		seen[id] = true
 	}
-	if status != "unavailable" && (len(seen) == 0 || len(seen) != len(r.lines)) {
+	if status != "unavailable" && (len(seen) == 0 || len(seen) != len(r.seen)) {
 		return ReviewResult{}, bad
 	}
 	out := ReviewResult{Result: status}
@@ -78,7 +79,7 @@ func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) 
 		var title, detail string
 		fields := map[string]any{"file": &file, "line": &line, "title": &title, "detail": &detail}
 		if strictFields(raw, fields) != nil || len(fields) != 0 || !seen[file] ||
-			line < 0 || line > r.lines[file-1] || line == 0 && r.lines[file-1] > 0 ||
+			!shown(r.seen[file-1], line) ||
 			len(title) > 240 || strings.TrimSpace(title) == "" || strings.ContainsAny(title, "\r\n\x00") ||
 			strings.TrimSpace(detail) == "" || strings.ContainsRune(detail, 0) {
 			return ReviewResult{}, bad
@@ -93,6 +94,23 @@ func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) 
 		out.Findings = append(out.Findings, v3.Finding{ID: id, Title: title, Head: r.scope.Head, Path: path, Line: line})
 		fmt.Fprintf(&notes, "%s (%s)\n%s\n\n", title, id, detail)
 	}
+	missing := listNotShown(r.scope.NotShown)
+	switch {
+	case status == "unavailable":
+		notes.WriteString("The model could not complete the review.\n\n")
+	case status == "clean" && slices.ContainsFunc(r.scope.NotShown, func(m NotShown) bool { return m.BlocksClean }):
+		// It found nothing in what it saw. That says nothing about the rest.
+		out.Result = "unavailable"
+		notes.WriteString("The model found nothing in the files it saw, but some text changes could not be shown to it.\n\n")
+	}
+	if missing != "" {
+		notes.WriteString("Changed but not shown to the model: " + missing)
+	}
 	out.Body = strings.TrimSpace(notes.String())
 	return out, nil
+}
+
+// shown accepts a line the model was given, or zero if there is none.
+func shown(lines []span, line int) bool {
+	return line == 0 && len(lines) == 0 || slices.ContainsFunc(lines, func(s span) bool { return line >= s.from && line <= s.to })
 }

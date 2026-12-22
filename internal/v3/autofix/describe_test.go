@@ -34,7 +34,7 @@ func TestDescriptionSaysWhatItDidNotSee(t *testing.T) {
 	lines := strings.Repeat("same\n", 30)
 	base := s.commit(s.file("100644", "main.go", lines+"old\n"+lines) + s.file("100644", "gone.go", "retired\n"))
 	tree := s.file("100644", "main.go", lines+"new\n"+lines) + s.file("100644", "README.md", "docs\n") +
-		s.file("100644", ".github.yml", "hidden\n") + s.file("100644", "client_secret.json", "hidden\n") + s.file("100644", "logo.go", strings.Repeat("a\n", 5_000)+"\x00") + // past what Git looks at
+		s.file("100644", ".envrc", "hidden\n") + s.file("100644", "client_secret.json", "hidden\n") + s.file("100644", "logo.go", strings.Repeat("a\n", 5_000)+"\x00") + // past what Git looks at
 
 		s.file("100644", "big_test.go", strings.Repeat("a\n", maxPatches/3))
 	in, err := PrepareDescription(t.Context(), s.dir, "", base, s.commit(tree, base))
@@ -43,7 +43,7 @@ func TestDescriptionSaysWhatItDidNotSee(t *testing.T) {
 	}
 	scope, prompt := in.Scope(), string(in.prompt)
 	if !slices.Equal(scope.Files, []string{"README.md", "gone.go", "main.go"}) ||
-		!slices.Equal(scope.NotShown, []string{".github.yml", "big_test.go", "client_secret.json", "logo.go"}) || scope.Digest == "" {
+		!slices.Equal(scope.NotShown, []string{".envrc", "big_test.go", "client_secret.json", "logo.go"}) || scope.Digest == "" {
 		t.Fatalf("wrong scope %+v", scope)
 	}
 	if !strings.HasPrefix(prompt, describeInstructions) || !strings.Contains(prompt, `-old\n+new\n`) || !strings.Contains(prompt, "-retired") ||
@@ -71,7 +71,7 @@ func TestDescriptionReadsOnlyTheFilesItChecked(t *testing.T) {
 	// A large source file must not keep the test after it out.
 	tree += s.file("100644", "huge.go", strings.Repeat("a\n", maxPatches/2)) + s.file("100644", "main_test.go", "test\n")
 	for i := range 5 * maxDescribed {
-		tree += s.file("100644", fmt.Sprintf(".hidden%d", i), "hidden\n")
+		tree += s.file("100644", fmt.Sprintf(".env%d", i), "hidden\n")
 	}
 	in, err := PrepareDescription(t.Context(), s.dir, "", base, s.commit(tree, base))
 	if err != nil {

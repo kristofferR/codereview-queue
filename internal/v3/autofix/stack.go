@@ -1,6 +1,7 @@
 package autofix
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -94,8 +95,9 @@ func (fix stackPatch) build(ctx context.Context, bare, child string) (string, er
 }
 
 type objectGit struct {
-	dir string
-	env []string
+	dir       string
+	env       []string
+	maxOutput int // of one command, 256 KiB unless set
 }
 
 // Use only the fetched objects. The scratch Git directory has no inherited
@@ -264,11 +266,18 @@ func (g objectGit) object(ctx context.Context, input string, args ...string) (st
 	return id, nil
 }
 
-type objectOutput struct{ buf strings.Builder }
+type objectOutput struct {
+	buf   strings.Builder
+	limit int
+	full  bool
+}
+
+var errOutputLimit = errors.New("Git output exceeds its limit")
 
 func (b *objectOutput) Write(p []byte) (int, error) {
-	if b.buf.Len()+len(p) > 256<<10 {
-		return 0, errors.New("Git output exceeds 256 KiB")
+	if b.buf.Len()+len(p) > b.limit {
+		b.full = true
+		return 0, errOutputLimit
 	}
 	return b.buf.Write(p)
 }
@@ -278,11 +287,14 @@ func (g objectGit) git(ctx context.Context, input string, args ...string) (strin
 		"-c", "core.commitGraph=false", "-c", "merge.renames=false", "-c", "pack.threads=1"}
 	cmd := command(ctx, g.dir, strings.NewReader(input), "git", append(flags, args...)...)
 	cmd.Env = append(cmd.Env, g.env...)
-	var out objectOutput
+	out := objectOutput{limit: cmp.Or(g.maxOutput, 256<<10)}
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		if out.full {
+			return out.buf.String(), errOutputLimit // the start is enough to recognize a binary file
 		}
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}

@@ -573,6 +573,39 @@ func TestMergeRefusesWhatWouldChange(t *testing.T) {
 	}
 }
 
+// A crq-v3 writer only fixed where 2.x's switch was on, the handover allowed
+// it and somebody had started the writer with --allow-autofix for it.
+func TestMergeCarriesFixingWhereItWasAllowed(t *testing.T) {
+	journals := []*transferred{}
+	for _, repo := range []string{"o/fixed", "o/never-allowed", "o/handed-over-off"} {
+		journals = append(journals, newJournal(t, repo, nil, v3.Rule{ID: "base", Reviewers: required("codex")}))
+	}
+	journals[2].state.Imported.AutofixDisabled = []string{"o/handed-over-off"}
+	merge := func(change func(*Settings)) (*v3.Snapshot, error) {
+		set, sources := settings(journals...), []Source{}
+		set.Repos = append(set.Repos, v3.RepoSettings{Repo: "o/plain", Autofix: true}) // 2.x still has it
+		change(set)
+		for _, j := range journals {
+			sources = append(sources, j.source())
+		}
+		return Merge(sources, set, none(), at(30))
+	}
+	snap, err := merge(func(s *Settings) { s.WriterAutofix = []string{"o/fixed"} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for repo, r := range snap.Repos {
+		if want := repo == "o/fixed" || repo == "o/plain"; r.Autofix != want {
+			t.Errorf("%s: fixing is %t", repo, r.Autofix)
+		}
+	}
+	for _, repo := range []string{"o/handed-over-off", "o/plain", "o/unknown"} {
+		if _, err := merge(func(s *Settings) { s.WriterAutofix = []string{repo} }); err == nil || !strings.Contains(err.Error(), "--allow-autofix names "+repo) {
+			t.Errorf("%s: %v", repo, err)
+		}
+	}
+}
+
 func TestMergeCarriesWholeOwners(t *testing.T) {
 	set := settings()
 	set.Owners, set.AutofixDefault, set.KeepRequests = []string{"o"}, true, true

@@ -89,7 +89,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			}
 			owner[repo] = src.Name
 			r := out.Repos[repo]
-			r.Repo, r.Autofix = repo, r.Autofix && !slices.Contains(m.AutofixDisabled, repo)
+			r.Repo, r.Autofix = repo, r.Autofix && !slices.Contains(m.AutofixDisabled, repo) && slices.Contains(set.WriterAutofix, repo)
 			out.Repos[repo] = r
 		}
 		holdsAccount = holdsAccount || hist.PrimaryOwner == m.FenceID
@@ -172,6 +172,11 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 	for _, repo := range slices.Sorted(maps.Keys(set.Transferred)) {
 		if _, reviewed := out.Repos[repo]; reviewed && owner[repo] == "" {
 			return nil, fmt.Errorf("%s belongs to journal %s, include that journal", repo, set.Transferred[repo])
+		}
+	}
+	for _, repo := range set.WriterAutofix {
+		if owner[repo] == "" || !out.Repos[repo].Autofix {
+			return nil, fmt.Errorf("--allow-autofix names %s, but no crq-v3 writer could fix there", repo)
 		}
 	}
 	for repo, r := range out.Repos {

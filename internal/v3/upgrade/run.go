@@ -31,6 +31,9 @@ type Options struct {
 	// Stopped is the operator's word that 2.x runs nowhere any more, for
 	// services that were seen moments ago.
 	Stopped bool
+	// Autofix are the repositories the writers in Journals were started with
+	// --allow-autofix for. No journal records that.
+	Autofix []string
 	// Unchanged confirms, right before Into is written, that State is still
 	// what 2.x has. Without it there is only a preview.
 	Unchanged func() error
@@ -77,6 +80,7 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
+	set.WriterAutofix = o.Autofix
 	plan := &Plan{Into: o.Into, At: now.UTC(), StateSHA256: fmt.Sprintf("%x", sha256.Sum256(o.State)), StateRev: st.Rev, Changes: []Change{}, Blockers: []string{}}
 	if err := unused(o.Into); err != nil {
 		plan.Blockers = append(plan.Blockers, err.Error())
@@ -123,6 +127,15 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	}
 	plan.Changes = append(plan.Changes, Compare(sources, after, now)...)
 	plan.Notes = append(set.Notes, hist.Notes...)
+	off := 0
+	for _, r := range set.Repos {
+		if r.Autofix && !snap.Repos[r.Repo].Autofix {
+			off++
+		}
+	}
+	if off > 0 {
+		plan.Notes = append(plan.Notes, fmt.Sprintf("unattended fixing starts switched off in %d repositories. 2.x's switch was on, but their crq-v3 writer needed --allow-autofix as well. Name the ones that had it with --allow-autofix", off))
+	}
 	plan.reviewers(snap, set)
 	plan.describe(snap, now)
 	if !o.Apply {

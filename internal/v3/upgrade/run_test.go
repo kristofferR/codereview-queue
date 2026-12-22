@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -80,6 +81,17 @@ func TestRunPreviewsThenWritesOnce(t *testing.T) {
 	if strings.Join(plan.Repositories, " ") != "o/a o/b o/plain" || plan.Kept.Holds["o/plain#5"] != "wait for the design" ||
 		len(plan.Kept.Unanswered) != 1 || plan.Kept.Requests != 2 || plan.Kept.PullRequests != 4 {
 		t.Fatalf("plan: %+v", plan)
+	}
+
+	noted := func(p *Plan, what string) bool {
+		return slices.ContainsFunc(p.Notes, func(n string) bool { return strings.Contains(n, what) })
+	}
+	if !noted(plan, "switched off in 2 repositories") {
+		t.Errorf("the writers' own permission is not mentioned: %q", plan.Notes)
+	}
+	o.Autofix = []string{"o/a", "o/b"}
+	if plan, err := Run(o, at(30)); err != nil || noted(plan, "switched off") {
+		t.Errorf("both were allowed: %q, %v", plan.Notes, err)
 	}
 
 	// A writer that still runs could post while we copy.

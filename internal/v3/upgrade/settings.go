@@ -26,6 +26,9 @@ type Settings struct {
 	Filters v3.Filters
 	// AutofixDefault holds where a repository has no switch of its own.
 	AutofixDefault bool
+	// WriterAutofix are the repositories a crq-v3 writer was started with
+	// --allow-autofix for. It fixes nowhere else, whatever 2.x's switch says.
+	WriterAutofix []string
 	// KeepRequests is set unless 2.x deleted its own answered requests.
 	KeepRequests bool
 	// Transferred maps a repository to the journal that took it over from 2.x.

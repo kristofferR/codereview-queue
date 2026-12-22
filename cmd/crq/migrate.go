@@ -19,7 +19,7 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/writer"
 )
 
-const migrateUsage = "usage: crq migrate [--apply [--stopped]] [--into DIR] [--journal DIR]... [--state FILE]"
+const migrateUsage = "usage: crq migrate [--apply [--stopped]] [--into DIR] [--allow-autofix REPOS] [--journal DIR]... [--state FILE]"
 
 // migrate previews or performs the one-time move from 2.x to a journal that
 // owns its settings. It reads the old state and journals and never writes
@@ -30,6 +30,7 @@ func migrate(ctx context.Context, cfg crq.Config, connect func() (*ghapi.GitHub,
 	fs.BoolVar(&o.Apply, "apply", false, "write the new journal, otherwise only show what it would hold")
 	fs.BoolVar(&o.Stopped, "stopped", false, "confirm that crq autoreview and crq autofix run on no machine any more")
 	fs.StringVar(&o.Into, "into", journalDir(), "directory for the new journal")
+	allowed := fs.String("allow-autofix", "", "what the crq-v3 writers had as --allow-autofix, to keep fixing there")
 	export := fs.String("state", "", "saved 2.x state to preview in place of the one on GitHub")
 	fs.Func("journal", "directory of a crq-v3 writer to include, default is every one this machine routes to", func(dir string) error {
 		o.Journals = append(o.Journals, dir)
@@ -37,6 +38,11 @@ func migrate(ctx context.Context, cfg crq.Config, connect func() (*ghapi.GitHub,
 	})
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	for pair := range strings.SplitSeq(strings.ToLower(*allowed), ",") {
+		if repo, _, _ := strings.Cut(strings.TrimSpace(pair), "@"); repo != "" {
+			o.Autofix = append(o.Autofix, repo)
+		}
 	}
 	if fs.NArg() != 0 || o.Into == "" || *export != "" && o.Apply {
 		return errors.New(migrateUsage)

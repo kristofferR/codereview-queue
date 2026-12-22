@@ -218,7 +218,13 @@ func TestHistoryWaitsForRunningWork(t *testing.T) {
 			t.Errorf("%s: %+v, %v", name, h, err)
 		}
 	}
-	h, err := history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "o/moved#1": object{"expires_at": at(90)}},
+	// Its answer can concern the shared account, wherever it was asked.
+	h, err := history(t, object{"rounds": object{"p/other#2": object{"repo": "p/other", "pr": 2, "head": "abcdef123", "phase": "fired", "command_id": 11},
+		"o/moved#3": object{"repo": "o/moved", "pr": 3, "head": "abcdef123", "phase": "fired", "command_id": 12}}})
+	if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "asked for on p/other#2") {
+		t.Errorf("a request where nobody looks: %+v, %v", h, err)
+	}
+	h, err = history(t, object{"work_claims": object{"o/r#1": object{"expires_at": at(59)}, "o/moved#1": object{"expires_at": at(90)}},
 		"rounds": object{"o/r#2": round(2, "completed", object{"dismissed": object{"f1": "wrong", "f2": "fine"}}), "o/r#3": round(3, "abandoned", object{"dismissed": object{"f1": "wrong"}})}})
 	if err != nil || len(h.Blockers) != 1 || !strings.Contains(h.Blockers[0], "o/r#2 has 2 findings") {
 		t.Errorf("expired, foreign and dismissed: %+v, %v", h, err)

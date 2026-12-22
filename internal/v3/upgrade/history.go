@@ -168,9 +168,16 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 		}
 	}
 	for key, r := range st.Rounds {
-		if repo, ok := pullKey(key); !ok || key != v3.Key(strings.ToLower(r.Repo), r.PR) {
+		repo, ok := pullKey(key)
+		if !ok || key != v3.Key(strings.ToLower(r.Repo), r.PR) {
 			return nil, fmt.Errorf("the round for %q names another pull request", key)
-		} else if !wanted(repo) {
+		} else if r.Phase == "fired" && r.CommandID > 0 && !r.CoOnly && ours(key) {
+			// Its answer can concern the whole account, also from a repository
+			// that is not watched. Only 2.x knows how to go on from here, and
+			// does within minutes.
+			h.Blockers = append(h.Blockers, fmt.Sprintf("%s was just asked for on %s and has not reacted yet. Start 2.x again until crq status shows it reviewing or waiting to retry", h.Primary, key))
+		}
+		if !wanted(repo) {
 			continue
 		}
 		if !v2Head.MatchString(r.Head) {
@@ -200,12 +207,7 @@ func readHistory(st *v2State, set *Settings, now time.Time) (*History, error) {
 			if r.Token != "" { // a finished round keeps an old one
 				uncertain(key)
 			}
-		case "fired":
-			if r.CommandID > 0 && !r.CoOnly {
-				// Only 2.x knows how to go on from here, and does within minutes.
-				h.Blockers = append(h.Blockers, fmt.Sprintf("%s was just asked for on %s and has not reacted yet. Start 2.x again until crq status shows it reviewing or waiting to retry", h.Primary, key))
-			}
-		case "reviewing": // the commands below stay unanswered
+		case "fired", "reviewing": // the commands below stay unanswered
 		case "completed", "expired", "abandoned":
 		default:
 			return nil, fmt.Errorf("%s is in an unknown state %q", key, r.Phase)

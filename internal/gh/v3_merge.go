@@ -208,10 +208,11 @@ func (g *GitHub) ForwardMergeOnce(ctx context.Context, op MergeOperation) (Merge
 	}
 	var merge AsyncMerge
 	readable := json.Unmarshal(r.Body, &merge) == nil && merge.Status == "pending" && mergeRequest.MatchString(merge.Details.UUID)
+	same := merge.Details.ExpectedHeadSHA == op.Head && merge.Details.MergeAction == "direct_merge"
 	switch {
-	case r.Status == http.StatusAccepted && readable, r.Status == http.StatusConflict && readable && merge.Details.ExpectedHeadSHA == op.Head:
-		// A conflict names the request already pending. For the same commit
-		// that is the merge we want, perhaps an earlier one of our own.
+	case r.Status == http.StatusAccepted && readable, r.Status == http.StatusConflict && readable && same:
+		// A conflict names the request already pending. A direct merge of the
+		// same commit is the one we want, perhaps an earlier one of our own.
 		return MergeReceipt{Request: merge.Details.UUID}, nil
 	case r.Status == http.StatusConflict:
 		return MergeReceipt{}, &MergeRefusal{Reason: "another merge of this pull request is already under way"}
@@ -229,6 +230,7 @@ type AsyncMerge struct {
 	Details struct {
 		UUID, SHA, Message string
 		ExpectedHeadSHA    string `json:"expected_head_sha"`
+		MergeAction        string `json:"merge_action"`
 	}
 }
 

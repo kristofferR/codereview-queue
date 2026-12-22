@@ -193,12 +193,26 @@ func TestLostMergeReplyIsReadNeverResent(t *testing.T) {
 	}
 }
 
-func TestForgottenMergeRequestIsNotAMerge(t *testing.T) {
-	g := new(mergeWriter)
-	c := g.open(t, filepath.Join(t.TempDir(), "writer"), "squash")
-	c.pass(t)
-	g.forgot = true
-	if m := c.pass(t); m.Status != v3.MergeBlocked || len(g.ops) != 1 {
-		t.Fatalf("settled as %+v after %d requests", m, len(g.ops))
+// GitHub is done with a request once it fails or is forgotten. A merge queue
+// may still merge the commit, so only the pull request settles that.
+func TestAcceptedMergeWithoutAMergeResult(t *testing.T) {
+	for result, want := range map[string]string{"failed": v3.MergeBlocked, "": v3.MergeBlocked, "enqueued": v3.MergeAccepted} {
+		g := new(mergeWriter)
+		c := g.open(t, filepath.Join(t.TempDir(), "writer"), "squash")
+		c.pass(t)
+		g.result, g.forgot = result, result == ""
+		if m := c.pass(t); m.Status != want || len(g.ops) != 1 {
+			t.Fatalf("%q settled as %+v after %d requests", result, m, len(g.ops))
+		}
+		if result != "enqueued" {
+			continue
+		}
+		g.pull.Closed, g.pull.Merged = true, true
+		if err := c.intake.Refresh(t.Context(), "o/r", 1); err != nil {
+			t.Fatal(err)
+		}
+		if m := c.pass(t); m.Status != v3.MergeMerged {
+			t.Fatalf("a queued merge settled as %+v", m)
+		}
 	}
 }

@@ -159,11 +159,12 @@ func (c *control) settleMerge(parent context.Context, client mergeClient, m v3.M
 		case result.Status == "merged":
 			m.Status, m.Commit = v3.MergeMerged, result.Details.SHA
 			return c.recordMerge(m)
-		case result.Status != "": // failed, or put in a merge queue after all
+		case result.Status == "failed":
 			fmt.Fprintf(os.Stderr, "crq-v3: GitHub did not merge %s: %q\n", m.Key(), result.Details.Message)
 			m.Status, m.Reason = v3.MergeBlocked, "GitHub could not merge this commit"
 			return c.recordMerge(m)
 		}
+		// Anything else, such as a merge queue, can still merge this commit.
 	}
 	var p v3.Pull
 	c.store.Read(func(s *v3.State) { p = s.Jobs[m.Key()].Pull })

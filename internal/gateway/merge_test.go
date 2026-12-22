@@ -78,17 +78,23 @@ func TestMergeGatewaySendsTheExactCommitOnce(t *testing.T) {
 	}
 }
 
-// GitHub names the merge already pending. For this commit it is the one we
-// want, whoever asked. For another commit it is a refusal.
+// GitHub names the merge already pending. A direct merge of this commit is the
+// one we want, whoever asked. Another commit or a merge queue is not.
 func TestMergeGatewayAdoptsThePendingMergeOfTheSameCommit(t *testing.T) {
-	for head, want := range map[string]string{mergeOp().Head: mergeUUID, strings.Repeat("b", 40): ""} {
+	for _, tc := range []struct{ head, action, want string }{
+		{mergeOp().Head, "direct_merge", mergeUUID},
+		{strings.Repeat("b", 40), "direct_merge", ""},
+		{mergeOp().Head, "default", ""},
+		{mergeOp().Head, "merge_queue", ""},
+	} {
 		client, writes := mergeFixture(t, nil, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusConflict)
-			_, _ = w.Write([]byte(`{"status":"pending","details":{"uuid":"` + mergeUUID + `","expected_head_sha":"` + head + `"}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending", "details": map[string]string{
+				"uuid": mergeUUID, "expected_head_sha": tc.head, "merge_action": tc.action}})
 		})
 		receipt, err := client.MergeOnce(t.Context(), mergeOp())
-		if _, refused := err.(*gh.MergeRefusal); receipt.Request != want || refused != (want == "") || writes.Load() != 1 {
-			t.Fatalf("pending at %s: %+v, %v", head, receipt, err)
+		if _, refused := err.(*gh.MergeRefusal); receipt.Request != tc.want || refused != (tc.want == "") || writes.Load() != 1 {
+			t.Fatalf("%s at %s: %+v, %v", tc.action, tc.head, receipt, err)
 		}
 	}
 }

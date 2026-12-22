@@ -27,8 +27,9 @@ const (
 var (
 	codzeeHeadRE   = regexp.MustCompile("(?m)^- \\*\\*Reviewed up to:\\*\\* \\[`[0-9a-f]+`\\]\\(https://github\\.com/[^\\s)]+/commits/([0-9a-f]{40})\\)$")
 	codzeeThreadRE = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(codzeeOpen) + `.+#discussion_r\d+\) \|$`)
-	codzeeRowRE    = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(codzeeOpen) + ` [^|\n]+ \| [^|\n]+ \| (.+) \| \[[^\]\n]+\]` +
+	codzeeRowRE    = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(codzeeOpen) + ` ([^|\n]+) \| [^|\n]+ \| (.+) \| \[[^\]\n]+\]` +
 		`\(https://github\.com/[^/\s]+/[^/\s]+/blob/[0-9a-f]{40}/([^\s#)]+)#L(\d+)(?:-L\d+)?\) \|$`)
+	codzeeLabelRE  = regexp.MustCompile(`(?m)^(?:🔺|🔶|🟡) \*\*([^*\n]+)\*\* \| (Critical|Major|Minor)$`)
 	codzeeRecentRE = regexp.MustCompile("^Codzee reviewed this commit \\(`[0-9a-f]+`\\) recently\\b")
 )
 
@@ -44,17 +45,31 @@ func codzeeReview(body string) CommentReview {
 	r := CommentReview{Head: heads[0][1]}
 	r.Complete = len(rows)+len(codzeeThreadRE.FindAllString(body, -1)) == strings.Count(body, "\n"+codzeeOpen)
 	for _, row := range rows {
-		f := Finding{Title: row[1], Path: row[2]}
-		if path, err := url.PathUnescape(row[2]); err == nil {
+		f := Finding{Title: row[2], Path: row[3]}
+		if path, err := url.PathUnescape(row[3]); err == nil {
 			f.Path = path
 		}
-		f.Line, _ = strconv.Atoi(row[3])
+		f.Line, _ = strconv.Atoi(row[4])
 		r.Findings = append(r.Findings, f)
 	}
 	if len(r.Findings) > 0 {
 		r.Result = "findings"
 	}
 	return r
+}
+
+// codzeeLabels reads "🟡 **Bug** | Minor" above an inline finding, or the row
+// of a finding that has no thread. Callers ask only for a text that carries
+// one finding, since several would share it.
+func codzeeLabels(body string) ReviewLabels {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	if m := codzeeLabelRE.FindStringSubmatch(body); m != nil {
+		return ReviewLabels{Category: m[1], Severity: severityFromLabel(m[2]), Scale: m[2]}
+	}
+	if row := codzeeRowRE.FindStringSubmatch(body); row != nil {
+		return ReviewLabels{Severity: severityFromLabel(row[1]), Scale: labelText(row[1])}
+	}
+	return ReviewLabels{}
 }
 
 func classifyCodzeeCheck(title, status, conclusion string) CheckVerdict {

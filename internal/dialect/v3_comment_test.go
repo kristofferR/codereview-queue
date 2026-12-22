@@ -138,11 +138,31 @@ func TestGoldenV3VendorNotices(t *testing.T) {
 	}
 }
 
+func TestGoldenV3CodzeeSeverity(t *testing.T) {
+	for file, want := range map[string]ReviewLabels{
+		"v3/codzee-minor.md":  {Category: "Bug", Severity: SeverityMinor, Scale: "Minor"},
+		"v3/codzee-inline.md": {Category: "Bug", Severity: SeverityMajor, Scale: "Major"},
+		// Its heading and its note on the merge gate both say "critical".
+		"v3/codzee-summary.md": {Severity: SeverityMajor, Scale: "Major"},
+	} {
+		body := readGolden(t, file)
+		for _, text := range []string{body, strings.ReplaceAll(body, "\n", "\r\n")} {
+			if got := ReviewLabelsFor(CodzeeLogin, text); got != want {
+				t.Errorf("%s: %+v", file, got)
+			}
+			if got := SeverityFor(CodzeeLogin, text); got != want.Severity {
+				t.Errorf("%s: severity %q", file, got)
+			}
+		}
+	}
+}
+
 func TestGoldenV3ThreadTitles(t *testing.T) {
 	for file, want := range map[string]struct{ login, title string }{
 		"v3/qodo-inline.md":   {QodoLogin, "Old gateway still serves the new listener without its rules"},
 		"v3/gitar-inline.md":  {GitarLogin, "Quality: README edited although the task file says not to"},
 		"v3/codzee-inline.md": {CodzeeLogin, "Pay button text is nearly invisible."},
+		"v3/codzee-minor.md":  {CodzeeLogin, "average raises ZeroDivisionError on empty basket."},
 	} {
 		if got := ReviewTitleFor(want.login, readGolden(t, file)); got != want.title {
 			t.Errorf("%s: %q", file, got)

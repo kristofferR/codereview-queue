@@ -125,9 +125,10 @@ func (s *Scheduler) recordRead(t target, err error) bool {
 		return true
 	}
 	delete(s.status.ReadFailures, key)
-	c := s.status.Repositories[t.repo]
-	c.ObservedAt = time.Now().UTC()
-	s.status.Repositories[t.repo] = c
+	if c, watched := s.status.Repositories[t.repo]; watched {
+		c.ObservedAt = time.Now().UTC()
+		s.status.Repositories[t.repo] = c
+	}
 	return true
 }
 
@@ -519,6 +520,9 @@ func (s *Scheduler) failed(operation string, err error) bool {
 func (s *Scheduler) retry(t target, hook, throttled bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.Watches(t.repo) && s.checks[t] == nil {
+		return // removed while this read was running
+	}
 	if s.coalesce(t, hook) {
 		return
 	}

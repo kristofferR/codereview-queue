@@ -573,3 +573,20 @@ func TestDiscoveredGoesFirstEvenWhenFull(t *testing.T) {
 		t.Fatal("one that already waited did not move up")
 	}
 }
+
+func TestRemovedRepositoryIsNotReadAgain(t *testing.T) {
+	s, err := New(Config{Repos: []string{"acme/repo"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := target{"acme/repo", 1} // taken off the queue before the removal
+	if err := s.SetRepos(nil); err != nil {
+		t.Fatal(err)
+	}
+	s.recordRead(running, nil)
+	s.retry(running, true, false)
+	if len(s.hooks.pending) != 0 || len(s.Status().Repositories) != 0 {
+		t.Fatal("still reads a removed repository", len(s.hooks.pending), s.Status().Repositories)
+	}
+}

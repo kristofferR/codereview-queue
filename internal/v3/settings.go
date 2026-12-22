@@ -407,6 +407,17 @@ func (s *State) moveJobs(from, to string) {
 	}
 }
 
+// FormerRepos are the names a repository had before.
+func (s *State) FormerRepos(repo string) []string {
+	var out []string
+	for _, old := range slices.Sorted(maps.Keys(s.renames)) {
+		if s.renames[old] == repo {
+			out = append(out, old)
+		}
+	}
+	return out
+}
+
 // CurrentRepo is what a repository is called now. Checkouts keep using the
 // old name, because GitHub redirects it.
 func (s *State) CurrentRepo(repo string) string {

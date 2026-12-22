@@ -486,7 +486,22 @@ func (c *control) local() http.Handler {
 		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})
-	return mux
+	return c.currentNames(mux)
+}
+
+// currentNames answers questions about a repository's former name with what
+// it is called now.
+func (c *control) currentNames(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Has("repo") {
+			c.store.Read(func(s *v3.State) { q.Set("repo", s.CurrentRepo(strings.ToLower(q.Get("repo")))) })
+			u := *r.URL
+			u.RawQuery = q.Encode()
+			r = r.Clone(r.Context())
+			r.URL = &u
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func target(r *http.Request) (string, int) {

@@ -24,6 +24,7 @@ type agentInspection struct {
 	v3.Target
 	v3.Advice
 	Branch            string              `json:"branch,omitempty"`
+	Formerly          []string            `json:"formerly,omitempty"`
 	Enabled           bool                `json:"enabled"`
 	Action            string              `json:"action"`
 	Reason            string              `json:"reason"`
@@ -72,7 +73,7 @@ func (c *control) inspectAgentView(s *v3.State, now time.Time, repo string, pr i
 	p := d.Pull
 	v := agentInspection{
 		Advice: v3.Advice{AdvisoryLabels: d.AdvisoryLabels, DecisionPacket: d.DecisionPacket},
-		Target: p.Target, Branch: p.Branch, Enabled: c.agentEnabled(repo), Action: d.Action, Reason: d.Reason,
+		Target: p.Target, Branch: p.Branch, Formerly: s.FormerRepos(repo), Enabled: c.agentEnabled(repo), Action: d.Action, Reason: d.Reason,
 		CheckedAt: d.PullUpdatedAt, Unverified: d.Unverified, Merge: p.Merge,
 		Behind: p.Behind, OpenFindings: len(d.Findings), Sequence: d.Sequence, PolicyRevision: d.PolicyRevision,
 		RecordedBase: p.RecordedBase, RestackOnto: d.RestackOnto,
@@ -206,7 +207,7 @@ func inspectAgentCommand(ctx context.Context, link http.RoundTripper, cmd string
 	if err != nil {
 		return err
 	}
-	if v.Repo != o.Repo || v.PR < 1 || o.PR != 0 && v.PR != o.PR || o.PR == 0 && v.Branch != q.Get("branch") ||
+	if v.Repo != o.Repo && !slices.Contains(v.Formerly, o.Repo) || v.PR < 1 || o.PR != 0 && v.PR != o.PR || o.PR == 0 && v.Branch != q.Get("branch") ||
 		v.Action == "" || v.CheckedAt.IsZero() {
 		return errors.New("missing or mismatched v3 inspection, check the writer version and target")
 	}

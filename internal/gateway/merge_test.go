@@ -29,9 +29,16 @@ func mergeOp() gh.MergeOperation {
 	return gh.MergeOperation{Repo: "o/r", PR: 7, Head: strings.Repeat("a", 40), Base: "main", Method: "squash"}
 }
 
+// bothPaths runs a test through the gateway and in the process that owns the
+// GitHub credential itself.
+func bothPaths(t *testing.T, test func(t *testing.T, hop bool)) {
+	t.Run("gateway", func(t *testing.T) { test(t, true) })
+	t.Run("direct", func(t *testing.T) { test(t, false) })
+}
+
 // mergeFixture is a clean pull request. edit changes what GitHub shows, and
 // reply is GitHub's answer to the merge itself.
-func mergeFixture(t *testing.T, edit func(repo, pull map[string]any), reply http.HandlerFunc) (*gh.GitHub, *atomic.Int32) {
+func mergeFixture(t *testing.T, hop bool, edit func(repo, pull map[string]any), reply http.HandlerFunc) (*gh.GitHub, *atomic.Int32) {
 	t.Helper()
 	var writes atomic.Int32
 	op := mergeOp()
@@ -58,8 +65,11 @@ func mergeFixture(t *testing.T, edit func(repo, pull map[string]any), reply http
 		reply(w, r)
 	}))
 	t.Cleanup(upstream.Close)
-	direct := gh.NewTestClient(upstream.URL, upstream.Client())
-	return commentClient(t, Options{GitHub: &testMergeGateway{g: direct}}, "test"), &writes
+	client := gh.NewTestClient(upstream.URL, upstream.Client())
+	if hop {
+		client = commentClient(t, Options{GitHub: &testMergeGateway{g: client}}, "test")
+	}
+	return client, &writes
 }
 
 func acceptMerge(w http.ResponseWriter, _ *http.Request) {
@@ -68,7 +78,11 @@ func acceptMerge(w http.ResponseWriter, _ *http.Request) {
 }
 
 func TestMergeGatewaySendsTheExactCommitOnce(t *testing.T) {
-	client, writes := mergeFixture(t, nil, acceptMerge)
+	bothPaths(t, testMergeGatewaySendsTheExactCommitOnce)
+}
+
+func testMergeGatewaySendsTheExactCommitOnce(t *testing.T, hop bool) {
+	client, writes := mergeFixture(t, hop, nil, acceptMerge)
 	if err := client.CheckMergeGateway(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -81,13 +95,17 @@ func TestMergeGatewaySendsTheExactCommitOnce(t *testing.T) {
 // GitHub names the merge already pending. A direct merge of this commit is the
 // one we want, whoever asked. Another commit or a merge queue is not.
 func TestMergeGatewayAdoptsThePendingMergeOfTheSameCommit(t *testing.T) {
+	bothPaths(t, testMergeGatewayAdoptsThePendingMergeOfTheSameCommit)
+}
+
+func testMergeGatewayAdoptsThePendingMergeOfTheSameCommit(t *testing.T, hop bool) {
 	for _, tc := range []struct{ head, action, want string }{
 		{mergeOp().Head, "direct_merge", mergeUUID},
 		{strings.Repeat("b", 40), "direct_merge", ""},
 		{mergeOp().Head, "default", ""},
 		{mergeOp().Head, "merge_queue", ""},
 	} {
-		client, writes := mergeFixture(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+		client, writes := mergeFixture(t, hop, nil, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusConflict)
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "pending", "details": map[string]string{
 				"uuid": mergeUUID, "expected_head_sha": tc.head, "merge_action": tc.action}})
@@ -100,6 +118,10 @@ func TestMergeGatewayAdoptsThePendingMergeOfTheSameCommit(t *testing.T) {
 }
 
 func TestMergeGatewayRechecksGitHubFirst(t *testing.T) {
+	bothPaths(t, testMergeGatewayRechecksGitHubFirst)
+}
+
+func testMergeGatewayRechecksGitHubFirst(t *testing.T, hop bool) {
 	for name, edit := range map[string]func(repo, pull map[string]any){
 		"new head":          func(_, p map[string]any) { p["headRefOid"] = strings.Repeat("b", 40) },
 		"draft":             func(_, p map[string]any) { p["isDraft"] = true },
@@ -118,7 +140,7 @@ func TestMergeGatewayRechecksGitHubFirst(t *testing.T) {
 		"method disallowed": func(r, _ map[string]any) { r["squashMergeAllowed"] = false },
 	} {
 		t.Run(name, func(t *testing.T) {
-			client, writes := mergeFixture(t, edit, acceptMerge)
+			client, writes := mergeFixture(t, hop, edit, acceptMerge)
 			_, err := client.MergeOnce(t.Context(), mergeOp())
 			if refusal, ok := err.(*gh.MergeRefusal); !ok || refusal.Reason == "" || writes.Load() != 0 {
 				t.Fatalf("writes %d, err %v", writes.Load(), err)
@@ -128,6 +150,10 @@ func TestMergeGatewayRechecksGitHubFirst(t *testing.T) {
 }
 
 func TestMergeGatewaySeparatesRefusalFromDoubt(t *testing.T) {
+	bothPaths(t, testMergeGatewaySeparatesRefusalFromDoubt)
+}
+
+func testMergeGatewaySeparatesRefusalFromDoubt(t *testing.T, hop bool) {
 	for name, tc := range map[string]struct {
 		status  int
 		body    string
@@ -139,7 +165,7 @@ func TestMergeGatewaySeparatesRefusalFromDoubt(t *testing.T) {
 		"no request id": {202, `{"status":"pending"}`, false}, "lost": {0, "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			client, writes := mergeFixture(t, nil, func(w http.ResponseWriter, _ *http.Request) {
+			client, writes := mergeFixture(t, hop, nil, func(w http.ResponseWriter, _ *http.Request) {
 				if tc.status == 0 {
 					panic(http.ErrAbortHandler)
 				}

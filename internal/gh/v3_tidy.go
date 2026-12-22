@@ -30,15 +30,15 @@ func (d CommentDeletion) Valid() bool {
 		validCommentBody(d.Body) && requestBody.MatchString(d.Body)
 }
 
-// DeleteRequestOnce sends one deletion through the gateway. Only a
-// CommentRefusal proves the comment is still there.
+// DeleteRequestOnce sends one deletion, through the gateway if this client has
+// no GitHub credential. Only a CommentRefusal proves the comment is still there.
 func (g *GitHub) DeleteRequestOnce(ctx context.Context, d CommentDeletion) error {
+	if g.gatewayURL == "" {
+		return g.ForwardDeleteRequestOnce(ctx, d)
+	}
 	payload, err := json.Marshal(d)
 	if err != nil {
 		return err
-	}
-	if g.gatewayURL == "" {
-		return errors.New("deleting comments requires the crq gateway")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 65*time.Second) // the gateway makes two requests
 	defer cancel()

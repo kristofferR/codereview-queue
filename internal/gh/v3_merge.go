@@ -59,8 +59,12 @@ func (g *GitHub) mergeGateway(ctx context.Context, method string, payload []byte
 	return g.once(ctx, method, strings.TrimSuffix(g.gatewayURL, "/api/github")+"/api/gateway/merge", payload, "")
 }
 
-// CheckMergeGateway verifies the authenticated route without merging.
+// CheckMergeGateway verifies, without merging, that this client can send a
+// merge once, as CheckCommentGateway does for comments.
 func (g *GitHub) CheckMergeGateway(ctx context.Context) error {
+	if g.gatewayURL == "" {
+		return g.CheckCommentGateway(ctx)
+	}
 	r, err := g.mergeGateway(ctx, http.MethodGet, nil)
 	if err != nil {
 		return err
@@ -71,9 +75,13 @@ func (g *GitHub) CheckMergeGateway(ctx context.Context) error {
 	return nil
 }
 
-// MergeOnce sends one merge request through the gateway. Only a MergeRefusal
-// proves GitHub did not accept it. After any other error it may still merge.
+// MergeOnce sends one merge request, through the gateway if this client has
+// no GitHub credential. Only a MergeRefusal proves GitHub did not accept it.
+// After any other error it may still merge.
 func (g *GitHub) MergeOnce(ctx context.Context, op MergeOperation) (MergeReceipt, error) {
+	if g.gatewayURL == "" {
+		return g.ForwardMergeOnce(ctx, op)
+	}
 	if !op.Valid() {
 		return MergeReceipt{}, &MergeRefusal{Reason: "invalid merge request"}
 	}

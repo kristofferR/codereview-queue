@@ -619,16 +619,17 @@ func layoutFindings(body string, review ReviewMeta) []Finding {
 			s = strings.NewReplacer("<code>", "`", "</code>", "`").Replace(CompactReviewBody(s))
 			return strings.TrimSpace(html.UnescapeString(layoutTagRE.ReplaceAllString(s, "")))
 		}
-		text = plain(text)
-		finding := Finding{
+		if text = plain(text); text == "" {
+			return
+		}
+		// The row itself says this is a finding. Its prose may well mention a
+		// related case that is "already fixed".
+		out = append(out, Finding{
 			Bot: CodeRabbitLogin, Severity: FloorSeverity(SeverityOf(severity), SeverityMinor), Path: path, Line: line,
 			Title: TitleOf(firstNonEmpty(plain(title), firstSentenceRE.FindString(text), text)), Body: text,
 			ReviewID: review.ID, Commit: ShortOID(review.CommitID), URL: review.HTMLURL,
 			Source: "review_body", CreatedAt: review.SubmittedAt,
-		}
-		if IsActionableFinding(finding) {
-			out = append(out, finding)
-		}
+		})
 	}
 	for _, m := range layoutOutsideRE.FindAllStringSubmatch(body, -1) {
 		line, _ := strconv.Atoi(m[3])

@@ -106,6 +106,14 @@ func TestChecksMatchAppNameAndCommit(t *testing.T) {
 		{"v3/cubic-incremental.json", "cubic", "clean"},
 		{"v3/sourcery-check.json", "sourcery", ""},
 		{"v3/sourcery-skipped.json", "sourcery", "unavailable"},
+		{"v3/codzee-clean.json", "codzee", "clean"},
+		// Both pass or fail on the merge gate alone. The findings follow.
+		{"v3/codzee-passing-findings.json", "codzee", ""},
+		{"v3/codzee-findings.json", "codzee", ""},
+		{"v3/codzee-limit.json", "codzee", "unavailable"},
+		{"v3/codzee-incomplete.json", "codzee", "unavailable"},
+		{"v3/gitar-check.json", "gitar", ""},
+		{"v3/gitar-working.json", "gitar", "running"},
 		{"", "extra", "clean"},
 	} {
 		t.Run(tc.reviewer, func(t *testing.T) {

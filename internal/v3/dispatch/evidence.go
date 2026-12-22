@@ -197,8 +197,8 @@ func (j Job) authorize(v github.DispatchView, defaults crq.Config, now time.Time
 			}
 			continue
 		}
-		// ReadDispatch handles current checks and submissions separately.
-		if r.CommentID == 0 {
+		// ReadDispatch handles current checks separately.
+		if r.CheckID != "" {
 			continue
 		}
 		switch {

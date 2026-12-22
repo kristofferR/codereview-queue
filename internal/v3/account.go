@@ -1,6 +1,7 @@
 package v3
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -65,6 +66,10 @@ func (o Outage) status(login string) *AccountStatus {
 	}
 }
 
+// Meaning is why the account is out. A notice says what it means by the bot
+// that wrote it.
+func (o Outage) Meaning(login string) string { return cmp.Or(o.Means, unableMeans(login)) }
+
 func (o Outage) reason() string {
 	return o.Means + " under " + o.Owner + " since " + o.Since.UTC().Format(time.RFC3339)
 }
@@ -79,9 +84,7 @@ func (s *State) Outages() map[string]Outage { return s.outages }
 
 func (s *State) outage(reviewer, repo string) *Outage {
 	if o, ok := s.outages[outageKey(reviewer, repoOwner(repo))]; ok {
-		if o.Means == "" {
-			o.Means = unableMeans(s.Policy.Reviewers[reviewer].Login)
-		}
+		o.Means = o.Meaning(s.Policy.Reviewers[reviewer].Login)
 		return &o
 	}
 	return nil

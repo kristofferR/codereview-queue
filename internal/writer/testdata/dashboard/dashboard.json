@@ -1,0 +1,592 @@
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 90,
+  "host": "omarchy",
+  "counts": {
+    "agent": 1,
+    "github": 1,
+    "nobody": 1,
+    "open": 11,
+    "parked": 2,
+    "reviewer": 4,
+    "you": 2
+  },
+  "pulls": [
+    {
+      "key": "example/app#100",
+      "repo": "example/app",
+      "pr": 100,
+      "title": "Drop the old settings page",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/100",
+      "branch": "topic-100",
+      "base": "main",
+      "head": "00000000000000000000000000000000000c155c",
+      "size": {
+        "additions": 300,
+        "deletions": 25,
+        "files": 2
+      },
+      "opened": "2026-12-22T18:00:00Z",
+      "turn": "you",
+      "reason_code": "on_hold",
+      "reason": "On hold: waiting for the design.",
+      "since": "2026-12-22T21:00:00Z",
+      "hold": {
+        "reason": "waiting for the design",
+        "since": "2026-12-22T21:00:00Z"
+      },
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "idle",
+          "deadline": "2026-12-23T09:00:00Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#103",
+      "repo": "example/app",
+      "pr": 103,
+      "title": "Keep the window size after a restart",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/103",
+      "branch": "topic-103",
+      "base": "main",
+      "head": "00000000000000000000000000000000000c7229",
+      "size": {
+        "additions": 309,
+        "deletions": 25,
+        "files": 5
+      },
+      "opened": "2026-12-22T18:10:00Z",
+      "turn": "you",
+      "reason_code": "ready_to_merge",
+      "reason": "Ready to merge. Codex found nothing.",
+      "since": "2026-12-22T21:12:00Z",
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "clean",
+          "since": "2026-12-22T21:12:00Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#104",
+      "repo": "example/app",
+      "pr": 104,
+      "title": "Retry a dropped connection",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/104",
+      "branch": "topic-104",
+      "base": "main",
+      "head": "4444444444444444444444444444444444444444",
+      "size": {
+        "additions": 312,
+        "deletions": 26,
+        "files": 6
+      },
+      "opened": "2026-12-22T18:20:00Z",
+      "turn": "nobody",
+      "reason_code": "findings",
+      "reason": "2 open findings from Codex.",
+      "since": "2026-12-22T22:04:00Z",
+      "findings": 2,
+      "problems": [
+        "conflict"
+      ],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "findings",
+          "since": "2026-12-22T22:04:00Z",
+          "findings": 2
+        }
+      ]
+    },
+    {
+      "key": "example/app#105",
+      "repo": "example/app",
+      "pr": 105,
+      "title": "Reconnect after a dropped notification",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/105",
+      "branch": "topic-105",
+      "base": "main",
+      "head": "00000000000000000000000000000000000cb007",
+      "size": {
+        "additions": 315,
+        "deletions": 26,
+        "files": 7
+      },
+      "opened": "2026-12-22T19:30:00Z",
+      "turn": "agent",
+      "reason_code": "agent_fixing",
+      "reason": "Claude on omarchy is fixing 1 finding.",
+      "since": "2026-12-22T23:52:00Z",
+      "next": {
+        "who": "agent",
+        "what": "claim_ends",
+        "at": "2026-12-23T01:52:00Z"
+      },
+      "findings": 1,
+      "problems": [
+        "findings"
+      ],
+      "agent": {
+        "name": "Claude",
+        "machine": "omarchy",
+        "runner": "manual",
+        "receipt": 78,
+        "phase": "claimed",
+        "since": "2026-12-22T23:52:00Z",
+        "seen": "2026-12-22T23:52:00Z",
+        "until": "2026-12-23T01:52:00Z"
+      },
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "findings",
+          "since": "2026-12-22T22:33:00Z",
+          "findings": 1
+        }
+      ]
+    },
+    {
+      "key": "example/app#109",
+      "repo": "example/app",
+      "pr": 109,
+      "title": "Explain the sync settings",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/109",
+      "branch": "topic-109",
+      "base": "main",
+      "head": "00000000000000000000000000000000000d2bc3",
+      "size": {
+        "additions": 327,
+        "deletions": 27,
+        "files": 2
+      },
+      "opened": "2026-12-22T21:02:00Z",
+      "turn": "reviewer",
+      "reason_code": "reviewer_asked",
+      "reason": "Codex was asked and has not answered yet.",
+      "since": "2026-12-23T00:02:01Z",
+      "next": {
+        "who": "codex",
+        "what": "answer",
+        "at": "2026-12-23T00:04:02Z"
+      },
+      "priority": true,
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "limited",
+          "asks_at": "2026-12-23T00:19:00Z",
+          "expected": "2026-12-23T00:25:00Z",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "asked",
+          "since": "2026-12-23T00:02:01Z",
+          "expected": "2026-12-23T00:04:02Z",
+          "deadline": "2026-12-23T12:02:01Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#106",
+      "repo": "example/app",
+      "pr": 106,
+      "title": "Move the store to SQLite",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/106",
+      "branch": "topic-106",
+      "base": "main",
+      "head": "00000000000000000000000000000000000ccef6",
+      "size": {
+        "additions": 318,
+        "deletions": 26,
+        "files": 8
+      },
+      "opened": "2026-12-22T20:40:00Z",
+      "turn": "reviewer",
+      "reason_code": "reviewer_limited",
+      "reason": "CodeRabbit has no allowance left for now.",
+      "since": "2026-12-22T23:40:00Z",
+      "next": {
+        "who": "coderabbit",
+        "what": "ask",
+        "at": "2026-12-23T00:25:00Z"
+      },
+      "findings": 0,
+      "problems": [
+        "check_failed"
+      ],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "required",
+          "state": "limited",
+          "asks_at": "2026-12-23T00:25:00Z",
+          "expected": "2026-12-23T00:31:00Z",
+          "deadline": "2026-12-23T00:40:00Z",
+          "late_action": "skip",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "clean",
+          "since": "2026-12-22T23:42:01Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#107",
+      "repo": "example/app",
+      "pr": 107,
+      "title": "Split the renderer",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/107",
+      "branch": "topic-107",
+      "base": "main",
+      "head": "00000000000000000000000000000000000cede5",
+      "size": {
+        "additions": 321,
+        "deletions": 26,
+        "files": 9
+      },
+      "opened": "2026-12-22T20:40:00Z",
+      "turn": "reviewer",
+      "reason_code": "reviewer_limited",
+      "reason": "CodeRabbit has no allowance left for now.",
+      "since": "2026-12-22T23:42:01Z",
+      "next": {
+        "who": "coderabbit",
+        "what": "ask",
+        "at": "2026-12-23T00:31:00Z"
+      },
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "required",
+          "state": "limited",
+          "asks_at": "2026-12-23T00:31:00Z",
+          "expected": "2026-12-23T00:37:00Z",
+          "deadline": "2026-12-23T00:42:01Z",
+          "late_action": "skip",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "clean",
+          "since": "2026-12-22T23:44:02Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/site#12",
+      "repo": "example/site",
+      "pr": 12,
+      "title": "New front page",
+      "author": "alex",
+      "url": "https://github.com/example/site/pull/12",
+      "branch": "topic-12",
+      "base": "main",
+      "head": "0000000000000000000000000000000000017334",
+      "size": {
+        "additions": 36,
+        "deletions": 3,
+        "files": 4
+      },
+      "opened": "2026-12-22T20:58:00Z",
+      "turn": "reviewer",
+      "reason_code": "reviewer_optional",
+      "reason": "Ready. crq merges it when the reviews that are under way are in, or after half an hour.",
+      "since": "2026-12-23T00:01:00Z",
+      "next": {
+        "who": "coderabbit",
+        "what": "answer",
+        "at": "2026-12-23T00:07:00Z"
+      },
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "running",
+          "since": "2026-12-23T00:01:00Z",
+          "expected": "2026-12-23T00:07:00Z",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "clean",
+          "since": "2026-12-23T00:01:00Z",
+          "findings": 0
+        },
+        {
+          "name": "greptile",
+          "title": "Greptile",
+          "mode": "optional",
+          "state": "out",
+          "since": "2026-12-22T08:00:00Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#108",
+      "repo": "example/app",
+      "pr": 108,
+      "title": "Faster startup",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/108",
+      "branch": "topic-108",
+      "base": "main",
+      "head": "00000000000000000000000000000000000d0cd4",
+      "size": {
+        "additions": 324,
+        "deletions": 27,
+        "files": 1
+      },
+      "opened": "2026-12-22T20:58:01Z",
+      "turn": "github",
+      "reason_code": "checks_running",
+      "reason": "Waits for build on GitHub.",
+      "since": "2026-12-22T23:58:01Z",
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "clean",
+          "since": "2026-12-23T00:01:00Z",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#101",
+      "repo": "example/app",
+      "pr": 101,
+      "title": "Try another parser",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/101",
+      "branch": "topic-101",
+      "base": "main",
+      "head": "00000000000000000000000000000000000c344b",
+      "size": {
+        "additions": 303,
+        "deletions": 25,
+        "files": 3
+      },
+      "opened": "2026-12-22T18:00:00Z",
+      "turn": "parked",
+      "reason_code": "draft",
+      "reason": "It is a draft.",
+      "since": "2026-12-22T21:00:00Z",
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "idle",
+          "findings": 0
+        }
+      ]
+    },
+    {
+      "key": "example/app#102",
+      "repo": "example/app",
+      "pr": 102,
+      "title": "Bump esbuild from 0.27.1 to 0.27.2",
+      "author": "dependabot[bot]",
+      "url": "https://github.com/example/app/pull/102",
+      "branch": "topic-102",
+      "base": "main",
+      "head": "00000000000000000000000000000000000c533a",
+      "size": {
+        "additions": 306,
+        "deletions": 25,
+        "files": 4
+      },
+      "opened": "2026-12-22T18:00:00Z",
+      "turn": "parked",
+      "reason_code": "excluded",
+      "reason": "Not reviewed: author is skipped.",
+      "since": "2026-12-22T21:00:00Z",
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "idle",
+          "findings": 0
+        }
+      ]
+    }
+  ],
+  "reviewers": [
+    {
+      "name": "coderabbit",
+      "title": "CodeRabbit",
+      "state": "limited",
+      "until": "2026-12-23T00:19:00Z",
+      "usual": {
+        "median_seconds": 360,
+        "slow_seconds": 360,
+        "samples": 6
+      },
+      "slots": 1,
+      "busy": 0,
+      "waiting": 3,
+      "accounts_out": []
+    },
+    {
+      "name": "codex",
+      "title": "Codex",
+      "state": "ready",
+      "usual": {
+        "median_seconds": 121,
+        "slow_seconds": 179,
+        "samples": 14
+      },
+      "slots": 0,
+      "busy": 1,
+      "waiting": 0,
+      "accounts_out": []
+    },
+    {
+      "name": "greptile",
+      "title": "Greptile",
+      "state": "out",
+      "slots": 0,
+      "busy": 0,
+      "waiting": 0,
+      "accounts_out": [
+        {
+          "owner": "example",
+          "since": "2026-12-22T08:00:00Z",
+          "reason": "out of credits",
+          "evidence": "example/site#9",
+          "by_hand": false
+        }
+      ]
+    }
+  ],
+  "agents": [
+    {
+      "key": "example/app#105",
+      "title": "Reconnect after a dropped notification",
+      "name": "Claude",
+      "machine": "omarchy",
+      "runner": "manual",
+      "receipt": 78,
+      "phase": "claimed",
+      "since": "2026-12-22T23:52:00Z",
+      "seen": "2026-12-22T23:52:00Z",
+      "until": "2026-12-23T01:52:00Z"
+    }
+  ],
+  "notices": [
+    {
+      "code": "account_out",
+      "level": "warn",
+      "text": "Greptile cannot review for example: out of credits.",
+      "reviewer": "greptile"
+    }
+  ]
+}

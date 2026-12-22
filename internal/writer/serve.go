@@ -2,6 +2,7 @@ package writer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -155,9 +157,44 @@ func (c *control) pages() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w = &pageErrors{ResponseWriter: w}
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
+
+// pageErrors gives a page the refusals that a command line reads as text.
+type pageErrors struct {
+	http.ResponseWriter
+	status int // of a refusal that still has to say why
+}
+
+func (w *pageErrors) WriteHeader(status int) {
+	if status >= 400 && strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") {
+		w.status = status
+		return
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *pageErrors) Write(text []byte) (int, error) {
+	if w.status == 0 {
+		return w.ResponseWriter.Write(text)
+	}
+	code := w.Header().Get(codeHeader)
+	w.Header().Del(codeHeader)
+	w.Header().Set("Content-Type", "application/json")
+	w.ResponseWriter.WriteHeader(w.status)
+	w.status = 0
+	return len(text), json.NewEncoder(w.ResponseWriter).Encode(struct {
+		Error string `json:"error"`
+		Code  string `json:"code,omitempty"`
+	}{strings.TrimSpace(string(text)), code})
+}
+
+// Unwrap lets a stream flush through it.
+func (w *pageErrors) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // prepare must finish before anyone can read the journal. Until then an old
 // observation would still pass for a current one.

@@ -1,0 +1,54 @@
+{
+  "now": "2026-12-23T00:04:00Z",
+  "from": "2026-12-22T23:04:00Z",
+  "to": "2026-12-23T00:49:00Z",
+  "reviewers": [
+    {
+      "name": "coderabbit",
+      "title": "CodeRabbit",
+      "slots": 1,
+      "requests": [
+        {
+          "key": "example/site#44",
+          "title": "Keep panes on reload",
+          "commit": "77aa…",
+          "start": "2026-12-22T23:25:00Z",
+          "end": "2026-12-22T23:31:00Z",
+          "state": "clean"
+        },
+        {
+          "key": "example/tool#201",
+          "title": "Probe HLS variants",
+          "commit": "0c4f…",
+          "start": "2026-12-23T00:02:00Z",
+          "state": "running",
+          "expected": "2026-12-23T00:08:00Z"
+        }
+      ],
+      "blocked": [
+        {
+          "from": "2026-12-22T23:31:00Z",
+          "to": "2026-12-23T00:02:00Z"
+        }
+      ],
+      "planned": [
+        {
+          "key": "example/app#1861",
+          "title": "Support a second remote",
+          "start": "2026-12-23T00:19:00Z",
+          "end": "2026-12-23T00:25:00Z"
+        }
+      ]
+    }
+  ],
+  "agents": [
+    {
+      "key": "example/app#1858",
+      "title": "Reconnect after a dropped notification",
+      "name": "Claude",
+      "machine": "omarchy",
+      "runner": "manual",
+      "start": "2026-12-22T23:52:00Z"
+    }
+  ]
+}

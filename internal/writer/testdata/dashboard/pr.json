@@ -1,0 +1,135 @@
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 90,
+  "pull": {
+    "key": "example/app#104",
+    "repo": "example/app",
+    "pr": 104,
+    "title": "Retry a dropped connection",
+    "author": "alex",
+    "url": "https://github.com/example/app/pull/104",
+    "branch": "topic-104",
+    "base": "main",
+    "head": "4444444444444444444444444444444444444444",
+    "size": {
+      "additions": 312,
+      "deletions": 26,
+      "files": 6
+    },
+    "opened": "2026-12-22T18:20:00Z",
+    "turn": "nobody",
+    "reason_code": "findings",
+    "reason": "2 open findings from Codex.",
+    "since": "2026-12-22T22:04:00Z",
+    "findings": 2,
+    "problems": [
+      "conflict"
+    ],
+    "reviewers": [
+      {
+        "name": "coderabbit",
+        "title": "CodeRabbit",
+        "mode": "optional",
+        "state": "idle",
+        "findings": 0
+      },
+      {
+        "name": "codex",
+        "title": "Codex",
+        "mode": "required",
+        "state": "findings",
+        "since": "2026-12-22T22:04:00Z",
+        "findings": 2
+      }
+    ]
+  },
+  "body": {
+    "labels": [],
+    "merge": {
+      "state": "fix",
+      "reason": "merge conflict"
+    }
+  },
+  "findings": [
+    {
+      "id": "thread:T2",
+      "reviewer": "codex",
+      "title": "Retry forever when the server is gone",
+      "url": "https://github.com/example/app/pull/104#discussion_r2",
+      "at": "2026-12-22T22:04:00Z",
+      "text": "**\u003csub\u003e\u003csub\u003e![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)\u003c/sub\u003e\u003c/sub\u003e  Retry forever when the server is gone**\n\nThe loop has no upper bound.",
+      "thread": true,
+      "severity": "major",
+      "path": "net/retry.go",
+      "line": 214
+    },
+    {
+      "id": "thread:T3",
+      "reviewer": "codex",
+      "title": "Sleep ignores the context",
+      "url": "https://github.com/example/app/pull/104#discussion_r3",
+      "at": "2026-12-22T22:04:00Z",
+      "text": "**\u003csub\u003e\u003csub\u003e![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)\u003c/sub\u003e\u003c/sub\u003e  Sleep ignores the context**",
+      "thread": true,
+      "severity": "potential",
+      "path": "net/retry.go",
+      "line": 230
+    }
+  ],
+  "dismissed": [],
+  "checks": [
+    {
+      "name": "build",
+      "app": "github-actions",
+      "state": "pass",
+      "url": "https://github.com/example/app/actions/runs/9/job/104"
+    }
+  ],
+  "rounds": [
+    {
+      "commit": "4444444444444444444444444444444444444444",
+      "number": 2,
+      "current": true,
+      "started": "2026-12-22T22:01:00Z",
+      "reviews": [
+        {
+          "reviewer": "codex",
+          "asked": "2026-12-22T22:01:01Z",
+          "answered": "2026-12-22T22:04:00Z",
+          "state": "findings",
+          "findings": 2,
+          "url": "https://github.com/example/app/pull/104#discussion_r3"
+        }
+      ]
+    },
+    {
+      "commit": "00000000000000000000000000000000000c9118",
+      "number": 1,
+      "started": "2026-12-22T21:20:00Z",
+      "reviews": [
+        {
+          "reviewer": "codex",
+          "asked": "2026-12-22T21:20:01Z",
+          "answered": "2026-12-22T21:23:00Z",
+          "state": "findings",
+          "findings": 1,
+          "url": "https://github.com/example/app/pull/104#discussion_r1"
+        }
+      ]
+    }
+  ],
+  "rounds_limit": 10,
+  "rules": [
+    {
+      "id": "reviewers",
+      "scope": {},
+      "gives": [
+        "CodeRabbit is optional",
+        "Codex is required",
+        "Greptile is not asked",
+        "nobody else is asked",
+        "12 hours to answer"
+      ]
+    }
+  ]
+}

@@ -21,7 +21,8 @@ const (
 // ones the writer merged itself, which of its requests it deleted and which
 // reports it published by itself, closes a finding once the bot removes it
 // from its summary comment and admits commands from pull request comments.
-// Version 22 names the machine and agent behind a manual claim.
+// Version 22 names the machine and agent behind a manual claim, and records
+// when a pull request was opened and how large it is.
 const JournalVersion = 22
 
 // Replay uses only recorded inputs and time. No config, credentials or

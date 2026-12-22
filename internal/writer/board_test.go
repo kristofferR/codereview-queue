@@ -1,0 +1,299 @@
+package writer
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+)
+
+var updateExamples = flag.Bool("update", false, "rewrite the answers in testdata/dashboard")
+
+// example compares an answer with the one in testdata/dashboard, which the
+// pages are built against.
+func example(t *testing.T, name string, answer any) {
+	t.Helper()
+	got, err := json.MarshalIndent(answer, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+	path := filepath.Join("testdata", "dashboard", name)
+	if *updateExamples {
+		if err := os.WriteFile(path, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("%s differs. Check the change, then run go test ./internal/writer -run %s -update\n%s", path, t.Name(), firstDifference(want, got))
+	}
+}
+
+func firstDifference(want, got []byte) string {
+	a, b := strings.Split(string(want), "\n"), strings.Split(string(got), "\n")
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return fmt.Sprintf("line %d:\n- %s\n+ %s", i+1, a[i], b[i])
+		}
+	}
+	return fmt.Sprintf("%d lines became %d", len(a), len(b))
+}
+
+// evening is a queue with a bit of everything, seen just after midnight.
+type evening struct {
+	t  *testing.T
+	s  *v3.State
+	at time.Time
+}
+
+func (q *evening) do(e v3.Event) uint64 {
+	q.t.Helper()
+	e.At, e.Version = q.at, v3.JournalVersion
+	seq, err := q.s.Apply(e)
+	if err != nil {
+		q.t.Fatalf("%s: %v", q.at.Format(time.TimeOnly), err)
+	}
+	return seq
+}
+
+func (q *evening) clock(hour, minute int) {
+	day := 23
+	if hour > 12 {
+		day = 22
+	}
+	q.at = time.Date(2026, 12, day, hour, minute, 0, 0, time.UTC)
+}
+
+func (q *evening) pull(repo string, pr int, title string) v3.Pull {
+	return v3.Pull{Target: v3.Target{Repo: repo, PR: pr, Head: fmt.Sprintf("%040x", pr*7919)}, Title: title, Author: "alex", Branch: fmt.Sprintf("topic-%d", pr),
+		BaseBranch: "main", DefaultBranch: "main", BaseHead: strings.Repeat("b", 40), HeadRepo: repo, ManagedHead: true, Merge: "ready",
+		Opened: q.at.Add(-3 * time.Hour), Size: &v3.Size{Additions: pr * 3, Deletions: pr / 4, Files: 1 + pr%9},
+		Checks: []v3.Check{{Name: "build", AppSlug: "github-actions", State: "pass", URL: "https://github.com/" + repo + "/actions/runs/9/job/" + fmt.Sprint(pr)}}}
+}
+
+func (q *evening) see(p v3.Pull, reviews ...v3.Review) {
+	q.t.Helper()
+	q.do(v3.Event{Pull: &p, Snapshot: true, Reviews: reviews})
+}
+
+func (q *evening) ask(name string, p v3.Pull) {
+	q.t.Helper()
+	next := q.s.NextCommand(name, q.at)
+	if next == nil || next.Target != p.Target {
+		q.t.Fatalf("%s is not next for %s: %+v", p.Key(), name, next)
+	}
+	receipt := q.do(v3.Event{Reserve: &next.Request})
+	q.at = q.at.Add(time.Second)
+	q.do(v3.Event{Delivery: &v3.Delivery{Status: "posted", Handoff: receipt, CommentID: int64(receipt), CreatedAt: q.at, Actor: "alex"}})
+}
+
+func (q *evening) review(p v3.Pull, name, result string, more ...v3.Finding) v3.Review {
+	return v3.Review{Request: v3.Request{Target: p.Target, Reviewer: name}, Result: result, Observed: q.at, Findings: more,
+		URL: fmt.Sprintf("https://github.com/%s/pull/%d#pullrequestreview-%d", p.Repo, p.PR, p.PR)}
+}
+
+func newEvening(t *testing.T) *evening {
+	q := &evening{t: t, s: v3.New()}
+	q.clock(18, 0)
+	day, none := v3.Duration(12*time.Hour), v3.Duration(time.Hour)
+	q.do(v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}})
+	for _, r := range []v3.RepoSettings{{Repo: "example/app"}, {Repo: "example/site", Merge: "squash"}} {
+		q.do(v3.Event{Repo: &r})
+	}
+	for _, r := range []v3.Rule{
+		{ID: "reviewers", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}, "coderabbit": {Mode: "optional"}, "greptile": {Mode: "off"}}, Only: true, Deadline: &day},
+		{ID: "large", Scope: v3.Scope{Repo: "example/app", Label: "large"}, Reviewers: map[string]v3.Selection{"coderabbit": {Mode: "required"}}, Deadline: &none, DeadlineFor: "coderabbit", OnTimeout: v3.TimeoutSkip},
+		{ID: "site", Scope: v3.Scope{Repo: "example/site"}, Reviewers: map[string]v3.Selection{"greptile": {Mode: "optional"}}},
+	} {
+		q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: r.ID, Set: &r}})
+	}
+	q.do(v3.Event{Outage: &v3.Outage{Reviewer: "greptile", Owner: "example", Since: q.at.Add(-10 * time.Hour), Means: "out of credits", Evidence: "example/site#9"}})
+
+	// Six finished ones say how long an answer usually takes.
+	for i := range 6 {
+		q.clock(19, i*8)
+		p := q.pull("example/app", 80+i, "Earlier work")
+		p.Labels = []string{"large"}
+		q.see(p)
+		q.ask("codex", p)
+		q.ask("coderabbit", p)
+		q.at = q.at.Add(2 * time.Minute)
+		codex := q.review(p, "codex", "clean")
+		q.see(p, codex, q.review(p, "coderabbit", "running"))
+		q.at = q.at.Add(4 * time.Minute)
+		p.Closed, p.Merged, p.Merge = true, true, ""
+		q.see(p, codex, q.review(p, "coderabbit", "clean"))
+	}
+	return q
+}
+
+func TestBoard(t *testing.T) {
+	q := newEvening(t)
+	app := func(pr int, title string) v3.Pull { return q.pull("example/app", pr, title) }
+	thread := func(p v3.Pull, id int, title, path string, line int, body string) v3.Review {
+		p.Threads[fmt.Sprintf("thread:T%d", id)] = false
+		r := q.review(p, "codex", "findings", v3.Finding{ID: fmt.Sprintf("thread:T%d", id), Title: title, Path: path, Line: line,
+			URL: fmt.Sprintf("https://github.com/%s/pull/%d#discussion_r%d", p.Repo, p.PR, id)})
+		r.Body, r.URL = body, r.Findings[0].URL
+		return r
+	}
+
+	q.clock(21, 0)
+	held := app(100, "Drop the old settings page")
+	q.see(held)
+	q.do(v3.Event{Hold: &v3.Hold{Target: held.Target, Reason: "waiting for the design"}})
+	draft := app(101, "Try another parser")
+	draft.Draft = true
+	q.see(draft)
+	bump := app(102, "Bump esbuild from 0.27.1 to 0.27.2")
+	bump.Author, bump.SkipReason = "dependabot[bot]", "author is skipped"
+	q.see(bump)
+
+	q.clock(21, 10)
+	ready := app(103, "Keep the window size after a restart")
+	q.see(ready)
+	q.ask("codex", ready)
+	q.clock(21, 12)
+	q.see(ready, q.review(ready, "codex", "clean"))
+
+	// Two rounds, and the second is not over either.
+	q.clock(21, 20)
+	broken := app(104, "Retry a dropped connection")
+	broken.Threads = map[string]bool{}
+	q.see(broken)
+	q.ask("codex", broken)
+	q.clock(21, 23)
+	first := thread(broken, 1, "Close the socket on error", "net/dial.go", 41, "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)</sub></sub>  Close the socket on error**\n\nThe error path returns without closing it.")
+	q.see(broken, first)
+	q.clock(22, 1)
+	broken.Head, broken.Threads = strings.Repeat("4", 40), map[string]bool{"thread:T1": true}
+	broken.Conflict, broken.Merge, broken.Reason = true, "fix", "merge conflict"
+	broken.PriorResolutions, broken.Prior = map[string]string{"thread:T1": "codex"}, map[string]v3.Witness{"codex": {Head: first.Head, Observed: first.Observed}}
+	q.see(broken)
+	q.ask("codex", broken)
+	q.clock(22, 4)
+	q.see(broken, thread(broken, 2, "Retry forever when the server is gone", "net/retry.go", 214, "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Retry forever when the server is gone**\n\nThe loop has no upper bound."),
+		thread(broken, 3, "Sleep ignores the context", "net/retry.go", 230, "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)</sub></sub>  Sleep ignores the context**"))
+
+	q.clock(22, 30)
+	fixing := app(105, "Reconnect after a dropped notification")
+	fixing.Threads = map[string]bool{}
+	q.see(fixing)
+	q.ask("codex", fixing)
+	q.clock(22, 33)
+	q.see(fixing, thread(fixing, 4, "Unsubscribe before subscribing again", "app/notify.go", 88, "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-orange?style=flat)</sub></sub>  Unsubscribe before subscribing again**"))
+	// CodeRabbit answers one, and says that was the last for a while.
+	q.clock(23, 40)
+	large := []v3.Pull{app(106, "Move the store to SQLite"), app(107, "Split the renderer")}
+	for i := range large {
+		large[i].Labels = []string{"large"}
+		q.see(large[i])
+		q.ask("codex", large[i])
+		q.at = q.at.Add(2 * time.Minute)
+		if i == 0 {
+			large[i].Merge, large[i].Reason = "fix", "CI failed: build"
+			large[i].Checks[0].State = "fail"
+		}
+		reviews := []v3.Review{q.review(large[i], "codex", "clean")}
+		if i == 1 {
+			until := time.Date(2026, 12, 23, 0, 19, 0, 0, time.UTC)
+			limit := q.review(large[i], "coderabbit", "retry")
+			limit.Unbound, limit.RetryAt = true, &until
+			reviews = append(reviews, limit)
+		}
+		q.see(large[i], reviews...)
+	}
+
+	q.clock(23, 52)
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: fixing.Target, Action: "claim", Host: "agent-1", Machine: "omarchy", Agent: "Claude", Runner: "manual",
+		Lease: v3.Duration(v3.ManualLease), FixBase: fixing.Head}})
+
+	q.clock(23, 58)
+	site := q.pull("example/site", 12, "New front page")
+	q.see(site)
+	q.ask("codex", site)
+	checks := app(108, "Faster startup")
+	checks.Checks[0].State, checks.Merge, checks.Reason = "pending", "wait", "waiting for CI: build"
+	q.see(checks)
+	q.ask("codex", checks)
+	q.clock(0, 1)
+	q.see(site, q.review(site, "codex", "clean"), q.review(site, "coderabbit", "running"))
+	q.see(checks, q.review(checks, "codex", "clean"))
+	q.clock(0, 2)
+	last := app(109, "Explain the sync settings")
+	q.see(last)
+	q.do(v3.Event{Prioritize: &last.Target})
+	q.ask("codex", last)
+
+	q.clock(0, 4)
+	c := &control{host: "omarchy"}
+	view := c.boardView(q.s, q.at)
+	example(t, "dashboard.json", view)
+	page, err := c.pullPage(q.s, broken.Key(), q.at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	example(t, "pr.json", page)
+}
+
+func TestBoardRoutes(t *testing.T) {
+	dir := t.TempDir()
+	c, _ := start(t, dir)
+	cli(t, dir, "status")
+	const host = "127.0.0.1:7788"
+	get := func(path string, want int) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		c.web(host).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://"+host+path, nil))
+		if rec.Code != want || rec.Header().Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	if got := get("/api/dashboard", 200); !strings.Contains(got, `"pulls":[]`) || !strings.Contains(got, `"notices":[]`) {
+		t.Fatal("an empty list is still a list:", got)
+	}
+	if got := get("/api/pr/o/r/1", 404); !strings.Contains(got, `"code":"unknown"`) {
+		t.Fatal(got)
+	}
+	// What the journal could not do may name a local path. Pages get a sentence.
+	c.noteDispatch("codex", errors.New("write /home/me/journal: disk full"), time.Now())
+	if got := get("/api/dashboard", 200); !strings.Contains(got, "reviewer_refused") || strings.Contains(got, "/home/me") {
+		t.Fatal(got)
+	}
+}
+
+// One account that is out says nothing about another owner's.
+func TestAReviewerIsOutOnlyWhereItIsOut(t *testing.T) {
+	q := newEvening(t)
+	state := func() string {
+		for _, r := range (&control{}).boardView(q.s, q.at).Reviewers {
+			if r.Name == "greptile" {
+				return r.State
+			}
+		}
+		return ""
+	}
+	if got := state(); got != "out" {
+		t.Fatal(got)
+	}
+	q.do(v3.Event{Repo: &v3.RepoSettings{Repo: "other/app"}})
+	if got := state(); got != "ready" {
+		t.Fatal("one account speaks for all:", got)
+	}
+}

@@ -84,6 +84,7 @@ func (s snapshot) pull(repo string, skip func(author, body string, labels []stri
 		ObservationOnly: s.ViewerPermission != "ADMIN",
 		Public:          s.Visibility == "PUBLIC", Stars: s.StargazerCount, License: s.LicenseInfo.SPDXID,
 		Closed: s.archived || s.State != "OPEN", Merged: s.State == "MERGED", Draft: s.draft || s.MergeStateStatus == "DRAFT",
+		Opened: s.CreatedAt, Size: s.size,
 	}
 	if s.StackNumber > 0 {
 		p.Stack, p.StackBase = strconv.Itoa(s.StackNumber), s.StackBase

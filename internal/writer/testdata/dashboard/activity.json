@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "seq": 41870,
+      "at": "2026-12-23T00:03:11Z",
+      "kind": "asked",
+      "key": "example/queue#127",
+      "title": "Read a new pull request at once",
+      "who": "codex",
+      "text": "Asked Codex"
+    },
+    {
+      "seq": 41866,
+      "at": "2026-12-23T00:01:59Z",
+      "kind": "answered",
+      "level": "ok",
+      "key": "example/queue#135",
+      "title": "Manage the queue from another machine",
+      "who": "codex",
+      "text": "Codex found nothing"
+    }
+  ],
+  "next": 41790
+}

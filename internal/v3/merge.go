@@ -124,7 +124,8 @@ func (s *State) CanSendMerge(receipt uint64, now time.Time) error {
 	return errors.New("no merge reservation")
 }
 
-// MergeNote describes the automatic merge of a pull request to a person.
+// MergeNote describes the automatic merge of a pull request to a person, and
+// says when that changes by itself.
 func (s *State) MergeNote(key string, now time.Time) (string, time.Time) {
 	j := s.Jobs[key]
 	if j == nil {
@@ -145,10 +146,7 @@ func (s *State) MergeNote(key string, now time.Time) (string, time.Time) {
 	if err == nil {
 		return method + " on the next pass", time.Time{}
 	}
-	if !until.IsZero() {
-		return err.Error() + ", until " + until.UTC().Format(time.RFC3339), until
-	}
-	return err.Error(), time.Time{}
+	return err.Error(), until
 }
 
 func (s *State) canMerge(m Merge, now time.Time) (time.Time, error) {

@@ -3,9 +3,11 @@ package report
 import (
 	"cmp"
 	"fmt"
+	"io/fs"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -23,6 +25,8 @@ type issue struct {
 type reported struct {
 	reviewer, url, title string
 	vague                bool // the bot gave no real title
+	id, text             string
+	at                   time.Time
 }
 
 const maxReports = 4 // links per entry, one problem can come back often
@@ -33,7 +37,8 @@ const earlierHead = "Earlier head · "
 // local worker reported stay private, so return how many there were.
 func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private int) {
 	type origin struct {
-		reviewer, severity string
+		reviewer, severity, text string
+		at                       time.Time
 	}
 	from := map[v3.Finding]origin{}
 	for i := range job.History {
@@ -41,12 +46,15 @@ func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private
 		if !published(r) {
 			continue
 		}
-		var severity string
-		if len(r.Findings) == 1 {
-			severity = dialect.SeverityFor(strings.ToLower(policy.Reviewers[r.Reviewer].Login), r.Body)
+		o := origin{reviewer: r.Reviewer, at: r.Observed}
+		if len(r.Findings) == 1 { // then the text is about nothing else
+			o.severity, o.text = dialect.SeverityFor(strings.ToLower(policy.Reviewers[r.Reviewer].Login), r.Body), r.Body
 		}
 		for _, f := range r.Findings {
-			from[f] = origin{r.Reviewer, severity}
+			if first := from[f].at; !first.IsZero() && first.Before(o.at) {
+				o.at = first
+			}
+			from[f] = o
 		}
 	}
 	for _, f := range d.Findings {
@@ -57,7 +65,7 @@ func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private
 		}
 		title, earlier := strings.CutPrefix(f.Title, earlierHead)
 		next := issue{title: findingTitle(title), path: f.Path, line: f.Line, earlier: earlier, severity: o.severity,
-			reports: []reported{{o.reviewer, source(d.Pull.Target, f.URL), findingTitle(title), vague(title)}}}
+			reports: []reported{{reviewer: o.reviewer, url: Source(d.Pull.Target, f.URL), title: findingTitle(title), vague: vague(title), id: f.ID, text: o.text, at: o.at}}}
 		if i := slices.IndexFunc(list, next.same); i >= 0 {
 			list[i].merge(next)
 			continue
@@ -69,6 +77,78 @@ func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private
 			strings.Compare(a.path, b.path), cmp.Compare(a.line, b.line))
 	})
 	return list, private
+}
+
+// Finding is one open problem on a page, with every report of it.
+type Finding struct {
+	Report
+	Severity string `json:"severity,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	// Earlier says it was filed on a commit before the current one.
+	Earlier bool     `json:"earlier,omitempty"`
+	Also    []Report `json:"also,omitempty"`
+}
+
+type Report struct {
+	ID       string    `json:"id"`
+	Reviewer string    `json:"reviewer"`
+	Title    string    `json:"title"`
+	URL      string    `json:"url,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+	// Text is what the bot wrote, when that is about this one problem.
+	Text string `json:"text,omitempty"`
+	// Thread says it is a review thread, which GitHub can close.
+	Thread bool `json:"thread,omitempty"`
+}
+
+const maxFindingText = 8 << 10
+
+// Findings lists the open findings as the public report does. It also has the
+// ones only a local review reported, because its reader is the operator.
+func Findings(d v3.Decision, job *v3.Job, policy v3.Policy) []Finding {
+	list, _ := issues(d, job, policy)
+	out := make([]Finding, 0, len(list))
+	seen := map[string]bool{}
+	for _, i := range list {
+		f := Finding{Path: inRepository(i.path), Line: i.line, Earlier: i.earlier}
+		if i.severity != dialect.SeverityUnknown {
+			f.Severity = i.severity
+		}
+		for n, r := range i.reports {
+			next := Report{ID: r.id, Reviewer: r.reviewer, Title: r.title, URL: r.url, At: r.at, Thread: strings.HasPrefix(r.id, "thread:")}
+			if len(r.text) <= maxFindingText {
+				next.Text = r.text
+			}
+			if seen[r.id] = true; n == 0 {
+				next.Title, f.Report = i.title, next
+			} else {
+				f.Also = append(f.Also, next)
+			}
+		}
+		out = append(out, f)
+	}
+	local := map[string]string{}
+	for _, r := range job.History {
+		for _, f := range r.Findings {
+			local[f.ID] = r.Reviewer
+		}
+	}
+	for _, f := range d.Findings {
+		if !seen[f.ID] {
+			out = append(out, Finding{Report: Report{ID: f.ID, Reviewer: local[f.ID], Title: findingTitle(f.Title)}, Path: inRepository(f.Path), Line: f.Line})
+		}
+	}
+	return out
+}
+
+// inRepository leaves out a path that a local reviewer gave from its own
+// machine.
+func inRepository(path string) string {
+	if !fs.ValidPath(path) || strings.Contains(path, `\`) || len(path) > 1 && path[1] == ':' {
+		return ""
+	}
+	return path
 }
 
 // same recognizes a repeat only within one file. One bot repeats itself

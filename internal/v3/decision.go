@@ -139,6 +139,9 @@ func (s *State) occupied(now time.Time) map[string]occupancy {
 	return used
 }
 
+// Busy counts the requests that hold one of reviewer's slots.
+func (s *State) Busy(reviewer string, now time.Time) int { return s.occupied(now)[reviewer].count }
+
 func (s *State) Why(repo string, pr int, now time.Time) (Decision, error) {
 	j := s.Jobs[Key(repo, pr)]
 	if j == nil {

@@ -209,11 +209,12 @@ type reviewerView struct {
 // repoPatch adds or removes a repository, or changes only the settings it
 // names.
 type repoPatch struct {
-	Repo    string  `json:"repo"`
-	Removed bool    `json:"removed,omitempty"`
-	Reason  string  `json:"reason,omitempty"`
-	Autofix *bool   `json:"autofix,omitempty"`
-	Merge   *string `json:"merge,omitempty"`
+	Repo         string  `json:"repo"`
+	Removed      bool    `json:"removed,omitempty"`
+	Reason       string  `json:"reason,omitempty"`
+	Autofix      *bool   `json:"autofix,omitempty"`
+	Merge        *string `json:"merge,omitempty"`
+	KeepRequests *bool   `json:"keep_requests,omitempty"`
 }
 
 func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
@@ -226,6 +227,7 @@ func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
 	r.Repo = p.Repo
 	replace(&r.Autofix, p.Autofix)
 	replace(&r.Merge, p.Merge)
+	replace(&r.KeepRequests, p.KeepRequests)
 	return r
 }
 

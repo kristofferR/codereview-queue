@@ -36,11 +36,15 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 		if in.Removed {
 			fs.StringVar(&in.Reason, "reason", "", "why")
 		} else {
-			fs.BoolFunc("autofix", "let a permitted worker fix it unattended", func(v string) error {
-				on, err := strconv.ParseBool(v)
-				in.Autofix = &on
-				return err
-			})
+			onOff := func(name, usage string, set **bool) {
+				fs.BoolFunc(name, usage, func(v string) error {
+					on, err := strconv.ParseBool(v)
+					*set = &on
+					return err
+				})
+			}
+			onOff("autofix", "let a permitted worker fix it unattended", &in.Autofix)
+			onOff("keep-requests", "leave answered review requests on the pull request", &in.KeepRequests)
 			fs.Func("merge", "merge finished pull requests: squash, merge, rebase or off", func(v string) error {
 				if v = strings.ToLower(v); v == "off" {
 					v = ""

@@ -35,6 +35,9 @@ type RepoSettings struct {
 	// Merge is how finished pull requests are merged automatically: merge,
 	// squash or rebase. Empty leaves merging to people.
 	Merge string `json:"merge,omitempty"`
+	// KeepRequests leaves this writer's review requests on the pull request
+	// after they are answered. By default it deletes them.
+	KeepRequests bool `json:"keep_requests,omitempty"`
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -227,7 +230,7 @@ func (s *State) checkSettings(e Event) error {
 		if !ValidRepo(r.Repo) && !r.everything() {
 			return errors.New("use a lowercase owner/repo or owner/*")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Merge != "") {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Merge != "" || r.KeepRequests) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
 		if r.Merge != "" && !ValidMergeMethod(r.Merge) {

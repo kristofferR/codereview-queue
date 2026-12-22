@@ -52,7 +52,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
     --suggest-check APP:NAME --paths file,dir/  Recommend checks by changed path
   rule remove ID               Remove one rule
   repos                        List the repositories this journal reviews
-  repos add REPO|OWNER/* [--autofix] [--merge squash|merge|rebase|off]
+  repos add REPO|OWNER/* [--autofix] [--merge squash|merge|rebase|off] [--keep-requests]
                                Review a repository, or everything an owner has. Again to change a setting
   repos remove REPO --reason TEXT
   reviewers [REPO]             Who reviews, which rules say so, and whose account is out

@@ -28,6 +28,7 @@ type control struct {
 	active     *authority
 	reports    reportPermissions
 	mergeNext  map[string]time.Time // per PR, when the sender looks at its merge again
+	tidyNext   map[string]time.Time // per PR, when the sender reads its requests again
 	reporting  sync.Map             // PR key while applying or reconciling an action
 	mu         sync.Mutex
 	changed    chan struct{}
@@ -441,7 +442,7 @@ func (c *control) local() http.Handler {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Report != nil || event.Reported != nil || event.Merge != nil ||
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Snapshot || event.Invalidate != nil || event.Work != nil || event.Propagation != nil || event.Tick {

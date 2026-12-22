@@ -28,6 +28,7 @@ func (c *control) sendCommands(ctx context.Context) {
 		if err := c.followFleet(ctx); err != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "crq-v3: following the fleet record: %v\n", err)
 		}
+		c.tidyRequests(ctx) // before a merge closes the pull request
 		c.mergeReady(ctx)
 		now := time.Now().UTC()
 		var due []v3.Command
@@ -142,6 +143,7 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 	if cmd.RetryOf != 0 {
 		original = new(v3.Command) // missing proof must fail closed
 	}
+	var removed []v3.Command
 	c.store.Read(func(s *v3.State) {
 		p = s.Jobs[cmd.Key()].Pull
 		back = s.AccountBack(cmd.Reviewer, cmd.Repo)
@@ -149,13 +151,16 @@ func (c *control) executeCommand(parent context.Context, cmd v3.Command, recover
 			if original != nil && old.Handoff == cmd.RetryOf {
 				*original = old
 			}
+			if old.Removed() && old.Key() == cmd.Key() && old.Reviewer == cmd.Reviewer {
+				removed = append(removed, old)
+			}
 		}
 	})
 	a := c.active
 	job := dispatch.Job{
 		Receipt: cmd.Receipt, RetryOf: original, ReservedAt: cmd.ReservedAt, Expected: &p, BaseHead: p.BaseHead,
 		After: cmd.After, ConfirmationAfter: cmd.ConfirmationAfter, StartedAt: cmd.StartedAt,
-		AccountBack: back, SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip,
+		AccountBack: back, SeenActive: cmd.SeenActive, Once: cmd.Once, Recover: recovering, Skip: a.skip, Removed: removed,
 		Spent: func(id int64) (spent bool) {
 			c.store.Read(func(s *v3.State) { spent = s.AlreadyPosted(cmd.Key(), id) })
 			return spent

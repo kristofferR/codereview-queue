@@ -188,6 +188,7 @@ type Event struct {
 	Request     *Request       `json:"request,omitempty"`
 	Reserve     *Request       `json:"reserve,omitempty"`
 	Delivery    *Delivery      `json:"delivery,omitempty"`
+	Tidy        *Tidy          `json:"tidy,omitempty"`
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
 	Merge       *Merge         `json:"merge,omitempty"`
@@ -729,7 +730,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Report != nil, e.Reported != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
+	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
@@ -770,6 +771,8 @@ func (s *State) Check(e Event) error {
 		}
 	case e.Delivery != nil:
 		return s.checkDelivery(*e.Delivery, e.At)
+	case e.Tidy != nil:
+		return s.checkTidy(*e.Tidy, e.At, e.Version)
 	case e.Report != nil:
 		return s.checkReport(*e.Report, e.At, 0)
 	case e.Reported != nil:
@@ -996,6 +999,8 @@ func (s *State) Accept(e Event) uint64 {
 		s.reserveCommand(*e.Reserve)
 	case e.Delivery != nil:
 		s.acceptDelivery(e.Delivery)
+	case e.Tidy != nil:
+		s.acceptTidy(*e.Tidy)
 	case e.Report != nil:
 		s.reserveReport(*e.Report)
 	case e.Reported != nil:
@@ -1256,6 +1261,8 @@ func (s *State) about(e Event) string {
 		return e.Reserve.Key()
 	case e.Delivery != nil:
 		return s.commands[e.Delivery.Handoff].Key()
+	case e.Tidy != nil:
+		return s.commands[e.Tidy.Handoff].Key()
 	case e.Report != nil:
 		return e.Report.Key()
 	case e.Reported != nil:

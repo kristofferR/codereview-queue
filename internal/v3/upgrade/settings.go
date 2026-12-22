@@ -235,10 +235,11 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 		choices[repo] = fleet.with(ov)
 		modes.note(choices[repo])
 	}
+	dropped := map[string][]string{}
 	for repo, c := range choices {
-		choices[repo] = modes.apply(c)
+		choices[repo], dropped[repo] = modes.apply(c)
 	}
-	fleet = modes.apply(fleet)
+	fleet, dropped[""] = modes.apply(fleet)
 
 	byBot := map[string]string{}
 	for name, r := range out.Reviewers {
@@ -289,6 +290,18 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 	if err := out.repositories(e, st, note); err != nil {
 		return nil, err
 	}
+	for _, repo := range slices.Sorted(maps.Keys(dropped)) {
+		reviewed, journal := out.scope(repo)
+		for _, name := range dropped[repo] {
+			switch {
+			case journal != "": // its journal's own rules move
+				note("%s will now be asked in %s, where it is optional. 2.x did that only on pull requests it had already started on by itself", byBot[name], repo)
+			case reviewed || repo == "":
+				note("%s is now off in %s. 2.x asked it only on pull requests it had already started on by itself", byBot[name], cmp.Or(repo, "repositories without a choice of their own"))
+			}
+		}
+	}
+
 	// A repository reviewed through its owner has rules before it is listed.
 	ruled := map[string]bool{}
 	for _, r := range out.Repos {
@@ -391,13 +404,17 @@ func (t triggers) note(c choice) {
 }
 
 // apply switches an optional bot off where 2.x would not ask it outright but
-// the native journal would. Its own reviews still count there.
-func (t triggers) apply(c choice) choice {
+// the native journal would.
+func (t triggers) apply(c choice) (_ choice, dropped []string) {
 	c.enabled = slices.DeleteFunc(slices.Clone(c.enabled), func(name string) bool {
 		co, _ := dialect.CoReviewerByName(name)
-		return name != c.primary && !contains(c.required, name) && t.used[name]["asked"] && t.mode(co, false) != "always"
+		drop := name != c.primary && !contains(c.required, name) && t.used[name]["asked"] && t.mode(co, false) != "always"
+		if drop {
+			dropped = append(dropped, name)
+		}
+		return drop
 	})
-	return c
+	return c, dropped
 }
 
 // commands carries over how each reviewer is asked and paced.

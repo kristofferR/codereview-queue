@@ -269,6 +269,18 @@ func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 	if s = read(map[string]string{"CRQ_REPO": "o/state"}, nil); len(s.Blockers) != 0 || s.Primary != "coderabbit" {
 		t.Errorf("2.x defaults: primary %s, %v", s.Primary, s.Blockers)
 	}
+	// Bugbot is optional everywhere but in one repository.
+	st, err := readV2([]byte(`{"v":7,"rounds":{},"repos":{"o/a":{"set_required":true,"required":["cursor[bot]"]},"o/moved":{"set_required":true,"required":["chatgpt-codex-connector[bot]"]}},
+		"enrolled":{"o/a":{"enabled":true},"o/moved":{"enabled":false,"reason":"crq-v3:v3-m"}}}`))
+	if err == nil {
+		s, err = readSettings(map[string]string{"CRQ_REPO": "o/state", "CRQ_COBOTS": "bugbot"}, st)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notes := strings.Join(s.Notes, "\n"); len(s.Notes) != 2 || !strings.Contains(notes, "bugbot is now off in repositories without") || !strings.Contains(notes, "bugbot will now be asked in o/moved") {
+		t.Errorf("notes: %s", notes)
+	}
 	// What the fleet agreed on wins over this machine.
 	if s = read(map[string]string{"CRQ_REPO": "o/state"}, object{"env": object{"CRQ_BOT": "cursor[bot]"}}); s.Primary != "bugbot" {
 		t.Errorf("metered reviewer %s", s.Primary)

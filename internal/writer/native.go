@@ -206,6 +206,29 @@ type reviewerView struct {
 	Known    map[string]v3.Reviewer `json:"known"`
 }
 
+// repoPatch adds or removes a repository, or changes only the settings it
+// names.
+type repoPatch struct {
+	Repo    string  `json:"repo"`
+	Removed bool    `json:"removed,omitempty"`
+	Reason  string  `json:"reason,omitempty"`
+	Autofix *bool   `json:"autofix,omitempty"`
+	Merge   *string `json:"merge,omitempty"`
+}
+
+func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
+	switch {
+	case p.Removed:
+		return v3.RepoSettings{Repo: p.Repo, ID: r.ID, Removed: true, Reason: p.Reason}
+	case r.Removed: // whatever has this name now is what the person means
+		r = v3.RepoSettings{}
+	}
+	r.Repo = p.Repo
+	replace(&r.Autofix, p.Autofix)
+	replace(&r.Merge, p.Merge)
+	return r
+}
+
 // reviewerList is everyone who reviews a repository, or the default.
 type reviewerList struct {
 	Repo      string                  `json:"repo,omitempty"`
@@ -262,7 +285,7 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 		})
 	})
 	mux.HandleFunc("PUT /api/repos", func(w http.ResponseWriter, r *http.Request) {
-		var in v3.RepoSettings
+		var in repoPatch
 		if !decodeRequest(w, r, &in) {
 			return
 		}
@@ -356,19 +379,17 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 	})
 }
 
-func (c *control) setRepo(in v3.RepoSettings) error {
+func (c *control) setRepo(in repoPatch) error {
 	return c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
 		cur, known := s.RepoSettings(in.Repo)
-		switch in.ID = cur.ID; {
-		case cur.Removed && !in.Removed:
-			in.ID = 0 // whatever has this name now is what the person means
-		case in.ID == 0 && c.intake != nil: // removing it drops the scan that knows
-			in.ID = c.intake.Status().Repositories[in.Repo].ID
-		}
-		if known && cur == in {
+		set := in.apply(cur)
+		if known && cur == set {
 			return v3.Event{}, errUnchanged
 		}
-		return v3.Event{Repo: &in}, nil
+		if set.ID == 0 && !cur.Removed && c.intake != nil {
+			set.ID = c.intake.Status().Repositories[in.Repo].ID // removing it drops the scan that knows
+		}
+		return v3.Event{Repo: &set}, nil
 	})
 }
 

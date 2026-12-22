@@ -32,6 +32,9 @@ type RepoSettings struct {
 	Reason  string `json:"reason,omitempty"`
 	// Autofix lets a worker the writer permits fix it unattended.
 	Autofix bool `json:"autofix,omitempty"`
+	// Merge is how finished pull requests are merged automatically: merge,
+	// squash or rebase. Empty leaves merging to people.
+	Merge string `json:"merge,omitempty"`
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -224,8 +227,11 @@ func (s *State) checkSettings(e Event) error {
 		if !ValidRepo(r.Repo) && !r.everything() {
 			return errors.New("use a lowercase owner/repo or owner/*")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && r.Autofix {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Merge != "") {
 			return errors.New("removing a repository needs a reason and nothing else")
+		}
+		if r.Merge != "" && !ValidMergeMethod(r.Merge) {
+			return errors.New("merge pull requests with merge, squash or rebase")
 		}
 		if s.learnsID(*r) {
 			return nil
@@ -524,7 +530,7 @@ func (s *State) repolicy(repo string) {
 var ErrSending = errors.New("settle unconfirmed review dispatch before changing policy")
 
 // checkSettled refuses a policy change under work that cannot notice it:
-// an unattended fix, a pending report or a request being sent. An empty
+// an unattended fix, a pending report or merge, or a request being sent. An empty
 // repo covers all of them.
 func (s *State) checkSettled(repo string) error {
 	for _, key := range s.Keys() {
@@ -537,6 +543,9 @@ func (s *State) checkSettled(repo string) error {
 		}
 		if s.PendingReport(key) != nil {
 			return fmt.Errorf("settle the report on %s before changing policy", key)
+		}
+		if j.merging() {
+			return fmt.Errorf("%s is being merged automatically, change policy once it is merged, closed or has a new commit", key)
 		}
 	}
 	return s.checkSending(func(r Request) bool { return repo == "" || r.Repo == repo })

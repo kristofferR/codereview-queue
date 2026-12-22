@@ -28,6 +28,7 @@ func (c *control) sendCommands(ctx context.Context) {
 		if err := c.followFleet(ctx); err != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "crq-v3: following the fleet record: %v\n", err)
 		}
+		c.mergeReady(ctx)
 		now := time.Now().UTC()
 		var due []v3.Command
 		var names []string

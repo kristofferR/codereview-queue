@@ -382,6 +382,32 @@ func TestAnotherRepositoryTakesTheName(t *testing.T) {
 	}
 }
 
+func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "w")
+	c, stop := startNative(t, dir, new(nativeGateway))
+	defer stop()
+	for _, step := range []struct{ args, want string }{
+		{"add o/r --autofix", "true "},
+		{"add o/r --merge squash", "true squash"},
+		{"add o/r", "true squash"},
+		{"add o/r --autofix=false", "false squash"},
+		{"add o/r --merge off", "false "},
+		{"add o/r --merge rebase", "false rebase"},
+		{"remove o/r --reason later", "false "},
+		{"add o/r", "false "}, // starts over after a removal
+	} {
+		cli(t, dir, append([]string{"repos"}, strings.Fields(step.args)...)...)
+		c.store.Read(func(s *v3.State) {
+			if r, _ := s.RepoSettings("o/r"); fmt.Sprintf("%t %s", r.Autofix, r.Merge) != step.want {
+				t.Fatalf("repos %s: got %+v", step.args, r)
+			}
+		})
+	}
+	if err := run(t.Context(), []string{"--dir", dir, "repos", "add", "o/r", "--merge", "later"}, strings.NewReader(""), io.Discard); err == nil {
+		t.Fatal("accepted an unknown merge method")
+	}
+}
+
 func TestReviewerListKeepsItsDeadline(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "w")
 	c, stop := startNative(t, dir, new(nativeGateway))

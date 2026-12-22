@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,12 +31,23 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 	case sub == "":
 		return http.MethodGet, path, nil, nil
 	case cmd == "repos" && (sub == "add" || sub == "remove") && len(args) > 1:
-		in := v3.RepoSettings{Repo: strings.ToLower(args[1]), Removed: sub == "remove"}
+		in := repoPatch{Repo: strings.ToLower(args[1]), Removed: sub == "remove"}
 		fs := settingsFlags(cmd + " " + sub)
 		if in.Removed {
 			fs.StringVar(&in.Reason, "reason", "", "why")
 		} else {
-			fs.BoolVar(&in.Autofix, "autofix", false, "let a permitted worker fix it unattended")
+			fs.BoolFunc("autofix", "let a permitted worker fix it unattended", func(v string) error {
+				on, err := strconv.ParseBool(v)
+				in.Autofix = &on
+				return err
+			})
+			fs.Func("merge", "merge finished pull requests: squash, merge, rebase or off", func(v string) error {
+				if v = strings.ToLower(v); v == "off" {
+					v = ""
+				}
+				in.Merge = &v
+				return nil
+			})
 		}
 		if err := parseSettings(fs, args[2:]); err != nil {
 			return "", "", nil, err

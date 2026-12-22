@@ -21,6 +21,13 @@ crq-v3 repos add example/app --autofix     # and may be fixed unattended
 crq-v3 repos remove example/app --reason "archived"
 ```
 
+`repos add` on a repository that is already there changes only what you name.
+
+| Option | Meaning |
+| --- | --- |
+| `--autofix`, `--autofix=false` | let a permitted worker fix it unattended |
+| `--merge squash`, `merge`, `rebase` or `off` | [merge finished pull requests](v3-merge.md) by themselves |
+
 Removing a repository keeps its history and stops new requests. Adding it
 again picks up where it left off.
 

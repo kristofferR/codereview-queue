@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -36,67 +37,76 @@ func commentClient(t *testing.T, opts Options, token string) *gh.GitHub {
 	return client
 }
 
+// The process that owns the GitHub client posts without the HTTP hop. Both
+// paths must send once and tell a refusal from a lost reply.
 func TestCommentGatewaySingleAttempt(t *testing.T) {
-	for _, status := range []int{201, 307, 401, 403, 408, 422, 429, 503, 0} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			var calls atomic.Int32
-			reset := time.Now().UTC().Truncate(time.Second).Add(2 * time.Minute)
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				var data map[string]string
-				if r.Method != http.MethodPost || r.URL.RequestURI() != "/repos/o/r/issues/42/comments" ||
-					r.Header.Get("Authorization") != "Bearer test-token" ||
-					json.NewDecoder(r.Body).Decode(&data) != nil || len(data) != 1 || data["body"] != "review" {
-					t.Errorf("incorrect credential, command or endpoint: %s %s", r.Method, r.URL)
-				}
-				switch status {
-				case 0:
-					// Lose the reply after receiving the full body.
-					panic(http.ErrAbortHandler)
-				case 307:
-					w.Header().Set("Location", "/redirect")
-				case 403:
-					w.Header().Set("Retry-After", reset.Format(http.TimeFormat))
-				case 429:
-					w.Header().Set("X-RateLimit-Remaining", "0")
-					w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
-				}
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"id":35,"body":"review","user":{"login":"operator"}}`))
-			}))
-			defer upstream.Close()
-			raw := gh.NewTestClient(upstream.URL, upstream.Client())
-			raw.EnableRequestLog("test")
-			g := &testCommentGateway{client: raw}
-			client := commentClient(t, Options{GitHub: g}, "test")
-			if err := client.CheckCommentGateway(t.Context()); err != nil || calls.Load() != 0 {
-				t.Fatalf("probe made a request or failed: %v", err)
-			}
-			got, err := client.PostIssueCommentOnce(t.Context(), "o/r", 42, "review")
-			if status == 201 {
-				if err != nil || got.ID != 35 || got.User.Login != "operator" || raw.Requests(0).Counted != 1 {
-					t.Fatalf("receipt = %+v, err = %v, accounting = %+v", got, err, raw.Requests(0))
-				}
-			} else if err == nil || strings.Contains(err.Error(), "operator") {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			refusal, definite := err.(*gh.CommentRefusal)
-			if definite != (status == 401 || status == 403 || status == 422 || status == 429) || definite && (refusal.Status != status || refusal.Local) {
-				t.Fatalf("unexpected refusal for HTTP %d: %#v", status, err)
-			}
-			if (status == 429 || status == 403) && !refusal.RetryAt.Equal(reset) {
-				t.Fatalf("lost upstream cooldown: %+v", refusal)
-			}
-			if status == 429 {
-				_, err := client.PostIssueCommentOnce(t.Context(), "o/r", 42, "review")
-				if local, ok := err.(*gh.CommentRefusal); !ok || !local.Local || !local.RetryAt.Equal(reset) || raw.Requests(0).Local != 1 {
-					t.Fatalf("forgot throttle: %v, %+v", err, raw.Requests(0))
-				}
-			}
-			if calls.Load() != 1 || g.calls != 0 {
-				t.Fatalf("sent %d times, ordinary proxy called %d times", calls.Load(), g.calls)
-			}
-		})
+	for _, hop := range []bool{true, false} {
+		for _, status := range []int{201, 307, 401, 403, 408, 422, 429, 503, 0} {
+			t.Run(fmt.Sprintf("gateway=%t/%d", hop, status), func(t *testing.T) { testCommentOnce(t, status, hop) })
+		}
+	}
+}
+
+func testCommentOnce(t *testing.T, status int, hop bool) {
+	var calls atomic.Int32
+	reset := time.Now().UTC().Truncate(time.Second).Add(2 * time.Minute)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var data map[string]string
+		if r.Method != http.MethodPost || r.URL.RequestURI() != "/repos/o/r/issues/42/comments" ||
+			r.Header.Get("Authorization") != "Bearer test-token" ||
+			json.NewDecoder(r.Body).Decode(&data) != nil || len(data) != 1 || data["body"] != "review" {
+			t.Errorf("incorrect credential, command or endpoint: %s %s", r.Method, r.URL)
+		}
+		switch status {
+		case 0:
+			// Lose the reply after receiving the full body.
+			panic(http.ErrAbortHandler)
+		case 307:
+			w.Header().Set("Location", "/redirect")
+		case 403:
+			w.Header().Set("Retry-After", reset.Format(http.TimeFormat))
+		case 429:
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(reset.Unix(), 10))
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"id":35,"body":"review","user":{"login":"operator"}}`))
+	}))
+	defer upstream.Close()
+	raw := gh.NewTestClient(upstream.URL, upstream.Client())
+	raw.EnableRequestLog("test")
+	g := &testCommentGateway{client: raw}
+	client := raw
+	if hop {
+		client = commentClient(t, Options{GitHub: g}, "test")
+	}
+	if err := client.CheckCommentGateway(t.Context()); err != nil || calls.Load() != 0 {
+		t.Fatalf("probe made a request or failed: %v", err)
+	}
+	got, err := client.PostIssueCommentOnce(t.Context(), "o/r", 42, "review")
+	if status == 201 {
+		if err != nil || got.ID != 35 || got.User.Login != "operator" || raw.Requests(0).Counted != 1 {
+			t.Fatalf("receipt = %+v, err = %v, accounting = %+v", got, err, raw.Requests(0))
+		}
+	} else if err == nil || strings.Contains(err.Error(), "operator") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	refusal, definite := err.(*gh.CommentRefusal)
+	if definite != (status == 401 || status == 403 || status == 422 || status == 429) || definite && (refusal.Status != status || refusal.Local) {
+		t.Fatalf("unexpected refusal for HTTP %d: %#v", status, err)
+	}
+	if (status == 429 || status == 403) && !refusal.RetryAt.Equal(reset) {
+		t.Fatalf("lost upstream cooldown: %+v", refusal)
+	}
+	if status == 429 {
+		_, err := client.PostIssueCommentOnce(t.Context(), "o/r", 42, "review")
+		if local, ok := err.(*gh.CommentRefusal); !ok || !local.Local || !local.RetryAt.Equal(reset) || raw.Requests(0).Local != 1 {
+			t.Fatalf("forgot throttle: %v, %+v", err, raw.Requests(0))
+		}
+	}
+	if calls.Load() != 1 || g.calls != 0 {
+		t.Fatalf("sent %d times, ordinary proxy called %d times", calls.Load(), g.calls)
 	}
 }
 
@@ -137,7 +147,6 @@ func TestCommentGatewayRefusesUnsupportedOrUntrustedRequests(t *testing.T) {
 	direct := gh.NewTestClient(upstream.URL, upstream.Client())
 	g := &testCommentGateway{client: direct}
 	for _, c := range []*gh.GitHub{
-		direct,
 		commentClient(t, Options{GitHub: g}, "wrong"),
 		commentClient(t, Options{GitHub: g, ReadOnly: true}, "test"),
 		commentClient(t, Options{GitHub: &recordingGateway{}}, "test"),
@@ -149,10 +158,11 @@ func TestCommentGatewayRefusesUnsupportedOrUntrustedRequests(t *testing.T) {
 			t.Fatal("allowed a post to an unsupported gateway")
 		}
 	}
-	client := commentClient(t, Options{GitHub: g}, "test")
-	for _, repo := range []string{"o/..", "o/r?query", "o/r/../admin", "o/%2e"} {
-		if _, err := client.PostIssueCommentOnce(t.Context(), repo, 42, "review"); err == nil {
-			t.Fatalf("allowed invalid target %q", repo)
+	for _, client := range []*gh.GitHub{direct, commentClient(t, Options{GitHub: g}, "test")} {
+		for _, repo := range []string{"o/..", "o/r?query", "o/r/../admin", "o/%2e"} {
+			if _, err := client.PostIssueCommentOnce(t.Context(), repo, 42, "review"); err == nil {
+				t.Fatalf("allowed invalid target %q", repo)
+			}
 		}
 	}
 }

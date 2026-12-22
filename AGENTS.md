@@ -34,8 +34,10 @@ reads a deleted request from the journal as if its comment were still there.
 [Commands in pull request comments](docs/v3-pr-commands.md) are untrusted
 input: `internal/v3/prcommand` reads only the first line, GitHub says who
 may act, and one journal record uses up the comment and applies the effect.
-Only explicitly shared agent routes can use the authenticated HTTPS
-gateway from another host. Keep administrative and worker operations local.
+Under `crq serve`, only explicitly shared agent routes can use the
+authenticated HTTPS gateway from another host. `crq serve --journal` has one
+journal and no routes to share: whoever has its token can use the agent routes
+of every repository in it. Keep administrative and worker operations local.
 
 ## Contributor pull requests
 

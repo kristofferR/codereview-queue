@@ -34,6 +34,16 @@ func gatewayClient(caller string) (*gh.GitHub, crq.Config, error) {
 	return client, cfg, nil
 }
 
+// intakeClient gives up on a throttle early, because the scheduler has its own
+// queue. Other reads of a separate writer wait one out.
+func intakeClient(caller string) (*gh.GitHub, crq.Config, error) {
+	client, cfg, err := gatewayClient(caller)
+	if err == nil {
+		client.LimitThrottleWait(5 * time.Second)
+	}
+	return client, cfg, err
+}
+
 func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFunc) error {
 	caller := "crq-v3-shadow"
 	if active {
@@ -43,7 +53,6 @@ func (c *control) startIntake(opts intake.Config, active bool, connect gatewayFu
 	if err != nil {
 		return err
 	}
-	client.LimitThrottleWait(5 * time.Second)
 	c.shadowSkip = cfg.ReviewExclusion
 	quota := func() { c.intake.NoteQuota(client.Requests(time.Minute).Quota) }
 	discover := func(ctx context.Context, repos []string, visit func(string, int)) error {

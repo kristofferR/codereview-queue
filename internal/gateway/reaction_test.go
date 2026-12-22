@@ -20,7 +20,9 @@ func (g *testReactionGateway) ReactOnce(ctx context.Context, repo string, id int
 	return g.client.ForwardReactionOnce(gh.WithCaller(ctx, CallerOf(ctx)), repo, id, content)
 }
 
-func TestReactionGatewaySingleAttempt(t *testing.T) {
+func TestReactionGatewaySingleAttempt(t *testing.T) { bothPaths(t, testReactionGatewaySingleAttempt) }
+
+func testReactionGatewaySingleAttempt(t *testing.T, hop bool) {
 	for _, status := range []int{201, 200, 307, 403, 404, 503, 0} {
 		var calls atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,7 +38,10 @@ func TestReactionGatewaySingleAttempt(t *testing.T) {
 		}))
 		defer upstream.Close()
 		g := &testReactionGateway{client: gh.NewTestClient(upstream.URL, upstream.Client())}
-		client := commentClient(t, Options{GitHub: g}, "test")
+		client := g.client
+		if hop {
+			client = commentClient(t, Options{GitHub: g}, "test")
+		}
 		if err := client.CheckReactionGateway(t.Context()); err != nil || calls.Load() != 0 {
 			t.Fatalf("probe made a request or failed: %v", err)
 		}
@@ -65,13 +70,14 @@ func TestReactionGatewayRefusesOtherRequests(t *testing.T) {
 			t.Errorf("%s: reaction allowed", name)
 		}
 	}
-	client := commentClient(t, Options{GitHub: g}, "test")
 	for _, bad := range []struct {
 		repo, content string
 		id            int64
 	}{{"o/r", "heart", 42}, {"o/r", "+1", 0}, {"o/..", "+1", 42}, {"o/r/issues/1", "+1", 42}} {
-		if _, ok := client.ReactOnce(t.Context(), bad.repo, bad.id, bad.content).(*gh.CommentRefusal); !ok {
-			t.Errorf("gateway forwarded %+v", bad)
+		for _, client := range []*gh.GitHub{g.client, commentClient(t, Options{GitHub: g}, "test")} {
+			if _, ok := client.ReactOnce(t.Context(), bad.repo, bad.id, bad.content).(*gh.CommentRefusal); !ok {
+				t.Errorf("sent %+v", bad)
+			}
 		}
 	}
 }

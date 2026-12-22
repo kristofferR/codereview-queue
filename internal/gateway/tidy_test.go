@@ -28,7 +28,7 @@ func spentRequest() gh.CommentDeletion {
 }
 
 // tidyFixture serves one issue comment. edit changes what GitHub shows.
-func tidyFixture(t *testing.T, edit func(map[string]any), status int) (*gh.GitHub, *atomic.Int32) {
+func tidyFixture(t *testing.T, hop bool, edit func(map[string]any), status int) (*gh.GitHub, *atomic.Int32) {
 	t.Helper()
 	var deletes atomic.Int32
 	d := spentRequest()
@@ -56,12 +56,19 @@ func tidyFixture(t *testing.T, edit func(map[string]any), status int) (*gh.GitHu
 		w.WriteHeader(status)
 	}))
 	t.Cleanup(upstream.Close)
-	direct := gh.NewTestClient(upstream.URL, upstream.Client())
-	return commentClient(t, Options{GitHub: &testTidyGateway{g: direct}}, "test"), &deletes
+	client := gh.NewTestClient(upstream.URL, upstream.Client())
+	if hop {
+		client = commentClient(t, Options{GitHub: &testTidyGateway{g: client}}, "test")
+	}
+	return client, &deletes
 }
 
 func TestTidyGatewayDeletesOnlyTheExactRequest(t *testing.T) {
-	client, deletes := tidyFixture(t, nil, http.StatusNoContent)
+	bothPaths(t, testTidyGatewayDeletesOnlyTheExactRequest)
+}
+
+func testTidyGatewayDeletesOnlyTheExactRequest(t *testing.T, hop bool) {
+	client, deletes := tidyFixture(t, hop, nil, http.StatusNoContent)
 	if err := client.DeleteRequestOnce(t.Context(), spentRequest()); err != nil || deletes.Load() != 1 {
 		t.Fatalf("deletes %d, err %v", deletes.Load(), err)
 	}
@@ -73,7 +80,7 @@ func TestTidyGatewayDeletesOnlyTheExactRequest(t *testing.T) {
 		"other repo": func(c map[string]any) { c["issue_url"] = "https://api.github.com/repos/x/r/issues/7" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			client, deletes := tidyFixture(t, edit, http.StatusNoContent)
+			client, deletes := tidyFixture(t, hop, edit, http.StatusNoContent)
 			err := client.DeleteRequestOnce(t.Context(), spentRequest())
 			if refusal, ok := err.(*gh.CommentRefusal); !ok || refusal.Status != http.StatusConflict || deletes.Load() != 0 {
 				t.Fatalf("deletes %d, err %v", deletes.Load(), err)
@@ -87,7 +94,7 @@ func TestTidyGatewayDeletesOnlyTheExactRequest(t *testing.T) {
 		"no author":          func(d *gh.CommentDeletion) { d.Author = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
-			client, deletes := tidyFixture(t, nil, http.StatusNoContent)
+			client, deletes := tidyFixture(t, hop, nil, http.StatusNoContent)
 			d := spentRequest()
 			change(&d)
 			err := client.DeleteRequestOnce(t.Context(), d)
@@ -99,14 +106,7 @@ func TestTidyGatewayDeletesOnlyTheExactRequest(t *testing.T) {
 }
 
 func TestTidyGatewaySeparatesRefusalFromDoubt(t *testing.T) {
-	for status, refused := range map[int]bool{403: true, 404: true, 429: true, 502: false, 307: false, 0: false} {
-		client, deletes := tidyFixture(t, nil, status)
-		err := client.DeleteRequestOnce(t.Context(), spentRequest())
-		refusal, ok := err.(*gh.CommentRefusal)
-		if err == nil || ok != refused || deletes.Load() != 1 || status == 429 && !refusal.RetryAt.After(time.Now()) {
-			t.Errorf("status %d: deletes %d, err %v", status, deletes.Load(), err)
-		}
-	}
+	bothPaths(t, testTidyGatewaySeparatesRefusalFromDoubt)
 	// A gateway without this route cannot have deleted anything.
 	old := httptest.NewServer(http.NotFoundHandler())
 	defer old.Close()
@@ -116,5 +116,16 @@ func TestTidyGatewaySeparatesRefusalFromDoubt(t *testing.T) {
 	}
 	if _, ok := client.DeleteRequestOnce(t.Context(), spentRequest()).(*gh.CommentRefusal); !ok {
 		t.Error("an older gateway left the deletion in doubt")
+	}
+}
+
+func testTidyGatewaySeparatesRefusalFromDoubt(t *testing.T, hop bool) {
+	for status, refused := range map[int]bool{403: true, 404: true, 429: true, 502: false, 307: false, 0: false} {
+		client, deletes := tidyFixture(t, hop, nil, status)
+		err := client.DeleteRequestOnce(t.Context(), spentRequest())
+		refusal, ok := err.(*gh.CommentRefusal)
+		if err == nil || ok != refused || deletes.Load() != 1 || status == 429 && !refusal.RetryAt.After(time.Now()) {
+			t.Errorf("status %d: deletes %d, err %v", status, deletes.Load(), err)
+		}
 	}
 }

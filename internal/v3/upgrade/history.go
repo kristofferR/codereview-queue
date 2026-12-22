@@ -24,7 +24,10 @@ type History struct {
 	Last, Until time.Time
 	Outages     []v3.Outage
 	Returns     []v3.Outage // accounts that were out and came back
-	Notes       []string
+	// Answered and Noticed date each account's last answer and last notice
+	// that it cannot review, by account key.
+	Answered, Noticed map[string]time.Time
+	Notes             []string
 }
 
 const dispatchTTL = 10 * time.Minute
@@ -45,7 +48,7 @@ func pullKey(key string) (repo string, ok bool) {
 // readHistory reads what is worth keeping for the repositories that wanted
 // selects. now bounds timestamps another machine may have written ahead of it.
 func readHistory(st *v2State, reviewers map[string]v3.Reviewer, primaryLogin string, wanted func(repo string) bool, now time.Time) (*History, error) {
-	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}}
+	h := &History{Jobs: map[string]v3.ImportedJob{}, Holds: map[string]string{}, Answered: map[string]time.Time{}, Noticed: map[string]time.Time{}}
 	byBot := map[string]string{}
 	for name, r := range reviewers {
 		if r.Login != "" {
@@ -246,10 +249,17 @@ func (h *History) accounts(st *v2State, byBot map[string]string, wanted func(str
 		name := byBot[bot(login)]
 		for _, owner := range slices.Sorted(maps.Keys(st.CoUnable[login])) {
 			n := st.CoUnable[login][owner]
-			if name == "" || !owners[owner] || n.At.IsZero() || !v3.ValidRepo(owner+"/x") {
+			if name == "" || !owners[owner] || !v3.ValidRepo(owner+"/x") {
 				continue
 			}
 			o := v3.Outage{Reviewer: name, Owner: owner}
+			later(h.Answered, o.Key(), past(n.AnsweredAt))
+			if n.At.IsZero() {
+				continue
+			}
+			if !n.Manual {
+				later(h.Noticed, o.Key(), past(n.At))
+			}
 			if n.At.After(n.AnsweredAt) && n.At.After(n.RestoredAt) {
 				o.Since, o.Manual, o.Means = past(n.At), n.Manual, "account cannot review"
 				if co, ok := dialect.CoReviewerByName(strings.ToLower(login)); ok && co.UnableMeans != "" {

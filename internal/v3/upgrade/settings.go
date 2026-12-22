@@ -26,6 +26,8 @@ type Settings struct {
 	Filters v3.Filters
 	// AutofixDefault holds where a repository has no switch of its own.
 	AutofixDefault bool
+	// KeepRequests is set unless 2.x deleted its own answered requests.
+	KeepRequests bool
 	// Transferred maps a repository to the journal that took it over from 2.x.
 	Transferred map[string]string
 	// Owners are accounts whose repositories are all reviewed without being
@@ -223,7 +225,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			e[key] = value
 		}
 	}
-	out := &Settings{Reviewers: catalog.Reviewers(), AutofixDefault: st.autofix("")}
+	out := &Settings{Reviewers: catalog.Reviewers(), AutofixDefault: st.autofix(""), KeepRequests: e.or("CRQ_TIDY", "0") != "1"}
 	note := func(format string, args ...any) { out.Notes = append(out.Notes, fmt.Sprintf(format, args...)) }
 
 	base, err := hostChoice(e)

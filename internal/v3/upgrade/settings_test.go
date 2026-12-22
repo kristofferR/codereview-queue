@@ -282,6 +282,14 @@ func TestSettingsStopWhatCannotBeAsked(t *testing.T) {
 	if plan := selecting(t, s, "coderabbit", "off"); len(plan.Blockers) != 0 {
 		t.Errorf("nobody sends it: %v", plan.Blockers)
 	}
+	// 2.x left its requests on the pull request unless it was told otherwise,
+	// here or for every machine.
+	for tidy, s := range map[string]*Settings{"": s, "0": read(map[string]string{"CRQ_TIDY": "0"}, nil), "1": read(map[string]string{"CRQ_TIDY": "1"}, nil),
+		"1 for all": read(map[string]string{"CRQ_TIDY": "0"}, object{"env": object{"CRQ_TIDY": "1"}})} {
+		if s.KeepRequests == strings.HasPrefix(tidy, "1") {
+			t.Errorf("CRQ_TIDY=%s: keep requests %t", tidy, s.KeepRequests)
+		}
+	}
 	if s = read(map[string]string{"CRQ_REPO": "o/state"}, nil); len(selecting(t, s, "coderabbit", "required").Blockers) != 0 || s.Primary != "coderabbit" {
 		t.Errorf("2.x defaults: primary %s, %v", s.Primary, s.Blockers)
 	}

@@ -174,6 +174,12 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			return nil, fmt.Errorf("%s belongs to journal %s, include that journal", repo, set.Transferred[repo])
 		}
 	}
+	for repo, r := range out.Repos {
+		if !r.Removed {
+			r.KeepRequests = set.KeepRequests
+			out.Repos[repo] = r
+		}
+	}
 
 	maps.DeleteFunc(out.Outages, func(key string, o v3.Outage) bool {
 		return inService[key].After(o.Since) || out.Answered[key].After(o.Since)

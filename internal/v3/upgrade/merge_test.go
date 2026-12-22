@@ -575,7 +575,7 @@ func TestMergeRefusesWhatWouldChange(t *testing.T) {
 
 func TestMergeCarriesWholeOwners(t *testing.T) {
 	set := settings()
-	set.Owners, set.AutofixDefault = []string{"o"}, true
+	set.Owners, set.AutofixDefault, set.KeepRequests = []string{"o"}, true, true
 	set.Excluded = map[string]string{"o/old": "archived", "p/else": "not ours"}
 	snap, err := Merge(nil, set, none(), at(30))
 	if err != nil {
@@ -585,7 +585,7 @@ func TestMergeCarriesWholeOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o := after.Owners(); len(o) != 1 || o[0].Repo != "o/*" || !o[0].Autofix || len(after.Repos()) != 0 {
+	if o := after.Owners(); len(o) != 1 || o[0].Repo != "o/*" || !o[0].Autofix || !o[0].KeepRequests || len(after.Repos()) != 0 {
 		t.Fatalf("owners %+v, repositories %+v", o, after.Repos())
 	}
 	if gone := after.RemovedRepos(); len(gone) != 1 || gone[0].Repo != "o/old" || gone[0].Reason != "archived" {

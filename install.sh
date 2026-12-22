@@ -31,6 +31,13 @@ install_binary() {
 # a journal, so an installation that has one moves it over once.
 finish() {
   install_skill
+  # Before 3.0.0 is out, the newest release is still 2.x.
+  case "$("$BIN_DIR/$NAME" version 2>/dev/null)" in
+    "crq 2."*)
+      say "run 'crq help' for the agent loop; its guide is https://github.com/$REPO/blob/v2.2.0/README.md"
+      return 0
+      ;;
+  esac
   if [ ! -e "${CRQ_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crq/journal}" ] \
     && grep -qs '^\(export \)\{0,1\}CRQ_REPO=' "${CRQ_CONFIG:-$HOME/.config/crq/env}"; then
     say "this machine has a 2.x installation. Run 'crq migrate' to see what moves, and read"

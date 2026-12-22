@@ -23,6 +23,10 @@ review twice or trip a shared limit.
 - **Fixes, if you want them.** A separate worker can fix findings in an isolated checkout, run your
   checks and push.
 
+> **This page describes 3.0, which is not released yet.** The installer still gives you 2.2.0, and
+> [its README](https://github.com/kristofferR/codereview-queue/blob/v2.2.0/README.md) is the one to
+> follow until then.
+
 ## Quick start
 
 On a machine that is always on, Linux or macOS:

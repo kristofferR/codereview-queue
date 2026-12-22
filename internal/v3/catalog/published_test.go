@@ -214,6 +214,29 @@ func TestSummaryFindingClosesOnlyAfterACompleteRead(t *testing.T) {
 	}
 }
 
+// CI can finish while the reviews stay the same. That read still names the
+// summaries it covered, so the writer must be able to record it.
+func TestCIChangeIsRecordedBesideAReadSummary(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers()}
+	at := time.Unix(5000, 0)
+	s := v3.New()
+	if _, err := s.Apply(v3.Event{At: at, Policy: &p, Version: v3.JournalVersion}); err != nil {
+		t.Fatal(err)
+	}
+	pull := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: strings.Repeat("a", 40)}, Summaries: []int64{7}}
+	for _, merge := range []string{"wait", "ready"} {
+		pull.Merge = merge
+		e, changed := s.Observation(pull, nil)
+		e.At = at
+		if _, err := s.Apply(e); !changed || err != nil {
+			t.Fatalf("%s: changed %v, %v", merge, changed, err)
+		}
+		if d, err := s.Why("o/r", 1, at); err != nil || d.Pull.Merge != merge {
+			t.Fatalf("recorded %+v, %v", d.Pull, err)
+		}
+	}
+}
+
 func TestCodzeeStatusIsNotCI(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	status, app := gh.CheckRun{Name: "codzee-app"}, gh.CheckRun{Name: "codzee-app"}

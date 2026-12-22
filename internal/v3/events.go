@@ -437,7 +437,7 @@ func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
-	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
+	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || len(p.Summaries) > 0 || s.Imported != nil && s.Imported.FenceID != "" {
 		e.Reviews, e.Snapshot = reviews, true
 	}
 	return e, true

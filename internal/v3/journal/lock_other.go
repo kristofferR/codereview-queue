@@ -12,3 +12,5 @@ func openLocked(string) (*os.File, error) {
 }
 
 func lock(*os.File) error { return errors.New("the single-writer journal requires Linux or macOS") }
+
+var errBusy = errors.New("journal already has a writer")

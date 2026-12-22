@@ -4,6 +4,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -136,7 +137,7 @@ func (j Job) trigger() (trigger, bool) {
 	if !j.ReservedAt.IsZero() {
 		stamp = j.ReservedAt.UnixNano()
 	}
-	t.marker = fmt.Sprintf("<!-- crq:v3-review %s %s %d %d -->", j.Head, t.source.Name, j.Handoff, stamp)
+	t.marker = fmt.Sprintf("<!-- crq:v3-review %s %s %d %d -->", j.Head, t.source.Name, cmp.Or(j.Marked, j.Handoff), stamp)
 	t.body = command + "\n\n" + t.marker
 	return t, true
 }

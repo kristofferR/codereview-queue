@@ -68,7 +68,7 @@ const usage = `crq-v3 [--dir PATH | --agent-gateway] [--json] COMMAND
   event FILE                   Submit one pull, review, resolution or priority
   hold REPO PR HEAD --reason TEXT  Suspend a PR across pushes
   unhold REPO PR HEAD          Lift a PR hold at its current head
-  reconcile-v2 REPO PR [HEAD --ids ID,... --reason TEXT [--cancel-prior DIGEST]]
+  reconcile-v2 REPO PR [HEAD [--ids ID,...] --reason TEXT [--cancel-prior DIGEST]]
                                Inspect or verify ambiguous imported commands
   work FILE                    Claim, reconcile or acknowledge a local fix
   propagate REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]

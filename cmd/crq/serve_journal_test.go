@@ -83,6 +83,8 @@ func TestServeJournalIsOneProcess(t *testing.T) {
 	if err := flags.Parse([]string{"--take-over"}); err != nil {
 		t.Fatal(err)
 	}
+	t.Chdir(filepath.Dir(dir)) // a relative path has to work for agents too
+	dir = filepath.Base(dir)
 	ctx, stop := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- serveJournal(ctx, cfg, client, listen, []string{"crq.example.test"}, dir, opts) }()

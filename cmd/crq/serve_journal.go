@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/crq"
@@ -18,6 +19,10 @@ import (
 // in one process. They share one GitHub client, so one cache and one backoff.
 func serveJournal(ctx context.Context, cfg crq.Config, client *ghapi.GitHub, listen net.Listener, allowHosts []string, dir string, opts writer.Options) error {
 	defer listen.Close()
+	dir, err := filepath.Abs(dir) // agents reach the writer through its directory
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ghapi.WithCaller(ctx, "crq-v3@"+cfg.Host))
 	defer cancel()
 	review, err := writer.Open(ctx, dir, opts, func(string) (*ghapi.GitHub, crq.Config, error) { return client, cfg, nil })

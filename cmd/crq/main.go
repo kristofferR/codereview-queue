@@ -749,7 +749,8 @@ func run(ctx context.Context, args []string) int {
 			}
 			listen, err := net.Listen("tcp", *addr)
 			if err == nil {
-				err = serveJournal(ctx, cfg, gh, listen, splitList(allowHosts), *journalDir, writerOpts)
+				// The listener only knows the IP that a name in --addr stood for.
+				err = serveJournal(ctx, cfg, gh, listen, append(splitList(allowHosts), *addr), *journalDir, writerOpts)
 			}
 			if err != nil {
 				fatal(err)

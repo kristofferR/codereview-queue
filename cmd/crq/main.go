@@ -1415,6 +1415,9 @@ intend to keep working). Thread IDs come from .findings[].thread_id.
 	case "serve":
 		fmt.Print(`crq serve [--addr host:port] [--allow-host names] [--read-only] [--poll <dur>]
 crq serve install [--addr host:port] [--allow-host names] [--read-only] [--dry-run] [--skip-auth-check]
+crq serve --journal DIR [--addr host:port] [--allow-host names]
+          run the review writer that owns this journal in the same process, with
+          its dashboard in place of this one. --read-only and --poll are 2.x only
 
 The persistent GitHub control plane and live dashboard. Every ordinary crq
 process sends REST and GraphQL through this server, sharing one ETag cache,

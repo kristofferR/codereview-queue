@@ -224,9 +224,6 @@ type Round struct {
 	// returned is when the writer learned that a reviewer's account was
 	// back, for each one that had not answered this round yet.
 	returned map[string]time.Time
-	// eligible is when a reviewer's allowance first let crq ask it, if the
-	// round began before that.
-	eligible map[string]time.Time
 }
 
 type attempt struct {
@@ -522,6 +519,7 @@ type State struct {
 	answered   map[string]time.Time // newest answer per account
 	noticed    map[string]time.Time // and newest notice that it cannot review
 	busy       map[string][]span    // when each reviewer could not be asked, oldest first
+	limits     map[string][]span    // each allowance limit, from when it was reported
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -533,7 +531,7 @@ func New() *State {
 		Until: make(map[string]time.Time), Last: make(map[string]time.Time), inFlight: make(map[Request]time.Time),
 		receipts: map[string]Receipt{}, pending: map[uint64]Request{},
 		commands: map[uint64]Command{}, latestCommand: map[Request]uint64{},
-		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, fleetRules: map[string]bool{},
+		outages: map[string]Outage{}, returns: map[string]time.Time{}, answered: map[string]time.Time{}, noticed: map[string]time.Time{}, busy: map[string][]span{}, limits: map[string][]span{}, fleetRules: map[string]bool{},
 	}
 }
 
@@ -938,7 +936,7 @@ func (s *State) activate(j *Job) {
 		}
 		return
 	}
-	r.Started, r.early, r.eligible = time.Time{}, nil, nil
+	r.Started, r.early = time.Time{}, nil
 	if j.Pull.Closed || j.Pull.Draft || j.Pull.SkipReason != "" || j.Unverified || j.Hold != "" {
 		return
 	}
@@ -947,9 +945,6 @@ func (s *State) activate(j *Job) {
 		for _, sel := range e.reviewers {
 			if sel.Mode == "required" {
 				r.Started, r.early = s.importStart(j, at, e)
-				if s.Native() {
-					r.eligible = s.firstEligible(e, at)
-				}
 				return
 			}
 		}
@@ -1222,12 +1217,11 @@ func (s *State) reviewLease(j *Job, name string, e effective) time.Time {
 	if s.Native() {
 		return s.nativeLease(name, s.Now, e.windowFor(name).duration)
 	}
-	round := j.Rounds[j.Pull.Head]
 	finite := e.windowFor(name).duration > 0
 	for at := s.Now; ; {
 		var until time.Time
 		if w := e.windowFor(name); w.duration > 0 {
-			until = s.reviewDeadline(round, name, w)
+			until = s.reviewDeadline(j, e, name, "")
 			if until.Before(at) {
 				until = at
 			}

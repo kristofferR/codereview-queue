@@ -480,6 +480,12 @@ func (j *journal) ask(p Pull, name string) time.Time {
 	return sent
 }
 
+// limit reports that name's allowance is used up, as a refusal would.
+func (j *journal) limit(name string, until time.Time) {
+	j.s.extendCooldown(name, until)
+	j.s.noteBusy()
+}
+
 func (j *journal) edit(name string, change func(*Reviewer)) {
 	j.t.Helper()
 	r := j.s.Policy.Reviewers[name]
@@ -510,7 +516,7 @@ func TestSkipDeadlineCountsTheQueue(t *testing.T) {
 	j, p := nativeJournal(t)
 	three := Duration(3 * time.Hour)
 	free := j.s.Now.Add(time.Hour) // known when the round begins
-	j.s.Until["rabbit"] = free
+	j.limit("rabbit", free)
 	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": gate}}),
 		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &three, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
 	waiting := p
@@ -529,6 +535,51 @@ func TestSkipDeadlineCountsTheQueue(t *testing.T) {
 	d := why(t, j.s, waiting.Target, due, "done")
 	if r := reviewer(d, "rabbit"); r.Status != "skipped" || !r.Deadline.Equal(due) {
 		t.Fatal("the queue moved a skip", r)
+	}
+}
+
+func TestLaterStageStartsItsOwnSkip(t *testing.T) {
+	j, p := nativeJournal(t)
+	three, ack := Duration(3*time.Hour), Duration(6*time.Hour)
+	last := gate
+	last.Stage = 1
+	j.record(set(Rule{ID: "order", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": gate, "rabbit": last}, Deadline: &ack}),
+		set(Rule{ID: "skip", Scope: Scope{Repo: "o/r"}, Deadline: &three, DeadlineFor: "rabbit", OnTimeout: TimeoutSkip}))
+	start := j.s.Jobs[p.Key()].Rounds[p.Head].Started
+	j.at = time.Hour
+	free := start.Add(6 * time.Hour)
+	j.record(Event{Prioritize: &p.Target})
+	j.limit("rabbit", free) // while the first stage still runs
+	j.at = 2 * time.Hour
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: "clean", Observed: start.Add(2 * time.Hour)}}})
+	job := j.s.Jobs[p.Key()]
+	due := free.Add(3 * time.Hour)
+	if at := reviewer(why(t, j.s, p.Target, due.Add(-time.Second), "review"), "rabbit").Deadline; at == nil || !at.Equal(due) {
+		t.Fatal("skipped before the reviewer could ever be asked", at, due)
+	}
+	// Every other check has to use the same deadline.
+	if at := j.s.reviewDeadline(job, j.s.Policy.resolve(p, j.s.Now), "rabbit", ""); !at.Equal(due) {
+		t.Fatal("two deadlines for one reviewer", at, due)
+	}
+	why(t, j.s, p.Target, due, "done")
+	// Going out and coming back does not bring back a window that ended.
+	j.at = 10 * time.Hour
+	j.record(Event{Outage: &Outage{Reviewer: "rabbit", Owner: "o", Since: start.Add(10 * time.Hour), Manual: true, Means: "no credits"}})
+	j.at = 11 * time.Hour
+	j.record(Event{Outage: &Outage{Reviewer: "rabbit", Owner: "o", Back: start.Add(11 * time.Hour)}})
+	why(t, j.s, p.Target, j.s.Now.Add(time.Minute), "done")
+}
+
+func TestCorrectedReviewerIsAskedAgain(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(Event{Reserve: &Request{p.Target, "codex"}})
+	j.record(Event{Delivery: &Delivery{Status: "blocked", Handoff: j.s.Seq, Reason: "unknown request"}})
+	if j.s.NextCommand("codex", j.s.Now) != nil {
+		t.Fatal("repeats a request that was refused")
+	}
+	j.edit("codex", func(r *Reviewer) { r.Command = "@codex review please" })
+	if j.s.NextCommand("codex", j.s.Now) == nil {
+		t.Fatal("still refuses after the setting was corrected")
 	}
 }
 

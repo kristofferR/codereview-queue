@@ -99,7 +99,7 @@ func (s *State) RetryForCheck(req Request, at time.Time) (Command, bool) {
 	e := s.Policy.resolve(j.Pull, at)
 	w := e.windowFor(req.Reviewer)
 	return last, e.reviewers[req.Reviewer].Mode == "required" &&
-		(w.duration == 0 || at.Before(s.reviewDeadline(j.Rounds[req.Head], req.Reviewer, w)))
+		(w.duration == 0 || at.Before(s.reviewDeadline(j, e, req.Reviewer, "")))
 }
 
 func (c Command) hasActivity(j *Job) bool {
@@ -181,7 +181,7 @@ func (s *State) commandBlocked(j *Job, name string, now time.Time) *Delivery {
 	req := Request{j.Pull.Target, name}
 	c, ok := s.commands[s.latestCommand[req]]
 	if !ok || c.Outcome == nil || c.Outcome.Status != "blocked" ||
-		c.JobRevision != j.Revision ||
+		c.JobRevision != j.Revision || s.Native() && c.PolicyRevision != s.PolicyFor(req.Repo) ||
 		j.Rounds[req.Head].ConfirmationAfter.After(c.ConfirmationAfter) {
 		return nil
 	}

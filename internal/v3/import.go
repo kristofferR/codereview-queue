@@ -515,6 +515,9 @@ func (s *State) extendCooldown(name string, until time.Time) {
 		return
 	}
 	s.Until[name] = until
+	if s.Native() {
+		s.limits[name] = append(s.trimmed(s.limits[name]), span{s.Now, until})
+	}
 	if s.Imported == nil || name != s.Imported.Primary {
 		return
 	}
@@ -566,9 +569,11 @@ func (s *State) updateEarlyReview(j *Job, r *Round) {
 }
 
 // A reviewer whose account was out gets its whole window once it is back.
-func (s *State) reviewDeadline(r *Round, name string, w reviewWindow) time.Time {
+// except names a reviewer that no stage waits for, if any.
+func (s *State) reviewDeadline(j *Job, e effective, name, except string) time.Time {
+	r, w := j.Rounds[j.Pull.Head], e.windowFor(name)
 	if s.Native() {
-		return s.nativeDeadline(r, name, w, r.Started)
+		return s.nativeDeadline(r, name, w, s.stageOpened(j, e, e.reviewers[name].Stage, except))
 	}
 	window := w.duration
 	end := s.plannedDeadline(r, name, window)

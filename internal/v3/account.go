@@ -120,6 +120,10 @@ func (s *State) checkOutage(o Outage, version uint8, now time.Time) error {
 }
 
 func (s *State) acceptOutage(o Outage) {
+	since := o.Back
+	if cur, out := s.outages[o.Key()]; out {
+		since = cur.Since
+	}
 	if o.Since.IsZero() {
 		delete(s.outages, o.Key())
 	} else {
@@ -133,7 +137,7 @@ func (s *State) acceptOutage(o Outage) {
 			continue
 		}
 		if !o.Back.IsZero() {
-			s.askAgain(j, o.Reviewer, o.Back)
+			s.askAgain(j, o.Reviewer, since, o.Back)
 		}
 		s.activate(j)
 	}
@@ -142,11 +146,16 @@ func (s *State) acceptOutage(o Outage) {
 // askAgain reopens reviewer's part of the current round if its account came
 // back before it answered. Its response window starts over, because it could
 // not have used the old one.
-func (s *State) askAgain(j *Job, reviewer string, back time.Time) {
+func (s *State) askAgain(j *Job, reviewer string, since, back time.Time) {
 	round := j.Rounds[j.Pull.Head]
-	mode := s.Policy.resolve(j.Pull, s.Now).reviewers[reviewer].Mode
+	e := s.Policy.resolve(j.Pull, s.Now)
+	mode := e.reviewers[reviewer].Mode
 	if j.Pull.Closed || round == nil || mode == "" || mode == "off" || !round.attempts[reviewer].current.answered.IsZero() {
 		return
+	}
+	if s.Native() && !round.Started.IsZero() && e.windowFor(reviewer).duration > 0 &&
+		!s.reviewDeadline(j, e, reviewer, "").After(since) {
+		return // its time had run out before the account did
 	}
 	if round.returned == nil {
 		round.returned = map[string]time.Time{}

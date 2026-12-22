@@ -190,6 +190,11 @@ func (s *State) acceptSettings(e Event) {
 			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
 			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
+			for name, until := range s.Until {
+				if until.After(s.Now) {
+					s.limits[name] = []span{{s.Now, until}}
+				}
+			}
 		}
 		s.repos[e.Repo.Repo] = *e.Repo
 		for _, j := range s.Jobs {
@@ -366,7 +371,7 @@ func (s *State) nativeDenied(d *Decision, r *ReviewerStatus, now time.Time) bool
 func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened time.Time) time.Time {
 	window := w.duration
 	if w.action != "" {
-		return latest(opened, r.eligible[name], s.askAfter(r, name)).Add(time.Duration(window))
+		return s.limitAt(name, latest(opened, s.askAfter(r, name))).Add(time.Duration(window))
 	}
 	a := r.attempts[name]
 	from := latest(r.Started, r.returned[name], a.requested)
@@ -385,19 +390,57 @@ func (s *State) nativeDeadline(r *Round, name string, w reviewWindow, opened tim
 	return end
 }
 
-// firstEligible remembers which allowances a new round has to wait for. What
-// other pull requests use later must not move it.
-func (s *State) firstEligible(e effective, at time.Time) map[string]time.Time {
-	var out map[string]time.Time
-	for name := range e.reviewers {
-		if until := s.availableAt(name); until.After(at) {
-			if out == nil {
-				out = map[string]time.Time{}
+// stageOpened is when the reviewers of a stage could first be asked: once
+// every required reviewer before it had answered, was skipped at its deadline
+// or had its account go out. It says nothing about whether that has happened.
+func (s *State) stageOpened(j *Job, e effective, stage int, except string) time.Time {
+	r := j.Rounds[j.Pull.Head]
+	opened := r.Started
+	for _, before := range e.stages(stage) {
+		next := opened
+		for name, sel := range e.reviewers {
+			if sel.Stage != before || sel.Mode != "required" || name == except {
+				continue
 			}
-			out[name] = until
+			a, w := r.attempts[name].current, e.windowFor(name)
+			var end time.Time
+			if w.duration > 0 {
+				end = s.nativeDeadline(r, name, w, opened)
+			}
+			switch {
+			case !reviewEvidence(a) && s.outage(name, j.Pull.Repo) != nil:
+				next = latest(next, s.outage(name, j.Pull.Repo).Since)
+			case w.action == TimeoutSkip && !end.IsZero() && (a.answered.IsZero() || end.Before(a.answered)):
+				next = latest(next, end) // a late answer does not reopen the next stage
+			default:
+				next = latest(next, a.answered)
+			}
+		}
+		opened = next
+	}
+	return opened
+}
+
+// stages lists the stages before the given one that have reviewers.
+func (e effective) stages(before int) []int {
+	var out []int
+	for _, sel := range e.reviewers {
+		if sel.Mode != "off" && sel.Stage < before && !slices.Contains(out, sel.Stage) {
+			out = append(out, sel.Stage)
 		}
 	}
+	slices.Sort(out)
 	return out
+}
+
+// limitAt is when name's allowance let crq ask again, as reported by then.
+// Later limits do not move a deadline that began before them.
+func (s *State) limitAt(name string, at time.Time) time.Time {
+	limits := s.limits[name]
+	if i := sort.Search(len(limits), func(i int) bool { return limits[i].from.After(at) }); i > 0 {
+		return latest(at, limits[i-1].to)
+	}
+	return at
 }
 
 // askAfter is when a reviewer that may start by itself has had its chance.

@@ -313,7 +313,6 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	})
 
 	var required, pending, ready, expired, owed, refused, hard, denied, skipped bool
-	stage, opened, cleared := -1, r.Started, r.Started // when this stage could begin, and the next
 	summaryOnly, _ := s.summaryOnlyPrimary(j, e, now)
 	waive, outBlocked := s.waivers(j, d.Reviewers, summaryOnly)
 	var waived []string
@@ -321,9 +320,6 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	pendingStage := -1
 	for i := range d.Reviewers {
 		status := &d.Reviewers[i]
-		if status.Stage != stage {
-			stage, opened = status.Stage, cleared
-		}
 		a := r.attempts[status.Name]
 		review := a.current
 		behind := pendingStage >= 0 && pendingStage < status.Stage
@@ -349,11 +345,11 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		} else if s.Native() && !d.StartedAt.IsZero() {
 			deadline = nil // it has none while it waits for an earlier stage
 			if !behind || !a.requested.IsZero() {
-				end := s.nativeDeadline(r, status.Name, w, opened)
+				end := s.reviewDeadline(j, e, status.Name, summaryOnly)
 				deadline, status.Deadline = &end, &end
 			}
 		} else if !d.StartedAt.IsZero() && (r.early != nil || status.DeadlineRule != "" || !r.returned[status.Name].IsZero()) {
-			if end := s.reviewDeadline(r, status.Name, w); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
+			if end := s.reviewDeadline(j, e, status.Name, ""); deadline == nil || !end.Equal(*deadline) || status.DeadlineRule != "" {
 				deadline, status.Deadline = &end, &end
 			}
 		}
@@ -374,7 +370,6 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 				status.Mode, status.MustAnswer = "optional", false
 				status.Status, status.Reason = "waived", o.reason()+", continuing without it"
 				if needs {
-					cleared = latest(cleared, o.Since)
 					waived = append(waived, status.Name)
 				}
 				continue
@@ -392,19 +387,12 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			status.Status = review.result
 			status.AnsweredHead = p.Head
 			answeredGate = answeredGate || needs
-			if needs { // a late answer does not reopen the next stage
-				at := review.answered
-				if deadline != nil && deadline.Before(at) {
-					at = *deadline
-				}
-				cleared = latest(cleared, at)
-			}
 			continue
 		case needs && w.action == TimeoutSkip && deadline != nil && !now.Before(*deadline):
 			// Retain any handoff and its charge. Only this round's gate is waived.
 			status.Mode = "optional"
 			status.Status, status.Reason = "skipped", "review deadline passed, continuing without this answer"
-			skipped, cleared = true, latest(cleared, *deadline)
+			skipped = true
 			continue
 		case deadline != nil && !now.Before(*deadline):
 			status.Status, status.Reason = "timed_out", "no answer before the round deadline"
@@ -620,7 +608,7 @@ func (s *State) summaryOnlyPrimary(j *Job, e effective, now time.Time) (name str
 		// Until the stand-in is actually skipped, keep its stage open.
 		// A real answer still qualifies after a skip deadline.
 		if w := e.windowFor(other); w.action == TimeoutSkip && !round.Started.IsZero() &&
-			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(round, other, w)) {
+			round.attempts[other].current.answered.IsZero() && !now.Before(s.reviewDeadline(j, e, other, name)) {
 			continue
 		}
 		return name, mode == "required"

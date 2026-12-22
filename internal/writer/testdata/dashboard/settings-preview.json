@@ -1,16 +1,18 @@
 {
   "repositories": [
+    "example/app",
     "example/site"
   ],
-  "pulls": 4,
+  "pulls": 11,
   "asked": [
     {
-      "reviewer": "greptile",
-      "title": "Greptile",
-      "pulls": 4
+      "reviewer": "cubic",
+      "title": "Cubic",
+      "pulls": 5
     }
   ],
-  "stop_waiting": 2,
-  "start_waiting": 0,
-  "text": "1 repository changes. Greptile will be asked about 4 open pull requests. 2 pull requests stop waiting for a reviewer."
+  "stop_waiting": 0,
+  "start_waiting": 1,
+  "deadlines": 1,
+  "text": "2 repositories change. Cubic will be asked about 5 open pull requests. 1 pull request starts waiting for a reviewer. The deadline changes for 1 open pull request."
 }

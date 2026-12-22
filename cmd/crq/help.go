@@ -48,9 +48,9 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
 		{"refresh", "REPO PR", "read it from GitHub now", ""},
 	}},
 	{"SETTINGS", []entry{
-		{"repos", "[add REPO|OWNER/* [options] | remove REPO --reason TEXT]", "what is reviewed", `
+		{"repos", "[add REPO|OWNER/*|* [options] | remove REPO --reason TEXT | inherit REPO|* [OPTIONS]]", "what is reviewed", `
   crq repos add REPO|OWNER/*       again to change an option
-  crq repos add '*' [options]      change it on all of them
+  crq repos add '*' [options]      set it everywhere. An owner's or a repository's own value wins
     --autofix                      a fixer may fix it unattended
     --merge squash|merge|rebase|off
                                    merge pull requests that are done
@@ -60,6 +60,11 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
     --auto-cleanup                 fold finished bot comments into that report
 
 An option stays as it is unless you name it. Turn one off with --autofix=false.
+
+  crq repos inherit REPO [merge,commands]
+                                   give up its own value of these options. Without a list only
+                                   the ones that say the same as the wider value
+  crq repos inherit '*' [OPTIONS]  the same for every repository
 `},
 		{"reviewers", "[REPO | set|clear REPO|* | edit|lift|restore NAME]", "who reviews", `
   crq reviewers [REPO]             the result, the rules behind it, and whose account is out

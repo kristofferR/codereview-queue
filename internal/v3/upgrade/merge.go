@@ -28,22 +28,34 @@ const importedHold = "preserved v2 hold, inspect the frozen export before releas
 func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.Snapshot, error) {
 	out := &v3.Snapshot{
 		Version: v3.JournalVersion, Now: now.UTC(), Filters: set.Filters,
-		Repos: map[string]v3.RepoSettings{}, Renames: maps.Clone(set.Renames), Prior: maps.Clone(hist.Jobs),
+		Repos: map[string]v3.RepoRecord{}, Renames: maps.Clone(set.Renames), Prior: maps.Clone(hist.Jobs),
 		Usage: map[string]int64{}, Until: map[string]time.Time{}, Last: map[string]time.Time{}, Receipts: map[string]v3.Receipt{},
 		Outages: map[string]v3.Outage{}, Returns: map[string]time.Time{}, Answered: maps.Clone(hist.Answered), Noticed: maps.Clone(hist.Noticed),
 	}
 	for key, j := range out.Prior {
 		out.Prior[key] = retried(j, hist.Primary)
 	}
+	// Unattended fixing also needed the writer's own consent. fixes is what
+	// both together allowed.
+	fixes := map[string]bool{}
 	for _, r := range set.Repos {
-		out.Repos[r.Repo] = r
+		out.Repos[r.Repo], fixes[r.Repo] = v3.RepoRecord{Repo: r.Repo}, r.Autofix
+	}
+	if set.KeepRequests {
+		out.Repos[v3.Everywhere] = v3.RepoRecord{Repo: v3.Everywhere, Options: v3.Options{KeepRequests: &set.KeepRequests}}
 	}
 	for _, owner := range set.Owners {
-		out.Repos[owner+"/*"] = v3.RepoSettings{Repo: owner + "/*", Autofix: set.AutofixDefault}
-		for repo, reason := range set.Excluded {
-			if strings.HasPrefix(repo, owner+"/") && v3.ValidRepo(repo) {
-				out.Repos[repo] = v3.RepoSettings{Repo: repo, Removed: true, Reason: reason}
-			}
+		out.Repos[owner+"/*"] = v3.RepoRecord{Repo: owner + "/*", Options: v3.Options{Autofix: &set.AutofixDefault}}
+	}
+	for repo, reason := range set.Excluded {
+		owner, _, _ := strings.Cut(repo, "/")
+		r := v3.RepoRecord{Repo: repo, Removed: true, Reason: reason}
+		on, own := set.OwnAutofix[repo]
+		if own && !on { // it stays off if somebody adds it
+			r.Autofix = new(false)
+		}
+		if v3.ValidRepo(repo) && (slices.Contains(set.Owners, owner) || r.Autofix != nil) {
+			out.Repos[repo] = r
 		}
 	}
 	for _, o := range hist.Outages {
@@ -92,7 +104,7 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			}
 			owner[repo] = src.Name
 			r := out.Repos[repo]
-			r.Repo, r.Autofix = repo, r.Autofix && !slices.Contains(m.AutofixDisabled, repo) && slices.Contains(set.WriterAutofix, repo)
+			r.Repo, fixes[repo] = repo, fixes[repo] && !slices.Contains(m.AutofixDisabled, repo) && slices.Contains(set.WriterAutofix, repo)
 			out.Repos[repo] = r
 		}
 		holdsAccount = holdsAccount || hist.PrimaryOwner == m.FenceID
@@ -190,13 +202,16 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 		}
 	}
 	for _, repo := range set.WriterAutofix {
-		if owner[repo] == "" || !out.Repos[repo].Autofix {
+		if owner[repo] == "" || !fixes[repo] {
 			return nil, fmt.Errorf("--allow-autofix names %s, but no crq-v3 writer could fix there", repo)
 		}
 	}
 	for repo, r := range out.Repos {
-		if !r.Removed {
-			r.KeepRequests = set.KeepRequests
+		owner, _, _ := strings.Cut(repo, "/")
+		covering := out.Repos[owner+"/*"].Autofix
+		_, own := set.OwnAutofix[repo]
+		if inherits := covering != nil && *covering; v3.ValidRepo(repo) && !r.Removed && (own || fixes[repo] != inherits) {
+			r.Autofix = new(fixes[repo])
 			out.Repos[repo] = r
 		}
 	}

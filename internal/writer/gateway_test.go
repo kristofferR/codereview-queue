@@ -90,7 +90,7 @@ func newNative(t *testing.T, dir string, at time.Time, prior map[string]v3.Impor
 	if change != nil {
 		change(&p)
 	}
-	for _, e := range []v3.Event{{Policy: &p}, {Repo: &v3.RepoSettings{Repo: "o/r"}}} {
+	for _, e := range []v3.Event{{Policy: &p}, {Repo: &v3.RepoRecord{Repo: "o/r"}}} {
 		e.At, e.Version = at, v3.JournalVersion
 		if _, err := s.Apply(e); err != nil {
 			t.Fatal(err)

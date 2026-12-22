@@ -24,7 +24,8 @@ crq repos add example/app --commands     # `=false` to turn them off
 crq repos add 'example/*' --commands
 ```
 
-`crq repos add '*' --commands` turns them on for every repository there is.
+`crq repos add '*' --commands` turns them on for every repository that does not
+say otherwise.
 
 Commands come out of the read crq already does of every pull request.
 They run right after a webhook delivery, or at the next `--sweep` without one.

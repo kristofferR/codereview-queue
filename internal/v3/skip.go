@@ -7,6 +7,13 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/dialect"
 )
 
+// Why a filter keeps a pull request out.
+const (
+	SkippedAuthor   = "author is skipped"
+	SkippedByMarker = "carries the skip marker"
+	SkippedLabel    = "carries a skip label"
+)
+
 // Excludes says why a pull request is kept out of review, or nothing.
 func (f Filters) Excludes(author, body string, labels []string) string {
 	same := func(name string) func(string) bool {
@@ -14,13 +21,13 @@ func (f Filters) Excludes(author, body string, labels []string) string {
 	}
 	switch {
 	case slices.ContainsFunc(f.SkipAuthors, same(dialect.NormalizeBotName(strings.ToLower(author)))):
-		return "author is skipped"
+		return SkippedAuthor
 	case CarriesMarker(body, f.SkipMarker):
-		return "carries the skip marker"
+		return SkippedByMarker
 	}
 	for _, label := range labels {
 		if slices.Contains(f.SkipLabels, strings.ToLower(strings.TrimSpace(label))) {
-			return "carries a skip label"
+			return SkippedLabel
 		}
 	}
 	return ""

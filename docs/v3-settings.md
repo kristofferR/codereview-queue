@@ -24,20 +24,38 @@ crq repos remove example/app --reason "archived"
 | `--auto-report`, `--auto-report=false` | keep one [report comment](v3-reports.md#keep-it-up-to-date) on each pull request up to date |
 | `--auto-cleanup`, `--auto-cleanup=false` | [fold finished bot comments](v3-reports.md#fold-away-finished-bot-comments) into that report |
 
-`crq repos add '*' --keep-requests` changes that option on every repository
-and owner there already is.
+`*` sets an option for every repository, also for those you add later:
+
+```sh
+crq repos add '*' --auto-report                # everywhere
+crq repos add 'example/*' --merge squash       # every repository of one owner
+crq repos add example/app --merge off          # and one exception
+crq repos inherit example/app merge            # no exception any more
+```
+
+The nearest value counts: the repository's own, then its owner's, then the one
+for everywhere. `crq repos` shows what applies to each repository, and lists
+under `own` what was set for that repository itself.
+
+`crq repos inherit '*'` lets every repository drop its own values that say the
+same as the wider ones. That changes nothing now, and from then on they follow.
+Do it once if you used crq before a repository could inherit, because every
+option then became the repository's own. `crq repos inherit '*' merge` drops
+all exceptions for one option, also those that differ.
 
 Removing a repository keeps its history and stops new requests. Adding it
-again picks up where it left off.
+again picks up where it left off. Its options do not: what was switched off
+for it stays off, but fixes, merges, commands and reports need your word again.
 
 `repos add 'example/*'` adds every repository of that owner that you
 administer and that is not archived. New ones follow within ten minutes. A
 repository you removed stays out, and `repos remove 'example/*'` only stops
-new ones from being added. The options apply to each one it adds.
+new ones from being added. The others keep the options they had from it.
 
 When GitHub reports a new name for a repository, its settings and rules move
-to that name. One you removed stays removed under its new name, if you follow
-its owner. If you already added the new name, its own settings win.
+to that name. If it went to another owner, it keeps the options it had. One you
+removed stays removed under its new name, if you follow its owner. If you
+already added the new name, its own settings win.
 
 ## Reviewers
 

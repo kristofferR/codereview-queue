@@ -11,7 +11,7 @@ import (
 func mergeJournal(t *testing.T) (*journal, Pull) {
 	t.Helper()
 	j, p := nativeJournal(t)
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Merge: "squash"}},
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("squash")}}},
 		set(Rule{ID: "optional", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"rabbit": {Mode: "optional"}}}),
 		Event{Pull: &p, Snapshot: true, Reviews: reviewed(p)})
 	return j, p
@@ -37,8 +37,8 @@ func TestMergeNeedsMoreThanDone(t *testing.T) {
 		want    string
 	}{
 		"ready":            {},
-		"not opted in":     {event: func(Pull) Event { return Event{Repo: &RepoSettings{Repo: "o/r"}} }, want: "has not chosen"},
-		"other method":     {event: func(Pull) Event { return Event{Repo: &RepoSettings{Repo: "o/r", Merge: "rebase"}} }, want: "has not chosen"},
+		"not opted in":     {event: func(Pull) Event { return Event{Repo: &RepoRecord{Repo: "o/r"}} }, want: "has not chosen"},
+		"other method":     {event: func(Pull) Event { return Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("rebase")}}} }, want: "has not chosen"},
 		"draft":            {pull: func(p *Pull) { p.Draft = true }, want: "draft"},
 		"closed":           {pull: func(p *Pull) { p.Closed = true }, want: "closed"},
 		"excluded":         {pull: func(p *Pull) { p.SkipReason = "has a skip label" }, want: "skip label"},
@@ -161,7 +161,7 @@ func TestMergeReservationOwnsTheCommitUntilSettled(t *testing.T) {
 	// Whatever was reserved may already be on its way, so nobody is told that
 	// a hold worked, and nobody starts fixing a commit that may be merged.
 	j.refuses(Event{Hold: &Hold{Target: p.Target, Reason: "stop"}}, "cannot stop it")
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r"}}, "being merged")
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/r"}}, "being merged")
 	bug := reviewed(p, Review{Request: Request{p.Target, "rabbit"}, Result: "findings", Observed: j.s.Now,
 		Findings: []Finding{{ID: "one", Title: "bug", Head: p.Head}}})
 	j.record(Event{Pull: &p, Snapshot: true, Reviews: bug})
@@ -207,11 +207,11 @@ func TestOnlyAJournalWithSettingsMerges(t *testing.T) {
 	m, p := dispatchFixture()
 	j := &journal{t: t, s: New()}
 	j.record(Event{Import: &m}, Event{Pull: &p, Snapshot: true})
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Merge: "squash"}}, "migrate it")
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("squash")}}}, "migrate it")
 	merge := mergeOf(p)
 	j.refuses(Event{Merge: &merge}, "has not chosen")
 	native, _ := nativeJournal(t)
-	native.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Merge: "fast"}}, "merge, squash or rebase")
+	native.refuses(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("fast")}}}, "merge, squash or rebase")
 	if native.s.Check(Event{At: native.s.Now, Version: 20, Merge: &merge}) == nil {
 		t.Fatal("an older journal version admitted a merge")
 	}

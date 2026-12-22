@@ -482,6 +482,20 @@ func (p Policy) Choices(pull Pull, now time.Time) []Choice {
 	return out
 }
 
+// Window is how long a reviewer has on a pull request like this one, and what
+// happens then.
+func (p Policy) Window(pull Pull, now time.Time) (Duration, TimeoutAction) {
+	e := p.resolve(pull, now)
+	return e.window.duration, e.window.action
+}
+
+// WindowFor is the same for one reviewer, which can have its own.
+func (p Policy) WindowFor(pull Pull, name string, now time.Time) (Duration, TimeoutAction) {
+	e := p.resolve(pull, now)
+	w := e.windowFor(name)
+	return w.duration, w.action
+}
+
 // UnconfiguredOSS excludes even scoped and explicitly disabled reviewers.
 // Discovery knows the repository, not which of its PRs a rule will match.
 func (p Policy) UnconfiguredOSS(repo string, now time.Time) map[string]*Eligibility {

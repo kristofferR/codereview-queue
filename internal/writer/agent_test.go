@@ -664,7 +664,7 @@ func TestAgentWorksInARenamedRepository(t *testing.T) {
 	f := newAgentWriter(t, true, nil)
 	fixtureGit(t, "remote", "set-url", "origin", "git@github.com:O/Old.git")
 	cli(t, f.dir, "status")
-	f.seed(v3.Event{Repo: &v3.RepoSettings{Repo: "o/old"}})
+	f.seed(v3.Event{Repo: &v3.RepoRecord{Repo: "o/old"}})
 	f.seed(v3.Event{RuleEdit: &v3.RuleEdit{ID: "review", Set: &v3.Rule{ID: "review", Scope: v3.Scope{Repo: "o/old"}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}})
 	f.seed(v3.Event{Rename: &v3.Rename{From: "o/old", To: "o/r"}})
 	f.p.Merge, f.p.Reason = "fix", "CI failed: test"

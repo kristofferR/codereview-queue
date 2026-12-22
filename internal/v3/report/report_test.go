@@ -297,7 +297,7 @@ func TestPlanWaitsForCompletePublishedArchive(t *testing.T) {
 	for i, name := range []string{"one", "two"} {
 		seen = append(seen, v3.Review{Request: v3.Request{Target: target, Reviewer: name}, CommentID: int64(i + 1), Result: "clean", Body: "Archived", Observed: s.Now})
 	}
-	for _, e := range []v3.Event{{Policy: &policy}, {Repo: &v3.RepoSettings{Repo: target.Repo, AutoReport: true}},
+	for _, e := range []v3.Event{{Policy: &policy}, {Repo: &v3.RepoRecord{Repo: target.Repo, Options: v3.Options{AutoReport: new(true)}}},
 		{Pull: &v3.Pull{Target: target, Merge: "ready"}, Snapshot: true, Reviews: seen}} {
 		e.Version, native.Now = v3.JournalVersion, s.Now
 		record(t, native, e)

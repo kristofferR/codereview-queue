@@ -11,7 +11,7 @@ import (
 func takesCommands(t *testing.T, m Import) *journal {
 	t.Helper()
 	j := &journal{t: t, s: New()}
-	j.record(Event{Policy: &m.Policy}, Event{Repo: &RepoSettings{Repo: "o/r", Commands: true}})
+	j.record(Event{Policy: &m.Policy}, Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Commands: new(true)}}})
 	return j
 }
 
@@ -86,10 +86,12 @@ func TestPRCommandUsesUpItsComment(t *testing.T) {
 		}
 	}
 	// The journal, not a flag on some host, says where commands are allowed.
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r"}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r"}})
 	j.refuses(Event{PRCommand: command(j, p, 43, CommandResume)}, "does not take")
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Commands: true}})
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Commands: true, Removed: true, Reason: "gone"}}, "nothing else")
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Commands: new(true)}}})
+	if gone, err := j.s.Try(Event{Repo: &RepoRecord{Repo: "o/r", Removed: true, Reason: "gone", Options: Options{Commands: new(true)}}}); err != nil || gone.TakesCommands("o/r") {
+		t.Fatal("a removed repository takes commands", err)
+	}
 
 	// A comment is only forgotten once it is too old to run at all.
 	j.at = PRCommandWindow
@@ -557,7 +559,7 @@ func TestStageStaysOpenWhenAnEarlierReviewerRunsAgain(t *testing.T) {
 func TestCommandsAroundAnAutomaticMerge(t *testing.T) {
 	j, p := mergeJournal(t)
 	done := reviewed(p, Review{Request: Request{p.Target, "rabbit"}, Result: "clean", Observed: base.Add(5 * time.Second)})
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Merge: "squash", Commands: true}}, Event{Pull: &p, Snapshot: true, Reviews: done})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("squash"), Commands: new(true)}}}, Event{Pull: &p, Snapshot: true, Reviews: done})
 	if j.s.NextMerge(anyPull, j.s.Now) == nil {
 		t.Fatal("not ready to merge")
 	}

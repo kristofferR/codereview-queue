@@ -222,23 +222,6 @@ func (c *control) current(repo string, pr int) (d v3.Decision, err error) {
 	return d, err
 }
 
-func (c *control) rule(id string, rule *v3.Rule) error {
-	if v3.IsFleetRule(id) && rule != nil {
-		return errors.New("fleet rules follow the fleet record, change reviewers with crq reviewers set")
-	}
-	err := c.whenSent(func(*v3.State, time.Time) (v3.Event, error) {
-		return v3.Event{RuleEdit: &v3.RuleEdit{ID: id, Set: rule}}, nil
-	})
-	// A PR named by an agent may have just opened. Don't wait for the
-	// next discovery sweep. The scheduler enforces its allowlist and budget.
-	if err == nil && rule != nil && c.intake != nil {
-		for _, pr := range rule.Scope.PRs {
-			c.intake.Hint(rule.Scope.Repo, pr)
-		}
-	}
-	return err
-}
-
 func (c *control) offer(name string, take bool, id string) (*v3.Receipt, error) {
 	if id != "" && !take {
 		return nil, errors.New("only take accepts a request id")
@@ -410,22 +393,12 @@ func (c *control) localRoutes() *http.ServeMux {
 		}
 		ack(w, c.policy(p))
 	})
-	mux.HandleFunc("PUT /api/rule", func(w http.ResponseWriter, r *http.Request) {
-		var rule v3.Rule
-		if !decodeRequest(w, r, &rule) {
-			return
-		}
-		ack(w, c.rule(rule.ID, &rule))
-	})
 	mux.HandleFunc("POST /api/rule/preview", func(w http.ResponseWriter, r *http.Request) {
 		var rule v3.Rule
 		if !decodeRequest(w, r, &rule) {
 			return
 		}
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return previewRule(s, now, rule) })
-	})
-	mux.HandleFunc("DELETE /api/rule", func(w http.ResponseWriter, r *http.Request) {
-		ack(w, c.rule(r.URL.Query().Get("id"), nil))
 	})
 	mux.HandleFunc("POST /api/event", func(w http.ResponseWriter, r *http.Request) {
 		var event v3.Event
@@ -435,7 +408,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.ChangeText != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
-			event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {
+			event.Batch != nil || event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}
@@ -542,10 +515,17 @@ const codeHeader = "X-CRQ-Code"
 var errUnknown = errors.New("crq does not know this pull request")
 
 func fail(w http.ResponseWriter, err error) {
-	status := http.StatusBadRequest
-	if errors.Is(err, errUnknown) {
-		status = http.StatusNotFound
-		w.Header().Set(codeHeader, "unknown")
+	status, code := http.StatusBadRequest, ""
+	switch {
+	case errors.Is(err, errUnknown):
+		status, code = http.StatusNotFound, "unknown"
+	case errors.Is(err, errChanged):
+		status, code = http.StatusConflict, "changed"
+	case errors.Is(err, v3.ErrSending):
+		status, code = http.StatusConflict, "sending"
+	}
+	if code != "" {
+		w.Header().Set(codeHeader, code)
 	}
 	http.Error(w, err.Error(), status)
 }

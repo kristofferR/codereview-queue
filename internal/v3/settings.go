@@ -20,32 +20,203 @@ import (
 // reviews them and which accounts can. A journal transferred from v2 keeps
 // following that transfer instead.
 
-// RepoSettings is one repository, or "owner/*" for every repository of an
-// owner, which the writer then adds one by one. An event replaces the whole
-// record.
-type RepoSettings struct {
+// Everywhere names the record whose options apply to every repository.
+const Everywhere = "*"
+
+// RepoRecord is what somebody set for one repository, for "owner/*", which
+// covers every repository of an owner and has the writer add them one by one,
+// or for Everywhere. An event replaces the whole record.
+type RepoRecord struct {
 	Repo string `json:"repo"`
 	// ID is GitHub's own, which survives a rename. Zero is not known yet.
 	ID int64 `json:"id,omitempty"`
-	// Removed keeps the repository's history but asks for nothing more.
+	// Removed keeps the repository's history but asks for nothing more. Its
+	// options are remembered, see Cautious.
 	Removed bool   `json:"removed,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	Options
+}
+
+// Options are a repository's switches. One that is not set comes from its
+// owner's record, then from Everywhere, and is off if nobody set it.
+type Options struct {
+	Autofix      *bool   `json:"autofix,omitempty"`
+	Merge        *string `json:"merge,omitempty"`
+	KeepRequests *bool   `json:"keep_requests,omitempty"`
+	Commands     *bool   `json:"commands,omitempty"`
+	AutoReport   *bool   `json:"auto_report,omitempty"`
+	AutoCleanup  *bool   `json:"auto_cleanup,omitempty"`
+}
+
+// RepoSettings is what applies to one repository now.
+type RepoSettings struct {
+	Repo    string `json:"repo"`
+	ID      int64  `json:"id,omitempty"`
+	Removed bool   `json:"removed,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Switches
+}
+
+type Switches struct {
 	// Autofix lets a worker the writer permits fix it unattended.
-	Autofix bool `json:"autofix,omitempty"`
+	Autofix bool `json:"autofix"`
 	// Merge is how finished pull requests are merged automatically: merge,
 	// squash or rebase. Empty leaves merging to people.
-	Merge string `json:"merge,omitempty"`
+	Merge string `json:"merge"`
 	// KeepRequests leaves this writer's review requests on the pull request
 	// after they are answered. By default it deletes them.
-	KeepRequests bool `json:"keep_requests,omitempty"`
+	KeepRequests bool `json:"keep_requests"`
 	// Commands lets people with write access post /crq commands on its pull
 	// requests.
-	Commands bool `json:"commands,omitempty"`
+	Commands bool `json:"commands"`
 	// AutoReport keeps one report comment per pull request up to date.
-	AutoReport bool `json:"auto_report,omitempty"`
+	AutoReport bool `json:"auto_report"`
 	// AutoCleanup also archives finished bot comments in that report and
-	// then minimizes or deletes them, as each reviewer's cleanup says.
-	AutoCleanup bool `json:"auto_cleanup,omitempty"`
+	// then minimizes or deletes them, as each reviewer's cleanup says. It
+	// does nothing without the report.
+	AutoCleanup bool `json:"auto_cleanup"`
+}
+
+// over puts what o sets on top of w.
+func (o Options) over(w Switches) Switches {
+	put(&w.Autofix, o.Autofix)
+	put(&w.Merge, o.Merge)
+	put(&w.KeepRequests, o.KeepRequests)
+	put(&w.Commands, o.Commands)
+	put(&w.AutoReport, o.AutoReport)
+	put(&w.AutoCleanup, o.AutoCleanup)
+	return w
+}
+
+// With is o, changed by what more sets.
+func (o Options) With(more Options) Options {
+	for _, f := range []struct{ to, from **bool }{{&o.Autofix, &more.Autofix}, {&o.KeepRequests, &more.KeepRequests},
+		{&o.Commands, &more.Commands}, {&o.AutoReport, &more.AutoReport}, {&o.AutoCleanup, &more.AutoCleanup}} {
+		if *f.from != nil {
+			*f.to = *f.from
+		}
+	}
+	if more.Merge != nil {
+		o.Merge = more.Merge
+	}
+	return o
+}
+
+// Cautious keeps only what o holds back. What makes crq act on GitHub has to
+// be asked for again.
+func (o Options) Cautious() Options {
+	off := func(set *bool) bool { return set != nil && !*set }
+	var out Options
+	if off(o.Autofix) {
+		out.Autofix = o.Autofix
+	}
+	if o.Merge != nil && *o.Merge == "" {
+		out.Merge = o.Merge
+	}
+	if o.KeepRequests != nil && *o.KeepRequests { // or they would be deleted
+		out.KeepRequests = o.KeepRequests
+	}
+	if off(o.Commands) {
+		out.Commands = o.Commands
+	}
+	if off(o.AutoReport) {
+		out.AutoReport = o.AutoReport
+	}
+	if off(o.AutoCleanup) {
+		out.AutoCleanup = o.AutoCleanup
+	}
+	return out
+}
+
+// OptionNames are the options as a person names them, in JSON.
+var OptionNames = []string{"autofix", "merge", "keep_requests", "commands", "auto_report", "auto_cleanup"}
+
+// Set names the options o sets itself.
+func (o Options) Set() []string {
+	return slices.DeleteFunc(slices.Clone(OptionNames), func(name string) bool {
+		_, set := o.without(name)
+		return !set
+	})
+}
+
+// without takes one option away, and reports whether it was set.
+func (o Options) without(name string) (Options, bool) {
+	before := o
+	switch name {
+	case "autofix":
+		o.Autofix = nil
+	case "merge":
+		o.Merge = nil
+	case "keep_requests":
+		o.KeepRequests = nil
+	case "commands":
+		o.Commands = nil
+	case "auto_report":
+		o.AutoReport = nil
+	case "auto_cleanup":
+		o.AutoCleanup = nil
+	}
+	return o, o != before
+}
+
+// Inheriting returns repo's record without its own value of the named
+// options. SameOptions stands for every value that says what would apply
+// there without it.
+func (s *State) Inheriting(repo string, names []string) RepoRecord {
+	r := s.repos[repo]
+	if len(names) == 1 && names[0] == SameOptions {
+		names = nil
+		for _, name := range r.Set() {
+			less := r
+			less.Options, _ = r.without(name)
+			if appliesTo(s.withRepo(less), repo) == appliesTo(s.repos, repo) {
+				names = append(names, name)
+			}
+		}
+	}
+	for _, name := range names {
+		r.Options, _ = r.without(name)
+	}
+	return r
+}
+
+const SameOptions = "same"
+
+// asIfActive is what would apply to repo, also if it is removed.
+func asIfActive(records map[string]RepoRecord, repo string) Switches {
+	records = maps.Clone(records)
+	r := records[repo]
+	r.Removed = false
+	records[repo] = r
+	return appliesTo(records, repo).Switches
+}
+
+// keeping returns repo's record with a value of its own for every option that
+// it leaves open and that would not be what it was.
+func (s *State) keeping(repo string, was Switches) RepoRecord {
+	r, now := s.repos[repo], asIfActive(s.repos, repo)
+	all := Options{&was.Autofix, &was.Merge, &was.KeepRequests, &was.Commands, &was.AutoReport, &was.AutoCleanup}
+	for _, name := range OptionNames {
+		if _, set := r.without(name); set {
+			continue
+		}
+		one := all
+		for _, other := range OptionNames {
+			if other != name {
+				one, _ = one.without(other)
+			}
+		}
+		if one.over(now) != now {
+			r.Options = r.With(one)
+		}
+	}
+	return r
+}
+
+func put[T any](field, value *T) {
+	if value != nil {
+		*field = *value
+	}
 }
 
 // ReviewerEdit adds a reviewer or changes how it is asked. Who it is stays
@@ -62,9 +233,40 @@ type Rename struct {
 	To   string `json:"to"`
 }
 
-func (r RepoSettings) everything() bool {
+// covers reports a record for more than one repository.
+func (r RepoRecord) covers() bool {
 	owner, all := strings.CutSuffix(r.Repo, "/*")
-	return all && ValidRepo(owner+"/x")
+	return r.Repo == Everywhere || all && ValidRepo(owner+"/x")
+}
+
+func ownerOf(repo string) string { return repoOwner(repo) + "/*" }
+
+// spelledOut sets every option that is not. Before version 24 a record had no
+// way to leave one open, so one that is missing there means off.
+func (r RepoRecord) spelledOut() RepoRecord {
+	if r.Removed {
+		r.Options = Options{}
+		return r
+	}
+	w := r.over(Switches{})
+	r.Options = Options{&w.Autofix, &w.Merge, &w.KeepRequests, &w.Commands, &w.AutoReport, &w.AutoCleanup}
+	return r
+}
+
+// appliesTo is what records say about repo, from the widest to its own.
+func appliesTo(records map[string]RepoRecord, repo string) RepoSettings {
+	r := records[repo]
+	out := RepoSettings{Repo: repo, ID: r.ID, Removed: r.Removed, Reason: r.Reason}
+	if r.Removed {
+		return out
+	}
+	for _, wider := range []string{Everywhere, ownerOf(repo)} {
+		if wider != repo && !records[wider].Removed {
+			out.Switches = records[wider].over(out.Switches)
+		}
+	}
+	out.Switches = r.over(out.Switches)
+	return out
 }
 
 // Filters keep a pull request out of review wherever it is.
@@ -100,24 +302,24 @@ func (s *State) Repos() []RepoSettings {
 	if !s.Native() {
 		if s.fenced() {
 			for _, repo := range s.Imported.Repos {
-				out = append(out, RepoSettings{Repo: repo, Autofix: s.mayAutofix(repo)})
+				out = append(out, RepoSettings{Repo: repo, Switches: Switches{Autofix: s.mayAutofix(repo)}})
 			}
 		}
 		return out
 	}
 	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
-		if r := s.repos[repo]; !r.Removed && !r.everything() {
-			out = append(out, r)
+		if r := s.repos[repo]; !r.Removed && !r.covers() {
+			out = append(out, appliesTo(s.repos, repo))
 		}
 	}
 	return out
 }
 
 // Owners lists the "owner/*" records whose repositories the writer adds.
-func (s *State) Owners() []RepoSettings {
-	var out []RepoSettings
+func (s *State) Owners() []RepoRecord {
+	var out []RepoRecord
 	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
-		if r := s.repos[repo]; !r.Removed && r.everything() {
+		if r := s.repos[repo]; !r.Removed && r.covers() && repo != Everywhere {
 			out = append(out, r)
 		}
 	}
@@ -125,8 +327,8 @@ func (s *State) Owners() []RepoSettings {
 }
 
 // RemovedRepos lists the repositories this queue used to review.
-func (s *State) RemovedRepos() []RepoSettings {
-	var out []RepoSettings
+func (s *State) RemovedRepos() []RepoRecord {
+	var out []RepoRecord
 	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
 		if r := s.repos[repo]; r.Removed {
 			out = append(out, r)
@@ -138,8 +340,14 @@ func (s *State) RemovedRepos() []RepoSettings {
 // AccountOut reports that reviewer cannot review for repo's owner now.
 func (s *State) AccountOut(reviewer, repo string) bool { return s.outage(reviewer, repo) != nil }
 
-// RepoSettings returns repo's record, including a removed one.
+// RepoSettings returns what applies to repo, also to a removed one.
 func (s *State) RepoSettings(repo string) (RepoSettings, bool) {
+	_, known := s.repos[repo]
+	return appliesTo(s.repos, repo), known
+}
+
+// RepoRecord returns what was set for repo itself.
+func (s *State) RepoRecord(repo string) (RepoRecord, bool) {
 	r, known := s.repos[repo]
 	return r, known
 }
@@ -164,13 +372,15 @@ func (s *State) FixesUnattended(repo string) bool { return !s.live() || s.mayAut
 
 func (s *State) mayAutofix(repo string) bool {
 	if s.Native() {
-		return s.Owns(repo) && s.repos[repo].Autofix
+		return s.Owns(repo) && appliesTo(s.repos, repo).Autofix
 	}
 	return s.Owns(repo) && !slices.Contains(s.Imported.AutofixDisabled, repo)
 }
 
 // TakesCommands reports whether people may steer repo from its pull requests.
-func (s *State) TakesCommands(repo string) bool { return s.Owns(repo) && s.repos[repo].Commands }
+func (s *State) TakesCommands(repo string) bool {
+	return s.Owns(repo) && appliesTo(s.repos, repo).Commands
+}
 
 // prior is what an earlier installation did on this pull request.
 func (s *State) prior(key string) ImportedJob {
@@ -241,20 +451,20 @@ func (s *State) checkSettings(e Event) error {
 	}
 	switch {
 	case e.Repo != nil:
-		r := e.Repo
-		if !ValidRepo(r.Repo) && !r.everything() {
-			return errors.New("use a lowercase owner/repo or owner/*")
+		r := *e.Repo
+		if !ValidRepo(r.Repo) && !r.covers() || r.Repo == Everywhere && e.Version < 24 {
+			return errors.New("use a lowercase owner/repo, owner/* or *")
 		}
-		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Autofix || r.Commands || r.Merge != "" || r.KeepRequests || r.AutoReport || r.AutoCleanup) {
+		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Repo == Everywhere || e.Version < 24 && r.over(Switches{}) != (Switches{})) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
-		if r.Merge != "" && !ValidMergeMethod(r.Merge) {
+		if e.Version < 24 {
+			r = r.spelledOut()
+		}
+		if r.Merge != nil && *r.Merge != "" && !ValidMergeMethod(*r.Merge) {
 			return errors.New("merge pull requests with merge, squash or rebase")
 		}
-		if r.AutoCleanup && !r.AutoReport {
-			return errors.New("auto_cleanup archives comments in the report, so it needs auto_report")
-		}
-		if s.learnsID(*r) {
+		if s.learnsID(r) {
 			return nil
 		}
 		if !s.Native() && len(s.Jobs) > 0 {
@@ -264,7 +474,13 @@ func (s *State) checkSettings(e Event) error {
 		if _, known := s.repos[r.Repo]; r.Removed && !known {
 			return fmt.Errorf("%s is not in the queue", r.Repo)
 		}
-		return s.checkSettled(r.Repo)
+		next := s.withRepo(r)
+		was, now := appliesTo(s.repos, r.Repo), appliesTo(next, r.Repo)
+		dormant := was.AutoCleanup && !was.AutoReport // it did nothing before either
+		if r.AutoCleanup != nil && *r.AutoCleanup && !now.AutoReport && !r.Removed && !dormant {
+			return errors.New("auto_cleanup archives comments in the report, so it needs auto_report")
+		}
+		return s.checkSettled(s.changedBy(next, r.Repo)...)
 	case e.Rename != nil:
 		if _, known := s.repos[e.Rename.From]; !known || !ValidRepo(e.Rename.From) || !ValidRepo(e.Rename.To) {
 			return errors.New("a rename needs a repository in the queue and its new name")
@@ -272,7 +488,7 @@ func (s *State) checkSettings(e Event) error {
 		if e.Rename.From == e.Rename.To {
 			return errors.New("that is its name already")
 		}
-		if err := errors.Join(s.checkSettled(e.Rename.To), s.checkSettled(e.Rename.From)); err != nil {
+		if err := s.checkSettled(e.Rename.To, e.Rename.From); err != nil {
 			return err
 		}
 		_, err := s.renamedJobs(e.Rename.From, e.Rename.To)
@@ -285,7 +501,7 @@ func (s *State) checkSettings(e Event) error {
 		if _, known := s.Policy.Reviewers[e.ReviewerEdit.Name]; !known {
 			return nil // no rule can name it yet
 		}
-		return s.checkSettled("")
+		return s.checkSettledAnywhere()
 	case e.Filters != nil:
 		for _, list := range [][]string{e.Filters.SkipAuthors, e.Filters.SkipLabels} {
 			for i, v := range list {
@@ -299,15 +515,127 @@ func (s *State) checkSettings(e Event) error {
 	return nil
 }
 
+// checkBatch tries the changes on a copy, exactly as Accept will make them. A
+// later one may need an earlier one.
+func (s *State) checkBatch(e Event) error {
+	if e.Version < 24 || len(e.Batch) < 2 {
+		return errors.New("saving settings together needs two changes and journal version 24 or later")
+	}
+	next, err := s.Clone()
+	if err != nil {
+		return err
+	}
+	return next.batch(e, func(change Event) error {
+		if change.Repo == nil && change.RuleEdit == nil && change.ReviewerEdit == nil && change.Filters == nil && change.Outage == nil {
+			return errors.New("only settings can be saved together")
+		}
+		return next.Check(change)
+	})
+}
+
+// batch makes the changes of e, which is one record with one number.
+func (s *State) batch(e Event, check func(Event) error) error {
+	s.Now, s.Seq, s.version = e.At, s.Seq+1, e.Version
+	// Nothing may happen under rules that only hold between two changes: a round
+	// would begin then, or a stage would open.
+	if i := slices.IndexFunc(e.Batch, func(c Event) bool { return c.RuleEdit != nil || c.Outage != nil }); i >= 0 && s.Native() {
+		s.keepStages(e.Batch[i])
+	}
+	s.batching = map[*Job]bool{}
+	defer func() { s.batching = nil }()
+	// An account that is back is asked again if the final rules still want it.
+	accountsLast := func(a, b Event) int {
+		switch {
+		case (a.Outage != nil) == (b.Outage != nil):
+			return 0
+		case a.Outage != nil:
+			return 1
+		}
+		return -1
+	}
+	for _, change := range slices.SortedStableFunc(slices.Values(e.Batch), accountsLast) {
+		if !change.At.IsZero() || change.Version != 0 {
+			return errors.New("a change in a batch has the time and version of the batch")
+		}
+		change.At, change.Version = e.At, e.Version
+		if check != nil {
+			if err := check(change); err != nil {
+				return err
+			}
+		}
+		s.accept(change)
+	}
+	changed := s.batching
+	s.batching = nil
+	for _, key := range s.Keys() {
+		if j := s.Jobs[key]; changed[j] {
+			s.activate(j)
+		}
+	}
+	if s.Native() {
+		s.noteBusy()
+	}
+	return nil
+}
+
+// Try returns what e would lead to at its time, and leaves s alone.
+func (s *State) Try(e Event) (*State, error) {
+	if e.At.Before(s.Now) {
+		e.At = s.Now
+	}
+	e.Version = JournalVersion
+	if err := s.Check(e); err != nil {
+		return nil, err
+	}
+	next, err := s.Clone()
+	if err != nil {
+		return nil, err
+	}
+	next.Accept(e)
+	return next, nil
+}
+
+// SettingsRevision moves with every change a person makes to the settings,
+// so that two of them cannot overwrite each other unseen.
+func (s *State) SettingsRevision() uint64 { return s.settingsRevision }
+
 // learnsID reports a record that only adds GitHub's ID. It changes nothing
 // for the pull requests there.
-func (s *State) learnsID(r RepoSettings) bool {
+func (s *State) learnsID(r RepoRecord) bool {
 	cur, known := s.repos[r.Repo]
 	cur.ID = r.ID
-	return known && cur == r
+	return known && reflect.DeepEqual(cur, r)
+}
+
+func (s *State) withRepo(r RepoRecord) map[string]RepoRecord {
+	next := maps.Clone(s.repos)
+	if next == nil {
+		next = map[string]RepoRecord{}
+	}
+	next[r.Repo] = r
+	return next
+}
+
+// changedBy lists the repositories a new record for name matters to: that one,
+// and those whose own record leaves open what it says.
+func (s *State) changedBy(next map[string]RepoRecord, name string) []string {
+	out := []string{}
+	if ValidRepo(name) {
+		out = append(out, name)
+	}
+	for _, repo := range slices.Sorted(maps.Keys(s.repos)) {
+		if repo != name && ValidRepo(repo) && appliesTo(s.repos, repo) != appliesTo(next, repo) {
+			out = append(out, repo)
+		}
+	}
+	return out
 }
 
 func (s *State) acceptSettings(e Event) {
+	if e.Repo != nil && s.version < 24 {
+		r := e.Repo.spelledOut()
+		e.Repo = &r
+	}
 	switch {
 	case e.Repo != nil && s.learnsID(*e.Repo):
 		s.repos[e.Repo.Repo] = *e.Repo
@@ -315,14 +643,16 @@ func (s *State) acceptSettings(e Event) {
 		s.rename(e.Rename.From, e.Rename.To)
 	case e.Repo != nil:
 		if !s.Native() {
-			s.repos, s.repoPolicy, s.policyBase = map[string]RepoSettings{}, map[string]uint64{}, s.PolicyRevision
+			s.repos, s.repoPolicy, s.policyBase = map[string]RepoRecord{}, map[string]uint64{}, s.PolicyRevision
 			s.Policy.Rules = slices.Clone(s.Policy.Rules)
 			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
 		}
-		s.repos[e.Repo.Repo] = *e.Repo
+		next := s.withRepo(*e.Repo)
+		changed := s.changedBy(next, e.Repo.Repo)
+		s.repos = next
 		delete(s.renames, e.Repo.Repo) // the name is in use again
 		for _, j := range s.Jobs {
-			if j.Pull.Repo == e.Repo.Repo {
+			if slices.Contains(changed, j.Pull.Repo) {
 				j.Revision = s.Seq
 				s.activate(j)
 			}
@@ -345,14 +675,21 @@ func (s *State) acceptSettings(e Event) {
 // rename leaves nothing under the old name, which another repository may
 // take. What a person already said about the new name wins.
 func (s *State) rename(from, to string) {
-	r := s.repos[from]
+	r, was := s.repos[from], asIfActive(s.repos, from)
 	delete(s.repos, from)
 	if cur, known := s.repos[to]; known {
 		cur.ID = cmp.Or(r.ID, cur.ID)
+		if s.version >= 24 {
+			cur.Options = r.With(cur.Options)
+		}
 		r = cur
 	}
 	r.Repo = to
 	s.repos[to] = r
+	if s.version >= 24 {
+		// Another owner may have other options. Nobody chose those for it.
+		s.repos[to] = s.keeping(to, was)
+	}
 	var rules []Rule
 	for _, rule := range s.Policy.Rules {
 		if rule.Scope.Repo == from {
@@ -578,12 +915,17 @@ func (s *State) repolicy(repo string) {
 var ErrSending = errors.New("settle unconfirmed review dispatch before changing policy")
 
 // checkSettled refuses a policy change under work that cannot notice it:
-// an unattended fix, a pending report or merge, or a request being sent. An empty
-// repo covers all of them.
-func (s *State) checkSettled(repo string) error {
+// an unattended fix, a pending report or merge, or a request being sent.
+func (s *State) checkSettled(repos ...string) error {
+	return s.checkWorkIn(func(repo string) bool { return slices.Contains(repos, repo) })
+}
+
+func (s *State) checkSettledAnywhere() error { return s.checkWorkIn(func(string) bool { return true }) }
+
+func (s *State) checkWorkIn(affected func(repo string) bool) error {
 	for _, key := range s.Keys() {
 		j := s.Jobs[key]
-		if repo != "" && j.Pull.Repo != repo {
+		if !affected(j.Pull.Repo) {
 			continue
 		}
 		if w := j.Work; w != nil && !w.Acknowledged && w.Runner != "manual" {
@@ -596,7 +938,7 @@ func (s *State) checkSettled(repo string) error {
 			return fmt.Errorf("%s is being merged automatically, change policy once it is merged, closed or has a new commit", key)
 		}
 	}
-	return s.checkSending(func(r Request) bool { return repo == "" || r.Repo == repo })
+	return s.checkSending(func(r Request) bool { return affected(r.Repo) })
 }
 
 func (s *State) checkSending(affected func(Request) bool) error {
@@ -646,8 +988,11 @@ func (s Scope) rank() []int {
 }
 
 // place applies an edit to a native policy. A rule keeps its position
-// unless its scope got wider or narrower.
-func (p Policy) place(edit RuleEdit) Policy {
+// unless its scope got wider or narrower. Since version 24 a new deadline for
+// everybody goes before the ones that single reviewers have in the same scope,
+// which it would end otherwise. A list of reviewers stays last, because it
+// replaces what was chosen before it.
+func (p Policy) place(edit RuleEdit, version uint8) Policy {
 	i := p.ruleIndex(edit.ID)
 	if edit.Set == nil || i >= 0 && CompareScopes(p.Rules[i].Scope, edit.Set.Scope) == 0 {
 		return p.edited(edit)
@@ -655,7 +1000,10 @@ func (p Policy) place(edit RuleEdit) Policy {
 	if i >= 0 {
 		p = p.edited(RuleEdit{ID: edit.ID})
 	}
-	at := slices.IndexFunc(p.Rules, func(r Rule) bool { return CompareScopes(r.Scope, edit.Set.Scope) > 0 })
+	forAll := version >= 24 && edit.Set.Deadline != nil && edit.Set.DeadlineFor == "" && len(edit.Set.Reviewers) == 0
+	at := slices.IndexFunc(p.Rules, func(r Rule) bool {
+		return CompareScopes(r.Scope, edit.Set.Scope) > 0 || forAll && r.DeadlineFor != "" && reflect.DeepEqual(r.Scope, edit.Set.Scope)
+	})
 	if at < 0 {
 		at = len(p.Rules)
 	}
@@ -678,7 +1026,7 @@ func (s *State) ruleRepos(edit RuleEdit) map[string]bool {
 
 func (s *State) acceptRule(edit RuleEdit) {
 	repos := s.ruleRepos(edit)
-	s.Policy = s.Policy.place(edit)
+	s.Policy = s.Policy.place(edit, s.version)
 	for _, repo := range slices.Sorted(maps.Keys(repos)) {
 		s.repolicy(repo)
 	}

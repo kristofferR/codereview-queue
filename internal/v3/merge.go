@@ -87,7 +87,7 @@ func (s *State) MergeMethod(repo string) string {
 	if !s.Owns(repo) {
 		return ""
 	}
-	return s.repos[repo].Merge
+	return appliesTo(s.repos, repo).Merge
 }
 
 // NextMerge picks a pull request that is ready to merge, in a repository that

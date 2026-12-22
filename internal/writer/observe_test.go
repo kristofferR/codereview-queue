@@ -256,7 +256,7 @@ func TestWebhookSuspendsAdmissionAndSupersedesOlderReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.rule(rule.ID, &rule); err != nil || c.intake.Status().WebhookPending != 2 {
+	if _, err := c.save(nil, settingsChange{Rule: &rule}); err != nil || c.intake.Status().WebhookPending != 2 {
 		t.Fatalf("named PRs did not get priority reads: %v", err)
 	}
 	handler := c.web("example.test")

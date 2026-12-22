@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
-	"github.com/kristofferR/codereview-queue/internal/v3/dispatch"
 )
 
 // A native writer needs nothing but its own journal. The journal says what
@@ -106,11 +106,28 @@ func (c *control) learnReviewers(known map[string]v3.Reviewer) error {
 	return nil
 }
 
-// repoList is what `repos` shows.
+// repoList is what `repos` shows: what applies to each repository, and which
+// of it was set for that repository itself.
 type repoList struct {
-	Repos   []v3.RepoSettings `json:"repos"`
-	Owners  []v3.RepoSettings `json:"owners,omitempty"`
-	Removed []v3.RepoSettings `json:"removed,omitempty"`
+	Everywhere v3.Options      `json:"everywhere"`
+	Repos      []repoLine      `json:"repos"`
+	Owners     []v3.RepoRecord `json:"owners,omitempty"`
+	Removed    []v3.RepoRecord `json:"removed,omitempty"`
+}
+
+type repoLine struct {
+	v3.RepoSettings
+	Own []string `json:"own,omitempty"`
+}
+
+func listRepos(s *v3.State) repoList {
+	all, _ := s.RepoRecord(v3.Everywhere)
+	out := repoList{Everywhere: all.Options, Repos: []repoLine{}, Owners: s.Owners(), Removed: s.RemovedRepos()}
+	for _, r := range s.Repos() {
+		record, _ := s.RepoRecord(r.Repo)
+		out.Repos = append(out.Repos, repoLine{r, record.Set()})
+	}
+	return out
 }
 
 // reviewerView is what `reviewers` shows: who reviews here, the rules that
@@ -126,122 +143,18 @@ type reviewerView struct {
 	Owners []string             `json:"owners,omitempty"`
 }
 
-// repoPatch adds or removes a repository, or changes only the settings it
-// names.
-type repoPatch struct {
-	Repo         string  `json:"repo"`
-	Removed      bool    `json:"removed,omitempty"`
-	Reason       string  `json:"reason,omitempty"`
-	Autofix      *bool   `json:"autofix,omitempty"`
-	Merge        *string `json:"merge,omitempty"`
-	KeepRequests *bool   `json:"keep_requests,omitempty"`
-	Commands     *bool   `json:"commands,omitempty"`
-	AutoReport   *bool   `json:"auto_report,omitempty"`
-	AutoCleanup  *bool   `json:"auto_cleanup,omitempty"`
-}
-
-func (p repoPatch) apply(r v3.RepoSettings) v3.RepoSettings {
-	switch {
-	case p.Removed:
-		return v3.RepoSettings{Repo: p.Repo, ID: r.ID, Removed: true, Reason: p.Reason}
-	case r.Removed: // whatever has this name now is what the person means
-		r = v3.RepoSettings{}
-	}
-	r.Repo = p.Repo
-	replace(&r.Autofix, p.Autofix)
-	replace(&r.Merge, p.Merge)
-	replace(&r.KeepRequests, p.KeepRequests)
-	replace(&r.Commands, p.Commands)
-	replace(&r.AutoReport, p.AutoReport)
-	replace(&r.AutoCleanup, p.AutoCleanup)
-	return r
-}
-
-// reviewerList is everyone who reviews a repository, or the default.
-type reviewerList struct {
-	Repo      string                  `json:"repo,omitempty"`
-	Reviewers map[string]v3.Selection `json:"reviewers"`
-}
-
-// reviewerPatch changes only the fields it names.
-type reviewerPatch struct {
-	Name      string       `json:"name"`
-	Login     *string      `json:"login,omitempty"`
-	Model     *string      `json:"model,omitempty"`
-	Effort    *string      `json:"effort,omitempty"`
-	Command   *string      `json:"command,omitempty"`
-	Cents     *int64       `json:"cents,omitempty"`
-	Slots     *int         `json:"slots,omitempty"`
-	Interval  *v3.Duration `json:"interval,omitempty"`
-	Lease     *v3.Duration `json:"lease,omitempty"`
-	SelfStart *v3.Duration `json:"self_start,omitempty"`
-	Cleanup   *string      `json:"cleanup,omitempty"`
-}
-
-func (p reviewerPatch) apply(r v3.Reviewer) v3.Reviewer {
-	replace(&r.Login, p.Login)
-	replace(&r.Model, p.Model)
-	replace(&r.Effort, p.Effort)
-	replace(&r.Command, p.Command)
-	replace(&r.Slots, p.Slots)
-	replace(&r.Interval, p.Interval)
-	replace(&r.Lease, p.Lease)
-	replace(&r.SelfStart, p.SelfStart)
-	replace(&r.Cleanup, p.Cleanup)
-	if p.Cents != nil {
-		r.EstimateCents = p.Cents
-	}
-	return r
-}
-
-func replace[T any](field, value *T) {
-	if value != nil {
-		*field = *value
-	}
-}
-
-type accountChange struct {
-	Reviewer string `json:"reviewer"`
-	Owner    string `json:"owner"`
-	Out      bool   `json:"out"`
-	Reason   string `json:"reason,omitempty"`
-}
-
 // settingsRoutes serves a native journal's settings on the private socket.
+// Every write takes the revision of the settings somebody looked at, as
+// ?revision=N, and is refused if they have changed since.
 func (c *control) settingsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/repos", func(w http.ResponseWriter, r *http.Request) {
-		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) {
-			return repoList{Repos: append([]v3.RepoSettings{}, s.Repos()...), Owners: s.Owners(), Removed: s.RemovedRepos()}, nil
-		})
+		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return listRepos(s), nil })
 	})
-	mux.HandleFunc("PUT /api/repos", func(w http.ResponseWriter, r *http.Request) {
-		var in repoPatch
-		if !decodeRequest(w, r, &in) {
-			return
-		}
-		err := c.setRepos(in)
-		if err == nil && strings.HasSuffix(in.Repo, "/*") && !in.Removed {
-			select { // look for its repositories now, not at the next round
-			case c.adopt <- struct{}{}:
-			default:
-			}
-		}
-		ack(w, err)
-	})
+	mux.HandleFunc("PUT /api/repos", saving(c, func(in repoPatch) settingsChange { return settingsChange{Repo: &in} }))
 	mux.HandleFunc("GET /api/filters", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, _ time.Time) (any, error) { return s.Filters(), nil })
 	})
-	mux.HandleFunc("PUT /api/filters", func(w http.ResponseWriter, r *http.Request) {
-		var in v3.Filters
-		if !decodeRequest(w, r, &in) {
-			return
-		}
-		err := c.setting(func(*v3.State, time.Time) (v3.Event, error) { return v3.Event{Filters: &in}, nil })
-		if err == nil && c.intake != nil {
-			c.intake.Resweep()
-		}
-		ack(w, err)
-	})
+	mux.HandleFunc("PUT /api/filters", saving(c, func(in v3.Filters) settingsChange { return settingsChange{Filters: &in} }))
 	mux.HandleFunc("GET /api/reviewers", func(w http.ResponseWriter, r *http.Request) {
 		repo := strings.ToLower(r.URL.Query().Get("repo"))
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
@@ -264,101 +177,39 @@ func (c *control) settingsRoutes(mux *http.ServeMux) {
 			return view, nil
 		})
 	})
-	mux.HandleFunc("PUT /api/reviewers", func(w http.ResponseWriter, r *http.Request) {
-		var in reviewerPatch
-		if decodeRequest(w, r, &in) {
-			ack(w, c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-				set := in.apply(s.Policy.Reviewers[in.Name])
-				if set.Command != "" && !dispatch.SupportsCommand(set) {
-					return v3.Event{}, fmt.Errorf("crq knows no such request for %s, and would never send it", in.Name)
-				}
-				return v3.Event{ReviewerEdit: &v3.ReviewerEdit{Name: in.Name, Set: set}}, nil
-			}))
-		}
+	mux.HandleFunc("PUT /api/reviewers", saving(c, func(in reviewerPatch) settingsChange { return settingsChange{Reviewer: &in} }))
+	mux.HandleFunc("POST /api/reviewers", saving(c, func(in reviewerList) settingsChange {
+		in.keepDeadline = true
+		return settingsChange{Reviewers: &in}
+	}))
+	mux.HandleFunc("DELETE /api/reviewers", func(w http.ResponseWriter, r *http.Request) {
+		repo := cmp.Or(strings.ToLower(r.URL.Query().Get("repo")), v3.Everywhere)
+		_, err := c.save(revisionOf(r), settingsChange{ClearReviewers: repo})
+		ack(w, err)
 	})
-	mux.HandleFunc("POST /api/reviewers", func(w http.ResponseWriter, r *http.Request) {
-		var in reviewerList
+	mux.HandleFunc("PUT /api/accounts", saving(c, func(in accountChange) settingsChange { return settingsChange{Account: &in} }))
+	mux.HandleFunc("PUT /api/rule", saving(c, func(in v3.Rule) settingsChange { return settingsChange{Rule: &in} }))
+	mux.HandleFunc("DELETE /api/rule", func(w http.ResponseWriter, r *http.Request) {
+		_, err := c.save(revisionOf(r), settingsChange{RemoveRule: r.URL.Query().Get("id")})
+		ack(w, err)
+	})
+	mux.HandleFunc("POST /api/settings/preview", func(w http.ResponseWriter, r *http.Request) {
+		var in settingsChanges
 		if !decodeRequest(w, r, &in) {
 			return
 		}
-		ack(w, c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			rule := v3.Rule{ID: v3.ReviewersRuleID(in.Repo), Scope: v3.Scope{Repo: in.Repo}}
-			if i := slices.IndexFunc(s.Policy.Rules, func(r v3.Rule) bool { return r.ID == rule.ID }); i >= 0 {
-				if !sameJSON(s.Policy.Rules[i].Scope, rule.Scope) {
-					return v3.Event{}, fmt.Errorf("rule %s covers something else, remove it first", rule.ID)
-				}
-				rule = s.Policy.Rules[i] // a deadline someone put on it stays
-			}
-			rule.Reviewers, rule.Only = in.Reviewers, true
-			return v3.Event{RuleEdit: &v3.RuleEdit{ID: rule.ID, Set: &rule}}, nil
-		}))
+		var view previewView
+		var err error
+		c.store.Read(func(s *v3.State) { view, err = c.preview(s, time.Now().UTC(), revisionOf(r), in.Changes) })
+		respond(w, view, err)
 	})
-	mux.HandleFunc("DELETE /api/reviewers", func(w http.ResponseWriter, r *http.Request) {
-		repo := strings.ToLower(r.URL.Query().Get("repo"))
-		id := v3.ReviewersRuleID(repo)
-		ack(w, c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			if !s.Native() && s.Imported != nil {
-				return v3.Event{}, errors.New("this writer follows the fleet record, use crq reviewers")
-			}
-			i := slices.IndexFunc(s.Policy.Rules, func(r v3.Rule) bool { return r.ID == id && r.Only })
-			if i < 0 {
-				return v3.Event{}, errors.New("no reviewers are set there")
-			}
-			r := s.Policy.Rules[i]
-			if !sameJSON(r, v3.Rule{ID: id, Scope: v3.Scope{Repo: repo}, Reviewers: r.Reviewers, Only: true}) {
-				return v3.Event{}, fmt.Errorf("that list also holds other settings, use rule remove %s", id)
-			}
-			return v3.Event{RuleEdit: &v3.RuleEdit{ID: id}}, nil
-		}))
-	})
-	mux.HandleFunc("PUT /api/accounts", func(w http.ResponseWriter, r *http.Request) {
-		var in accountChange
-		if decodeRequest(w, r, &in) {
-			ack(w, c.setAccount(in))
+	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		var in settingsChanges
+		if !decodeRequest(w, r, &in) {
+			return
 		}
-	})
-}
-
-// setRepos changes one repository, or the named options of everything that is
-// reviewed. One that refuses does not keep the others from changing.
-func (c *control) setRepos(in repoPatch) error {
-	if in.Repo != "*" {
-		return c.setRepo(in, false)
-	}
-	if in.Removed || in == (repoPatch{Repo: "*"}) {
-		return errors.New("* changes the options you name, on every repository there is. Add or remove one by its name")
-	}
-	var names []string
-	c.store.Read(func(s *v3.State) {
-		for _, r := range append(s.Repos(), s.Owners()...) {
-			names = append(names, r.Repo)
-		}
-	})
-	var refused error
-	for _, in.Repo = range names {
-		if err := c.setRepo(in, true); err != nil {
-			refused = errors.Join(refused, fmt.Errorf("%s: %w", in.Repo, err))
-		}
-	}
-	return refused
-}
-
-// setRepo changes one repository. With existing it neither adds one nor
-// brings back one that was removed meanwhile.
-func (c *control) setRepo(in repoPatch, existing bool) error {
-	return c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-		cur, known := s.RepoSettings(in.Repo)
-		if existing && (!known || cur.Removed) {
-			return v3.Event{}, errUnchanged
-		}
-		set := in.apply(cur)
-		if known && cur == set {
-			return v3.Event{}, errUnchanged
-		}
-		if set.ID == 0 && !cur.Removed && c.intake != nil {
-			set.ID = c.intake.Status().Repositories[in.Repo].ID // removing it drops the scan that knows
-		}
-		return v3.Event{Repo: &set}, nil
+		revision, err := c.save(revisionOf(r), in.Changes...)
+		respond(w, map[string]any{"accepted": err == nil, "revision": revision}, err)
 	})
 }
 
@@ -411,39 +262,4 @@ func (c *control) applySettings() error {
 		}
 	})
 	return c.intake.SetRepos(repos)
-}
-
-// setAccount records a person's word that a reviewer's account is out, or
-// works again. An answer from the reviewer brings it back as well.
-func (c *control) setAccount(in accountChange) error {
-	return c.setting(func(s *v3.State, now time.Time) (v3.Event, error) {
-		if !s.Native() {
-			return v3.Event{}, errors.New("this writer follows the fleet record, use crq reviewers lift or restore")
-		}
-		var owners []string
-		for _, r := range s.Repos() {
-			owner, _, _ := strings.Cut(r.Repo, "/")
-			owners = append(owners, owner)
-		}
-		slices.Sort(owners)
-		owners = slices.Compact(owners)
-		if in.Owner == "" && len(owners) == 1 {
-			in.Owner = owners[0]
-		}
-		if !slices.Contains(owners, in.Owner) {
-			return v3.Event{}, fmt.Errorf("name the account with --account, one of %s", strings.Join(owners, ", "))
-		}
-		_, out := s.Outages()[in.Reviewer+"/"+in.Owner]
-		switch {
-		case out == in.Out:
-			return v3.Event{}, errUnchanged
-		case in.Out:
-			means := "marked out by hand"
-			if in.Reason != "" {
-				means += ": " + in.Reason
-			}
-			return v3.Event{Outage: &v3.Outage{Reviewer: in.Reviewer, Owner: in.Owner, Since: now, Manual: true, Means: means}}, nil
-		}
-		return v3.Event{Outage: &v3.Outage{Reviewer: in.Reviewer, Owner: in.Owner, Back: now}}, nil
-	})
 }

@@ -112,7 +112,12 @@ func newEvening(t *testing.T) *evening {
 	q.clock(18, 0)
 	day, none := v3.Duration(12*time.Hour), v3.Duration(time.Hour)
 	q.do(v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}})
-	for _, r := range []v3.RepoSettings{{Repo: "example/app"}, {Repo: "example/site", Merge: "squash"}} {
+	for _, r := range []v3.RepoRecord{
+		{Repo: v3.Everywhere, Options: v3.Options{Commands: new(true)}},
+		{Repo: "example/*", Options: v3.Options{}},
+		{Repo: "example/app"}, {Repo: "example/site", Options: v3.Options{Merge: new("squash")}},
+		{Repo: "example/old"}, {Repo: "example/old", Removed: true, Reason: "archived"},
+	} {
 		q.do(v3.Event{Repo: &r})
 	}
 	for _, r := range []v3.Rule{
@@ -249,6 +254,16 @@ func TestBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 	example(t, "pr.json", page)
+
+	example(t, "settings.json", c.settingsView(q.s, q.at))
+	preview, err := c.preview(q.s, q.at, new(q.s.SettingsRevision()), []settingsChange{
+		{Reviewers: &reviewerList{Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}, "coderabbit": {Mode: "off"}, "cubic": {Mode: "required"}}}},
+		{RemoveRule: "large"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	example(t, "settings-preview.json", preview)
 }
 
 func TestBoardRoutes(t *testing.T) {
@@ -292,7 +307,7 @@ func TestAReviewerIsOutOnlyWhereItIsOut(t *testing.T) {
 	if got := state(); got != "out" {
 		t.Fatal(got)
 	}
-	q.do(v3.Event{Repo: &v3.RepoSettings{Repo: "other/app"}})
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "other/app"}})
 	if got := state(); got != "ready" {
 		t.Fatal("one account speaks for all:", got)
 	}

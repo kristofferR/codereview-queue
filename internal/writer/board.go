@@ -20,6 +20,7 @@ import (
 type boardView struct {
 	Now       time.Time      `json:"now"`
 	Revision  uint64         `json:"revision"`
+	Settings  uint64         `json:"settings_revision"`
 	Host      string         `json:"host"`
 	Counts    map[string]int `json:"counts"`
 	Pulls     []pullRow      `json:"pulls"`
@@ -181,6 +182,9 @@ func (c *control) boardRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/dashboard", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return c.boardView(s, now), nil })
 	})
+	mux.HandleFunc("GET /api/settings", func(w http.ResponseWriter, r *http.Request) {
+		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return c.settingsView(s, now), nil })
+	})
 	mux.HandleFunc("GET /api/pr/{owner}/{name}/{pr}", func(w http.ResponseWriter, r *http.Request) {
 		pr, _ := strconv.Atoi(r.PathValue("pr"))
 		repo := strings.ToLower(r.PathValue("owner") + "/" + r.PathValue("name"))
@@ -192,7 +196,7 @@ func (c *control) boardRoutes(mux *http.ServeMux) {
 
 func (c *control) boardView(s *v3.State, now time.Time) boardView {
 	b := c.board(s, now)
-	view := boardView{Now: now, Revision: s.Seq, Host: c.host, Counts: map[string]int{"open": len(b.all)},
+	view := boardView{Now: now, Revision: s.Seq, Settings: s.SettingsRevision(), Host: c.host, Counts: map[string]int{"open": len(b.all)},
 		Pulls: []pullRow{}, Agents: []agentRow{}, Reviewers: b.reviewers(), Notices: c.notices(b)}
 	for _, turn := range v3.Turns {
 		view.Counts[turn] = 0

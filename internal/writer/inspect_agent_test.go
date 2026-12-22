@@ -20,7 +20,7 @@ func TestAgentInspectionPolicyAndPendingWork(t *testing.T) {
 	rule := v3.Rule{ID: "campaign", OnePass: &once, Reviewers: map[string]v3.Selection{
 		"codex": {Mode: "required", Once: true}, "greptile": {Mode: "required"}, "coderabbit": {Mode: "off"},
 	}}
-	if err := f.c.rule(rule.ID, &rule); err != nil {
+	if _, err := f.c.save(nil, settingsChange{Rule: &rule}); err != nil {
 		t.Fatal(err)
 	}
 	f.p.Prior = map[string]v3.Witness{"codex": {Head: "prior", Observed: time.Now().UTC()}}

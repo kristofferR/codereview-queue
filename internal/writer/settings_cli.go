@@ -60,6 +60,14 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 			return "", "", nil, err
 		}
 		return put(path, in)
+	case cmd == "repos" && sub == "inherit" && (len(args) == 2 || len(args) == 3):
+		in := repoPatch{Repo: strings.ToLower(args[1]), Inherit: []string{v3.SameOptions}}
+		if len(args) == 3 {
+			if in.Inherit = names(strings.ReplaceAll(args[2], "-", "_")); len(in.Inherit) == 0 {
+				return "", "", nil, errors.New("name the options to give up, or none for those that say the same anyway")
+			}
+		}
+		return put(path, in)
 	case cmd == "reviewers" && (sub == "set" || sub == "clear") && len(args) > 1:
 		repo := strings.ToLower(args[1])
 		if repo == "*" {

@@ -1,0 +1,8 @@
+o/adopted autofix=true merge="" keep_requests=false commands=true auto_report=false auto_cleanup=false
+o/r autofix=false merge="" keep_requests=false commands=false auto_report=false auto_cleanup=false
+o/two autofix=false merge="squash" keep_requests=false commands=false auto_report=false auto_cleanup=false
+p/new autofix=false merge="" keep_requests=true commands=false auto_report=false auto_cleanup=false
+p/reports autofix=false merge="" keep_requests=false commands=false auto_report=true auto_cleanup=true
+o/adopted#3 blocked: on hold: waiting [] codex:required
+o/r#1 wait: wait for the owner to report progress [autofix needs a verified and enabled repository, branch and base] codex:required rabbit:optional
+o/two#2 done: required reviews complete and merge gate passed [] codex:required

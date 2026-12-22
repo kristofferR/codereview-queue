@@ -136,6 +136,84 @@ func TestThreadsReplaceTheirCopyInTheSummary(t *testing.T) {
 	}
 }
 
+// Qodo's thread follows its summary by seconds, so a read can see the
+// summary alone. The later thread must still settle the finding by itself.
+func TestSummaryFindingClosesOnlyAfterACompleteRead(t *testing.T) {
+	p := v3.Policy{Reviewers: Reviewers(), Rules: []v3.Rule{{ID: "gate", Reviewers: map[string]v3.Selection{"qodo": {Mode: "required"}}}}}
+	c := gh.IssueComment{ID: 7, Body: string(corpus(t, "v3/qodo-findings.md")), CreatedAt: time.Date(2026, 12, 22, 20, 3, 26, 0, time.UTC)}
+	c.User.Login = p.Reviewers["qodo"].Login
+	target := v3.Target{Repo: "o/r", PR: 1, Head: "728f536129a458a68de82b1697242b50f40afcba"}
+	summary, ok := Comment(p, target, c)
+	if !ok {
+		t.Fatal("missing summary")
+	}
+	id := summary.Findings[0].ID
+	thread := summary
+	thread.CommentID, thread.Observed = 0, c.CreatedAt.Add(3*time.Second)
+	thread.Findings = []v3.Finding{{ID: "thread:1", Title: summary.Findings[0].Title, Path: summary.Findings[0].Path}}
+
+	for _, tc := range []struct {
+		name      string
+		version   uint8
+		summaries []int64
+		ruled     bool
+		left      int
+	}{
+		{"thread took over", v3.JournalVersion, []int64{7}, false, 0},
+		{"comment missing or unreadable", v3.JournalVersion, nil, false, 1},
+		{"another comment", v3.JournalVersion, []int64{70}, false, 1},
+		{"ruled on by a person", v3.JournalVersion, []int64{7}, true, 0},
+		{"older journal", 20, nil, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := v3.New()
+			at := c.CreatedAt
+			apply := func(e v3.Event) {
+				t.Helper()
+				at = at.Add(time.Second)
+				e.At, e.Version = at, tc.version
+				if _, err := s.Apply(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			open := func() []v3.Finding {
+				t.Helper()
+				d, err := s.Why("o/r", 1, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d.Findings
+			}
+			observe := func(threads map[string]bool, reviews ...v3.Review) {
+				t.Helper()
+				pull := v3.Pull{Target: target, Merge: "ready", Threads: threads, Summaries: tc.summaries}
+				apply(v3.Event{Pull: &pull, Snapshot: true, Reviews: Unique(reviews)})
+			}
+			apply(v3.Event{Policy: &p})
+			observe(nil, summary)
+			if got := open(); len(got) != 1 || got[0].ID != id {
+				t.Fatalf("summary alone: %+v", got)
+			}
+			if tc.ruled {
+				apply(v3.Event{Resolve: &v3.Resolution{Target: target, ID: id, Reason: "intended"}})
+			}
+			observe(map[string]bool{"thread:1": false}, summary, thread)
+			if got := open(); len(got) != tc.left+1 {
+				t.Fatalf("summary and thread: %+v", got)
+			}
+			observe(map[string]bool{"thread:1": true}, summary, thread)
+			if got := open(); len(got) != tc.left {
+				t.Fatalf("resolved thread: %+v", got)
+			}
+			if tc.ruled {
+				if observe(map[string]bool{"thread:1": true}, summary); len(open()) != 0 || len(s.Jobs[target.Key()].Resolutions) != 1 {
+					t.Fatal("a finding came back after a person ruled on it")
+				}
+			}
+		})
+	}
+}
+
 func TestCodzeeStatusIsNotCI(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
 	status, app := gh.CheckRun{Name: "codzee-app"}, gh.CheckRun{Name: "codzee-app"}

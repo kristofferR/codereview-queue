@@ -237,8 +237,12 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	summaries := make([]string, len(s.comments.Nodes))
 	for i, c := range s.comments.Nodes {
 		summaries[i] = dialect.V3ReviewedCommit(c.Author.botLogin(), c.Body)
-		if got := dialect.V3CommentReview(c.Author.botLogin(), c.Body); got.Result != "unavailable" {
+		got := dialect.V3CommentReview(c.Author.botLogin(), c.Body)
+		if got.Result == "clean" || got.Result == "findings" {
 			summaries[i] = cmp.Or(summaries[i], got.Head)
+		}
+		if id, err := c.FullDatabaseID.Int64(); err == nil && got.Complete && got.Head == p.Head {
+			p.Summaries = append(p.Summaries, id)
 		}
 		if objectID.MatchString(summaries[i]) {
 			known[summaries[i]] = true

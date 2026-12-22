@@ -57,6 +57,36 @@ func TestGoldenV3CommentReviews(t *testing.T) {
 	}
 }
 
+// A finding that is missing from the list only counts as closed if the whole
+// list could be read.
+func TestV3CommentReviewKnowsWhenTheListIsComplete(t *testing.T) {
+	qodo, codzee := readGolden(t, "v3/qodo-findings.md"), readGolden(t, "v3/codzee-summary.md")
+	row := codzee[strings.Index(codzee, codzeeOpen):]
+	row = row[:strings.Index(row, "\n")+1]
+	threadRow := codzeeOpen + " 🔶 Major | Confirmed | Another | [`a.go:1`](https://github.com/o/r/pull/1#discussion_r1) |\n"
+	for _, tc := range []struct {
+		name, login, body, result string
+		complete                  bool
+	}{
+		{"qodo", QodoLogin, qodo, "findings", true},
+		{"qodo clean", QodoOSSLogin, readGolden(t, "v3/qodo-clean.md"), "clean", true},
+		{"qodo all resolved", QodoOSSLogin, readGolden(t, "v3/qodo-resolved.md"), "clean", true},
+		{"qodo counts more", QodoLogin, strings.Replace(qodo, "Bugs (1)", "Bugs (2)", 1), "findings", false},
+		{"qodo numbering gap", QodoLogin, strings.Replace(qodo, "<summary>  1.", "<summary>  2.", 1), "findings", false},
+		{"qodo skipped", QodoLogin, readGolden(t, "v3/qodo-skipped.md"), "unavailable", false},
+		{"codzee", CodzeeLogin, codzee, "findings", true},
+		{"codzee threads only", CodzeeLogin, strings.Replace(codzee, row, threadRow, 1), "", true},
+		{"codzee nothing open", CodzeeLogin, strings.Replace(codzee, row, "", 1), "", true},
+		{"codzee unreadable row", CodzeeLogin, strings.Replace(codzee, row, row+codzeeOpen+" something new |\n", 1), "findings", false},
+		{"codzee truncated", CodzeeLogin, codzee[:strings.Index(codzee, "- **Reviewed up to")], "", false},
+		{"panto never edits", PantoLogin, readGolden(t, "v3/panto-suggestion.md"), "findings", false},
+	} {
+		if got := V3CommentReview(tc.login, tc.body); got.Result != tc.result || got.Complete != tc.complete {
+			t.Errorf("%s: %+v", tc.name, got)
+		}
+	}
+}
+
 func TestV3QodoRejectsUnreadableVerdicts(t *testing.T) {
 	clean := readGolden(t, "v3/qodo-clean.md")
 	i := strings.Index(clean, "Review updated until")

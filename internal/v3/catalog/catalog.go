@@ -131,7 +131,7 @@ func Comment(policy v3.Policy, target v3.Target, c gh.IssueComment) (v3.Review, 
 
 // published adapts a review that names its exact commit in an issue comment.
 func published(r v3.Review, created time.Time, got dialect.CommentReview) (v3.Review, bool) {
-	if got.Head != r.Head || r.CommentID <= 0 || created.IsZero() || got.Completed.After(r.Observed) {
+	if got.Result == "" || got.Head != r.Head || r.CommentID <= 0 || created.IsZero() || got.Completed.After(r.Observed) {
 		return v3.Review{}, false
 	}
 	// An edit never proves another run. A dated summary keeps the date of its

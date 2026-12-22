@@ -21,11 +21,13 @@ const (
 	codzeeCheckName = "Codzee review"
 	// CodzeeStatus is a legacy commit status that repeats the check's verdict.
 	CodzeeStatus = "codzee-app"
+	codzeeOpen   = "| ⏳ Open |" // one row per open finding
 )
 
 var (
-	codzeeHeadRE = regexp.MustCompile("(?m)^- \\*\\*Reviewed up to:\\*\\* \\[`[0-9a-f]+`\\]\\(https://github\\.com/[^\\s)]+/commits/([0-9a-f]{40})\\)$")
-	codzeeRowRE  = regexp.MustCompile(`(?m)^\| ⏳ Open \| [^|\n]+ \| [^|\n]+ \| (.+) \| \[[^\]\n]+\]` +
+	codzeeHeadRE   = regexp.MustCompile("(?m)^- \\*\\*Reviewed up to:\\*\\* \\[`[0-9a-f]+`\\]\\(https://github\\.com/[^\\s)]+/commits/([0-9a-f]{40})\\)$")
+	codzeeThreadRE = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(codzeeOpen) + `.+#discussion_r\d+\) \|$`)
+	codzeeRowRE    = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(codzeeOpen) + ` [^|\n]+ \| [^|\n]+ \| (.+) \| \[[^\]\n]+\]` +
 		`\(https://github\.com/[^/\s]+/[^/\s]+/blob/[0-9a-f]{40}/([^\s#)]+)#L(\d+)(?:-L\d+)?\) \|$`)
 	codzeeRecentRE = regexp.MustCompile("^Codzee reviewed this commit \\(`[0-9a-f]+`\\) recently\\b")
 )
@@ -38,8 +40,10 @@ func codzeeReview(body string) CommentReview {
 	if !strings.HasPrefix(body, "## Codzee Review — ") || len(heads) != 1 {
 		return CommentReview{}
 	}
-	r := CommentReview{Head: heads[0][1], Result: "findings"}
-	for _, row := range codzeeRowRE.FindAllStringSubmatch(body, -1) {
+	rows := codzeeRowRE.FindAllStringSubmatch(body, -1)
+	r := CommentReview{Head: heads[0][1]}
+	r.Complete = len(rows)+len(codzeeThreadRE.FindAllString(body, -1)) == strings.Count(body, "\n"+codzeeOpen)
+	for _, row := range rows {
 		f := Finding{Title: row[1], Path: row[2]}
 		if path, err := url.PathUnescape(row[2]); err == nil {
 			f.Path = path
@@ -47,8 +51,8 @@ func codzeeReview(body string) CommentReview {
 		f.Line, _ = strconv.Atoi(row[3])
 		r.Findings = append(r.Findings, f)
 	}
-	if len(r.Findings) == 0 {
-		return CommentReview{}
+	if len(r.Findings) > 0 {
+		r.Result = "findings"
 	}
 	return r
 }

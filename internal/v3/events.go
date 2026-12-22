@@ -66,6 +66,9 @@ type Pull struct {
 	// Dated summaries can satisfy a once rule, but must never settle a
 	// command through an unguarded comment creation or completion time.
 	PriorSummaries []ReviewSummary `json:"prior_summaries,omitempty"`
+	// Summary comments that were read in full on this head. A finding that
+	// one of them no longer lists was closed by the bot or got a thread.
+	Summaries []int64 `json:"summaries,omitempty"`
 }
 
 type Witness struct {
@@ -838,6 +841,9 @@ func (s *State) Check(e Event) error {
 				}
 			}
 		}
+		if len(p.Summaries) > 0 && (e.Version < 21 || !e.Snapshot || slices.Min(p.Summaries) < 1) {
+			return fmt.Errorf("summary comments need a GitHub observation and journal version 21 or later")
+		}
 		for _, c := range p.PriorSummaries {
 			if _, known := s.Policy.Reviewers[c.Reviewer]; !known || !nameRE.MatchString(c.Head) || c.Head == p.Head ||
 				e.Version < 3 || !e.Snapshot || c.CommentID < 1 || c.CreatedAt.IsZero() ||
@@ -1075,6 +1081,9 @@ func (s *State) Accept(e Event) uint64 {
 				delete(j.settled, k)
 			}
 		}
+		if e.Version >= 21 && e.Snapshot {
+			j.closeUnlisted(e.Reviews)
+		}
 		if j.Rounds[p.Head] == nil {
 			j.Rounds[p.Head] = s.newRound(j, p.Head)
 		}
@@ -1240,6 +1249,25 @@ func (s *State) confirm(j *Job) {
 		r.attempts[name] = next
 	}
 	s.activate(j)
+}
+
+// A bot edits its summary comment as findings are fixed, dismissed or given
+// a thread. Close what it no longer lists, unless the comment is missing or
+// could not be read in full. An operator's own ruling stays on record.
+func (j *Job) closeUnlisted(reviews []Review) {
+	listed := map[findingKey]bool{}
+	for _, r := range reviews {
+		for _, f := range r.Findings {
+			listed[findingKey{f.Head, f.ID}] = true
+		}
+	}
+	for k := range j.open {
+		if k.head == j.Pull.Head && !listed[k] && slices.ContainsFunc(j.Pull.Summaries, func(id int64) bool {
+			return strings.HasPrefix(k.id, fmt.Sprintf("comment:%d:", id))
+		}) {
+			delete(j.open, k)
+		}
+	}
 }
 
 // SummaryTiming asks for history only when a reused comment spans a

@@ -1133,12 +1133,13 @@ func TestReusedSummaryWitnessesItsLatestRunOnAnEarlierHead(t *testing.T) {
 		return pull, reviews
 	}
 	pull, reviews := observe()
-	if w := pull.Prior["qodo"]; len(reviews) != 0 || w.Head != reviewed || !w.Observed.Equal(run) {
+	if w := pull.Prior["qodo"]; len(reviews) != 0 || len(pull.Summaries) != 0 || w.Head != reviewed || !w.Observed.Equal(run) {
 		t.Fatalf("prior = %+v, reviews = %+v", w, reviews)
 	}
 	p["headRefOid"] = reviewed
 	delete(p, "commits")
-	if pull, reviews = observe(); len(pull.Prior) != 0 || len(reviews) != 1 || reviews[0].Result != "findings" || reviews[0].Unbound {
+	if pull, reviews = observe(); len(pull.Prior) != 0 || len(reviews) != 1 || reviews[0].Result != "findings" || reviews[0].Unbound ||
+		!slices.Equal(pull.Summaries, []int64{7}) {
 		t.Fatalf("current review = %+v, prior = %+v", reviews, pull.Prior)
 	}
 }

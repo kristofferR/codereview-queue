@@ -4,12 +4,15 @@ import "time"
 
 // CommentReview is a finished review that a bot published as an ordinary
 // issue comment naming the full commit it covers. The zero value means the
-// comment states no such result.
+// comment could not be read as one.
 type CommentReview struct {
 	Head      string
-	Result    string    // clean, findings or unavailable
+	Result    string    // clean, findings, unavailable, or empty without a verdict
 	Completed time.Time // the run's own date, rounded down to the minute, or zero
 	Findings  []Finding // only Title, Path and Line are set
+	// Complete says that Findings covers everything the comment calls open.
+	// Only then does a missing finding mean that the bot closed it.
+	Complete bool
 }
 
 // V3CommentReview reads the current result only. Bots edit these comments in

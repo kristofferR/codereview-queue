@@ -40,7 +40,7 @@ func pantoReview(body string) CommentReview {
 		r.Findings = append(r.Findings, f)
 	}
 	if len(r.Findings) == 0 {
-		return CommentReview{}
+		return CommentReview{} // the comment never changes, so nothing to close
 	}
 	return r
 }

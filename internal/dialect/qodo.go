@@ -33,9 +33,9 @@ const (
 var (
 	qodoRunRE = regexp.MustCompile(`(?m)^Review updated until commit <a href="https://github\.com/[^/"\s]+/[^/"\s]+/commit/([0-9a-f]{40})">[0-9a-f]+</a>` +
 		` · ([A-Z][a-z]{2} \d{1,2}, \d{4} \d{2}:\d{2} UTC) <code>([^<\n]+)</code>$`)
-	qodoItemRE  = regexp.MustCompile(`(?m)^<summary> *\d+\. +(.+)</summary>$`)
+	qodoItemRE  = regexp.MustCompile(`(?m)^<summary> *(\d+)\. +(.+)</summary>$`)
 	qodoPlaceRE = regexp.MustCompile(`<code>(?:\[|↗ )([^\[\]<>\s]+)\[R(\d+)(?:-\d+)?\]`)
-	qodoCountRE = regexp.MustCompile(`<code>[^<\n]* \([1-9]\d*\)</code>`)
+	qodoCountRE = regexp.MustCompile(`<code>[^<\n]* \((\d+)\)</code>`)
 	// The inline copy of a finding escapes the period after its number.
 	qodoInlineRE = regexp.MustCompile(`(?m)^(?:<s>)?\d+\\\. +(.+)$`)
 	htmlTagRE    = regexp.MustCompile(`<[^>]+>`)
@@ -65,8 +65,11 @@ func qodoReview(body string) CommentReview {
 		return CommentReview{}
 	}
 	items := qodoItemRE.FindAllStringSubmatchIndex(body, -1)
+	r.Complete = true
 	for i, at := range items {
-		title := body[at[2]:at[3]]
+		// Items are numbered from one. A gap is an item this cannot read.
+		r.Complete = r.Complete && body[at[2]:at[3]] == strconv.Itoa(i+1)
+		title := body[at[4]:at[5]]
 		if strings.HasPrefix(title, "<s>") {
 			continue // resolved, dismissed or outdated
 		}
@@ -81,13 +84,20 @@ func qodoReview(body string) CommentReview {
 		}
 		r.Findings = append(r.Findings, f)
 	}
-	counts, _, _ := strings.Cut(body, "<img ")
+	// Most layouts count the open findings by kind above the first image.
+	header, _, _ := strings.Cut(body, "<img ")
+	if counts := qodoCountRE.FindAllStringSubmatch(header, -1); counts != nil {
+		open := 0
+		for _, m := range counts {
+			n, _ := strconv.Atoi(m[1])
+			open += n
+		}
+		r.Complete = r.Complete && open == len(r.Findings)
+	}
 	switch {
 	case len(r.Findings) > 0:
 		r.Result = "findings"
-	case qodoCountRE.MatchString(counts):
-		return CommentReview{} // an open finding in a layout this cannot read
-	case compact, len(items) > 0, strings.Contains(body, qodoClean):
+	case r.Complete && (compact || len(items) > 0 || strings.Contains(body, qodoClean)):
 		r.Result = "clean"
 	default:
 		return CommentReview{}

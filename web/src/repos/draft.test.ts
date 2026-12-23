@@ -95,7 +95,7 @@ describe("unsaved settings", () => {
     ]);
     expect(changes(from, edit(from, { at: "o/app", follow: "all" }))).toEqual([
       { repo: { repo: "o/app", inherit: ["merge", "commands"] } },
-      { clear_reviewers: "o/app" },
+      { reviewers: { repo: "o/app" } },
     ]);
   });
 
@@ -259,5 +259,12 @@ describe("unsaved settings", () => {
     );
     expect(selected(draft, "o/app", "codex")).toEqual({ ...must, once: true });
     expect(list(from, { at: "o/app", reviewer: "codex", flag: "once", on: false })).toEqual([]);
+  });
+
+  it("gives up a time that is all a repository has of its own", () => {
+    const from = settings([row("o/app", { deadline: "3h0m0s", on_timeout: "skip" })]);
+    expect(changes(from, edit(from, { at: "o/app", time: undefined }))).toEqual([
+      { reviewers: { repo: "o/app" } },
+    ]);
   });
 });

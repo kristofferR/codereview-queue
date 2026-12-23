@@ -198,6 +198,6 @@ describe("the queue", () => {
     const at = (time: string) => pull({ next: { who: "a", what: "ask", at: time } });
     const now = "2026-12-23T00:04:00Z";
     expect(untilNext(now, [at("2026-12-23T00:05:00Z"), at("2026-12-23T00:04:10Z")])).toBe(12_000);
-    expect(untilNext(now, [at("2026-12-23T00:03:00Z"), pull({})])).toBe(false);
+    expect(untilNext(now, [at("2026-12-23T00:03:00Z"), pull({})])).toBe(60_000);
   });
 });

@@ -344,7 +344,6 @@ export type Change =
       };
     }
   | { reviewers: ReviewerList & { repo: string } }
-  | { clear_reviewers: string }
   | { rule: Rule }
   | { remove_rule: string }
   | {

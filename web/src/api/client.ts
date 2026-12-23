@@ -74,24 +74,22 @@ const view = <T>(
 
 const LATER = 2000;
 const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
 
 /**
  * Some answers change with the clock alone, so they are read again just after
- * that. It counts from the time of the answer, so a slow one is read at once.
+ * that, and otherwise every minute, because not everything makes an event. It
+ * counts from the time of the answer, so a slow one is read at once.
  */
 export function untilNext(now: string, pulls: Pull[]) {
   const wait = pulls
     .map((pull) => Date.parse(pull.next?.at ?? "") - Date.parse(now))
     .filter((ms) => ms > 0);
-  return wait.length ? Math.min(Math.min(...wait) + LATER, HOUR) : false;
+  return Math.min(...wait.map((ms) => ms + LATER), MINUTE);
 }
 
 export const queries = {
   dashboard: () =>
-    view<Dashboard>(["dashboard"], "/api/dashboard", ({ now, pulls }) =>
-      Math.min(untilNext(now, pulls) || MINUTE, MINUTE),
-    ),
+    view<Dashboard>(["dashboard"], "/api/dashboard", ({ now, pulls }) => untilNext(now, pulls)),
   pull: (repo: string, pr: number) =>
     view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`, ({ now, pull }) =>
       untilNext(now, [pull]),

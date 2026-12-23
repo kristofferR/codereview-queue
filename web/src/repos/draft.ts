@@ -241,12 +241,13 @@ export function changes(settings: Settings, draft: Draft): Change[] {
       });
     if (inherit.length) out.push({ repo: { repo: at, inherit } });
     if (stable(was.list) !== stable(is.list))
-      out.push(
-        blank(is.list) && at !== EVERYWHERE
-          ? { clear_reviewers: at }
-          : // Without `only` the list is the whole one.
-            { reviewers: { repo: at, only: at === EVERYWHERE, ...is.list } },
-      );
+      out.push({
+        reviewers:
+          blank(is.list) && at !== EVERYWHERE
+            ? { repo: at } // nothing of its own any more
+            : // Without `only` the list is the whole one.
+              { repo: at, only: at === EVERYWHERE, ...is.list },
+      });
   }
   return out;
 }

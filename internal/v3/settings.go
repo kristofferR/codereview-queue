@@ -691,7 +691,14 @@ func (s *State) rename(from, to string) {
 		s.repos[to] = s.keeping(to, was)
 	}
 	var rules []Rule
+	left := map[string]Rule{} // out of the same pull request under both names
 	for _, rule := range s.Policy.Rules {
+		if prs := rule.Scope.PRs; s.version >= 25 && rule.Scope.Repo == from && len(prs) == 1 && rule.ID == WithoutRuleID(from, prs[0]) {
+			if id := WithoutRuleID(to, prs[0]); s.Policy.ruleIndex(id) >= 0 {
+				left[id] = rule
+				continue
+			}
+		}
 		if rule.Scope.Repo == from {
 			rule.Scope.Repo = to
 			if rule.ID == ReviewersRuleID(from) {
@@ -711,8 +718,17 @@ func (s *State) rename(from, to string) {
 				}
 				rule.ID = id
 			}
+			if prs := rule.Scope.PRs; s.version >= 25 && len(prs) == 1 && rule.ID == WithoutRuleID(from, prs[0]) {
+				rule.ID = WithoutRuleID(to, prs[0])
+			}
 		}
 		rules = append(rules, rule)
+	}
+	for i, rule := range rules {
+		if old, both := left[rule.ID]; both {
+			rules[i].Reviewers = maps.Clone(old.Reviewers)
+			maps.Copy(rules[i].Reviewers, rule.Reviewers)
+		}
 	}
 	s.Policy.Rules = rules
 	if s.renames == nil {
@@ -959,6 +975,12 @@ func ReviewersRuleID(repo string) string {
 	return repoRuleID("reviewers-", repo)
 }
 
+// WithoutRuleID names the rule that goes on without a reviewer on one pull
+// request.
+func WithoutRuleID(repo string, pr int) string {
+	return repoRuleID("without-", repo) + "-" + strconv.Itoa(pr)
+}
+
 // CompareScopes orders rules from the widest scope to the narrowest. A rule
 // for one pull request beats one for its label, which beats its repository's,
 // no matter which was added last. A label in one repository beats that label
@@ -1023,6 +1045,9 @@ func (s *State) ruleRepos(edit RuleEdit) map[string]bool {
 	}
 	return repos
 }
+
+// Edited is the policy after edit.
+func (p Policy) Edited(edit RuleEdit) Policy { return p.place(edit, JournalVersion) }
 
 func (s *State) acceptRule(edit RuleEdit) {
 	repos := s.ruleRepos(edit)

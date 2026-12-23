@@ -60,12 +60,13 @@ func (s *State) Plan(now time.Time) map[string][]Planned {
 			continue
 		}
 		d := s.reviewDecision(j, now, used)
-		need := slices.ContainsFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Mode == "required" && r.AnsweredHead == "" })
+		round := j.Rounds[j.Pull.Head]
+		need := round.owed(d.Reviewers)
 		for _, r := range d.Reviewers {
-			named, cfg := j.Rounds[j.Pull.Head].confirmOnly == r.Name, s.Policy.Reviewers[r.Name]
+			named, cfg := round.named(r.Name), s.Policy.Reviewers[r.Name]
 			waits := r.Status == "ready" || r.Status == "cooldown" || r.Status == "capacity"
 			moves := named || d.Action == "review" || d.Action == "fix" || d.Action == "wait"
-			if d.Unverified || !waits || !moves || cfg.Command != "" && !need && !named || cfg.Command == "" && cfg.Model == "" {
+			if d.Unverified || !waits || !moves || cfg.Command != "" && !need && !named || cfg.Command == "" && (cfg.Model == "" || !named && round.closed(d.Reviewers)) {
 				continue
 			}
 			p := Planned{Request: Request{j.Pull.Target, r.Name}, from: latest(now, r.RetryAfter)}

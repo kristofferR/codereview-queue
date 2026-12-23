@@ -15,6 +15,12 @@ type graphQL interface {
 	GraphQL(ctx context.Context, query string, variables map[string]any, out any) error
 }
 
+// graphQLWriter can also post something that must not be there twice.
+type graphQLWriter interface {
+	graphQL
+	GraphQLOnce(ctx context.Context, query string, variables map[string]any, out any) error
+}
+
 type ResolvedThread struct {
 	ThreadID string `json:"thread_id"`
 	Resolved bool   `json:"resolved"`
@@ -52,7 +58,7 @@ func ResolveThreads(ctx context.Context, g graphQL, ids []string) ([]ResolvedThr
 
 // DeclineThreads replies with the reason a finding is not addressed, and
 // closes the thread if resolve is set.
-func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string, resolve bool) ([]DeclinedThread, error) {
+func DeclineThreads(ctx context.Context, g graphQLWriter, ids []string, reason string, resolve bool) ([]DeclinedThread, error) {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return nil, errors.New("a decline reason is required (--reason)")
@@ -69,7 +75,7 @@ func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string,
 				} `json:"comment"`
 			} `json:"addPullRequestReviewThreadReply"`
 		}
-		if err := g.GraphQL(ctx, `mutation($threadId:ID!,$body:String!){
+		if err := g.GraphQLOnce(ctx, `mutation($threadId:ID!,$body:String!){
   addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId, body:$body}) { comment { url } }
 }`, map[string]any{"threadId": id, "body": reason}, &reply); err != nil {
 			return out, err

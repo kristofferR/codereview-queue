@@ -41,6 +41,29 @@
         "since": "2026-12-22T22:04:00Z",
         "findings": 2
       }
+    ],
+    "actions": [
+      {
+        "id": "fix",
+        "unavailable": "No fixer runs on omarchy, so an agent has to do it.",
+        "command": "crq next example/app 104",
+        "prompt": "Take over https://github.com/example/app/pull/104. Check out its branch topic-104, run `crq next example/app 104` there and do what it says, until it reports that the pull request is done."
+      },
+      {
+        "id": "pause"
+      },
+      {
+        "id": "ask",
+        "reviewer": "coderabbit"
+      },
+      {
+        "id": "ask",
+        "reviewer": "codex",
+        "again": true
+      },
+      {
+        "id": "refresh"
+      }
     ]
   },
   "body": {
@@ -61,7 +84,15 @@
       "thread": true,
       "severity": "major",
       "path": "net/retry.go",
-      "line": 214
+      "line": 214,
+      "actions": [
+        {
+          "id": "resolve"
+        },
+        {
+          "id": "decline"
+        }
+      ]
     },
     {
       "id": "thread:T3",
@@ -73,7 +104,15 @@
       "thread": true,
       "severity": "potential",
       "path": "net/retry.go",
-      "line": 230
+      "line": 230,
+      "actions": [
+        {
+          "id": "resolve"
+        },
+        {
+          "id": "decline"
+        }
+      ]
     }
   ],
   "dismissed": [],

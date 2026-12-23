@@ -80,6 +80,7 @@ func Open(ctx context.Context, dir string, o Options, client *gh.GitHub) (_ *Wri
 		}
 	}()
 	c := newControl(store)
+	c.dir, c.merges = dir, make(chan personMerge)
 	store.Read(func(s *v3.State) {
 		if !s.Native() && s.Imported != nil {
 			err = errors.New("this journal still follows 2.x, run crq migrate first")
@@ -152,6 +153,7 @@ func (c *control) pages() http.Handler {
 	if c.intake != nil {
 		mux.Handle("POST /webhook", c.intake.Webhook())
 	}
+	mux.Handle("/api/dashboard/", c.browser())
 	mux.Handle("/", dashboard.Handler())
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

@@ -72,9 +72,33 @@ func (c *control) sendCommands(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-change:
-		case <-time.After(30 * time.Second):
+		case ask := <-c.merges:
+			ask.reply <- c.mergeFor(ctx, ask.merge)
+		case <-time.After(c.nextLook(30 * time.Second)):
 		}
 	}
+}
+
+// nextLook is when the first request that was only told to wait may be tried
+// again, or GitHub may be done with a merge somebody waits for, or longest from
+// now.
+func (c *control) nextLook(longest time.Duration) time.Duration {
+	now := time.Now()
+	c.store.Read(func(s *v3.State) {
+		for _, cmd := range s.Commands() {
+			if cmd.Outcome != nil && cmd.Outcome.RetryAt != nil {
+				if left := cmd.Outcome.RetryAt.Sub(now); left > 0 {
+					longest = min(longest, left)
+				}
+			}
+		}
+		for _, m := range s.PendingMerges() {
+			if m.Status == v3.MergeAccepted && awaited(m, now) {
+				longest = min(longest, max(0, c.mergeNext[m.Key()].Sub(now)))
+			}
+		}
+	})
+	return longest
 }
 
 func (c *control) dispatchOne(parent context.Context, name string) error {

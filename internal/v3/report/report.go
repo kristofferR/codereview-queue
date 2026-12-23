@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -650,4 +652,18 @@ func inline(s string) string {
 // carry forward evidence already published on this pull request.
 func published(r *v3.Review) bool {
 	return r.Handoff == 0 && (r.CommentID > 0 || r.CheckID != "" || Source(r.Target, r.URL) != "")
+}
+
+// Sentence turns one of crq's short reasons into one.
+func Sentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return s
+	}
+	first, size := utf8.DecodeRuneInString(s)
+	s = string(unicode.ToUpper(first)) + s[size:]
+	if !strings.ContainsAny(s[len(s)-1:], ".?!") {
+		s += "."
+	}
+	return s
 }

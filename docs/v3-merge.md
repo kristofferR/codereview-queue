@@ -41,6 +41,15 @@ reads it once more right before sending. The request names the exact
 reviewed commit, tells GitHub not to bypass any rule and is sent once. If
 someone pushes in the meantime, GitHub cancels it.
 
+## Merge from the dashboard
+
+A person can press Merge on any pull request that is `done`, also in a
+repository that did not opt in, and with another method. They see what is
+missing: a reviewer crq went on without, or an optional one that is still at
+it. One that no reviewer has reviewed at all has to be merged on GitHub.
+Everything else in the list above holds for them too, and the merge goes the same
+way: read again, reserved in the journal and sent once.
+
 ## Stacks
 
 Stacks are left to people. GitHub's documentation is not consistent about

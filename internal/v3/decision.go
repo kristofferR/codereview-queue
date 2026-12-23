@@ -198,8 +198,8 @@ func (s *State) Next(name string, now time.Time) *Offer {
 			if !s.mayAsk(j) || cfg.local() && j.Pull.HeadRepo != j.Pull.Repo { // the writer refuses a fork
 				continue
 			}
-			named := round.confirmOnly == name
-			if d := s.reviewDecision(j, now, used); d.Unverified || !named && d.Action != "review" && d.Action != "fix" || !d.ready(name) {
+			named := round.named(name)
+			if d := s.reviewDecision(j, now, used); d.Unverified || !named && (d.Action != "review" && d.Action != "fix" || round.closed(d.Reviewers)) || !d.ready(name) {
 				continue
 			}
 			first = &Offer{Request: Request{Target: j.Pull.Target, Reviewer: name}, ReviewerConfig: cfg}

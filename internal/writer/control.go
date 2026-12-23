@@ -31,6 +31,8 @@ type control struct {
 	mergeNext  map[string]time.Time     // per PR, when the sender looks at its merge again
 	reporting  sync.Map                 // PR key while applying or reconciling an action
 	branches   map[string]*branchLookup // by repository and branch
+	merges     chan personMerge         // for the sender, nil where nothing is sent
+	dir        string                   // of the journal, where a fixer has its locks
 	mu         sync.Mutex
 	changed    chan struct{}
 	// refused holds each reviewer's standing dispatch refusal. It is the
@@ -334,6 +336,7 @@ func (c *control) localRoutes() *http.ServeMux {
 	c.stackRoutes(mux)
 	c.settingsRoutes(mux)
 	c.steeringRoutes(mux)
+	c.actionRoutes(mux)
 	mux.HandleFunc("POST /api/reviewer", func(w http.ResponseWriter, r *http.Request) {
 		var req reviewerIntent
 		if !decodeRequest(w, r, &req) {
@@ -408,7 +411,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.ChangeText != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
-			event.Batch != nil || event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {
+			event.Batch != nil || event.Ask != nil || event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {
 			http.Error(w, "event accepts pull, review, resolve, hold or prioritize without an envelope timestamp", http.StatusBadRequest)
 			return
 		}
@@ -514,9 +517,33 @@ const codeHeader = "X-CRQ-Code"
 
 var errUnknown = errors.New("crq does not know this pull request")
 
+// refusedAction says what a page can do about it.
+type refusedAction struct {
+	status int
+	code   string
+	error
+}
+
+func (r *refusedAction) Unwrap() error { return r.error }
+
+// notNow refuses what was possible or will be, but is not at the moment.
+func notNow(err error) error {
+	var known *refusedAction
+	if errors.As(err, &known) || errors.Is(err, v3.ErrSending) || errors.Is(err, errUnknown) {
+		return err
+	}
+	return &refusedAction{http.StatusConflict, "not_now", err}
+}
+
+// unread refuses because GitHub did not answer.
+func unread(err error) error { return &refusedAction{http.StatusServiceUnavailable, "github", err} }
+
 func fail(w http.ResponseWriter, err error) {
 	status, code := http.StatusBadRequest, ""
+	var known *refusedAction
 	switch {
+	case errors.As(err, &known):
+		status, code = known.status, known.code
 	case errors.Is(err, errUnknown):
 		status, code = http.StatusNotFound, "unknown"
 	case errors.Is(err, errChanged):
@@ -538,5 +565,7 @@ func respond(w http.ResponseWriter, value any, err error) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(value)
+	writeJSON(w, value)
 }
+
+func writeJSON(w io.Writer, value any) { json.NewEncoder(w).Encode(value) }

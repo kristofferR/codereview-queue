@@ -184,6 +184,7 @@ type Event struct {
 	// Batch holds settings that were saved together. They land together or
 	// not at all.
 	Batch []Event `json:"batch,omitempty"`
+	Ask   *Ask    `json:"ask,omitempty"`
 	Pull  *Pull   `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
@@ -239,6 +240,9 @@ type Round struct {
 	ConfirmationAfter time.Time
 	confirmationSeq   uint64
 	confirmOnly       string // the one reviewer asked for a fresh pass, empty means all
+	// again is when a person asked one reviewer once more. Its earlier answers
+	// do not count, and the others' stay.
+	again             map[string]Asked
 	legacyPass        *carriedPass
 	confirmPending    bool
 	repeatedDismissal bool
@@ -257,10 +261,14 @@ type Round struct {
 // for a reviewer that was not asked for one, whose answer still stands.
 func (r *Round) confirmedAfter(name string) time.Time {
 	if r.confirmOnly != "" && r.confirmOnly != name {
-		return time.Time{}
+		return r.again[name].At
 	}
-	return r.ConfirmationAfter
+	return latest(r.ConfirmationAfter, r.again[name].At)
 }
+
+// named reports a reviewer somebody asked for by name. It is asked even if
+// nothing else is owed.
+func (r *Round) named(name string) bool { return r.confirmOnly == name || !r.again[name].At.IsZero() }
 
 // restart gives one reviewer a whole new window.
 func (r *Round) restart(name string, at time.Time) {
@@ -787,7 +795,7 @@ func (s *State) Check(e Event) error {
 	}
 	n := 0
 	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
-		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil,
+		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil, e.Ask != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -868,6 +876,12 @@ func (s *State) Check(e Event) error {
 		return s.checkOutage(*e.Outage, e.Version, e.At)
 	case e.Batch != nil:
 		return s.checkBatch(e)
+	case e.Ask != nil:
+		if e.Version < 25 {
+			return fmt.Errorf("asking one reviewer again needs journal version 25 or later")
+		}
+		_, err := s.CanAsk(e.Ask.Request, e.At)
+		return err
 	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
 		return s.checkSettings(e)
 	case e.RuleEdit != nil:
@@ -1103,6 +1117,8 @@ func (s *State) accept(e Event) {
 		s.acceptPropagation(*e.Propagation)
 	case e.Work != nil:
 		s.acceptWork(*e.Work)
+	case e.Ask != nil:
+		s.acceptAsk(e.Ask.Request)
 	case e.Hold != nil:
 		j := s.Jobs[e.Hold.Key()]
 		if e.Hold.ReconciledV2 {
@@ -1371,6 +1387,8 @@ func (s *State) about(e Event) string {
 		return e.Resolve.Key()
 	case e.Prioritize != nil:
 		return e.Prioritize.Key()
+	case e.Ask != nil:
+		return e.Ask.Key()
 	case e.Hold != nil:
 		return e.Hold.Key()
 	case e.PRCommand != nil:

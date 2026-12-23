@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -25,6 +29,63 @@ func (g *threadGitHub) GraphQL(_ context.Context, query string, vars map[string]
 		reply = `{"node":{"repository":{"nameWithOwner":"p/q","viewerCanAdminister":false}}}`
 	}
 	return json.Unmarshal([]byte(reply), out)
+}
+
+func (g *threadGitHub) GraphQLOnce(ctx context.Context, query string, vars map[string]any, out any) error {
+	return g.GraphQL(ctx, query, vars, out)
+}
+
+// GitHub may have saved a reply whose answer never came.
+func TestAReplyIsSentOnce(t *testing.T) {
+	var replies atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "addPullRequestReviewThreadReply") {
+			replies.Add(1)
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"data":{"node":{"repository":{"nameWithOwner":"o/r","viewerCanAdminister":true}}}}`))
+	}))
+	defer upstream.Close()
+	done, err := DeclineThreads(t.Context(), NewTestClient(upstream.URL, upstream.Client()), []string{"a"}, "intended", true)
+	if !errors.Is(err, ErrReplyUnconfirmed) || len(done) != 0 || replies.Load() != 1 {
+		t.Fatalf("%v after %d replies", err, replies.Load())
+	}
+}
+
+// What a gateway's client has is the gateway's token, which GitHub must not see.
+func TestAReplyThroughAGatewayStaysThere(t *testing.T) {
+	var replies atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		reply := `{"data":{"node":{"repository":{"nameWithOwner":"o/r","viewerCanAdminister":true}}}}`
+		if strings.Contains(string(body), "addPullRequestReviewThreadReply") {
+			replies.Add(1)
+			reply = `{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"u"}}}}`
+		}
+		w.Header().Set("X-CRQ-Gateway", "1")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(reply))
+	}))
+	defer server.Close()
+	client, err := NewGitHubViaServer(server.URL, "server-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.httpClient = &http.Client{Transport: onlyHost(strings.TrimPrefix(server.URL, "http://"))}
+	if _, err := DeclineThreads(t.Context(), client, []string{"a"}, "intended", false); err != nil || replies.Load() != 1 {
+		t.Fatalf("%v, %d replies through the gateway", err, replies.Load())
+	}
+}
+
+type onlyHost string
+
+func (host onlyHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host != string(host) {
+		return nil, errors.New("would have gone to " + r.URL.Host)
+	}
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 func TestDeclineAnswersThenCloses(t *testing.T) {

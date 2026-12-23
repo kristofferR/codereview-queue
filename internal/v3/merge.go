@@ -24,6 +24,9 @@ type Merge struct {
 	Commit  string    `json:"commit,omitempty"`  // on the base, when GitHub named it
 	Reason  string    `json:"reason,omitempty"`
 	RetryAt time.Time `json:"retry_at,omitzero"`
+	// Person says that somebody chose to merge this commit. They may use another
+	// method, and accept what crq itself would not.
+	Person bool `json:"person,omitempty"`
 }
 
 // MergeRecord is the latest automatic merge of a pull request.
@@ -162,6 +165,7 @@ func (s *State) mayMerge(j *Job, m Merge, now time.Time) (time.Time, error) {
 		switch {
 		case j.mergedHead():
 			return time.Time{}, errors.New("already merging this pull request")
+		case m.Person:
 		case last.Head == m.Head && last.Attempts >= mergeAttempts:
 			return time.Time{}, fmt.Errorf("not merged after %d attempts (%s), merge it yourself or push a new commit", last.Attempts, last.Reason)
 		case last.Head == m.Head && now.Before(last.RetryAt):
@@ -180,7 +184,7 @@ func (s *State) mergeable(j *Job, m Merge, now time.Time) (time.Time, error) {
 		return time.Time{}, fmt.Errorf(format, args...)
 	}
 	p := j.Pull
-	if m.Method == "" || m.Method != s.MergeMethod(p.Repo) {
+	if !m.Person && (m.Method == "" || m.Method != s.MergeMethod(p.Repo)) {
 		return never("the repository has not chosen this merge method")
 	}
 	if p.Target != m.Target || !commitRE.MatchString(m.Head) || !j.VerifiedHead() || m.Base != p.BaseBranch {
@@ -194,11 +198,11 @@ func (s *State) mergeable(j *Job, m Merge, now time.Time) (time.Time, error) {
 	case p.SkipReason != "":
 		return never("%s", p.SkipReason)
 	case !p.ManagedHead || p.HeadRepo != p.Repo:
-		return never("only branches in the repository itself merge automatically")
+		return never("it comes from a fork, merge it on GitHub")
 	case p.Stack != "":
 		return never("part of a stack, merge the whole stack with gh stack merge")
 	case p.BaseBranch == "" || p.BaseBranch != p.DefaultBranch:
-		return never("only pull requests into the default branch merge automatically")
+		return never("it does not go into the default branch, merge it on GitHub")
 	}
 	for _, other := range s.Jobs {
 		q := other.Pull
@@ -215,6 +219,12 @@ func (s *State) mergeable(j *Job, m Merge, now time.Time) (time.Time, error) {
 	d := s.evaluate(j, now, s.occupied(now))
 	if d.Action != "done" {
 		return never("not done: %s", d.Reason)
+	}
+	if m.Person { // who sees what is missing
+		if !slices.ContainsFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.AnsweredHead != "" }) {
+			return never("no reviewer has reviewed it, merge it on GitHub if that is fine")
+		}
+		return time.Time{}, nil
 	}
 	return s.mergeReviews(j, d, now)
 }
@@ -240,8 +250,8 @@ func (s *State) mergeReviews(j *Job, d Decision, now time.Time) (time.Time, erro
 		round := j.Rounds[j.Pull.Head]
 		a := round.attempts[r.Name]
 		since := a.requested
-		if since.IsZero() && round.confirmOnly == r.Name {
-			since = round.ConfirmationAfter // someone asked for this one by name
+		if since.IsZero() && round.named(r.Name) {
+			since = round.confirmedAfter(r.Name) // someone asked for this one by name
 		}
 		if a.current.result == "running" {
 			since = a.current.observed
@@ -265,8 +275,8 @@ func (s *State) checkMerge(m Merge, now time.Time, version uint8) error {
 	if version < 21 {
 		return errors.New("automatic merges require journal version 21 or later")
 	}
-	if !ValidMergeMethod(m.Method) {
-		return errors.New("unknown merge method")
+	if !ValidMergeMethod(m.Method) || m.Person && version < 25 {
+		return errors.New("unknown merge method, or a person's merge before journal version 25")
 	}
 	if m.Receipt == 0 {
 		if m.Status != "" || m.Request != "" || m.Commit != "" || m.Reason != "" || !m.RetryAt.IsZero() {
@@ -277,7 +287,7 @@ func (s *State) checkMerge(m Merge, now time.Time, version uint8) error {
 	}
 	j := s.Jobs[m.Key()]
 	if j == nil || !j.merging() || j.merge.Receipt != m.Receipt || j.merge.Target != m.Target ||
-		j.merge.Base != m.Base || j.merge.Method != m.Method {
+		j.merge.Base != m.Base || j.merge.Method != m.Method || j.merge.Person != m.Person {
 		return errors.New("expected the outstanding merge reservation")
 	}
 	none := m.Reason == "" && m.RetryAt.IsZero()

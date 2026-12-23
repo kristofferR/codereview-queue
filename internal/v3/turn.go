@@ -266,14 +266,14 @@ func (s *State) fixTurn(j *Job, d Decision) Turn {
 func (s *State) readyTurn(j *Job, d Decision, now time.Time) Turn {
 	p := d.Pull
 	var clean, settled, without []string
-	since := j.readySince
+	since, policy := j.readySince, s.Policy.resolve(p, now)
 	for _, r := range d.Reviewers {
 		switch {
 		case r.Status == "clean":
 			clean = append(clean, ReviewerTitle(r.Name))
 		case r.Status == "findings":
 			settled = append(settled, ReviewerTitle(r.Name))
-		case r.Status == "skipped" || r.Status == "waived":
+		case (r.Status == "skipped" || r.Status == "waived") && policy.reviewers[r.Name].Mode == "required":
 			without = append(without, ReviewerTitle(r.Name))
 		}
 		if r.Mode == "required" && !since.IsZero() {

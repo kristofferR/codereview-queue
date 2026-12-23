@@ -872,6 +872,28 @@ func TestRenameKeepsWhatWasSpent(t *testing.T) {
 	}
 }
 
+// Going on without a reviewer is about one pull request, whatever its
+// repository is called. The old name can belong to another one by then.
+func TestRenameKeepsWhoWasLeftOut(t *testing.T) {
+	j, p := nativeJournal(t)
+	left := Rule{ID: WithoutRuleID("o/r", p.PR), Scope: Scope{Repo: "o/r", PRs: []int{p.PR}}, Reviewers: map[string]Selection{"cubic": {Mode: "off"}}}
+	j.record(set(left), Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	check := func(names int) {
+		t.Helper()
+		for _, s := range j.both() {
+			i := s.Policy.ruleIndex(WithoutRuleID("o/new", p.PR))
+			if i < 0 || s.Policy.Rules[i].Scope.Repo != "o/new" || s.Policy.ruleIndex(left.ID) >= 0 || len(s.Policy.Rules[i].Reviewers) != names {
+				t.Fatalf("%+v", s.Policy.Rules)
+			}
+		}
+	}
+	check(1)
+	// It was read under both names, and somebody was left out under each.
+	left.Reviewers = map[string]Selection{"rabbit": {Mode: "off"}}
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r"}}, set(left), Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	check(2)
+}
+
 // One pull request was read under both names before the rename was noticed.
 func TestRenameKeepsTheRecordInUse(t *testing.T) {
 	for _, tc := range []struct{ old, now, want string }{

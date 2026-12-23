@@ -99,6 +99,9 @@ type WorkStatus struct {
 	CoversFindings bool      `json:"covers_findings,omitempty"`
 }
 
+// Terminal reports a worker that is done, one way or another.
+func (w Work) Terminal() bool { return w.terminal() }
+
 func (w Work) terminal() bool {
 	return w.Phase == "finished" || w.Phase == "failed" || w.Phase == "canceled"
 }

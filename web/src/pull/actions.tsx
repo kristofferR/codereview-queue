@@ -220,7 +220,8 @@ export function MergeButton({
     mutationFn: (these: typeof now) =>
       write<{ results: MergeResult[] }>("merge", {
         pulls: these.map(({ repo, pr, head }) => ({ repo, pr, head })),
-        method: these.some(({ action }) => !action?.method) ? method : undefined,
+        // The one on screen, also when it is the repository's own.
+        method: these.find(({ action }) => action?.method)?.action?.method ?? method,
       }),
     onSuccess: ({ results }) => {
       const problems = results.filter((r) => r.result !== "merged" && r.result !== "accepted");

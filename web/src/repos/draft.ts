@@ -20,8 +20,7 @@ export const EVERYWHERE = "*";
 export type Edit = { at: Place } & (
   | { reviewer: string; mode: Mode }
   | { reviewer: string; once: boolean }
-  | { deadline: string | undefined }
-  | { late: "skip" | "halt" | undefined }
+  | { time: { deadline: string; late?: "skip" | "halt" } | undefined }
   | { [K in OptionName]: { option: K; value: Options[K] | undefined } }[OptionName]
   | { follow: "all" | "differences" }
 );
@@ -188,16 +187,11 @@ export function apply(draft: Draft, edit: Edit): Draft {
         : edit.value;
     return set({ options: put(from.options, edit.option, value as never) });
   }
-  if ("deadline" in edit) {
-    const { on_timeout } = result(draft, at);
-    const next = put(from.list, "deadline", edit.deadline);
+  if ("time" in edit) {
+    const { deadline: _, on_timeout: __, ...rest } = from.list;
     return set({
-      list: put(next, "on_timeout", edit.deadline === undefined ? undefined : on_timeout),
+      list: list({ ...rest, deadline: edit.time?.deadline, on_timeout: edit.time?.late }),
     });
-  }
-  if ("late" in edit) {
-    const { deadline = "30m0s" } = result(draft, at);
-    return set({ list: put({ ...from.list, deadline }, "on_timeout", edit.late) });
   }
 
   const before = selected(draft, at, edit.reviewer);
@@ -205,16 +199,21 @@ export function apply(draft: Draft, edit: Edit): Draft {
     const next = put(before, "once", edit.once || undefined);
     return set({ list: choose(draft, at, edit.reviewer, next) });
   }
-  const { must_answer: _, ...rest } = before;
   const wide = selected(draft, EVERYWHERE, edit.reviewer);
+  const { must_answer: _, ...rest } = before;
+  const must = wide.mode === "required" ? wide.must_answer : true;
   const next: Selection =
     edit.mode === "off"
       ? OFF
       : edit.mode === before.mode
         ? before
-        : at !== EVERYWHERE && edit.mode === wide.mode
+        : at !== EVERYWHERE && before.mode === "off" && edit.mode === wide.mode
           ? wide
-          : { ...rest, mode: edit.mode, ...(edit.mode === "required" && { must_answer: true }) };
+          : {
+              ...rest,
+              mode: edit.mode,
+              ...(edit.mode === "required" && must && { must_answer: true }),
+            };
   return set({ list: choose(draft, at, edit.reviewer, next) });
 }
 

@@ -286,9 +286,9 @@ const SEVERITY: Record<string, [square: string, word: string]> = {
 };
 
 export function Findings({ pull, findings }: { pull: Pull; findings: Finding[] }) {
-  // The commit belongs to what was on screen when it was opened.
-  const [open, setOpen] = useState<{ id: string; head: string }>();
-  const closing = findings.find((f) => f.id === open?.id);
+  // What was on screen when it was opened is what gets closed.
+  const [open, setOpen] = useState<{ finding: Finding; head: string }>();
+  const live = findings.find((f) => f.id === open?.finding.id);
   if (!findings.length) return <Mute>None open.</Mute>;
   return (
     <>
@@ -298,15 +298,18 @@ export function Findings({ pull, findings }: { pull: Pull; findings: Finding[] }
             key={f.id}
             pull={pull}
             finding={f}
-            onClose={() => setOpen({ id: f.id, head: pull.head })}
+            onClose={() => setOpen({ finding: f, head: pull.head })}
           />
         ))}
       </ul>
-      {open && closing && (
+      {open && live && (
         <CloseFinding
+          key={offer(open.finding)}
           pull={pull}
           head={open.head}
-          finding={closing}
+          finding={open.finding}
+          changed={offer(live) !== offer(open.finding)}
+          onAgain={() => setOpen({ finding: live, head: pull.head })}
           onClose={() => setOpen(undefined)}
         />
       )}
@@ -372,6 +375,9 @@ function FindingRow({
   );
 }
 
+/** What closing it can do, and to what. */
+const offer = (f: Finding) => JSON.stringify([f.id, f.actions, f.also?.map((a) => a.id)]);
+
 const WAYS = [
   ["resolve", "It is fixed", "Resolves the thread on GitHub."],
   [
@@ -387,16 +393,19 @@ function CloseFinding({
   pull,
   head,
   finding,
+  changed,
+  onAgain,
   onClose,
 }: {
   pull: Pull;
   head: string;
   finding: Finding;
+  changed: boolean;
+  onAgain: () => void;
   onClose: () => void;
 }) {
   const ways = WAYS.filter(([id]) => finding.actions?.some((a) => a.id === id));
-  const [chosen, setChosen] = useState<string>();
-  const how = ways.find(([id]) => id === chosen)?.[0] ?? ways[0]?.[0];
+  const [how, setHow] = useState<string | undefined>(ways[0]?.[0]);
   const [reason, setReason] = useState("");
   const at = { repo: pull.repo, pr: pull.pr };
   const also = finding.also ?? [];
@@ -429,7 +438,7 @@ function CloseFinding({
         className="grid gap-4"
         onSubmit={(event) => {
           event.preventDefault();
-          mutation.mutate();
+          if (!changed) mutation.mutate();
         }}
       >
         <fieldset className="grid gap-2">
@@ -441,7 +450,7 @@ function CloseFinding({
                 name="how"
                 className="mt-1 accent-accent"
                 checked={how === id}
-                onChange={() => setChosen(id)}
+                onChange={() => setHow(id)}
               />
               <span>
                 <b className="block font-semibold">{label}</b>
@@ -456,9 +465,16 @@ function CloseFinding({
             <Area required value={reason} onChange={(event) => setReason(event.target.value)} />
           </label>
         )}
-        <Button type="submit" look="primary" disabled={mutation.isPending || !how}>
-          Close it
-        </Button>
+        {changed ? (
+          <p role="alert" className="flex flex-wrap items-center gap-3">
+            It changed while this was open.
+            <Button onClick={onAgain}>Look again</Button>
+          </p>
+        ) : (
+          <Button type="submit" look="primary" disabled={mutation.isPending || !how}>
+            Close it
+          </Button>
+        )}
       </form>
     </Dialog>
   );

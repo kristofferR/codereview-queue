@@ -23,6 +23,7 @@ export function useEditing() {
 
 /** Unsaved work survives a look at another page, but not a reload. */
 let unsaved: Edit[] = [];
+let saving = false;
 
 export function useSettingsDraft(): Editing {
   const { data: settings } = useSuspenseQuery(queries.settings());
@@ -54,15 +55,20 @@ export function useSettingsDraft(): Editing {
 
   const save = useMutation({
     mutationFn: async (sent: Edit[]) => {
-      await saveChanges(settings.revision, pending);
-      return sent;
+      saving = true;
+      return { sent, say: await saveChanges(settings.revision, pending) };
     },
-    onSuccess: (sent) => {
-      // What was changed while it was being saved is still unsaved.
-      replace(unsaved.filter((edit) => !sent.includes(edit)));
+    onSuccess: ({ sent, say }) => {
+      unsaved = unsaved.filter((edit) => !sent.includes(edit));
       say("Saved.");
     },
     onError: complain,
+    onSettled: () => {
+      saving = false;
+      // What was changed meanwhile is compared with what is saved now.
+      const now = client.getQueryData(queries.settings().queryKey) ?? settings;
+      replace(unsaved.reduce<Edit[]>((all, edit) => add(now, all, edit), []));
+    },
   });
   return {
     settings,
@@ -70,17 +76,30 @@ export function useSettingsDraft(): Editing {
     pending,
     saving: save.isPending,
     save: () => save.mutate(kept),
-    edit: (edit: Edit) => replace(add(settings, unsaved, edit)),
+    edit: (edit: Edit) => replace(saving ? [...unsaved, edit] : add(settings, unsaved, edit)),
     discard: () => replace([]),
   };
 }
 
-/** Written, and read again before it counts as done, so the page never shows the old value in between. */
+/**
+ * Written, and read again before it counts as done, so the page never shows the
+ * old value in between. Gives back how to say so.
+ */
 async function saveChanges(revision: number, list: Change[]) {
+  const settings = queries.settings().queryKey;
   try {
-    await write(`settings?revision=${revision}`, { changes: list });
-  } finally {
-    await client.invalidateQueries({ queryKey: ["settings"] });
+    const saved = await write<{ revision?: number }>(`settings?revision=${revision}`, {
+      changes: list,
+    });
+    await client.invalidateQueries({ queryKey: settings });
+    const seen = client.getQueryData(settings)?.revision ?? 0;
+    return seen >= (saved.revision ?? 0)
+      ? say
+      : (text: string) =>
+          complain(`${text} But the page still shows how it was before. Reload it.`);
+  } catch (error) {
+    await client.invalidateQueries({ queryKey: settings });
+    throw error;
   }
 }
 
@@ -89,7 +108,7 @@ export function useWrite(done: string, after?: () => void) {
   const { data: settings } = useSuspenseQuery(queries.settings());
   return useMutation({
     mutationFn: (list: Change[]) => saveChanges(settings.revision, list),
-    onSuccess: () => {
+    onSuccess: (say) => {
       say(done);
       after?.();
     },

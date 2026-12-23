@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { untilNext } from "./api/client";
 import type { Pull, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
 import { details, plain } from "./pull/prose";
@@ -130,5 +131,12 @@ describe("the queue", () => {
     );
     expect(line.map((l) => l.pull.pr)).toEqual([4, 3, 2, 1]);
     expect(line[1].time).toBe("2026-12-23T00:19:00Z");
+  });
+
+  it("is read again just after something is due, by the clock of the answer", () => {
+    const at = (time: string) => pull({ next: { who: "a", what: "ask", at: time } });
+    const now = "2026-12-23T00:04:00Z";
+    expect(untilNext(now, [at("2026-12-23T00:05:00Z"), at("2026-12-23T00:04:10Z")])).toBe(12_000);
+    expect(untilNext(now, [at("2026-12-23T00:03:00Z"), pull({})])).toBe(false);
   });
 });

@@ -19,7 +19,7 @@ import { Filters, Removed, Rules } from "./Extra";
 import { EditingContext, useEditing, useSettingsDraft } from "./edits";
 import { RepoPanel } from "./RepoPanel";
 import { SaveBar } from "./SaveBar";
-import { MERGES, modeWord, onlyRepo, otherRules, TOGGLES } from "./words";
+import { MERGES, modeWord, ruleOver, TOGGLES } from "./words";
 
 const ALWAYS = TOGGLES.slice(0, 4);
 
@@ -215,9 +215,7 @@ function Row({
         // Who reviews is chosen everywhere or per repository, not per owner.
         if (owner) return <td key={reviewer} />;
         // A rule for the whole repository wins over its row here.
-        const ruled = otherRules(settings).find(
-          ({ rule }) => rule.scope.repo === at && onlyRepo(rule) && rule.reviewers?.[reviewer],
-        )?.rule;
+        const ruled = ruleOver(settings, at, (rule) => rule.reviewers?.[reviewer]);
         const s = ruled?.reviewers?.[reviewer] ?? selected(draft, at, reviewer);
         const title = settings.reviewers.find((r) => r.name === reviewer)?.title ?? reviewer;
         return (

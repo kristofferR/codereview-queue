@@ -56,27 +56,30 @@ export async function write<T = { accepted: boolean }>(path: string, body: unkno
 const view = <T>(key: readonly unknown[], path: string) =>
   queryOptions({ queryKey: key, queryFn: ({ signal }) => read<T>(path, signal) });
 
-/** Some answers change with the clock alone, so they are read again just after that. */
-function untilNext(pulls: Pull[] | undefined) {
-  const now = Date.now();
-  const times = (pulls ?? [])
-    .map((pull) => Date.parse(pull.next?.at ?? ""))
-    .filter((at) => at + LATER > now);
-  return times.length ? Math.min(Math.max(Math.min(...times) + LATER - now, 5000), HOUR) : false;
-}
 const LATER = 2000;
 const HOUR = 3_600_000;
+
+/**
+ * Some answers change with the clock alone, so they are read again just after
+ * that. It counts from the time of the answer, so a slow one is read at once.
+ */
+export function untilNext(now: string, pulls: Pull[]) {
+  const wait = pulls
+    .map((pull) => Date.parse(pull.next?.at ?? "") - Date.parse(now))
+    .filter((ms) => ms > 0);
+  return wait.length ? Math.min(Math.min(...wait) + LATER, HOUR) : false;
+}
 
 export const queries = {
   dashboard: () =>
     queryOptions({
       ...view<Dashboard>(["dashboard"], "/api/dashboard"),
-      refetchInterval: ({ state }) => untilNext(state.data?.pulls),
+      refetchInterval: ({ state: { data } }) => (data ? untilNext(data.now, data.pulls) : false),
     }),
   pull: (repo: string, pr: number) =>
     queryOptions({
       ...view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`),
-      refetchInterval: ({ state }) => untilNext(state.data && [state.data.pull]),
+      refetchInterval: ({ state: { data } }) => (data ? untilNext(data.now, [data.pull]) : false),
     }),
   settings: () => view<Settings>(["settings"], "/api/settings"),
   preview: (revision: number, changes: Change[]) =>

@@ -88,3 +88,8 @@ export const otherRules = (settings: Settings) => {
 };
 export const onlyRepo = ({ scope }: Rule) =>
   !scope.prs && !scope.label && !scope.branch && !scope.author && !scope.stack;
+
+/** The rule for a whole repository that wins over what the table sets there. */
+export const ruleOver = (settings: Settings, at: string, says: (rule: Rule) => unknown) =>
+  otherRules(settings).find(({ rule }) => rule.scope.repo === at && onlyRepo(rule) && says(rule))
+    ?.rule;

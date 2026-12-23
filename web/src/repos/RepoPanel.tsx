@@ -17,7 +17,7 @@ import {
 import { RuleDialog, RuleItem } from "./Extra";
 import { useEditing, useWrite } from "./edits";
 import { SaveBar } from "./SaveBar";
-import { DEADLINES, LATE, MERGES, MODES, otherRules, TOGGLES } from "./words";
+import { DEADLINES, LATE, MERGES, MODES, otherRules, ruleOver, TOGGLES } from "./words";
 
 /** Everything about one place, also what has no room in the table. */
 export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
@@ -27,6 +27,11 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
   const owner = at.endsWith("/*");
   const row = settings.repositories.find((r) => r.repo === at);
   const now = result(draft, at);
+  const timeRule = ruleOver(
+    settings,
+    at,
+    (rule) => rule.deadline !== undefined && !rule.deadline_for,
+  );
   const rules = otherRules(settings).filter(({ rule }) => rule.scope.repo === at);
   // Which list one is in stays the same while the panel is open.
   const [used] = useState(() =>
@@ -110,7 +115,10 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
             <Select
               aria-label="Time to answer"
               value={deadline ?? ""}
-              onChange={(event) => edit({ at, deadline: event.target.value || undefined })}
+              onChange={(event) => {
+                const deadline = event.target.value;
+                edit({ at, time: deadline ? { deadline, late: now.on_timeout } : undefined });
+              }}
             >
               <option value="">
                 {wide
@@ -129,7 +137,13 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
               aria-label="When the time is up"
               value={now.on_timeout ?? ""}
               onChange={(event) =>
-                edit({ at, late: (event.target.value || undefined) as "skip" | "halt" | undefined })
+                edit({
+                  at,
+                  time: {
+                    deadline: now.deadline ?? "30m0s",
+                    late: (event.target.value || undefined) as "skip" | "halt" | undefined,
+                  },
+                })
               }
             >
               {LATE.map(([value, words]) => (
@@ -139,6 +153,9 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
               ))}
             </Select>
           </Line>
+          {timeRule && (
+            <p>The rule "{timeRule.id}" below sets another time here, and it wins over this one.</p>
+          )}
           <p className="text-[0.94em] text-mute">
             {now.on_timeout
               ? "The time runs from the start, and waiting in the queue counts."
@@ -220,8 +237,19 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 }
 
 function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) {
-  const { draft, edit } = useEditing();
+  const { settings, draft, edit } = useEditing();
+  const rule = ruleOver(settings, at, ({ reviewers }) => reviewers?.[r.name]);
   const s = selected(draft, at, r.name);
+  const mode = rule?.reviewers?.[r.name]?.mode;
+  if (mode)
+    return (
+      <li className="flex items-center justify-between gap-x-3">
+        {r.title}
+        <Mute>
+          {MODES.find(([value]) => value === mode)?.[1]}, by the rule "{rule.id}" below
+        </Mute>
+      </li>
+    );
   return (
     <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3">
       <Link to="/reviewers" search={{ name: r.name }} className="hover:underline">

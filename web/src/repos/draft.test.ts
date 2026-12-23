@@ -68,8 +68,7 @@ describe("unsaved settings", () => {
       plain,
       { at: "o/app", reviewer: "coderabbit", mode: "required" },
       { at: "o/app", option: "auto_report", value: true },
-      { at: "o/app", deadline: "3h0m0s" },
-      { at: "o/app", late: "skip" },
+      { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } },
     );
     expect(changes(plain, draft)).toEqual([
       { repo: { repo: "o/app", auto_report: true } },
@@ -214,8 +213,9 @@ describe("unsaved settings", () => {
     from.everywhere.on_timeout = "skip";
     expect(result(base(from), "o/app").on_timeout).toBe("skip");
     expect(result(base(from), "o/own").on_timeout).toBeUndefined();
-    // Another time for one repository still ends the same way.
-    expect(changes(from, edit(from, { at: "o/app", deadline: "3h0m0s" }))).toEqual([
+    expect(
+      changes(from, edit(from, { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } })),
+    ).toEqual([
       {
         reviewers: {
           repo: "o/app",
@@ -226,5 +226,26 @@ describe("unsaved settings", () => {
         },
       },
     ]);
+  });
+
+  it("keeps once and the stage of a complete list, also in the mode for everywhere", () => {
+    const from = settings([
+      row("o/own", { only: true, reviewers: { coderabbit: { ...must, once: true, stage: 1 } } }),
+    ]);
+    const draft = edit(from, { at: "o/own", reviewer: "coderabbit", mode: "optional" });
+    expect(selected(draft, "o/own", "coderabbit")).toEqual({
+      mode: "optional",
+      once: true,
+      stage: 1,
+    });
+  });
+
+  it("forgets a time that is set back", () => {
+    const steps: Edit[] = [
+      { at: "o/app", time: { deadline: "3h0m0s" } },
+      { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } },
+      { at: "o/app", time: undefined },
+    ];
+    expect(list(plain, ...steps)).toEqual([]);
   });
 });

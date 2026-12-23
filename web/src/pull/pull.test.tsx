@@ -55,7 +55,7 @@ it("merges what was there at the first click", async () => {
   await waitFor(() => expect(sent).toHaveLength(1));
   expect(sent[0]).toEqual({
     path: "/api/dashboard/merge",
-    body: { pulls: [{ repo: "o/app", pr: 7, head: "aaa" }] },
+    body: { pulls: [{ repo: "o/app", pr: 7, head: "aaa" }], method: "squash" },
   });
 });
 
@@ -98,6 +98,11 @@ it("closes a finding only in a way that is offered, for the commit it was opened
   rerender(page("aaa", "dismiss"));
   await waitFor(() => expect(document.querySelector("dialog")).toBeNull());
   click("Close it");
+  // It must not turn into an answer on GitHub while the reason is written.
+  rerender(page("bbb", "decline"));
+  submit();
+  expect(screen.getByRole("alert").textContent).toContain("It changed");
+  expect(sent).toHaveLength(1);
   rerender(page("bbb", "dismiss"));
   submit();
   await waitFor(() => expect(sent).toHaveLength(2));

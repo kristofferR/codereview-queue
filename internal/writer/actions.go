@@ -76,6 +76,11 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 	if slices.ContainsFunc(row.Reviewers, func(r reviewerState) bool { return r.State == "queued" || r.State == "limited" }) {
 		out = append(out, action{ID: "prioritize"})
 	}
+	if accepts(v3.Event{Cancel: &v3.Cancel{Target: p.Target}}) {
+		out = append(out, action{ID: "cancel"})
+	} else if accepts(v3.Event{Cancel: &v3.Cancel{Target: p.Target, Undo: true}}) {
+		out = append(out, action{ID: "restart"})
+	}
 	left, _ := withoutRule(b.s, p.Target)
 	for _, r := range row.Reviewers {
 		if again, err := b.s.CanAsk(v3.Request{Target: p.Target, Reviewer: r.Name}, b.now); err == nil {
@@ -95,6 +100,9 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 }
 
 func (b *board) mergeAction(d v3.Decision, row pullRow) (action, bool) {
+	if row.Code == "round_cancelled" {
+		return action{ID: "merge", Unavailable: "The review round of this commit was cancelled, so nothing says that it is fine. Restart it, or merge on GitHub."}, true
+	}
 	if d.Action != "done" || row.Reading {
 		return action{}, false
 	}
@@ -105,8 +113,14 @@ func (b *board) mergeAction(d v3.Decision, row pullRow) (action, bool) {
 			return action{}, false
 		}
 		out.Method, out.Unavailable = "", report.Sentence(err.Error())
-		if p.Stack != "" {
-			out.Command = "gh stack merge " + p.Stack + " --squash"
+		if p.Stack != "" { // the command merges all of it
+			if i := slices.IndexFunc(b.all, func(o v3.Decision) bool {
+				return o.Pull.Repo == p.Repo && o.Pull.Stack == p.Stack && o.Action != "done"
+			}); i >= 0 {
+				out.Unavailable += " It has to wait for " + b.all[i].Pull.Key() + ", which is not ready."
+			} else {
+				out.Command = "gh stack merge " + p.Stack + " --squash"
+			}
 		}
 		return out, true
 	}
@@ -478,7 +492,7 @@ func (c *control) release(in releasing) error {
 // browserRoutes are what a page may do. Everything else stays with the
 // command line.
 var browserRoutes = []string{
-	"POST /api/hold", "POST /api/prioritize", "POST /api/refresh", "POST /api/ask", "POST /api/without", "POST /api/dismiss",
+	"POST /api/hold", "POST /api/prioritize", "POST /api/cancel", "POST /api/refresh", "POST /api/ask", "POST /api/without", "POST /api/dismiss",
 	"POST /api/threads", "POST /api/merge", "POST /api/fix", "POST /api/release", "POST /api/settings", "POST /api/settings/preview",
 }
 

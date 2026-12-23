@@ -47,6 +47,7 @@ func (s *State) NextRead(key string, last time.Time) time.Time {
 	}
 	for _, r := range s.reviewDecision(j, last, s.occupied(last)).Reviewers {
 		switch {
+		case j.Rounds[p.Head].isCancelled(): // an answer that still comes can take its time
 		case r.Status == "requested":
 			expected = append(expected, r.RequestedAt)
 		case r.Status == "running":

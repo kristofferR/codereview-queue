@@ -1,6 +1,6 @@
 {
   "now": "2026-12-23T00:25:40Z",
-  "revision": 112,
+  "revision": 116,
   "pull": {
     "key": "example/app#110",
     "repo": "example/app",
@@ -33,7 +33,7 @@
     "agent": {
       "machine": "studio",
       "runner": "codex",
-      "receipt": 110,
+      "receipt": 114,
       "phase": "running",
       "since": "2026-12-23T00:24:00Z",
       "seen": "2026-12-23T00:25:40Z",
@@ -143,7 +143,7 @@
   ],
   "fixes": [
     {
-      "receipt": 110,
+      "receipt": 114,
       "head": "7777777777777777777777777777777777777777",
       "runner": "codex",
       "machine": "studio",
@@ -155,7 +155,7 @@
       "log": true
     },
     {
-      "receipt": 104,
+      "receipt": 108,
       "head": "00000000000000000000000000000000000d4ab2",
       "runner": "codex",
       "machine": "studio",
@@ -168,7 +168,7 @@
       "commit": "7777777777777777777777777777777777777777"
     },
     {
-      "receipt": 99,
+      "receipt": 103,
       "head": "00000000000000000000000000000000000d4ab2",
       "runner": "codex",
       "machine": "studio",
@@ -183,20 +183,20 @@
   ],
   "log": [
     {
-      "seq": 110,
+      "seq": 114,
       "at": "2026-12-23T00:24:00Z",
       "kind": "claimed",
       "text": "crq's fixer on studio started a fix"
     },
     {
-      "seq": 108,
+      "seq": 112,
       "at": "2026-12-23T00:19:00Z",
       "kind": "fixed",
       "level": "ok",
       "text": "crq's fixer on studio pushed a fix"
     },
     {
-      "seq": 108,
+      "seq": 112,
       "at": "2026-12-23T00:19:00Z",
       "kind": "answered",
       "level": "warn",
@@ -204,26 +204,26 @@
       "text": "Codex filed 1 finding"
     },
     {
-      "seq": 104,
+      "seq": 108,
       "at": "2026-12-23T00:15:00Z",
       "kind": "claimed",
       "text": "crq's fixer on studio started a fix"
     },
     {
-      "seq": 102,
+      "seq": 106,
       "at": "2026-12-23T00:09:30Z",
       "kind": "claim_ended",
       "level": "warn",
       "text": "crq's fixer on studio stopped without a fix"
     },
     {
-      "seq": 99,
+      "seq": 103,
       "at": "2026-12-23T00:07:00Z",
       "kind": "claimed",
       "text": "crq's fixer on studio started a fix"
     },
     {
-      "seq": 98,
+      "seq": 102,
       "at": "2026-12-23T00:06:00Z",
       "kind": "opened",
       "text": "crq began to follow it"

@@ -18,6 +18,8 @@ func TestParseReadsOnlyTheFirstLine(t *testing.T) {
 		"/crq stop until $(rm -rf /) is out": "stop",
 		"/crq":                               "",
 		"/crq merge":                         "",
+		"/crq cancel":                        "cancel",
+		"/crq cancel codex":                  "",
 		"/crq review now":                    "",
 		"/crq re-review codex greptile":      "",
 	} {

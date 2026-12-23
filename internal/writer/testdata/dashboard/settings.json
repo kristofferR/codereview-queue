@@ -22,7 +22,7 @@
   "repositories": [
     {
       "repo": "example/app",
-      "open": 10,
+      "open": 11,
       "waiting": 3,
       "own": {
         "options": {}
@@ -157,7 +157,7 @@
         "nobody else is asked",
         "12 hours to answer"
       ],
-      "open": 11,
+      "open": 12,
       "list": true
     },
     {

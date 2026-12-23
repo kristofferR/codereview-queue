@@ -74,6 +74,7 @@ type Decision struct {
 	ConfirmationAfter time.Time         `json:"confirmation_after,omitzero"`
 	OnePass           bool              `json:"one_pass,omitempty"`
 	ReviewedHeads     int               `json:"reviewed_heads"`
+	CancelledAt       time.Time         `json:"cancelled_at,omitzero"` // the review round of this commit
 	MaxReviewRounds   int               `json:"max_review_rounds"`
 	Resolutions       []Resolution      `json:"resolutions,omitempty"`
 	PullUpdatedAt     time.Time         `json:"pull_updated_at"`
@@ -226,9 +227,7 @@ func (d Decision) ready(name string) bool {
 
 func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decision {
 	d := s.evaluate(j, now, used)
-	if s.busyCommand(j.Pull.Target) && !j.Pull.Closed && j.Hold == "" {
-		d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
-	}
+	s.awaitCommand(j, &d)
 	if j.mergedHead() && !j.Pull.Closed {
 		d.Action, d.Reason = "wait", "merging this commit automatically"
 	}
@@ -338,8 +337,8 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	e := s.Policy.resolve(p, now)
 	d := Decision{Sequence: s.Seq, PolicyRevision: s.PolicyFor(p.Repo), Pull: p, Hold: j.Hold, PullUpdatedAt: j.Updated, Priority: r.Priority, Unverified: j.Unverified,
 		ConfirmationAfter: r.ConfirmationAfter, OnePass: e.onePass, Resolutions: j.Resolutions,
-		ReviewedHeads: j.ReviewedHeads,
-		DeadlineRule:  e.window.rule, MatchedRules: e.matched, RecheckAt: e.expires,
+		ReviewedHeads: j.ReviewedHeads, CancelledAt: r.cancelled,
+		DeadlineRule: e.window.rule, MatchedRules: e.matched, RecheckAt: e.expires,
 		Reviewers: make([]ReviewerStatus, 0, len(e.reviewers)), Findings: []Finding{}}
 	for _, rule := range e.budgets {
 		d.Budgets = append(d.Budgets, Budget{Rule: rule.ID, LimitCents: *rule.BudgetCents, SpentCents: s.Usage[rule.ID]})
@@ -450,6 +449,9 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 				deadline, status.Deadline = &end, &end
 			}
 		}
+		if r.isCancelled() { // nobody waits, so nobody is late
+			deadline, status.Deadline, status.NoDeadline = nil, nil, true
+		}
 		if status.Once && r.confirmedAfter(status.Name).IsZero() && a.requested.IsZero() && (review.result == "" || review.result == "failed") {
 			if prior := s.priorAnswer(j, status.Name); prior.Head != "" {
 				status.Status, status.Reason = "answered_once", "once per PR, answered at "+prior.Head
@@ -505,9 +507,11 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			status.Status = "running"
 		case !status.RequestedAt.IsZero() && review.result != "retry":
 			status.Status, status.Reason = "requested", "handoff recorded, awaiting acknowledgement"
-			if needs && review.result == "" && (pendingStage < 0 || pendingStage == status.Stage) {
+			if needs && review.result == "" && (pendingStage < 0 || pendingStage == status.Stage) && !r.isCancelled() {
 				s.checkSilence(j, &d, status, e, now, used[status.Name])
 			}
+		case r.isCancelled():
+			status.Status, status.Reason = "cancelled", roundCancelled
 		case behind:
 			status.Status, status.Reason = "waiting", "earlier stage has not cleared"
 		default:
@@ -565,6 +569,8 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		d.Action, d.Reason = "blocked", "pull request is a draft"
 	case p.SkipReason != "":
 		d.Action, d.Reason = "blocked", p.SkipReason
+	case r.isCancelled() && len(d.Findings) == 0: // before an update of the branch or the stack, which starts a new round
+		d.Action, d.Reason, d.Blame.Code = "blocked", roundCancelled, "round_cancelled"
 	case stale:
 		d.Action, d.Reason = "wait", s.stackWaitReason(p, parents)
 		if heldParent != "" {

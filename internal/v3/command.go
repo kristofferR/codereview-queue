@@ -72,6 +72,14 @@ func (s *State) Commands() []Command {
 	return list
 }
 
+// awaitCommand waits for a request without a known result. After a cancelled
+// round that changes nothing any more.
+func (s *State) awaitCommand(j *Job, d *Decision) {
+	if s.busyCommand(j.Pull.Target) && !j.Pull.Closed && j.Hold == "" && d.CancelledAt.IsZero() {
+		d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
+	}
+}
+
 func (s *State) busyCommand(t Target) bool {
 	for id, req := range s.pending {
 		if req.Target == t {
@@ -199,7 +207,7 @@ func (s *State) mayAsk(j *Job) bool {
 	p := j.Pull
 	if !s.Owns(p.Repo) || p.Closed || p.Draft || p.ObservationOnly || p.SkipReason != "" || p.Behind ||
 		j.Unverified || j.observedHead != p.Head || j.Hold != "" || !commitRE.MatchString(p.Head) || p.HeadRepo == "" ||
-		j.Rounds[p.Head].repeatedDismissal || s.reportFence(p.Key()) != nil || j.mergedHead() {
+		j.Rounds[p.Head].repeatedDismissal || j.Rounds[p.Head].isCancelled() || s.reportFence(p.Key()) != nil || j.mergedHead() {
 		return false
 	}
 	owner := s.workOwner(p)
@@ -402,7 +410,9 @@ func (s *State) acceptDelivery(r *Delivery) {
 		e := s.Policy.resolve(j.Pull, s.Now)
 		deadline = s.nativeLease(req.Reviewer, r.CreatedAt, e.windowFor(req.Reviewer).duration)
 	}
-	s.inFlight[req] = deadline
+	if c.Handoff > round.freed { // or it was on its way then, and holds nobody up now
+		s.inFlight[req] = deadline
+	}
 	a := attempt{handoff: c.Handoff, requested: r.CreatedAt}
 	// A snapshot can arrive while the POST is in flight. Associate only
 	// same-head activity after the command, never manufacture an answer.

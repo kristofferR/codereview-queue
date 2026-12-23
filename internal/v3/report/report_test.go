@@ -197,6 +197,9 @@ func TestReportExplainsMissingReviewers(t *testing.T) {
 	}{
 		{func(d *v3.Decision) { d.Action, d.Hold = "blocked", "private text" }, "**Needs a decision.**\n\n- Reviews are on hold\n"},
 		{func(d *v3.Decision) { d.Action, d.Reviewers[0].Status = "wait", "running" }, "**Review in progress.**\n\n- One is reviewing this commit\n"},
+		{func(d *v3.Decision) {
+			d.Action, d.CancelledAt, d.Reviewers[0].Status = "blocked", time.Now(), "requested"
+		}, "**Needs a decision.**\n\n- The review round of this commit was cancelled\n- One was asked to review this commit\n"},
 		{func(d *v3.Decision) { d.Action, d.Reviewers[0].Status = "advance", "timed_out" }, "- One did not answer before the deadline\n"},
 		{func(d *v3.Decision) {
 			d.Action, d.Reviewers[0].Status, d.Reviewers[0].Mode = "done", "skipped", "optional"
@@ -482,7 +485,7 @@ func TestModelTextOpensWithItsAttribution(t *testing.T) {
 	p, err := Plan(s, live, s.Now)
 	if err != nil || !strings.HasPrefix(p.Body, "> [!NOTE]\n> 🤖 **GPT-6-Astra wrote the description of this change**\n\n"+marker) || p.View == plain.View {
 		t.Fatalf("model text without attribution, %v:\n%.300s", err, p.Body)
-	}	// The person in the settings is named in the same place, and nothing else
+	} // The person in the settings is named in the same place, and nothing else
 	// about the plan depends on it.
 	named := live
 	named.Behalf = "Alex"

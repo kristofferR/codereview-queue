@@ -894,7 +894,7 @@ func (s *State) renamedJobs(from, to string) (*Snapshot, error) {
 	}
 	for _, j := range n.Jobs {
 		known[j.Pull.Key()] = true
-		if j.Hold != "" || j.Work != nil && !j.Work.Acknowledged {
+		if j.Hold != "" || !j.Rounds[j.Pull.Head].Cancelled.IsZero() || j.Work != nil && !j.Work.Acknowledged {
 			used[j.Pull.Key()] = true
 		}
 	}

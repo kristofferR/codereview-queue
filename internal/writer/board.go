@@ -48,6 +48,7 @@ type pullRow struct {
 	Next      *nextStep       `json:"next,omitempty"`
 	Priority  bool            `json:"priority,omitempty"`
 	Hold      *holdRow        `json:"hold,omitempty"`
+	Cancelled time.Time       `json:"cancelled,omitzero"` // the round of this commit
 	Findings  int             `json:"findings"`
 	Problems  []string        `json:"problems"`
 	Agent     *agentClaim     `json:"agent,omitempty"`
@@ -225,6 +226,7 @@ func (b *board) row(d v3.Decision) pullRow {
 		Turn: d.Whose, Reading: j.Unverified, Priority: d.Priority != 0, Findings: len(d.Findings), Problems: problems(d), Agent: claimOf(d.Work),
 		Reviewers: []reviewerState{},
 	}
+	row.Cancelled = d.CancelledAt
 	if j.Hold != "" {
 		row.Hold = &holdRow{Reason: j.Hold, Since: j.HeldAt()}
 	}
@@ -324,6 +326,8 @@ func (b *board) state(d v3.Decision, r v3.ReviewerStatus) reviewerState {
 		}
 	case "waiting":
 		out.State = "queued"
+	case "cancelled":
+		out.State = "idle"
 	default: // observing: crq cannot ask it, or has to look first
 		if out.State = "idle"; r.Mode == "required" {
 			out.State = "awaited"
@@ -545,11 +549,12 @@ type checkRow struct {
 }
 
 type roundRow struct {
-	Commit  string      `json:"commit"`
-	Number  int         `json:"number"`
-	Current bool        `json:"current,omitempty"`
-	Started time.Time   `json:"started,omitzero"`
-	Reviews []reviewRow `json:"reviews"`
+	Commit    string      `json:"commit"`
+	Number    int         `json:"number"`
+	Current   bool        `json:"current,omitempty"`
+	Started   time.Time   `json:"started,omitzero"`
+	Cancelled time.Time   `json:"cancelled,omitzero"`
+	Reviews   []reviewRow `json:"reviews"`
 }
 
 type reviewRow struct {
@@ -615,7 +620,7 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 	}
 	rounds := s.Rounds(key)
 	for i, r := range rounds {
-		row := roundRow{Commit: r.Head, Number: len(rounds) - i, Current: r.Head == p.Head, Started: r.Started, Reviews: []reviewRow{}}
+		row := roundRow{Commit: r.Head, Number: len(rounds) - i, Current: r.Head == p.Head, Started: r.Started, Cancelled: r.Cancelled, Reviews: []reviewRow{}}
 		for _, v := range r.Reviews {
 			row.Reviews = append(row.Reviews, reviewRow{v.Reviewer, v.Asked, v.Began, v.Answered, verdicts[v.Result], v.Findings, report.Source(p.Target, v.URL)})
 		}

@@ -28,6 +28,7 @@ const (
 	CommandExplain  = "explain"
 	CommandStop     = "stop"
 	CommandResume   = "resume"
+	CommandCancel   = "cancel" // from journal version 29 on
 )
 
 // PRCommandWindow is how long after it was written a comment can still run.
@@ -54,12 +55,15 @@ const (
 	RefusedNoAnswer        = "no_answer_yet"
 	RefusedCannotAsk       = "cannot_ask"
 	RefusedMerging         = "merging"
+	RefusedNoRound         = "no_round"
+	RefusedCancelled       = "round_cancelled"
+	RefusedNewerCommit     = "newer_commit"
 )
 
 // PRCommandRefusals lists every reason, so the wording can be checked for gaps.
 var PRCommandRefusals = []string{RefusedAccess, RefusedEdited, RefusedUnknownCommand, RefusedUnknownReviewer, RefusedHeld,
 	RefusedNotHeld, RefusedNewerHold, RefusedOperatorHold, RefusedExcluded, RefusedBehind, RefusedNothingOwed,
-	RefusedFindings, RefusedConfirmed, RefusedOnePass, RefusedFixing, RefusedNoAnswer, RefusedCannotAsk, RefusedMerging}
+	RefusedFindings, RefusedConfirmed, RefusedOnePass, RefusedFixing, RefusedNoAnswer, RefusedCannotAsk, RefusedMerging, RefusedNoRound, RefusedCancelled, RefusedNewerCommit}
 
 var errPRCommandLater = errors.New("the pull request is being verified or published, the command waits")
 
@@ -101,6 +105,22 @@ func (s *State) PRCommandRefusal(c PRCommand, now time.Time) (string, error) {
 	if c.Name == CommandExplain {
 		return "", nil
 	}
+	cancelled := j.Rounds[c.Head].isCancelled()
+	if c.Name == CommandCancel {
+		switch {
+		case owner != nil && owner.publishing(now):
+			return "", errPRCommandLater
+		case j.mergedHead():
+			return RefusedMerging, nil
+		case !c.CreatedAt.After(j.headSince):
+			return RefusedNewerCommit, nil // it may be about the one before
+		case cancelled:
+			return RefusedCancelled, nil
+		case !s.inReview(j, now):
+			return RefusedNoRound, nil
+		}
+		return "", nil
+	}
 	d := s.reviewDecision(j, now, s.occupied(now))
 	switch {
 	case j.mergedHead():
@@ -109,6 +129,10 @@ func (s *State) PRCommandRefusal(c PRCommand, now time.Time) (string, error) {
 		return RefusedHeld, nil
 	case d.Pull.Draft || d.Pull.SkipReason != "" || d.Pull.ObservationOnly:
 		return RefusedExcluded, nil
+	case cancelled && c.Name == CommandReview && c.CreatedAt.After(j.Rounds[c.Head].cancelled):
+		return "", nil // it goes on
+	case cancelled:
+		return RefusedCancelled, nil
 	case d.Pull.Behind || d.Unverified:
 		return RefusedBehind, nil
 	}
@@ -159,7 +183,7 @@ func (s *State) checkPRCommand(c PRCommand, now time.Time, version uint8) error 
 	if j := s.Jobs[c.Key()]; j == nil || j.Pull.Target != c.Target || j.Pull.Closed {
 		return errors.New("a pull request command needs the current open head")
 	}
-	known := slices.Contains([]string{CommandReview, CommandReReview, CommandExplain, CommandStop, CommandResume}, c.Name)
+	known := slices.Contains([]string{CommandReview, CommandReReview, CommandExplain, CommandStop, CommandResume}, c.Name) || c.Name == CommandCancel && version >= 29
 	if _, reviewer := s.Policy.Reviewers[c.Reviewer]; !known && (c.Name != "" || c.Refused == "") ||
 		c.Reviewer != "" && (!reviewer || c.Name != CommandReReview) {
 		return errors.New("unknown pull request command or reviewer")
@@ -186,7 +210,13 @@ func (s *State) acceptPRCommand(c PRCommand) {
 	j := s.Jobs[c.Key()]
 	switch c.Name {
 	case CommandReview:
+		if j.Rounds[c.Head].isCancelled() {
+			s.acceptCancel(Cancel{Target: c.Target, Undo: true})
+		}
 		j.Rounds[c.Head].Priority = s.Seq
+	case CommandCancel:
+		s.acceptCancel(Cancel{Target: c.Target})
+		j.Rounds[c.Head].cancelled = c.CreatedAt // a review comment right after it is newer
 	case CommandReReview:
 		j.Revision = s.Seq
 		j.Rounds[c.Head].legacyPass = nil

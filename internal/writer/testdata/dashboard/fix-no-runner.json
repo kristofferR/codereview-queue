@@ -1,5 +1,5 @@
 {
-  "error": "No fixer runs on omarchy.",
+  "error": "No fixer runs on studio.",
   "code": "no_runner",
   "command": "crq next example/app 104",
   "prompt": "Fix the open findings on https://github.com/example/app/pull/104 and follow crq next until it says done."

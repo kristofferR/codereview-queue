@@ -20,6 +20,7 @@ type steering struct {
 	v3.Target
 	Reason  string `json:"reason,omitempty"`
 	Release bool   `json:"release,omitempty"`
+	Undo    bool   `json:"undo,omitempty"`
 }
 
 func (c *control) steeringRoutes(mux *http.ServeMux) {
@@ -36,6 +37,22 @@ func (c *control) steeringRoutes(mux *http.ServeMux) {
 		c.steer(w, r, func(_ *v3.State, in steering) (v3.Event, error) {
 			return v3.Event{Prioritize: &in.Target}, nil
 		})
+	})
+	mux.HandleFunc("POST /api/cancel", func(w http.ResponseWriter, r *http.Request) {
+		var in steering
+		if !decodeRequest(w, r, &in) {
+			return
+		}
+		if in.Head == "" { // it is about one commit, so make sure that it is still the latest
+			c.store.Read(func(s *v3.State) {
+				if j := s.Jobs[v3.Key(s.CurrentRepo(in.Repo), in.PR)]; j != nil {
+					in.Head = j.Pull.Head
+				}
+			})
+		}
+		ack(w, c.steerTo(r.Context(), &in.Target, func(*v3.State) (v3.Event, error) {
+			return v3.Event{Cancel: &v3.Cancel{Target: in.Target, Undo: in.Undo}}, nil
+		}))
 	})
 }
 
@@ -102,11 +119,14 @@ func seen(s *v3.State, in *v3.Target) (*v3.Job, error) {
 	return j, nil
 }
 
-// steeringCommand reads hold, unhold and prioritize.
+// steeringCommand reads hold, unhold, prioritize and cancel.
 func steeringCommand(cmd string, args []string) (method, path string, body []byte, err error) {
 	usage := errors.New("usage: " + cmd + " REPO PR")
 	if cmd == "hold" {
 		usage = errors.New("usage: hold REPO PR --reason TEXT")
+	}
+	if cmd == "cancel" {
+		usage = errors.New("usage: cancel REPO PR [HEAD] [--undo]")
 	}
 	if len(args) < 2 {
 		return "", "", nil, usage
@@ -120,12 +140,16 @@ func steeringCommand(cmd string, args []string) (method, path string, body []byt
 	}
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	path = "/api/prioritize"
-	if cmd != "prioritize" {
-		path = "/api/hold"
+	path = "/api/hold"
+	switch cmd {
+	case "prioritize", "cancel":
+		path = "/api/" + cmd
 	}
-	if cmd == "hold" {
+	switch cmd {
+	case "hold":
 		fs.StringVar(&in.Reason, "reason", "", "why")
+	case "cancel":
+		fs.BoolVar(&in.Undo, "undo", false, "go on with the round")
 	}
 	if fs.Parse(args) != nil || fs.NArg() != 0 || cmd == "hold" && strings.TrimSpace(in.Reason) == "" {
 		return "", "", nil, usage

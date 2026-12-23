@@ -1,6 +1,6 @@
 {
   "now": "2026-12-23T00:04:00Z",
-  "revision": 94,
+  "revision": 98,
   "pull": {
     "key": "example/app#104",
     "repo": "example/app",
@@ -45,7 +45,7 @@
     "actions": [
       {
         "id": "fix",
-        "unavailable": "No fixer runs on omarchy, so an agent has to do it.",
+        "unavailable": "No fixer runs on studio, so an agent has to do it.",
         "command": "crq next example/app 104",
         "prompt": "Take over https://github.com/example/app/pull/104. Check out its branch topic-104, run `crq next example/app 104` there and do what it says, until it reports that the pull request is done."
       },

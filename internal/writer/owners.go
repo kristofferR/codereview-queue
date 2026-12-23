@@ -28,7 +28,7 @@ const (
 // follows renames and adds what an "owner/*" record covers.
 func (c *control) followRepos(ctx context.Context) {
 	for ctx.Err() == nil {
-		err := errors.Join(c.followRenames(), c.adoptRepos(ctx))
+		err := errors.Join(c.followRenames(), c.adoptRepos(ctx, c.owners))
 		err = errors.Join(err, c.dropReplaced(err == nil))
 		if err != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "crq: following repositories: %v\n", err)
@@ -44,14 +44,14 @@ func (c *control) followRepos(ctx context.Context) {
 // adoptRepos adds each repository an owner has that the token user may
 // administer. One that was removed by hand stays removed, also under a new
 // name.
-func (c *control) adoptRepos(ctx context.Context) error {
+func (c *control) adoptRepos(ctx context.Context, from ownerLister) error {
 	var owners []v3.RepoRecord
 	c.store.Read(func(s *v3.State) { owners = s.Owners() })
 	var errs []error
 	changed := false
 	for _, owner := range owners {
 		name := strings.TrimSuffix(owner.Repo, "/*")
-		repos, err := c.owners.ListOwnerRepos(ctx, name, ownerRepoLimit)
+		repos, err := from.ListOwnerRepos(ctx, name, ownerRepoLimit)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("list %s: %w", owner.Repo, err))
 			continue

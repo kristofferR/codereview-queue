@@ -42,7 +42,7 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 	ask := func(kind, question string, options ...string) *DecisionPacket {
 		return &DecisionPacket{Kind: kind, Question: question, Options: options}
 	}
-	if w := s.workOwner(j.Pull); w != nil && (w.Key() == j.Pull.Key() || j.Hold == "") {
+	if w := s.workOwner(j.Pull); w != nil && (w.Key() == j.Pull.Key() || j.Hold == "" && d.Blame.Code != "round_cancelled") {
 		if w.Key() != j.Pull.Key() {
 			return ask("stack_work", "How should the reserved stack work be handled?",
 				"Inspect the owning pull request", "Keep this layer waiting")
@@ -60,6 +60,9 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 			"Keep the hold", "Inspect the reason before deciding whether to release it")
 	case j.Pull.Draft || j.Pull.SkipReason != "":
 		return nil
+	case d.Blame.Code == "round_cancelled":
+		return ask("round_cancelled", "Should this commit be reviewed after all?",
+			"Go on with the round, with crq cancel --undo", "Push the next change, which starts a new round")
 	case j.Rounds[j.Pull.Head].repeatedDismissal:
 		return ask("disputed_findings", "How should the repeated findings be resolved?",
 			"Prepare a change on a new head", "Request a maintainer ruling on the findings")

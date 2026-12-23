@@ -302,8 +302,7 @@ func TestOwnerRepositoriesAreAdded(t *testing.T) {
 	}
 	adopts := func(want string, repos ...gh.Repo) {
 		t.Helper()
-		c.owners = ownedRepos(repos)
-		if err := c.adoptRepos(t.Context()); err != nil {
+		if err := c.adoptRepos(t.Context(), ownedRepos(repos)); err != nil {
 			t.Fatal(err)
 		}
 		var got []string

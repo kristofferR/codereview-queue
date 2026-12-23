@@ -16,12 +16,12 @@ export const EVERYWHERE = "*";
 /**
  * One thing a person changed. Unsaved work is the list of these, applied again
  * whenever the settings are read, so somebody else's change is never undone.
+ * Each says the whole value that was picked, never a step from another one.
  */
 /** "once": one answer per pull request is enough. "if_out": wait also while its account cannot review. */
 export type Flag = "once" | "if_out";
 export type Edit = { at: Place } & (
-  | { reviewer: string; mode: Mode }
-  | { reviewer: string; flag: Flag; on: boolean }
+  | { reviewer: string; selection: Selection }
   | { time: { deadline: string; late?: "skip" | "halt" } | undefined }
   | { [K in OptionName]: { option: K; value: Options[K] | undefined } }[OptionName]
   | { follow: "all" | "differences" }
@@ -183,6 +183,29 @@ export function inMode(before: Selection | undefined, mode: Mode, wide = OFF): S
   return { ...rest, mode, ...(must && { must_answer: true }) };
 }
 
+/** Picks another mode in a place. One that was off gets back what is saved there. */
+export function pickMode(
+  settings: Settings,
+  draft: Draft,
+  at: Place,
+  reviewer: string,
+  mode: Mode,
+): Edit {
+  const now = selected(draft, at, reviewer);
+  const before = now.mode === "off" ? selected(base(settings), at, reviewer) : now;
+  const wide = selected(draft, EVERYWHERE, reviewer);
+  // Nothing of its own to keep, so it follows.
+  const follows = at !== EVERYWHERE && before.mode === "off" && mode === wide.mode;
+  return { at, reviewer, selection: follows ? wide : inMode(before, mode, wide) };
+}
+
+export function pickFlag(draft: Draft, at: Place, reviewer: string, flag: Flag, on: boolean): Edit {
+  const selection: Selection = drop(selected(draft, at, reviewer), flag);
+  if (on && flag === "once") selection.once = true;
+  if (on && flag === "if_out") selection.if_out = "block";
+  return { at, reviewer, selection };
+}
+
 export function apply(draft: Draft, edit: Edit): Draft {
   const { at } = edit;
   const set = (change: Partial<Own>): Draft =>
@@ -210,19 +233,7 @@ export function apply(draft: Draft, edit: Edit): Draft {
     });
   }
 
-  const before = selected(draft, at, edit.reviewer);
-  if ("flag" in edit) {
-    const next: Selection = {
-      ...drop(before, edit.flag),
-      ...(edit.on && (edit.flag === "once" ? { once: true } : { if_out: "block" as const })),
-    };
-    return set({ list: choose(draft, at, edit.reviewer, next) });
-  }
-  const wide = selected(draft, EVERYWHERE, edit.reviewer);
-  // One that was off has nothing of its own to keep.
-  const follows = at !== EVERYWHERE && before.mode === "off" && edit.mode === wide.mode;
-  const next = follows ? wide : inMode(before, edit.mode, wide);
-  return set({ list: choose(draft, at, edit.reviewer, next) });
+  return set({ list: choose(draft, at, edit.reviewer, edit.selection) });
 }
 
 /** What has to be written so that the settings become the draft. */
@@ -258,32 +269,25 @@ export function changes(settings: Settings, draft: Draft): Change[] {
 
 const field = (edit: Edit) =>
   "reviewer" in edit
-    ? `${edit.reviewer} ${"flag" in edit ? edit.flag : "mode"}`
+    ? `reviewer ${edit.reviewer}`
     : "option" in edit
       ? edit.option
       : Object.keys(edit).find((key) => key !== "at");
 
 /**
  * Adds an edit after everything it was chosen on top of, instead of an earlier
- * one of the same thing. What else was said about a reviewer still comes after
- * its mode. An edit that changes nothing is forgotten, so that it cannot come
- * back when somebody else changes that value.
+ * one of the same thing. An edit that changes nothing is forgotten, so that it
+ * cannot come back when somebody else changes that value.
  */
 export function add(settings: Settings, edits: Edit[], edit: Edit): Edit[] {
   // Following again builds on what is there, so it replaces nothing.
   const others = edits.filter(
     (e) => "follow" in edit || e.at !== edit.at || field(e) !== field(edit),
   );
-  const flags =
-    "mode" in edit
-      ? others.filter((e) => e.at === edit.at && "flag" in e && e.reviewer === edit.reviewer)
-      : [];
-  const before = others.filter((e) => !flags.includes(e));
   const draft = (list: Edit[]) => {
     const { everywhere, places } = list.reduce(apply, base(settings));
     return stable([everywhere, [...places]]);
   };
-  const next = [...before, edit, ...flags];
-  const without = [...before, ...flags];
-  return draft(without) === draft(next) ? without : next;
+  const next = [...others, edit];
+  return draft(others) === draft(next) ? others : next;
 }

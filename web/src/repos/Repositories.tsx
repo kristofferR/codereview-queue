@@ -12,6 +12,7 @@ import {
   type Origin,
   origin,
   type Place,
+  pickMode,
   result,
   selected,
 } from "./draft";
@@ -225,7 +226,9 @@ function Row({
             {...(over && { origin: "own" as const })}
             label={`${name}: ${title} ${modeWord(s)}${over ? `, by the rule "${over.rule.id}"` : ""}`}
             onClick={() =>
-              over ? onOpen() : edit({ at, reviewer, mode: next(MODE_ORDER, s.mode) })
+              over
+                ? onOpen()
+                : edit(pickMode(settings, draft, at, reviewer, next(MODE_ORDER, s.mode)))
             }
           >
             {s.mode === "required" ? "●" : s.mode === "optional" ? "○" : "–"}

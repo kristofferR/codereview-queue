@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Options, RepoRow, Settings } from "../api/types";
+import type { Mode, Options, RepoRow, Settings } from "../api/types";
 import {
   add,
   apply,
@@ -8,8 +8,11 @@ import {
   DEFAULTS,
   type Edit,
   EVERYWHERE,
+  type Flag,
   inMode,
   origin,
+  pickFlag,
+  pickMode,
   result,
   selected,
 } from "./draft";
@@ -39,9 +42,22 @@ const settings = (repositories: RepoRow[], owners: Settings["owners"] = []): Set
   rules: [],
   reviewers: [],
 });
-const list = (from: Settings, ...edits: Edit[]) =>
-  edits.reduce<Edit[]>((all, edit) => add(from, all, edit), []);
-const edit = (from: Settings, ...edits: Edit[]) => list(from, ...edits).reduce(apply, base(from));
+type Click =
+  | Exclude<Edit, { selection: unknown }>
+  | { at: string; reviewer: string; mode: Mode }
+  | { at: string; reviewer: string; flag: Flag; on: boolean };
+/** What the page makes of clicks, one after the other. */
+const list = (from: Settings, ...clicks: Click[]) =>
+  clicks.reduce<Edit[]>((all, click) => {
+    const draft = all.reduce(apply, base(from));
+    if ("mode" in click)
+      return add(from, all, pickMode(from, draft, click.at, click.reviewer, click.mode));
+    if ("flag" in click)
+      return add(from, all, pickFlag(draft, click.at, click.reviewer, click.flag, click.on));
+    return add(from, all, click);
+  }, []);
+const edit = (from: Settings, ...clicks: Click[]) =>
+  list(from, ...clicks).reduce(apply, base(from));
 
 const plain = settings([row("o/app", {})]);
 
@@ -152,9 +168,9 @@ describe("unsaved settings", () => {
   });
 
   it("applies the same edits to settings that somebody else changed", () => {
-    const mine: Edit[] = [{ at: "o/app", reviewer: "greptile", mode: "optional" }];
+    const mine = list(plain, { at: "o/app", reviewer: "greptile", mode: "optional" });
     const theirs = settings([row("o/app", { reviewers: { coderabbit: must } })]);
-    expect(changes(theirs, edit(theirs, ...mine))).toEqual([
+    expect(changes(theirs, mine.reduce(apply, base(theirs)))).toEqual([
       {
         reviewers: {
           repo: "o/app",
@@ -187,7 +203,9 @@ describe("unsaved settings", () => {
     }));
     // All the way round is where it began, with everything else it said.
     expect(list(from, ...around)).toEqual([]);
-    expect(list(from, ...around.slice(0, 2))).toEqual([around[1]]);
+    expect(list(from, ...around.slice(0, 2))).toEqual([
+      { at: "o/app", reviewer: "greptile", selection: { mode: "off" } },
+    ]);
   });
 
   it("does not lose when a reviewer runs, or that it blocks", () => {
@@ -236,7 +254,7 @@ describe("unsaved settings", () => {
   });
 
   it("forgets a time that is set back", () => {
-    const steps: Edit[] = [
+    const steps: Click[] = [
       { at: "o/app", time: { deadline: "3h0m0s" } },
       { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } },
       { at: "o/app", time: undefined },
@@ -273,11 +291,11 @@ describe("unsaved settings", () => {
 
   it("saves what was picked last, also after a wider change in between", () => {
     const from = settings([row("o/app", {})], [{ repo: "o/*", own: {}, repositories: 1 }]);
-    const model = (at: string, value: string): Edit => ({ at, option: "fix_model", value });
+    const model = (at: string, value: string): Click => ({ at, option: "fix_model", value });
     const picked = edit(from, model("o/app", "one"), model("o/*", "other"), model("o/app", ""));
     expect(result(picked, "o/app").options.fix_model).toBe("");
 
-    const mode = (at: string, value: "optional" | "off"): Edit => ({
+    const mode = (at: string, value: "optional" | "off"): Click => ({
       at,
       reviewer: "greptile",
       mode: value,

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { Change, Options, RepoRow, Settings } from "../api/types";
+import type { Change, Mode, Options, RepoRow, Settings } from "../api/types";
 import {
   add,
   apply,
@@ -8,6 +8,9 @@ import {
   DEFAULTS,
   type Edit,
   EVERYWHERE,
+  type Flag,
+  pickFlag,
+  pickMode,
   result,
   selected,
 } from "./draft";
@@ -94,15 +97,19 @@ it("shows and saves what was picked last, whatever came before", () => {
       const kind = pick(owner ? ["model"] : ["model", "mode", "mode", "flag", "time", "follow"]);
       const reviewer = pick(NAMES);
       let edit: Edit;
+      let mode: Mode | undefined;
+      let flag: [Flag, boolean] | undefined;
       if (kind === "model") {
         const value = pick<Options["fix_model"]>(["base", "one", "two"]);
         edit = { at, option: "fix_model", value };
       } else if (kind === "mode") {
-        edit = { at, reviewer, mode: pick(["required", "optional", "off"] as const) };
+        mode = pick(["required", "optional", "off"] as const);
+        edit = pickMode(settings, draft(), at, reviewer, mode);
       } else if (kind === "flag") {
         // The page only shows this for one that is not off.
         if (selected(draft(), at, reviewer).mode === "off") continue;
-        edit = { at, reviewer, flag: pick(["once", "if_out"] as const), on: pick([true, false]) };
+        flag = [pick(["once", "if_out"] as const), pick([true, false])];
+        edit = pickFlag(draft(), at, reviewer, ...flag);
       } else if (kind === "time") {
         edit = {
           at,
@@ -121,8 +128,14 @@ it("shows and saves what was picked last, whatever came before", () => {
       const now = see(at);
       const about = `seed ${seed}, step ${i}: ${JSON.stringify(edits)}`;
       if ("option" in edit) expect(now.model, about).toBe(edit.value);
-      if ("mode" in edit) expect(selected(draft(), at, reviewer).mode, about).toBe(edit.mode);
-      if ("flag" in edit) expect(!!selected(draft(), at, reviewer)[edit.flag], about).toBe(edit.on);
+      if (mode) expect(selected(draft(), at, reviewer).mode, about).toBe(mode);
+      if (flag) {
+        const { [flag[0]]: on, ...rest } = selected(draft(), at, reviewer);
+        expect(!!on, about).toBe(flag[1]);
+        // And nothing else about that reviewer moved.
+        const { [flag[0]]: _, ...was } = before.reviewers[NAMES.indexOf(reviewer)];
+        expect(rest, about).toEqual(was);
+      }
       if ("time" in edit && edit.time) expect(now.deadline, about).toBe(edit.time.deadline);
       if ("follow" in edit && edit.follow === "differences")
         expect(now.reviewers, about).toEqual(before.reviewers);

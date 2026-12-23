@@ -14,6 +14,8 @@ import {
   origin,
   ownDeadline,
   type Place,
+  pickFlag,
+  pickMode,
   result,
   selected,
 } from "./draft";
@@ -265,7 +267,9 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
       <Select
         aria-label={r.title}
         value={s.mode}
-        onChange={(event) => edit({ at, reviewer: r.name, mode: event.target.value as Mode })}
+        onChange={(event) =>
+          edit(pickMode(settings, draft, at, r.name, event.target.value as Mode))
+        }
       >
         {MODES.map(([value, words]) => (
           <option key={value} value={value}>
@@ -275,13 +279,13 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
       </Select>
       {s.mode !== "off" && (
         <div className="col-span-2 text-[0.94em] text-mute">
-          <Tick on={!!s.once} onChange={(on) => edit({ at, reviewer: r.name, flag: "once", on })}>
+          <Tick on={!!s.once} onChange={(on) => edit(pickFlag(draft, at, r.name, "once", on))}>
             One answer per pull request is enough
           </Tick>
           {s.mode === "required" && (
             <Tick
               on={s.if_out === "block"}
-              onChange={(on) => edit({ at, reviewer: r.name, flag: "if_out", on })}
+              onChange={(on) => edit(pickFlag(draft, at, r.name, "if_out", on))}
             >
               Wait for it also while its account cannot review
             </Tick>

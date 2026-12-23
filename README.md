@@ -152,6 +152,7 @@ before you replace the binary.
 | `CRQ_SERVER_TOKEN` | Lets other machines in, and is sent to them |
 | `CRQ_SERVER_URL` | Where `crq serve` runs, when it is not on this machine |
 | `CRQ_V3_WEBHOOK_SECRET` | Accepts GitHub webhooks at `/webhook`, for faster updates |
+| `CRQ_ON_BEHALF_OF` | Your name in the note above a text that a model wrote, such as "GPT-6.2 Luna responding on behalf of Alex". Without it the note only names the model |
 | `CRQ_HOST` | This machine's name in `crq requests`, the hostname unless set |
 | `CRQ_DIR` | Where the journal is and commands look for it, `~/.local/state/crq/journal` unless set |
 

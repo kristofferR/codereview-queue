@@ -319,7 +319,7 @@ func (c *control) reads(mux *http.ServeMux) {
 		repo, pr := target(r)
 		var summary string
 		var err error
-		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC()) })
+		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC(), c.reportPace.behalf) })
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -391,6 +391,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if !decodeRequest(w, r, &live) {
 			return
 		}
+		live.Behalf = c.reportPace.behalf
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now) })
 	})
 	mux.HandleFunc("PUT /api/policy", func(w http.ResponseWriter, r *http.Request) {

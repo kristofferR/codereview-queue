@@ -34,7 +34,7 @@ func (t ChangeText) Validate() error {
 	plain := func(s string, limit int) bool {
 		return strings.TrimSpace(s) != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= limit && !strings.ContainsFunc(s, unicode.IsControl)
 	}
-	if note, err := summary.Note(t.Model); err != nil || note == "" {
+	if note, err := summary.Note(t.Model, ""); err != nil || note == "" {
 		return errors.New("a change description needs the model's full name")
 	}
 	if !plain(t.Before, maxChangeText) || !plain(t.After, maxChangeText) || len(t.Points) > maxChangePoints {

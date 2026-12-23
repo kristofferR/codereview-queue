@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
+	"github.com/kristofferR/codereview-queue/internal/gh/summary"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/dashboard"
@@ -27,6 +28,7 @@ import (
 type Options struct {
 	WebhookSecret string // empty accepts no webhooks
 	Version       string // of crq, for people
+	OnBehalfOf    string // named beside a model in reports, empty names nobody
 	takeOver      bool
 	intake        intake.Config
 }
@@ -81,6 +83,11 @@ func Open(ctx context.Context, dir string, o Options, client *gh.GitHub) (_ *Wri
 		}
 	}()
 	c := newControl(store)
+	if o.OnBehalfOf != "" && !summary.PersonName(o.OnBehalfOf) {
+		fmt.Fprintln(os.Stderr, "crq: CRQ_ON_BEHALF_OF is not a plain name, so reports name nobody")
+	} else {
+		c.reportPace.behalf = o.OnBehalfOf
+	}
 	c.dir, c.merges = dir, make(chan personMerge)
 	c.process.version, c.process.account = o.Version, client
 	store.Read(func(s *v3.State) {

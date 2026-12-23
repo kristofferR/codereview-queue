@@ -349,20 +349,25 @@ const FROM: [Options["fix_from"], string][] = [
   ["major", "serious and worse"],
   ["critical", "critical only"],
 ];
-const TRIES = [1, 2, 3, 5, 10, 20];
 
 /**
  * How a fixer works. A page may choose among the models that the owner of the
  * machine allows. What an agent may do there is only in the fixer's own file.
  */
 function Fixes({ at }: { at: Place }) {
-  const { draft, edit } = useEditing();
+  const { settings, draft, edit } = useEditing();
   const { data: system } = useQuery(queries.system());
   const { options } = result(draft, at);
   const fixer = system?.fixer;
-  const models = fixer?.models ?? [];
-  const model = models.find((m) => m.name === options.fix_model);
-  const efforts = model?.efforts ?? [...new Set(models.flatMap((m) => m.efforts ?? []))];
+  // Which entry of the fixer's file covers it, and so what it may choose.
+  const here = settings.repositories.find((r) => r.repo === at)?.fixer;
+  const models = (fixer?.models ?? []).filter((m) => !here || here.models.includes(m.name));
+  const title = (name: string) => models.find((m) => m.name === name)?.title ?? name;
+  const model = models.find((m) => m.name === (options.fix_model || here?.model));
+  const efforts = model
+    ? (model.efforts ?? [])
+    : [...new Set(models.flatMap((m) => m.efforts ?? []))];
+  const cap = fixer?.max_attempts ?? 20;
   const known = (list: string[], value: string) =>
     value && !list.includes(value) ? [...list, value] : list;
   const set = (option: "fix_model" | "fix_effort") => (event: ChangeEvent<HTMLSelectElement>) =>
@@ -395,20 +400,22 @@ function Fixes({ at }: { at: Place }) {
         <>
           <Line label="Model" extra={<Reset at={at} option="fix_model" />}>
             <Select aria-label="Model" value={options.fix_model} onChange={set("fix_model")}>
-              <option value="">the fixer's own choice</option>
+              <option value="">
+                the fixer's own choice{here?.model && `, ${title(here.model)}`}
+              </option>
               {known(
                 models.map((m) => m.name),
                 options.fix_model,
               ).map((name) => (
                 <option key={name} value={name}>
-                  {models.find((m) => m.name === name)?.title ?? name}
+                  {title(name)}
                 </option>
               ))}
             </Select>
           </Line>
           <Line label="Effort" extra={<Reset at={at} option="fix_effort" />}>
             <Select aria-label="Effort" value={options.fix_effort} onChange={set("fix_effort")}>
-              <option value="">the fixer's own choice</option>
+              <option value="">the fixer's own choice{here?.effort && `, ${here.effort}`}</option>
               {known(efforts, options.fix_effort).map((effort) => (
                 <option key={effort} value={effort}>
                   {effort}
@@ -424,18 +431,16 @@ function Fixes({ at }: { at: Place }) {
                 edit({ at, option: "fix_attempts", value: Number(event.target.value) })
               }
             >
-              {[
-                ...new Set([
-                  ...TRIES.filter((n) => n <= (fixer?.max_attempts ?? 20)),
-                  options.fix_attempts,
-                ]),
-              ]
-                .sort((a, b) => a - b)
-                .map((n) => (
-                  <option key={n} value={n}>
-                    {n}
-                  </option>
-                ))}
+              {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+              {options.fix_attempts > cap && (
+                <option value={options.fix_attempts} disabled>
+                  {options.fix_attempts}, more than allowed
+                </option>
+              )}
             </Select>
           </Line>
           <Line label="It starts for" extra={<Reset at={at} option="fix_from" />}>

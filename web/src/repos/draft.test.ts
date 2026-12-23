@@ -173,8 +173,8 @@ describe("unsaved settings", () => {
       { at: "o/app", option: "auto_report", value: true },
     );
     expect(changes(from, draft)).toEqual([
-      { repo: { repo: "o/app", auto_report: true } },
       { repo: { repo: "o/app", inherit: ["merge"] } },
+      { repo: { repo: "o/app", auto_report: true } },
     ]);
   });
 
@@ -269,5 +269,25 @@ describe("unsaved settings", () => {
     expect(inMode({ ...must, stage: 2 }, "optional")).toEqual({ mode: "optional", stage: 2 });
     expect(inMode(undefined, "required")).toEqual(must);
     expect(inMode(later, "off")).toEqual({ mode: "off" });
+  });
+
+  it("saves what was picked last, also after a wider change in between", () => {
+    const from = settings([row("o/app", {})], [{ repo: "o/*", own: {}, repositories: 1 }]);
+    const model = (at: string, value: string): Edit => ({ at, option: "fix_model", value });
+    const picked = edit(from, model("o/app", "one"), model("o/*", "other"), model("o/app", ""));
+    expect(result(picked, "o/app").options.fix_model).toBe("");
+
+    const mode = (at: string, value: "optional" | "off"): Edit => ({
+      at,
+      reviewer: "greptile",
+      mode: value,
+    });
+    const off = edit(
+      from,
+      mode("o/app", "optional"),
+      mode(EVERYWHERE, "optional"),
+      mode("o/app", "off"),
+    );
+    expect(selected(off, "o/app", "greptile").mode).toBe("off");
   });
 });

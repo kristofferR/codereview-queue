@@ -321,6 +321,8 @@ export type RepoRow = {
     options: Options;
   };
   other_rules: string[];
+  /** What the fixer's file allows here, and takes when nothing is chosen. */
+  fixer?: { models: string[]; model?: string; effort?: string };
   read?: { at?: string; archived?: boolean; error?: string };
   suggestions?: string[];
 };

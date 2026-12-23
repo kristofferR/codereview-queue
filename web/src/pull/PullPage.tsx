@@ -11,6 +11,7 @@ import {
   buttonClass,
   Count,
   Dot,
+  look,
   Mute,
   Page,
   PullLink,
@@ -339,7 +340,7 @@ function FindingRow({
   finding: Finding;
   onClose: () => void;
 }) {
-  const [square, word] = SEVERITY[f.severity ?? ""] ?? ["bg-parked", ""];
+  const [square, word] = look(SEVERITY, f.severity) ?? ["bg-parked", ""];
   const parts = details(f.title, f.text);
   const by = [f.reviewer, ...(f.also ?? []).map((a) => a.reviewer)].map((name) => who(pull, name));
   return (
@@ -571,7 +572,7 @@ function Fixes({ fixes, now }: { fixes: Fix[]; now: number }) {
     <More title="Automatic fixes" count={fixes.length} open={fixes[0].result === "running"}>
       <ul className="grid gap-2.5">
         {fixes.map((fix) => {
-          const [tone, words] = RESULT[fix.result] ?? ["text-mute", fix.result];
+          const [tone, words] = look(RESULT, fix.result) ?? ["text-mute", fix.result];
           return (
             <li key={fix.receipt} className="flex flex-wrap items-baseline justify-between gap-x-3">
               <div>
@@ -616,9 +617,8 @@ function Rounds({ data, now }: { data: Page_; now: number }) {
               </a>{" "}
               <Mute>
                 {round.current ? "the current commit" : ""}
-                {round.cancelled && `${round.current ? ", " : ""}cancelled`}
-                {round.started &&
-                  `${round.current || round.cancelled ? ", " : ""}${since(round.started, now)} ago`}
+                {round.started && `${round.current ? ", " : ""}${since(round.started, now)} ago`}
+                {round.cancelled && `, cancelled ${since(round.cancelled, now)} ago`}
               </Mute>
             </p>
             <ul>

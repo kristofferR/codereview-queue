@@ -237,12 +237,13 @@ export function changes(settings: Settings, draft: Draft): Change[] {
     const set = names.filter(
       (name) => name in is.options && is.options[name] !== was.options[name],
     );
-    // One entry either sets options or gives them up.
+    // One entry either sets options or gives them up. Given up first, a new
+    // model does not meet the effort that was meant for the old one.
+    if (inherit.length) out.push({ repo: { repo: at, inherit } });
     if (set.length)
       out.push({
         repo: { repo: at, ...Object.fromEntries(set.map((name) => [name, is.options[name]])) },
       });
-    if (inherit.length) out.push({ repo: { repo: at, inherit } });
     if (stable(was.list) !== stable(is.list))
       out.push({
         reviewers:
@@ -263,19 +264,23 @@ const field = (edit: Edit) =>
       : Object.keys(edit).find((key) => key !== "at");
 
 /**
- * Adds an edit. It takes the place of an earlier one of the same thing, and an
- * edit that is back at the saved value is forgotten, so that it cannot come
+ * Adds an edit after everything it was chosen on top of, instead of an earlier
+ * one of the same thing. What else was said about a reviewer still comes after
+ * its mode. An edit that changes nothing is forgotten, so that it cannot come
  * back when somebody else changes that value.
  */
 export function add(settings: Settings, edits: Edit[], edit: Edit): Edit[] {
-  const at = edits.findLastIndex((e) => e.at === edit.at && field(e) === field(edit));
-  const followed = edits.findLastIndex((e) => e.at === edit.at && "follow" in e);
-  const [next, i] =
-    at >= 0 && at > followed ? [edits.with(at, edit), at] : [[...edits, edit], edits.length];
+  const others = edits.filter((e) => e.at !== edit.at || field(e) !== field(edit));
+  const flags =
+    "mode" in edit
+      ? others.filter((e) => e.at === edit.at && "flag" in e && e.reviewer === edit.reviewer)
+      : [];
+  const before = others.filter((e) => !flags.includes(e));
   const draft = (list: Edit[]) => {
     const { everywhere, places } = list.reduce(apply, base(settings));
     return stable([everywhere, [...places]]);
   };
-  const without = next.toSpliced(i, 1);
+  const next = [...before, edit, ...flags];
+  const without = [...before, ...flags];
   return draft(without) === draft(next) ? without : next;
 }

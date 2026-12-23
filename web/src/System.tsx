@@ -8,6 +8,7 @@ import {
   Command,
   Count,
   Lamp,
+  look,
   Mute,
   Page,
   Panel,
@@ -120,7 +121,7 @@ export function System() {
                 m.here || (m.seen && now - Date.parse(m.seen) < 86_400_000) ? "ready" : "unused"
               }
             >
-              {m.roles.map((role) => ROLES[role] ?? role).join(", ")}
+              {m.roles.map((role) => look(ROLES, role) ?? role).join(", ")}
               {m.version && `, crq ${m.version}`}
               {!m.here && m.seen && `, last seen ${since(m.seen, now)} ago`}
             </Row>

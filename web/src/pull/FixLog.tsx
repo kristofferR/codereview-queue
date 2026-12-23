@@ -15,11 +15,15 @@ export function FixLogDialog({ receipt, onClose }: { receipt: number; onClose: (
   }, [data?.text]);
   return (
     <Dialog title="What the fixer did" onClose={onClose}>
-      {error && !data && <p className="text-bad">{error.message}</p>}
+      {error && <p className="text-bad">{error.message}</p>}
       {data && (
         <>
           <Mute>
-            {data.live ? "It is still working, and this follows it." : "It has ended."}
+            {error
+              ? "This is what was there before."
+              : data.live
+                ? "It is still working, and this follows it."
+                : "It has ended."}
             {data.truncated && " The middle is left out, because it is long."}
           </Mute>
           <pre

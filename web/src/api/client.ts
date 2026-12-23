@@ -70,7 +70,13 @@ const view = <T>(
     queryKey: key,
     queryFn: ({ signal }) => read<T>(path, signal),
     refetchInterval: ({ state: { data, error } }) =>
-      error ? 10_000 : data === undefined ? false : next(data as T),
+      error
+        ? error instanceof ApiError && error.status === 404
+          ? false
+          : 10_000
+        : data === undefined
+          ? false
+          : next(data as T),
   });
 
 const LATER = 2000;

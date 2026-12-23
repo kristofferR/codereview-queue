@@ -26,14 +26,14 @@ import (
 
 func TestFixerFleetAllowlist(t *testing.T) {
 	dir := t.TempDir()
-	const entry = `{"repo":"O/r","provider":"fixture","model":"test","effort":"high","prs":[1,3]}`
+	const entry = `{"repo":"O/r","provider":"fixture","model":"test","effort":"high","prs":[1,3],"instructions":" Use bun. "}`
 	const good = `{"interval":"10s","concurrency":4,"models":[{"name":"gpt-6.2-sol","provider":"fixture","efforts":["low","high"]},{"name":"test","provider":"fixture"}],"max_attempts":3,"repos":[` + entry + `]}`
 	fleet, err := parseFixerFleet([]byte(good), dir, "host")
 	if err != nil {
 		t.Fatal(err)
 	}
 	f := fleet.repos[0]
-	if f.repo != "o/r" || !f.prs[3] || f.prs[2] || f.Runner() != "t3" || f.model.Effort != "high" || f.validator != "" || fleet.concurrency != 4 || fleet.interval != 10*time.Second {
+	if f.instructions != "Use bun." || f.repo != "o/r" || !f.prs[3] || f.prs[2] || f.Runner() != "t3" || f.model.Effort != "high" || f.validator != "" || fleet.concurrency != 4 || fleet.interval != 10*time.Second {
 		t.Fatal("scope, model or publication default changed", fleet)
 	}
 	st := fleet.status
@@ -43,7 +43,7 @@ func TestFixerFleetAllowlist(t *testing.T) {
 	}
 	for _, change := range [][2]string{
 		{entry, ""}, {entry, entry + "," + strings.ToLower(entry)},
-		{"10s", "500ms"}, {"4", "5"}, {"4", "0"},
+		{"Use bun.", strings.Repeat("Use bun. ", 1000)}, {"10s", "500ms"}, {"4", "5"}, {"4", "0"},
 		{`"prs"`, `"pr"`}, {`"prs"`, `"prs":[1],"prs"`}, {`"prs"`, `"PRs"`}, {`"prs"`, `"prs":[1],"pr\u017f"`},
 		{"[1,3]", "[]"}, {"[1,3]", "null"}, {"[1,3]", "[1,1]"}, {"[1,3]", "[0]"},
 		{`"model"`, `"publish":true,"model"`}, {`"model"`, `"runner":"unknown","model"`},

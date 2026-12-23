@@ -34,6 +34,9 @@ type Settings struct {
 	// OwnAutofix is what the repositories with their own switch for unattended
 	// fixing set it to. The others followed AutofixDefault.
 	OwnAutofix map[string]bool
+	// Fixes are how they are made, for Everywhere and for the repositories that
+	// differ from that.
+	Fixes map[string]v3.Options
 	// Transferred maps a repository to the journal that took it over from 2.x.
 	Transferred map[string]string
 	// Owners are accounts whose repositories are all reviewed without being
@@ -246,6 +249,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 	if err := out.repositories(e, st, note); err != nil {
 		return nil, err
 	}
+	out.fixOptions(e, st, note)
 	asked := usage{}
 	for repo, c := range choices {
 		if reviewed, journal := out.scope(repo); reviewed || journal != "" || repo == "" {

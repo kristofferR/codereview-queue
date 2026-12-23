@@ -75,6 +75,8 @@ publish still need verification at execution time.
   uses its entry's own `model` and `effort`.
 - `max_attempts` caps how often one pull request is tried, whatever was chosen
   there. It is 20 unless set.
+- `instructions` in an entry are added to what every fix there is asked, such as
+  `"Use bun, never npm."`, up to 8 KB.
 - `"logs": false` keeps the [log of a fix](#read-what-a-fix-did) on this machine.
   Otherwise the dashboard shows it to everyone who can open the dashboard.
 - To push fixes, set `"publish": true` and say under `validate` who decides

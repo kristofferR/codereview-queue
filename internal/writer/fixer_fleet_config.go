@@ -42,7 +42,12 @@ type fixerRepo struct {
 	// Validate is a profile, a program, or "checks" for those of the pull
 	// request on GitHub.
 	Validate string `json:"validate"`
+	// Instructions are what every fix has to know, such as how a repository
+	// is built. Only the owner of the machine can write them.
+	Instructions string `json:"instructions"`
 }
+
+const maxInstructions = 8 << 10
 
 func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("fixer --fleet", flag.ContinueOnError)
@@ -184,8 +189,11 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 		if wide && (entry.PRs != nil || entry.Propagate || autofix.IsValidationProfile(entry.Validate)) {
 			return nil, fmt.Errorf("%s: prs, propagate and a validation profile belong to one repository", repo)
 		}
+		if len(entry.Instructions) > maxInstructions {
+			return nil, fmt.Errorf("%s: instructions can have at most %d bytes", repo, maxInstructions)
+		}
 		seen[repo] = true
-		f := fixer{dir: dir, host: host, repo: repo, wide: wide, allowed: &fleet.status, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
+		f := fixer{instructions: strings.TrimSpace(entry.Instructions), dir: dir, host: host, repo: repo, wide: wide, allowed: &fleet.status, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
 			model: autofix.Model{Provider: entry.Provider, Name: entry.Model, Effort: entry.Effort}}
 		if entry.PRs != nil {
 			if len(entry.PRs) == 0 {

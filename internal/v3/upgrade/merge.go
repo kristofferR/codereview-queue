@@ -215,6 +215,14 @@ func Merge(sources []Source, set *Settings, hist *History, now time.Time) (*v3.S
 			out.Repos[repo] = r
 		}
 	}
+	for place, fix := range set.Fixes {
+		r := out.Repos[place]
+		if r.Removed {
+			continue
+		}
+		r.Repo, r.FixModel, r.FixEffort, r.FixAttempts, r.FixFrom = place, fix.FixModel, fix.FixEffort, fix.FixAttempts, fix.FixFrom
+		out.Repos[place] = r
+	}
 
 	maps.DeleteFunc(out.Outages, func(key string, o v3.Outage) bool {
 		return inService[key].After(o.Since) || out.Answered[key].After(o.Since)

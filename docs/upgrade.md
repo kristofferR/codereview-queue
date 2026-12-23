@@ -55,6 +55,10 @@ If you have already installed 3.0 over it, take `crq` from the
    repositories it had there, here and in step 4. Fixing starts switched off
    in the others.
 
+   How fixes were made goes along: the preferred model, the effort, the tries and
+   from which severity on. 3.0 never fixes with another model instead, so the
+   fixer's file in step 7 has to allow the ones it names.
+
    `blockers` have to be cleared first, and each says how. `notes` are the
    few things that will differ. `changes` has to be empty. It lists every
    pull request where 3.0 would decide something else.
@@ -119,6 +123,15 @@ If you have already installed 3.0 over it, take `crq` from the
    rm -f ~/Library/LaunchAgents/no.kristofferr.crq-{autoreview,autofix,drain}.plist
    # both
    crq doctor
+   ```
+
+7. If 2.x fixed findings unattended, nothing does that yet. In 3.0 it is a service
+   of its own, with a file that says what it may do on this machine. Write [that
+   file](v3-fixer-fleet.md), then, only where `crq serve` runs:
+
+   ```sh
+   crq fixer --fleet ~/.config/crq/fixer-fleet.json --check
+   crq fixer install --fleet ~/.config/crq/fixer-fleet.json
    ```
 
 `to_verify` in the output of the move lists pull requests that stay on hold,

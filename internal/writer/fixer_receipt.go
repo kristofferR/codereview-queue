@@ -296,9 +296,9 @@ func (f fixer) attempt(ctx context.Context, c *coordinator, d v3.Decision, r *fi
 		c.checkout.Log.Say("Fixing %s at %.10s with %s. This is try %d of %d.", c.owner.Key(), c.owner.Head,
 			strings.TrimSuffix(model.Name+", "+model.Effort, ", "), d.FixPlan.Tries, d.FixPlan.Attempts)
 		p := d.Pull
-		var instructions string
+		instructions := f.instructions
 		if c.owner.Runner == "t3" {
-			instructions = "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread."
+			instructions = strings.TrimSpace("Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread.\n" + instructions)
 		}
 		d, err = c.launch(ctx, func(ctx context.Context) error { return source.Prepare(ctx, c.checkout, p) }, model, instructions)
 	} else if r.Receipt, r.Phase, c.checkout.Log = c.owner.Receipt, c.owner.Phase, f.log(c.owner.Receipt); c.owner.Phase == "starting" {

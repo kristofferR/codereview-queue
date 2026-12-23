@@ -95,6 +95,20 @@ type v2Solver struct {
 	SetSkipAuthors  bool     `json:"set_skip_authors"`
 	OnePass         bool     `json:"one_pass"`
 	SetOnePass      bool     `json:"set_one_pass"`
+
+	Models        []string `json:"models"`
+	SetModels     bool     `json:"set_models"`
+	Model         string   `json:"model"`
+	Effort        string   `json:"effort"`
+	SetEffort     bool     `json:"set_effort"`
+	Prompt        string   `json:"prompt"`
+	SetPrompt     bool     `json:"set_prompt"`
+	MaxAttempts   *int     `json:"max_attempts"`
+	Severities    []string `json:"severities"`
+	SetSeverities bool     `json:"set_severities"`
+	AskMode       string   `json:"ask_mode"`
+	SetAskMode    bool     `json:"set_ask_mode"`
+	Forks         *bool    `json:"forks"`
 }
 
 type v2Switch struct {

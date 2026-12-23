@@ -1,4 +1,4 @@
-import { useSuspenseQueries } from "@tanstack/react-query";
+import { useQuery, useSuspenseQueries } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import clsx from "clsx";
 import { type ReactNode, useState } from "react";
@@ -34,9 +34,11 @@ const WORD: Record<string, string> = {
 };
 
 export function Reviewers() {
-  const [{ data: dashboard }, { data: timeline }, { data: settings }] = useSuspenseQueries({
-    queries: [queries.dashboard(), queries.timeline(), queries.settings()],
+  const [{ data: dashboard }, { data: settings }] = useSuspenseQueries({
+    queries: [queries.dashboard(), queries.settings()],
   });
+  // The rest of the page is of use without it.
+  const { data: timeline } = useQuery(queries.timeline());
   const { name } = useSearch({ from: "/reviewers" });
   const navigate = useNavigate({ from: "/reviewers" });
   const used = (r: ReviewerSettings) => r.required_in + r.optional_in;
@@ -45,7 +47,9 @@ export function Reviewers() {
   const now = useNow();
   return (
     <main>
-      <Timetable timeline={timeline} reviewers={dashboard.reviewers} pulls={dashboard.pulls} />
+      {timeline && (
+        <Timetable timeline={timeline} reviewers={dashboard.reviewers} pulls={dashboard.pulls} />
+      )}
       <div className="mx-auto grid max-w-[1400px] gap-x-8 gap-y-5 px-3.5 py-5 sm:px-6 md:grid-cols-[210px_minmax(0,1fr)]">
         <nav aria-label="Reviewers" className="flex gap-1 overflow-x-auto md:flex-col">
           {all.map((r) => (
@@ -84,8 +88,8 @@ export function Reviewers() {
 }
 
 /** Who waits for a reviewer, in the order they are asked. */
-export function inLine(name: string, pulls: Pull[], timeline: Timeline) {
-  const order = timeline.reviewers.find((r) => r.name === name)?.planned ?? [];
+export function inLine(name: string, pulls: Pull[], timeline?: Timeline) {
+  const order = timeline?.reviewers.find((r) => r.name === name)?.planned ?? [];
   const waiting = new Set(["running", "asked", "limited", "queued", "late", "silent", "awaited"]);
   return pulls
     .flatMap((pull) => {
@@ -129,7 +133,7 @@ function One({
   reviewer: ReviewerSettings;
   state?: ReviewerNow;
   pulls: Pull[];
-  timeline: Timeline;
+  timeline?: Timeline;
   settings: Settings;
   now: number;
 }) {

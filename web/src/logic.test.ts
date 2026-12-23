@@ -123,15 +123,16 @@ it("writes only what was changed about a reviewer", () => {
   });
 });
 
-it("says who merges, also when crq will not", () => {
-  expect(whoMerges()).toContain("A person");
-  expect(whoMerges("not done: awaiting required reviews")).toBe(
+it("says who merges, and what is under way", () => {
+  const says = (note?: string, over: Partial<Pull> = {}) => whoMerges(pull(over), note);
+  expect(says()).toContain("A person");
+  expect(says("not done: awaiting required reviews")).toBe(
     "crq merges it by itself when everything above is done.",
   );
-  expect(whoMerges("squash on the next pass")).toContain("in a moment");
-  expect(whoMerges("it is part of a stack")).toBe(
-    "crq does not merge it by itself: it is part of a stack.",
-  );
+  expect(says("squash on the next pass")).toContain("in a moment");
+  expect(says("part of a stack")).toBe("crq has not merged it: part of a stack.");
+  const merging = { reason_code: "merging", reason: "GitHub is merging it." };
+  expect(says("GitHub is merging it", merging)).toBe("GitHub is merging it.");
 });
 
 describe("the queue", () => {

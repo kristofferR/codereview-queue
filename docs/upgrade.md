@@ -15,31 +15,37 @@ You need 2.2.0, because the migration only reads the state that version writes.
 Choose the machine that will run `crq serve`. If you already use `crq-v3`, it
 has to be the one with the journals.
 
-A journal that was started with `crq-v3 serve --own` needs no move:
-
-1. 3.0 has no `--allow-autofix` and fixes wherever `autofix` is on. While
-   `crq-v3` still runs, look at `crq-v3 --dir DIR repos`, and turn it off where
-   `crq-v3` was not allowed to: `crq-v3 --dir DIR repos add REPO --autofix=false`.
-2. Stop `crq-v3` and set `CRQ_DIR` in `~/.config/crq/env` to that directory.
-3. `crq serve install --journal DIR`
-
-Keep the old binary, and the service file if you changed it:
+On every machine, keep what belongs to 2.x. `cp` names the files you never had.
 
 ```sh
-cp "$(command -v crq)" ~/crq-2.2.0
-cp ~/.config/systemd/user/crq-serve.service ~/crq-serve.service.2x              # Linux
-cp ~/Library/LaunchAgents/no.kristofferr.crq-serve.plist ~/crq-serve.plist.2x   # macOS
+mkdir -p ~/crq-2.2.0
+cp "$(command -v crq)" ~/crq-2.2.0/
+cp -RL ~/.codex/skills/codereview-queue ~/crq-2.2.0/
+cp ~/.config/crq/v3-routes.json ~/.local/bin/crq-v3 ~/crq-2.2.0/
+# Linux
+cp -R ~/.config/systemd/user/crq-*.service* ~/crq-2.2.0/
+# macOS
+cp ~/Library/LaunchAgents/no.kristofferr.crq-*.plist ~/crq-2.2.0/
 ```
+
+If you have already installed 3.0 over it, take `crq` from the
+[2.2.0 release](https://github.com/kristofferR/codereview-queue/releases/tag/v2.2.0).
 
 ## Move
 
-1. Install 3.0 on that machine. Leave `crq serve` of 2.x running for now, it is
-   only used to read GitHub.
+1. Put 3.0 beside 2.x on the machine you chose, so that your agents can go on
+   with 2.x until the move. Leave `crq serve` running too, the move reads GitHub
+   with it.
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/kristofferR/codereview-queue/main/install.sh |
+     CRQ_BIN_DIR="$HOME/crq-3" CRQ_INSTALL_SKILL=0 bash
+   ```
 
 2. See what would move. This writes nothing.
 
    ```sh
-   crq migrate
+   ~/crq-3/crq migrate
    ```
 
    If `crq-v3` fixed findings unattended, add `--allow-autofix` with the
@@ -50,23 +56,32 @@ cp ~/Library/LaunchAgents/no.kristofferr.crq-serve.plist ~/crq-serve.plist.2x   
    few things that will differ. `changes` has to be empty. It lists every
    pull request where 3.0 would decide something else.
 
-3. Stop `crq autoreview` and `crq autofix` on every machine, and `crq-v3` if you
-   use it.
+3. On every machine, stop `crq autoreview` and `crq autofix`, which was called
+   `drain` before, and the services you made for `crq-v3` if you use it. Then end
+   the commands that still wait. Those of 2.x would move the old queue themselves
+   now, and those of `crq-v3` would wait forever.
 
    ```sh
-   systemctl --user disable --now crq-autoreview crq-autofix          # Linux
-   for s in autoreview autofix; do                                    # macOS
+   # Linux
+   for s in autoreview autofix drain; do systemctl --user disable --now crq-$s; done
+   # macOS
+   for s in autoreview autofix drain; do
      launchctl disable "gui/$(id -u)/no.kristofferr.crq-$s"
      launchctl bootout "gui/$(id -u)/no.kristofferr.crq-$s"
    done
+   # both
+   pkill -f 'crq (--direct )?(wait|loop|next)'
+   pkill -x crq-v3
    ```
 
-4. Move, and start 3.0. `--stopped` confirms step 3, which crq cannot see for
-   half an hour.
+4. Move, and start 3.0, right after step 3. `--stopped` confirms that step, which
+   crq cannot see for half an hour. Give `crq serve install` the `--addr` and
+   `--allow-host` you use today.
 
    ```sh
-   crq migrate --apply --stopped
-   crq serve install       # add the --addr and --allow-host you use today
+   ~/crq-3/crq migrate --apply --stopped &&
+     mv ~/crq-3/crq "$(command -v crq)" &&
+     crq serve install
    ```
 
    If you used `crq-v3`, one process now reads what several did, so set
@@ -74,9 +89,10 @@ cp ~/Library/LaunchAgents/no.kristofferr.crq-serve.plist ~/crq-serve.plist.2x   
    number of pull requests read per hour, 300 unless set, and each takes two or
    three of the 5,000 points an hour that GitHub's GraphQL API gives you.
 
-   Nothing is requested, and nothing is called done, before a pull request has
-   been read again. That first round starts right away and takes about a second
-   per open pull request.
+   From here on 3.0 refuses commands of 2.x, and they end with a message that
+   says so. Nothing is requested, and nothing is called done, before a pull
+   request has been read again. That first round starts right away and takes
+   about a second per open pull request.
 
 5. Check it.
 
@@ -86,15 +102,19 @@ cp ~/Library/LaunchAgents/no.kristofferr.crq-serve.plist ~/crq-serve.plist.2x   
    crq repos
    ```
 
-6. Install 3.0 on the other machines. They need `CRQ_SERVER_URL` and
+6. Run the normal installer on every machine. Here it brings the new skill for
+   your agents, and on the others also 3.0. Those need `CRQ_SERVER_URL` and
    `CRQ_SERVER_TOKEN` in `~/.config/crq/env`, as before, and nothing else. Do
-   not run `crq serve install` there. Remove what 2.x left behind, after a look
-   at step 3 for that machine:
+   not run `crq serve install` there. Then remove what 2.x left behind, after a
+   look at the copies you made:
 
    ```sh
    rm -f ~/.config/crq/v3-routes.json ~/.local/bin/crq-v3
-   rm -f ~/Library/LaunchAgents/no.kristofferr.crq-{autoreview,autofix,drain}.plist   # macOS
-   rm -rf ~/.config/systemd/user/crq-{autoreview,autofix,drain}.service{,.d}          # Linux
+   # Linux
+   rm -rf ~/.config/systemd/user/crq-{autoreview,autofix,drain}.service{,.d}
+   # macOS
+   rm -f ~/Library/LaunchAgents/no.kristofferr.crq-{autoreview,autofix,drain}.plist
+   # both
    crq doctor
    ```
 
@@ -103,13 +123,31 @@ because 2.x may have asked for a review without writing it down. Look at the
 pull request, then:
 
 ```sh
-crq reconcile-v2 REPO PR                                  # what is not certain
-crq reconcile-v2 REPO PR HEAD --reason "no comment there" # after you checked
+# what is not certain
+crq reconcile-v2 REPO PR
+# after you checked
+crq reconcile-v2 REPO PR HEAD --reason "no comment there"
 crq unhold REPO PR
 ```
 
-Once everything works you can delete the gate repository, the calibration pull
-request and every `CRQ_` setting that is not in the [README](../README.md).
+Once everything works and you do not want to go back, you can delete
+`~/crq-2.2.0`, the gate repository, the calibration pull request and every
+`CRQ_` setting that is not in the [README](../README.md).
+
+### A journal from `crq-v3 serve --own`
+
+Such a journal needs no move:
+
+1. Put 3.0 beside 2.x, as in step 1.
+2. 3.0 has no `--allow-autofix` and fixes wherever `autofix` is on. While
+   `crq-v3` still runs, look at `crq-v3 --dir DIR repos`, and turn it off where
+   `crq-v3` was not allowed to: `crq-v3 --dir DIR repos add REPO --autofix=false`.
+3. Stop everything as in step 3 and copy the journal, because `crq-v3` cannot
+   read it any more once 3.0 has written to it: `cp -R DIR/. ~/crq-2.2.0/journal`.
+   Then set `CRQ_DIR` in `~/.config/crq/env` to DIR.
+4. `mv ~/crq-3/crq "$(command -v crq)" && crq serve install --journal DIR`
+
+Go on with step 5.
 
 ## Go back
 
@@ -117,15 +155,36 @@ The 2.x state is as you left it, so 2.x continues from there. Stop 3.0 first.
 Two queues would ask for everything twice.
 
 ```sh
-systemctl --user disable --now crq-serve      # macOS: launchctl bootout "gui/$(id -u)/no.kristofferr.crq-serve"
-install ~/crq-2.2.0 "$(command -v crq)"
-launchctl enable "gui/$(id -u)/no.kristofferr.crq-autoreview"   # macOS, and the same for autofix
-crq serve install && crq autoreview install    # or put the saved service file back
+# Linux
+systemctl --user disable --now crq-serve
+# macOS
+launchctl bootout "gui/$(id -u)/no.kristofferr.crq-serve"
 ```
 
-Start again what else you had stopped, on the machine it ran on: `crq autofix
-install` where 2.x fixed findings, and the services of `crq-v3`. Move the new
-journal away before you try another time.
+Then on every machine. `pkill` ends the commands that still wait for 3.0. Leave
+out of the list each service that did not run on that machine.
+
+```sh
+pkill -x crq
+install ~/crq-2.2.0/crq "$(command -v crq)"
+cp -R ~/crq-2.2.0/codereview-queue/. ~/.codex/skills/codereview-queue/
+
+# Linux
+cp -R ~/crq-2.2.0/crq-*.service* ~/.config/systemd/user/
+systemctl --user daemon-reload
+for s in serve autoreview autofix drain; do systemctl --user enable --now crq-$s; done
+
+# macOS
+cp ~/crq-2.2.0/*.plist ~/Library/LaunchAgents/
+for s in serve autoreview autofix drain; do
+  launchctl enable "gui/$(id -u)/no.kristofferr.crq-$s"
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/no.kristofferr.crq-$s.plist
+done
+```
+
+With `crq-v3`, also put back `v3-routes.json` and `crq-v3` where they were, and
+the copy of a journal from `serve --own`, before you start its services. Move
+the new journal away before you try another time.
 
 2.x does not know what 3.0 did in the meantime. It may ask again for a review,
 and what 3.0 merged, answered or deleted on GitHub stays that way. So go back

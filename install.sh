@@ -45,8 +45,8 @@ finish() {
   esac
   if [ ! -e "${CRQ_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/crq/journal}" ] \
     && grep -qs '^\(export \)\{0,1\}CRQ_REPO=' "${CRQ_CONFIG:-$HOME/.config/crq/env}"; then
-    say "this machine has a 2.x installation. Run 'crq migrate' to see what moves, and read"
-    say "https://github.com/$REPO/blob/main/docs/upgrade.md before you go on"
+    say "this machine has a 2.x installation. Follow https://github.com/$REPO/blob/main/docs/upgrade.md,"
+    say "which starts with '$BIN_DIR/$NAME migrate'. That only shows what would move"
   else
     say "next: 'crq serve install' on the machine that is always on, then 'crq repos add OWNER/REPO'"
   fi

@@ -68,6 +68,21 @@ func TestGitHubGatewayForwardsLoopbackRequests(t *testing.T) {
 	}
 }
 
+func TestGitHubGatewayRefusesTheOldQueue(t *testing.T) {
+	for agent, want := range map[string]int{"crq/2.2.0": http.StatusUpgradeRequired, "crq/3.0.0": http.StatusOK, "": http.StatusOK} {
+		g := &recordingGateway{result: Response{Status: http.StatusOK}}
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:7777/api/github/repos/o/r/issues/1/comments", strings.NewReader(`{"body":"@codex review"}`))
+		r.RemoteAddr = "127.0.0.1:9999"
+		r.Header.Set("X-CRQ-Client", "1")
+		r.Header.Set("User-Agent", agent)
+		w := httptest.NewRecorder()
+		New(Options{Addr: "127.0.0.1:7777", GitHub: g}).Handler().ServeHTTP(w, r)
+		if w.Code != want || (g.calls != 0) != (want == http.StatusOK) {
+			t.Errorf("%q: HTTP %d, forwarded %d times: %s", agent, w.Code, g.calls, w.Body)
+		}
+	}
+}
+
 func TestGitHubGatewayPreservesEscapedPaths(t *testing.T) {
 	gateway := &recordingGateway{result: Response{
 		Status: http.StatusOK,

@@ -45,6 +45,12 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 	if !s.Authorize(w, r) {
 		return
 	}
+	// A command of 2.x moves its own queue when nobody else does. One that was
+	// left waiting would ask for the reviews that this queue has asked for.
+	if strings.HasPrefix(r.UserAgent(), "crq/2.") {
+		writeJSON(w, http.StatusUpgradeRequired, map[string]string{"error": "this server runs crq 3. Update crq on this machine, then run the command again"})
+		return
+	}
 
 	// The server's ordinary 60-second ReadTimeout protects small endpoints. A
 	// declared large gateway body gets a proportional authenticated extension,

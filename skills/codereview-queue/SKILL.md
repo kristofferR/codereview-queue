@@ -90,6 +90,7 @@ the account.
 ```bash
 crq hold REPO PR --reason "why"     # nobody reviews it until crq unhold REPO PR
 crq prioritize REPO PR              # before the others
+crq cancel REPO PR                  # ask and wait for nobody on this commit. Only when told to
 crq reviewers REPO                  # who reviews, by which rule, whose account is out
 crq preflight --type uncommitted    # CodeRabbit CLI on local changes, before a push
 crq help                            # everything else

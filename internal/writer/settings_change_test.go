@@ -109,7 +109,7 @@ func TestPreviewCountsWhatFollows(t *testing.T) {
 		p.Labels = []string{label}
 		q.see(p, q.review(p, "codex", "clean"))
 	}
-	c := &control{host: "omarchy"}
+	c := &control{host: "studio"}
 	// The optional CodeRabbit comes along whenever something required is asked.
 	for name, tc := range map[string]struct {
 		changes []settingsChange

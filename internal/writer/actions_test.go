@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -129,6 +130,169 @@ func TestAskingAgainPostsOnce(t *testing.T) {
 				t.Fatalf("posted %d comments", n)
 			}
 		})
+	}
+}
+
+// Cancelling a round, going on with it and a restart in between never repeat a
+// request that was sent.
+func TestCancellingPostsNothingTwice(t *testing.T) {
+	dir, gw := filepath.Join(t.TempDir(), "w"), new(nativeGateway)
+	c, stop := startNative(t, dir, gw)
+	defer func() { stop() }()
+	cli(t, dir, "reviewers", "set", "*", "--must-answer", "codex,cubic")
+	cli(t, dir, "repos", "add", "o/r")
+	eventually(t, "both are asked", func() bool { return len(gw.posted()) == 2 })
+	head := pullOf(c).Head
+	body := fmt.Sprintf(`{"repo":"o/r","pr":1,"head":%q}`, head)
+	pressed(t, c, "cancel", strings.Replace(body, head, strings.Repeat("b", 40), 1), 409, `"code":"moved"`)
+	pressed(t, c, "cancel", strings.Replace(body, "}", `,"undo":true}`, 1), 409, "was not cancelled")
+	heard := make(chan v3.Decision, 1)
+	go func(c *control) {
+		d, _ := c.decision(t.Context(), "o/r", 1, true)
+		heard <- d
+	}(c)
+	pressed(t, c, "cancel", body, 200, `"accepted":true`)
+	pressed(t, c, "cancel", body, 409, "cancelled already")
+	pressed(t, c, "ask", strings.Replace(body, "}", `,"reviewer":"codex"}`, 1), 409, "restart it first")
+	select { // whoever waited in crq next or crq wait
+	case d := <-heard:
+		if d.Action != "blocked" || d.Reason != "the review round of this commit was cancelled" {
+			t.Fatal(d.Action, d.Reason)
+		}
+		r := agentView{Decision: d, Enabled: true}.plan(agentCheckout{head: head})
+		if r.Action != "blocked" || r.Reason != d.Reason || r.Converged {
+			t.Fatal(r.Action, r.Reason)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an agent goes on waiting")
+	}
+	fresh := func() {
+		t.Helper()
+		eventually(t, "it is read again", func() bool {
+			var fresh bool
+			c.store.Read(func(s *v3.State) { fresh = !s.Jobs["o/r#1"].Unverified })
+			return fresh
+		})
+	}
+	stop()
+	c, stop = startNative(t, dir, gw)
+	fresh()
+	c.store.Read(func(s *v3.State) {
+		if d, _ := s.Why("o/r", 1, time.Now().UTC()); d.Action != "blocked" || d.CancelledAt.IsZero() {
+			t.Fatal("forgot it", d.Action, d.Reason)
+		}
+	})
+	cli(t, dir, "cancel", "o/r", "1", head, "--undo")
+	fresh()
+	time.Sleep(200 * time.Millisecond)
+	if posted := gw.posted(); len(posted) != 2 {
+		t.Fatal(posted)
+	}
+	c.store.Read(func(s *v3.State) {
+		if d, _ := s.Why("o/r", 1, time.Now().UTC()); d.Action != "wait" || !d.CancelledAt.IsZero() {
+			t.Fatal("does not go on", d.Action, d.Reason)
+		}
+	})
+
+	// Right after a push that crq has not seen, it never cancels the commit before.
+	gw.mu.Lock()
+	gw.head = strings.Repeat("d", 40)
+	gw.mu.Unlock()
+	eventually(t, "it is cancelled", func() bool {
+		return run(t.Context(), []string{"--dir", dir, "cancel", "o/r", "1"}, strings.NewReader(""), io.Discard) == nil
+	})
+	c.store.Read(func(s *v3.State) {
+		if d, _ := s.Why("o/r", 1, time.Now().UTC()); d.Pull.Head != strings.Repeat("d", 40) || d.CancelledAt.IsZero() {
+			t.Fatal(d.Pull.Head, d.Reason)
+		}
+	})
+}
+
+func TestWhatACancelledRoundOffers(t *testing.T) {
+	q := newEvening(t)
+	q.clock(23, 0)
+	p := q.pull("example/app", 400, "One more")
+	q.see(p)
+	look := func() (row pullRow, offers string) {
+		t.Helper()
+		view := (&control{}).boardView(q.s, q.at)
+		row = view.Pulls[slices.IndexFunc(view.Pulls, func(r pullRow) bool { return r.PR == p.PR })]
+		for _, a := range row.Actions {
+			offers += " " + a.ID
+			if a.ID == "merge" && a.Unavailable == "" {
+				t.Fatal("offers to merge it")
+			}
+		}
+		return row, offers + " "
+	}
+	if _, offers := look(); !strings.Contains(offers, " cancel ") || strings.Contains(offers, " restart ") {
+		t.Fatal(offers)
+	}
+	q.ask("codex", p)
+	q.do(v3.Event{Cancel: &v3.Cancel{Target: p.Target}})
+	row, offers := look()
+	if row.Turn.Turn != v3.TurnYou || row.Code != "round_cancelled" || row.Cancelled.IsZero() || row.Next != nil ||
+		!strings.Contains(offers, " merge ") || !strings.Contains(offers, " restart ") || strings.Contains(offers, " cancel ") || strings.Contains(offers, " ask ") {
+		t.Fatalf("%+v offers%s", row, offers)
+	}
+	page, err := (&control{}).pullPage(q.s, p.Key(), q.at)
+	if err != nil || page.Rounds[0].Cancelled.IsZero() || page.Log[0].Text != "Review round cancelled" {
+		t.Fatal(page.Rounds, page.Log, err)
+	}
+	q.clock(23, 30)
+	for _, lane := range (&control{}).board(q.s, q.at).timeline(time.Hour, time.Hour).Reviewers {
+		for _, r := range lane.Requests {
+			if r.Key == p.Key() && (r.State != "unanswered" || !r.End.Equal(row.Cancelled)) {
+				t.Fatalf("%+v", r)
+			}
+		}
+		if slices.ContainsFunc(lane.Planned, func(s plannedSpan) bool { return s.Key == p.Key() }) {
+			t.Fatal("still plans it")
+		}
+	}
+
+	// A request that was on its way when it was cancelled is shown as well.
+	p = q.pull("example/app", 401, "Yet another one")
+	q.see(p)
+	receipt := q.do(v3.Event{Reserve: &v3.Request{Target: p.Target, Reviewer: "codex"}})
+	q.do(v3.Event{Cancel: &v3.Cancel{Target: p.Target}})
+	q.at = q.at.Add(time.Second)
+	q.do(v3.Event{Delivery: &v3.Delivery{Status: "posted", Handoff: receipt, CommentID: 77, CreatedAt: q.at, Actor: "alex"}})
+	if !slices.ContainsFunc((&control{}).board(q.s, q.at).timeline(time.Hour, time.Hour).Reviewers, func(lane reviewerLane) bool {
+		return slices.ContainsFunc(lane.Requests, func(r requestSpan) bool { return r.Key == p.Key() && r.State == "unanswered" })
+	}) {
+		t.Fatal("leaves out what was sent")
+	}
+}
+
+// A stack is merged as a whole, so not over a layer that nobody approved.
+func TestMergingAStackWaitsForEveryLayer(t *testing.T) {
+	q := newEvening(t)
+	q.clock(23, 0)
+	below, above := q.pull("example/app", 400, "Below"), q.pull("example/app", 401, "Above")
+	below.Stack, below.StackBase, above.Stack, above.StackBase = "4", "main", "4", "main"
+	above.BaseBranch, above.BaseHead = below.Branch, below.Head
+	q.see(below)
+	q.see(above)
+	q.see(above, q.review(above, "codex", "clean"))
+	offer := func() action {
+		t.Helper()
+		view := (&control{}).boardView(q.s, q.at)
+		row := view.Pulls[slices.IndexFunc(view.Pulls, func(r pullRow) bool { return r.PR == above.PR })]
+		i := slices.IndexFunc(row.Actions, func(a action) bool { return a.ID == "merge" })
+		if row.Code != "ready_to_merge" || i < 0 || row.Actions[i].Unavailable == "" {
+			t.Fatalf("%+v %+v", row.Turn, row.Actions)
+		}
+		return row.Actions[i]
+	}
+	q.do(v3.Event{Cancel: &v3.Cancel{Target: below.Target}})
+	if a := offer(); a.Command != "" || !strings.Contains(a.Unavailable, below.Key()+", which is not ready") {
+		t.Fatalf("%+v", a)
+	}
+	q.do(v3.Event{Cancel: &v3.Cancel{Target: below.Target, Undo: true}})
+	q.see(below, q.review(below, "codex", "clean"))
+	if a := offer(); a.Command != "gh stack merge 4 --squash" {
+		t.Fatalf("%+v", a)
 	}
 }
 
@@ -324,7 +488,7 @@ func TestReleasingAClaimNobodyHolds(t *testing.T) {
 	p := q.pull("example/app", 500, "Left behind")
 	p.Merge, p.Conflict, p.Reason = "fix", true, "merge conflict"
 	q.see(p, q.review(p, "codex", "clean"))
-	receipt := q.do(v3.Event{Work: &v3.WorkEvent{Target: p.Target, Action: "claim", Host: "agent-1", Machine: "omarchy", Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: p.Head}})
+	receipt := q.do(v3.Event{Work: &v3.WorkEvent{Target: p.Target, Action: "claim", Host: "agent-1", Machine: "studio", Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: p.Head}})
 	q.clock(23, 0)
 	view := (&control{}).boardView(q.s, q.at)
 	row := view.Pulls[slices.IndexFunc(view.Pulls, func(r pullRow) bool { return r.PR == p.PR })]

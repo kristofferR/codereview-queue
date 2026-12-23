@@ -1,7 +1,7 @@
 {
   "now": "2026-12-23T00:04:00Z",
   "version": "3.0.0",
-  "host": "omarchy",
+  "host": "studio",
   "started": "2026-12-22T20:04:00Z",
   "checks": [
     {
@@ -43,7 +43,7 @@
       "total": 902,
       "by_caller": [
         {
-          "name": "crq@omarchy",
+          "name": "crq@studio",
           "count": 791
         },
         {
@@ -77,11 +77,11 @@
     "path": "/home/me/.local/state/crq/journal",
     "bytes": 6487190,
     "limit_bytes": 8388608,
-    "revision": 97
+    "revision": 101
   },
   "machines": [
     {
-      "name": "omarchy",
+      "name": "studio",
       "roles": [
         "serve",
         "fixer",
@@ -156,8 +156,8 @@
     {
       "key": "example/app#104",
       "title": "Retry a dropped connection",
-      "receipt": 97,
-      "machine": "omarchy",
+      "receipt": 101,
+      "machine": "studio",
       "runner": "t3",
       "phase": "claimed",
       "since": "2026-12-23T00:04:00Z",

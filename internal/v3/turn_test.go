@@ -176,6 +176,11 @@ func TestWhoseTurn(t *testing.T) {
 				one, none := 1, int64(0)
 				j.record(need("cubic", gate), see(p, review(p, "codex", "clean")), set(Rule{ID: "one", Scope: Scope{Repo: "o/r"}, MaxReviewRounds: &one, BudgetCents: &none}))
 			}},
+		{name: "cancelled", turn: "you", code: "round_cancelled", reason: "The review round of this commit was cancelled.", since: 7 * time.Second,
+			play: func(j *journal, p Pull) {
+				j.ask(p, "codex")
+				j.record(cancelOf(p))
+			}},
 		{name: "disputed", turn: "you", code: "disputed_findings", reason: "The same findings were dismissed twice.", since: -1,
 			play: func(j *journal, p Pull) {
 				j.record(see(p, review(p, "codex", "findings", bug(p))))

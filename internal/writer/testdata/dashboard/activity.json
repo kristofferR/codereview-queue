@@ -1,7 +1,7 @@
 {
   "items": [
     {
-      "seq": 94,
+      "seq": 98,
       "at": "2026-12-23T00:02:01Z",
       "kind": "asked",
       "key": "example/app#109",
@@ -10,7 +10,7 @@
       "text": "Asked Codex"
     },
     {
-      "seq": 92,
+      "seq": 96,
       "at": "2026-12-23T00:02:00Z",
       "kind": "prioritized",
       "key": "example/app#109",
@@ -18,7 +18,7 @@
       "text": "Moved to the front"
     },
     {
-      "seq": 91,
+      "seq": 95,
       "at": "2026-12-23T00:02:00Z",
       "kind": "opened",
       "key": "example/app#109",
@@ -26,7 +26,7 @@
       "text": "crq began to follow it"
     },
     {
-      "seq": 90,
+      "seq": 94,
       "at": "2026-12-23T00:01:00Z",
       "kind": "answered",
       "level": "ok",
@@ -36,7 +36,7 @@
       "text": "Codex found nothing"
     },
     {
-      "seq": 89,
+      "seq": 93,
       "at": "2026-12-23T00:01:00Z",
       "kind": "answered",
       "level": "ok",
@@ -46,7 +46,7 @@
       "text": "Codex found nothing"
     },
     {
-      "seq": 88,
+      "seq": 92,
       "at": "2026-12-22T23:58:02Z",
       "kind": "asked",
       "key": "example/app#108",
@@ -55,7 +55,7 @@
       "text": "Asked Codex"
     },
     {
-      "seq": 86,
+      "seq": 90,
       "at": "2026-12-22T23:58:01Z",
       "kind": "opened",
       "key": "example/app#108",
@@ -63,7 +63,7 @@
       "text": "crq began to follow it"
     },
     {
-      "seq": 85,
+      "seq": 89,
       "at": "2026-12-22T23:58:01Z",
       "kind": "asked",
       "key": "example/site#12",
@@ -72,7 +72,7 @@
       "text": "Asked Codex"
     },
     {
-      "seq": 83,
+      "seq": 87,
       "at": "2026-12-22T23:58:00Z",
       "kind": "opened",
       "key": "example/site#12",
@@ -80,13 +80,38 @@
       "text": "crq began to follow it"
     },
     {
-      "seq": 82,
+      "seq": 86,
       "at": "2026-12-22T23:52:00Z",
       "kind": "claimed",
       "key": "example/app#105",
       "title": "Reconnect after a dropped notification",
       "who": "Claude",
-      "text": "Claude on omarchy started a fix"
+      "text": "Claude on studio started a fix"
+    },
+    {
+      "seq": 85,
+      "at": "2026-12-22T23:48:01Z",
+      "kind": "cancelled",
+      "key": "example/app#111",
+      "title": "Rename the export command",
+      "text": "Review round cancelled"
+    },
+    {
+      "seq": 84,
+      "at": "2026-12-22T23:48:01Z",
+      "kind": "asked",
+      "key": "example/app#111",
+      "title": "Rename the export command",
+      "who": "codex",
+      "text": "Asked Codex"
+    },
+    {
+      "seq": 82,
+      "at": "2026-12-22T23:48:00Z",
+      "kind": "opened",
+      "key": "example/app#111",
+      "title": "Rename the export command",
+      "text": "crq began to follow it"
     },
     {
       "seq": 81,
@@ -197,34 +222,7 @@
       "title": "Retry a dropped connection",
       "who": "codex",
       "text": "Asked Codex"
-    },
-    {
-      "seq": 66,
-      "at": "2026-12-22T22:01:00Z",
-      "kind": "pushed",
-      "key": "example/app#104",
-      "title": "Retry a dropped connection",
-      "text": "New commit 4444444"
-    },
-    {
-      "seq": 65,
-      "at": "2026-12-22T21:23:00Z",
-      "kind": "answered",
-      "level": "warn",
-      "key": "example/app#104",
-      "title": "Retry a dropped connection",
-      "who": "codex",
-      "text": "Codex filed 1 finding"
-    },
-    {
-      "seq": 64,
-      "at": "2026-12-22T21:20:01Z",
-      "kind": "asked",
-      "key": "example/app#104",
-      "title": "Retry a dropped connection",
-      "who": "codex",
-      "text": "Asked Codex"
     }
   ],
-  "next": 64
+  "next": 68
 }

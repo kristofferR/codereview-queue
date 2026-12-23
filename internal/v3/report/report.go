@@ -168,6 +168,9 @@ func blockers(d v3.Decision, findings int, stale bool) []string {
 	if d.Hold != "" {
 		add("Reviews are on hold")
 	}
+	if !d.CancelledAt.IsZero() {
+		add("The review round of this commit was cancelled")
+	}
 	if findings > 0 {
 		add("%s to fix", count(findings, "open finding"))
 	}

@@ -56,6 +56,9 @@ func (s *State) CanAsk(req Request, now time.Time) (again bool, err error) {
 	open := *j
 	open.Rounds = map[string]*Round{req.Head: &settled}
 	a := settled.attempts[req.Reviewer]
+	if settled.isCancelled() {
+		return false, errors.New(roundCancelled + ", restart it first")
+	}
 	if !s.mayAsk(&open) {
 		return false, errors.New("nobody can be asked about it now, see what it waits for")
 	}

@@ -336,7 +336,7 @@ func command(cmd string, args []string, in io.Reader) (string, string, []byte, e
 			data, err := json.Marshal(p)
 			return "PUT", "/api/policy", data, err
 		}
-	case "hold", "unhold", "prioritize":
+	case "hold", "unhold", "prioritize", "cancel":
 		return steeringCommand(cmd, args)
 	case "event", "plan", "work":
 		if len(args) == 1 {

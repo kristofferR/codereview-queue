@@ -231,7 +231,7 @@ func TestReadingIsNotFineBeforeItWasDone(t *testing.T) {
 	q.see(first)
 	q.see(second)
 	q.clock(22, 30)
-	c := &control{host: "omarchy", process: process{started: q.at}}
+	c := &control{host: "studio", process: process{started: q.at}}
 	var err error
 	if c.intake, err = intake.New(intake.Config{Repos: []string{"example/app", "example/site"}, WebhookPerHour: 1, PollPerHour: 1},
 		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil }); err != nil {
@@ -268,13 +268,13 @@ func TestMachinesAreWhereCRQWasUsed(t *testing.T) {
 	p.Merge, p.Conflict, p.Reason = "fix", true, "merge conflict"
 	q.see(p, q.review(p, "codex", "clean"))
 	q.do(v3.Event{Work: &v3.WorkEvent{Target: p.Target, Action: "claim", Host: "agent-1", Machine: "laptop", Agent: "Codex", Runner: "manual", Lease: v3.Duration(v3.ManualLease), FixBase: p.Head}})
-	c := &control{host: "omarchy"}
-	report := gh.RequestReport{Rows: []gh.RequestRow{{Caller: "crq@omarchy", Seen: q.at}, {Caller: "crq-next@desk", Seen: q.at.Add(-time.Hour)}, {Caller: "serve", Seen: q.at}}}
+	c := &control{host: "studio"}
+	report := gh.RequestReport{Rows: []gh.RequestRow{{Caller: "crq@studio", Seen: q.at}, {Caller: "crq-next@desk", Seen: q.at.Add(-time.Hour)}, {Caller: "serve", Seen: q.at}}}
 	var got []string
 	for _, m := range c.machines(q.s, q.at, report, fixerView{}) {
 		got = append(got, m.Name+" "+strings.Join(m.Roles, "+"))
 	}
-	if !slices.Equal(got, []string{"omarchy serve", "desk commands", "laptop agents"}) {
+	if !slices.Equal(got, []string{"studio serve", "desk commands", "laptop agents"}) {
 		t.Fatal(got)
 	}
 	if later := c.machines(q.s, q.at.Add(8*24*time.Hour), gh.RequestReport{}, fixerView{}); len(later) != 1 {

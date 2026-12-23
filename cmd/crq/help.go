@@ -45,6 +45,10 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
 		{"hold", "REPO PR [HEAD] --reason TEXT", "stop reviewing it until crq unhold", ""},
 		{"unhold", "REPO PR [HEAD]", "go on reviewing it", ""},
 		{"prioritize", "REPO PR", "review it before the others", ""},
+		{"cancel", "REPO PR [HEAD] [--undo]", "ask and wait for nobody on this commit", `
+A push starts a new round by itself, and --undo goes on with this one. It
+approves nothing: a cancelled commit is never done and never merged by crq. A
+request that was sent is not sent again, and an answer that still comes counts.`},
 		{"refresh", "REPO PR", "read it from GitHub now", ""},
 	}},
 	{"SETTINGS", []entry{
@@ -162,7 +166,6 @@ var retired = map[string]string{
 	"init":        "Use crq serve install, then crq repos add OWNER/REPO",
 	"fleet":       "Use crq reviewers set '*' and crq filters",
 	"solver":      "Use crq repos add REPO --autofix, crq rule set and the crq fixer configuration",
-	"cancel":      "Use crq hold",
 	"threads":     "Use crq feedback, which lists every open thread",
 	"cost":        "Set prices with crq reviewers edit NAME --cents N and limits with crq rule set --budget-cents",
 	"tidy":        "crq deletes its own answered requests itself, see crq repos add --keep-requests",

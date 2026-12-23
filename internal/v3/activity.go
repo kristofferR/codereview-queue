@@ -53,17 +53,18 @@ func shortened(text string, limit int) string {
 
 // glimpse is what an event may change, from before it does.
 type glimpse struct {
-	key     string
-	seen    bool // the pull request was there
-	pull    Pull
-	hold    string
-	work    Work
-	merge   MergeRecord
-	answers map[string]verdict // on the commit the event is about
-	until   map[string]time.Time
-	outages map[string]Outage
-	asked   *Delivery
-	finding string
+	key       string
+	seen      bool // the pull request was there
+	pull      Pull
+	hold      string
+	work      Work
+	cancelled bool // the round of the current commit
+	merge     MergeRecord
+	answers   map[string]verdict // on the commit the event is about
+	until     map[string]time.Time
+	outages   map[string]Outage
+	asked     *Delivery
+	finding   string
 
 	// Of a setting.
 	repo  RepoRecord
@@ -93,6 +94,7 @@ func (s *State) glimpse(e Event) glimpse {
 		return g
 	}
 	g.seen, g.pull, g.hold = true, j.Pull, j.Hold
+	g.cancelled = j.Rounds[j.Pull.Head].isCancelled()
 	if j.Work != nil {
 		g.work = *j.Work
 	}
@@ -303,6 +305,14 @@ func (s *State) noteSteering(e Event, j *Job, was glimpse) {
 	case was.hold != "" && j.Hold == "":
 		s.happened("resumed", Activity{Key: was.key, Who: who})
 	}
+	if e.Cancel != nil || e.PRCommand != nil {
+		switch now := j.Rounds[j.Pull.Head].isCancelled(); {
+		case now && !was.cancelled:
+			s.happened("cancelled", Activity{Key: was.key, Who: who})
+		case !now && was.cancelled:
+			s.happened("restarted", Activity{Key: was.key, Who: who})
+		}
+	}
 	if e.Prioritize != nil || e.PRCommand != nil && e.PRCommand.Refused == "" && e.PRCommand.Name == CommandReview {
 		s.happened("prioritized", Activity{Key: was.key, Who: who})
 	}
@@ -449,6 +459,10 @@ func (a Activity) Says() (text, level string) {
 		return by("Paused"), ""
 	case "resumed":
 		return by("Resumed"), ""
+	case "cancelled":
+		return by("Review round cancelled"), ""
+	case "restarted":
+		return by("Review round restarted"), ""
 	case "prioritized":
 		return by("Moved to the front"), ""
 	case "dismissed":

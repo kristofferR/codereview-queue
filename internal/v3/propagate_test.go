@@ -64,6 +64,11 @@ func TestPropagationRequiresExactRecordedBase(t *testing.T) {
 	if plan, err := s.PlanStack(child.Target, s.Now); err != nil || plan.Base != g.Base {
 		t.Fatalf("exact published parent: %+v %v", plan, err)
 	}
+	s.Jobs[child.Key()].Rounds[child.Head].cancelled = s.Now
+	if _, err := s.PlanStack(child.Target, s.Now); err == nil {
+		t.Fatal("carries a fix into a round somebody cancelled")
+	}
+	s.Jobs[child.Key()].Rounds[child.Head].cancelled = time.Time{}
 	child.RecordedBase = strings.Repeat("1", 40)
 	apply(t, s, Event{Version: JournalVersion, At: s.Now, Pull: &child, Snapshot: true})
 	if _, err := s.PlanStack(child.Target, s.Now); err == nil || !strings.Contains(err.Error(), "recorded base") {

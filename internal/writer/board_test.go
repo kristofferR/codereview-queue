@@ -229,8 +229,14 @@ func TestBoard(t *testing.T) {
 		q.see(large[i], reviews...)
 	}
 
+	q.clock(23, 48)
+	stopped := app(111, "Rename the export command")
+	q.see(stopped)
+	q.ask("codex", stopped)
+	q.do(v3.Event{Cancel: &v3.Cancel{Target: stopped.Target}})
+
 	q.clock(23, 52)
-	q.do(v3.Event{Work: &v3.WorkEvent{Target: fixing.Target, Action: "claim", Host: "agent-1", Machine: "omarchy", Agent: "Claude", Runner: "manual",
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: fixing.Target, Action: "claim", Host: "agent-1", Machine: "studio", Agent: "Claude", Runner: "manual",
 		Lease: v3.Duration(v3.ManualLease), FixBase: fixing.Head}})
 
 	q.clock(23, 58)
@@ -251,7 +257,7 @@ func TestBoard(t *testing.T) {
 	q.ask("codex", last)
 
 	q.clock(0, 4)
-	c := &control{host: "omarchy"}
+	c := &control{host: "studio"}
 	view := c.boardView(q.s, q.at)
 	example(t, "dashboard.json", view)
 	page, err := c.pullPage(q.s, broken.Key(), q.at)
@@ -275,7 +281,7 @@ func TestBoard(t *testing.T) {
 	// The same evening, with crq's own fixer on one of them.
 	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: v3.Options{Autofix: new(true), FixAttempts: new(12)}}})
 	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/site", Options: v3.Options{Autofix: new(true), Merge: new("squash")}}})
-	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "omarchy", Runner: "t3"}})
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "studio", Runner: "t3"}})
 	c.dir = t.TempDir()
 	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10, Logs: true,
 		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
@@ -370,7 +376,7 @@ func (evenGitHub) Login(context.Context) (string, error) { return "alex", nil }
 func (g evenGitHub) Requests(time.Duration) gh.RequestReport {
 	return gh.RequestReport{Window: "1h0m0s", Counted: 902, Quota: []gh.QuotaSeen{{Resource: "core", Limit: 5000, Remaining: 3871, Reset: g.now.Add(37 * time.Minute)},
 		{Resource: "graphql", Limit: 5000, Remaining: 4410, Reset: g.now.Add(12 * time.Minute)}},
-		Rows: []gh.RequestRow{{Caller: "crq@omarchy", Route: "/graphql", Counted: 540, Seen: g.now}, {Caller: "crq@omarchy", Route: "/repos/*/*/pulls", Counted: 251, Seen: g.now},
+		Rows: []gh.RequestRow{{Caller: "crq@studio", Route: "/graphql", Counted: 540, Seen: g.now}, {Caller: "crq@studio", Route: "/repos/*/*/pulls", Counted: 251, Seen: g.now},
 			{Caller: "crq-resolve@laptop", Route: "/graphql", Counted: 111, Seen: g.now.Add(-9 * time.Minute)}, {Caller: "crq-next@laptop", Route: "/graphql", Free: 7, Seen: g.now.Add(-30 * time.Minute)}}}
 }
 

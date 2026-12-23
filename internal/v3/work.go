@@ -210,7 +210,8 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 	}
 	d.RestackOnto, d.RetryChecks = nil, nil
 	if owner.Key() != j.Pull.Key() {
-		if !j.Pull.Closed && j.Hold == "" {
+		cancelled := !d.CancelledAt.IsZero() && len(d.Findings) == 0 // also while it is being read again
+		if !j.Pull.Closed && j.Hold == "" && !cancelled {
 			d.Action, d.Reason = "wait", fmt.Sprintf("waiting for stack work on %s", owner.Key())
 			if owner.needsAttention(now) {
 				d.Action = "blocked"
@@ -244,6 +245,9 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string, version
 		return errors.New("fix unavailable, " + d.Reason)
 	}
 	if AutomatedRunner(runner) {
+		if j.Rounds[target.Head].isCancelled() {
+			return errors.New(roundCancelled + ", so only a person or their agent fixes it")
+		}
 		if s.live() {
 			if !s.mayAutofix(target.Repo) ||
 				d.Pull.HeadRepo != target.Repo || d.Pull.Branch == "" || d.Pull.BaseBranch == "" ||

@@ -176,7 +176,7 @@ func (v agentView) plan(local agentCheckout) agentReport {
 		r.Action = "done"
 	case v.Action == "fix" || v.Action == "done":
 		switch {
-		case len(r.Pending) != 0:
+		case len(r.Pending) != 0 && v.CancelledAt.IsZero():
 			r.Action, r.Reason = v.pendingAction()
 		case v.Pull.Merge == "blocked" || v.Pull.ReviewBlocked || v.Pull.Behind:
 			r.Action, r.Reason = "blocked", "resolve the merge blocker before pushing"

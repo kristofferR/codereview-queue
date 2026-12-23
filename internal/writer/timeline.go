@@ -228,6 +228,11 @@ func (b *board) requests(j *v3.Job) []askedSpan {
 				if span.End = r.Seen; span.End.IsZero() {
 					continue
 				}
+			case r.Result != "running" && !round.Cancelled.IsZero():
+				span.End, span.State = round.Cancelled, "unanswered"
+				if span.End.Before(span.Start) { // it was on its way then
+					span.End = span.Start
+				}
 			case next.IsZero() && (held || r.Result == "running"):
 				span.Expected, _ = b.s.Expected(r.Request, b.pace(r.Reviewer), b.now)
 			default: // until its slot was given back, or nobody waited for it any more

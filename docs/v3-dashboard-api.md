@@ -39,7 +39,7 @@ An open pull request waits for exactly one party.
 
 `turn` | `reason_code`
 --- | ---
-`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `fix_gave_up` (crq's own fixer does not try again), `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
+`you` | `ready_to_merge`, `on_hold`, `round_cancelled`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `fix_gave_up` (crq's own fixer does not try again), `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
 `nobody` | `findings`, `conflict`, `check_failed`, `behind`, `agent_lost` (its claim ran out)
 `agent` | `agent_fixing`, `agent_finishing` (pushed, not reported yet), `stack_fix` (the claim is on another layer)
 `reviewer` | `reviewer_running`, `reviewer_asked`, `reviewer_limited` (no allowance left for now), `reviewer_queued` (its turn in the queue has not come), `reviewer_awaited` (crq cannot ask it, so it has to come by itself), `reviewer_optional` (crq merges once an optional review is in)
@@ -53,7 +53,7 @@ An open pull request waits for exactly one party.
   "now": "2026-12-23T00:04:00Z",
   "revision": 41872,
   "settings_revision": 41020,
-  "host": "omarchy",
+  "host": "studio",
   "counts": {"open": 52, "you": 20, "nobody": 14, "agent": 2, "reviewer": 9, "github": 3, "parked": 4},
   "pulls": [
     {
@@ -102,11 +102,11 @@ An open pull request waits for exactly one party.
       "head": "91b7d1e4f0c2a9b7d1e4f0c2a9b7d1e4f0c4f0c2",
       "turn": "agent",
       "reason_code": "agent_fixing",
-      "reason": "Claude on omarchy is fixing 3 findings.",
+      "reason": "Claude on studio is fixing 3 findings.",
       "since": "2026-12-22T23:52:00Z",
       "findings": 3,
       "problems": [],
-      "agent": {"name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+      "agent": {"name": "Claude", "machine": "studio", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
                 "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"},
       "reviewers": [
         {"name": "codex", "title": "Codex", "mode": "required", "state": "findings",
@@ -125,7 +125,7 @@ An open pull request waits for exactly one party.
   ],
   "agents": [
     {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
-     "name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+     "name": "Claude", "machine": "studio", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
      "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"}
   ],
   "notices": [
@@ -146,6 +146,8 @@ An open pull request waits for exactly one party.
   reviewer has another one to review first.
 - `priority: true` says that somebody moved it to the front. `hold` holds the
   `reason` and `since` of one that is paused.
+- `cancelled` is since when the review round of this commit is cancelled. With open
+  findings the turn is `findings` all the same, so look at this field to say so.
 - `reading: true` says that crq is reading it again, as it does with everything
   after a restart. Until then the row shows what was last seen.
 - `findings` counts what each reviewer reported. The page of one pull request
@@ -182,6 +184,8 @@ An open pull request waits for exactly one party.
 `pause` | | [hold](#pause-and-resume)
 `resume` | | [hold](#pause-and-resume)
 `prioritize` | | [prioritize](#move-to-the-front)
+`cancel` | | [cancel](#cancel-a-round), while a required review of this commit is under way or due
+`restart` | | [cancel](#cancel-a-round) with `undo`
 `ask` | `reviewer`, `again: true` when it has answered this commit | [ask](#ask-one-reviewer)
 `without` | `reviewer` | [without](#go-on-without-a-reviewer)
 `with` | `reviewer`, takes `without` back | [without](#go-on-without-a-reviewer)
@@ -192,7 +196,8 @@ An open pull request waits for exactly one party.
 
 A closed pull request has none. An action with `unavailable` cannot be done from here. That is one sentence for
 a person, and `command` is what to run instead, if there is something. `merge`
-is there in one of these forms whenever the turn is `ready_to_merge`:
+is there in one of these forms whenever the turn is `ready_to_merge`, and with
+`unavailable` when it is `round_cancelled`:
 
 ```json
 [
@@ -204,6 +209,8 @@ is there in one of these forms whenever the turn is `ready_to_merge`:
 ```
 
 `still_running` are optional reviewers that were asked and have not answered.
+The command for a stack is left out while another layer of it is not ready, and the
+sentence names that one.
 
 ## `GET /api/pr/{owner}/{name}/{pr}`
 
@@ -245,7 +252,7 @@ Everything of the row above, and:
      "result": "pushed", "text": "Pushed a commit for 3 findings.", "commit": "91b7d1e4…", "log": true}
   ],
   "log": [
-    {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on omarchy started a fix", "who": "Claude"}
+    {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on studio started a fix", "who": "Claude"}
   ]
 }
 ```
@@ -257,7 +264,8 @@ Everything of the row above, and:
   when that text is about more than this finding.
 - `thread` says that it is a review thread on GitHub. Only those can be resolved
   or declined. A finding from a local review has no `url`.
-- `rounds` is newest first. `state` is as for a reviewer.
+- `rounds` is newest first. `state` is as for a reviewer. One that was cancelled has
+  `cancelled`, the time.
 - `rules` is in the order they apply. A later one wins. One that ends by itself
   has `expires`.
 - `fixes` are the fixes that crq's own fixer began here, newest first, at most 20
@@ -407,7 +415,7 @@ Everything of the row above, and:
   ],
   "agents": [
     {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
-     "name": "Claude", "machine": "omarchy", "runner": "manual", "start": "2026-12-22T23:52:00Z"}
+     "name": "Claude", "machine": "studio", "runner": "manual", "start": "2026-12-22T23:52:00Z"}
   ]
 }
 ```
@@ -451,7 +459,7 @@ Everything of the row above, and:
 - `who` is a reviewer, an agent or a GitHub name, and left out if nobody knows.
 - `kind`: `opened`, `pushed`, `asked`, `ask_failed`, `answered`, `limited`,
   `account_out`, `account_back`, `claimed`, `fixed`, `claim_ended`, `paused`,
-  `resumed`, `prioritized`, `dismissed`, `merged`, `merge_failed`, `closed`,
+  `resumed`, `prioritized`, `cancelled`, `restarted`, `dismissed`, `merged`, `merge_failed`, `closed`,
   `settings`.
 - `level` is `ok`, `warn` or `bad`, and left out when it is neither good nor bad.
 
@@ -461,7 +469,7 @@ Everything of the row above, and:
 {
   "now": "2026-12-23T00:04:00Z",
   "version": "3.0.0",
-  "host": "omarchy",
+  "host": "studio",
   "started": "2026-12-22T20:04:00Z",
   "checks": [
     {"id": "github_login", "label": "GitHub", "state": "ok", "detail": "signed in as alex"},
@@ -473,7 +481,7 @@ Everything of the row above, and:
     "allowances": [{"name": "core", "limit": 5000, "remaining": 3871, "resets": "2026-12-23T00:41:00Z"}],
     "paused_until": "2026-12-23T00:20:00Z",
     "requests": {"window": "1h0m0s", "total": 902,
-                 "by_caller": [{"name": "crq@omarchy", "count": 791}],
+                 "by_caller": [{"name": "crq@studio", "count": 791}],
                  "by_endpoint": [{"name": "/graphql", "count": 651}]},
     "reads": {"next_sweep": "2026-12-23T00:06:00Z", "waiting": 2,
               "failed": [{"key": "example/site#44", "reason": "read timed out"}],
@@ -481,7 +489,7 @@ Everything of the row above, and:
   },
   "journal": {"path": "/home/me/.local/state/crq/journal", "bytes": 6487190, "limit_bytes": 8388608, "revision": 41872},
   "machines": [
-    {"name": "omarchy", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
+    {"name": "studio", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
     {"name": "laptop", "roles": ["commands"], "here": false, "seen": "2026-12-22T23:55:00Z"}
   ],
   "tools": [
@@ -495,7 +503,7 @@ Everything of the row above, and:
     "problems": [{"repo": "example/site", "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site."}]
   },
   "sessions": [
-    {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "omarchy", "runner": "t3",
+    {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "studio", "runner": "t3",
      "phase": "running", "since": "2026-12-22T23:33:00Z", "seen": "2026-12-23T00:03:10Z", "thread": "0d1c…"}
   ]
 }
@@ -597,6 +605,23 @@ POST /api/dashboard/prioritize
 200 {"accepted": true}
 ```
 
+### Cancel a round
+
+```http
+POST /api/dashboard/cancel
+{"repo": "example/site", "pr": 44, "head": "77aa…"}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "undo": true}
+
+200 {"accepted": true}
+```
+
+It is for this one commit. Nobody else is asked about it, nobody is waited for, and
+the slots it held are free at once. A push starts a new round by itself. It approves
+nothing, so the pull request is not ready before `undo`, the action `restart`, or a
+push. A request that was sent stays `asked` and is not sent again. If its answer
+comes, it counts, also what it found. After `restart` everybody who still owes an
+answer has the whole time for it again.
+
 ### Ask one reviewer
 
 ```http
@@ -672,7 +697,7 @@ POST /api/dashboard/fix
 {"repo": "example/site", "pr": 44, "head": "77aa…"}
 
 200 {"accepted": true, "receipt": 412}
-409 {"error": "No fixer runs on omarchy, so an agent has to do it.", "code": "no_runner",
+409 {"error": "No fixer runs on studio, so an agent has to do it.", "code": "no_runner",
      "command": "crq next example/site 44", "prompt": "Take over https://github.com/example/site/pull/44. …"}
 ```
 

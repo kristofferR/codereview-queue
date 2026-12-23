@@ -74,7 +74,7 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	if j.Hold != "" {
 		return Turn{Turn: TurnYou, Code: "on_hold", Reason: "On hold: " + sentence(j.Hold), Since: j.heldAt}
 	}
-	if w := s.workOwner(p); w != nil {
+	if w := s.workOwner(p); w != nil && (w.Key() == p.Key() || d.Blame.Code != "round_cancelled") {
 		t := s.workTurn(w, len(d.Findings), now)
 		switch {
 		case w.Key() == p.Key():
@@ -96,6 +96,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	case j.Unverified:
 		return github("reading", "crq has not read it from GitHub yet.", time.Time{})
 	}
+	if d.Blame.Code == "round_cancelled" { // whatever the stack or a lost request does
+		return s.personTurn(j, d)
+	}
 	if parent, stale := s.waitsBelow(p); parent != "" {
 		t := parked("stack_parent", "Waits for "+parent+", which is below it in the stack.")
 		t.WaitsFor, t.Since = parent, s.Jobs[parent].heldAt // nobody keeps when one fell behind
@@ -107,7 +110,7 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		return github("reading", "crq has to read its stack from GitHub again.", time.Time{})
 	}
 	settling := github("settling", "crq checks whether its last comment reached GitHub.", time.Time{})
-	if lost {
+	if lost && d.CancelledAt.IsZero() {
 		return settling
 	}
 	switch d.Action {
@@ -326,12 +329,16 @@ func (s *State) personTurn(j *Job, d Decision) Turn {
 	if code == "" || code == "no_reviewer" {
 		since = j.gateSince
 	}
+	if code == "round_cancelled" {
+		since = d.CancelledAt
+	}
 	if code == "" {
 		code = BlockedBy(d.Pull.Reason)
 	}
 	return Turn{Turn: TurnYou, Code: code, Since: since, Reason: map[string]string{
 		"disputed_findings":    "The same findings were dismissed twice.",
 		"no_reviewer":          "No required reviewer is set for it.",
+		"round_cancelled":      "The review round of this commit was cancelled.",
 		"reviewer_unavailable": "No required reviewer could review it.",
 		"changes_requested":    "Somebody requested changes on GitHub.",
 		"open_threads":         "Somebody's review thread on GitHub is still open.",

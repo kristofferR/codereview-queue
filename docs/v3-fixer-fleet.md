@@ -1,8 +1,9 @@
 # Run one fixer across repositories
 
-Run one fixer on the machine `crq serve` runs on, to share a limit across an
-explicit list of repositories. Each of them has to allow it, with
-`crq repos add example/app --autofix`. The fixer's configuration says how:
+Run one fixer on the machine `crq serve` runs on. It fixes pull requests in the
+repositories where that is on, with [`crq repos add example/app
+--autofix`](v3-settings.md#automatic-fixes) or on the dashboard, and shares one
+limit across them. Its own file says what a fix may do on this machine:
 
 - `"runner": "codex"` makes a [bounded proposal](v3-codex.md). The model receives
   excerpts for located findings. Only crq edits the checkout.
@@ -56,9 +57,11 @@ publish still need verification at execution time.
 
 - Set `concurrency` to 1 through 4, default 1. Set `interval` to a duration
   of at least one second, default `1m`.
-- List each `owner/repo` once under `repos`. Omit `prs` to include all eligible
-  PRs there, or give a nonempty list of unique positive numbers. The command
-  rejects unknown fields, duplicate fields and `null`.
+- `repos` has an entry for a repository, for an owner (`"example/*"`) or for all
+  (`"*"`). The most precise entry counts, as a whole. A wide entry does not turn
+  anything on: it only says how to fix where automatic fixes are on. An entry for
+  one repository can limit itself to `prs`, a nonempty list of unique positive
+  numbers. The command rejects unknown fields, duplicate fields and `null`.
 - Each entry needs a `provider` and `model`. The default `t3` runner takes a
   T3 provider instance and optional `effort` level or `option=value`. For
   `"runner": "codex"` use `"provider": "codex"`, a model slug and optional
@@ -71,11 +74,17 @@ publish still need verification at execution time.
 - `max_attempts` caps how often one pull request is tried, whatever was chosen
   there. It is 20 unless set.
 - `"logs": false` keeps the text of a fix on this machine.
-- To enable publishing in one entry, set both `"publish": true` and
-  `"validate": "/absolute/path/to/profile.json"` there. Use a trusted JSON
-  [validation profile](v3-validation.md) bound to that exact repository. The T3 runner also
-  accepts a [trusted executable](#a-trusted-executable). Inspect the
-  tests, worker permissions and deployment triggers before allowing pushes.
+- To push fixes, set `"publish": true` and say under `validate` who decides
+  whether one is right. Without both a fix stays on this machine.
+
+  `validate` | What decides
+  --- | ---
+  `"/absolute/path/profile.json"` | an isolated [validation profile](v3-validation.md) for that one repository
+  `"/absolute/path/program"` | a [program you trust](#a-trusted-executable), only with the T3 runner
+  `"checks"` | the pull request's [own checks on GitHub](#the-pull-requests-own-checks), after the push
+
+  Inspect the tests, worker permissions and deployment triggers before allowing
+  pushes. The dashboard can neither see nor change this choice.
 - To [carry reviewed fixes up a stack](v3-stacks.md), enable
   `"propagate": true` with an explicit PR list, a JSON validator and publishing.
   This is off by default.
@@ -90,32 +99,50 @@ crq fixer --fleet "$config" --once
 crq fixer --fleet "$config"
 ```
 
-The fixer reads the file at startup and locks all listed repositories in the
-journal's directory before running. The single-repository `fixer`, an
-explicit `autofix` launch and another fleet all take the same repository
-locks. Existing receipt recovery remains available. Stop the fixer before changing its scope or settings.
+The fixer reads the file when it starts, so restart it after a change. It locks
+every repository it works on, one that only a wide entry covers as soon as fixes
+are on there. The single-repository `fixer` and an explicit `autofix` launch take
+the same locks.
 
-Each scan fetches one overview and rotates through the list, giving each
-repository a turn before returning to a busy one. The next scan continues the
-rotation. A waiting question, provider recovery or lost heartbeat still
-reserves capacity while the worker can resume. This includes existing
-automated workers on the same host in a listed repository, even on PRs
-outside the filter. The fixer only follows receipts matching the configured
-runner, host, PR scope and local attempt record.
+Each scan fetches one overview and rotates through the repositories, giving each
+a turn before returning to a busy one. A waiting question, a recovering provider
+or a lost heartbeat still takes a slot while the worker can resume. This includes
+workers of this machine on pull requests outside `prs`.
 
-An interrupted claim, an interrupted Codex process or a policy change
-after a publication grant requires operator recovery. The readiness check
-identifies the receipt. A claim that expired before launch and a finished
-worker keep their stacks reserved without occupying a worker slot.
+The fixer can be stopped at any time, and `crq serve` too:
 
-Output is one JSON result per line. A failed claim or damaged attempt record
-leaves other eligible PRs available. Use `crq status OWNER/REPO PR` to
-inspect a receipt and [reconcile outstanding work](v3.md#opt-in-t3-fixes)
-before changing runners. Keep attempt records and checkouts
-after an interruption. A missing launch or push response can still mean the
-operation succeeded.
+- A T3 thread goes on by itself. The next fixer finds it and takes over.
+- A Codex proposal ends with its fixer. That counts as a try.
+- While `crq serve` is away, a worker goes on for up to a minute and a half.
+  Nothing is pushed before the server has answered and read the pull request again.
 
-A cancellation request alone cannot prove that T3 stopped.
+Output is one JSON result per line.
+
+## When a fix does not work out
+
+The fixer settles its own failures, as long as nothing can have been pushed, and
+tries again after 5 minutes, then 10, 15 and so on. [`--fix-attempts`](v3-settings.md#automatic-fixes)
+and `max_attempts` limit how often. The dashboard lists every try with its model
+and how it ended:
+
+What happened | Then
+--- | ---
+the checkout could not be prepared, the model did not finish or its answer could not be used | it tries again
+the commit did not pass its validation | it tries again
+the pull request, its base or its rules changed meanwhile, or the fixer was stopped | it tries again
+the model found nothing to change | a person has to look
+the commit is only on this machine: the entry does not publish, it touches [sensitive files](#what-a-push-needs), or GitHub does not have it after the push | a person has to look
+somebody stopped it | a person has to look
+T3 asks a question | it waits for the answer in T3
+
+A commit that was not pushed stays in `fix-N/checkout` in the journal's
+directory, where N is the receipt. An empty checkout is removed.
+
+What crq cannot be sure about stays open until somebody [settles
+it](v3.md#opt-in-t3-fixes): a T3 thread that may still run, a damaged record or
+rules that changed after a push was granted. `crq status OWNER/REPO PR` shows the
+receipt, and `--check` lists them all. Asking T3 to cancel does not prove that it
+stopped.
 
 ## What a push needs
 
@@ -126,6 +153,27 @@ single-use publication grant lasts six minutes. A conflicting hold or
 acknowledgement is refused while Git is publishing. An expired grant never
 authorizes another push, so look at the remote branch after an interruption.
 Only a later read from GitHub confirms the new head.
+
+No fix is ever pushed by itself if it touches what decides which checks run or
+who may do what: workflows and other CI files, submodules, Git attributes, code
+owners, agent instructions, and files that look like credentials. That counts for
+every commit in it, also if a later one takes it back.
+
+## The pull request's own checks
+
+With `"validate": "checks"` crq runs nothing itself. It pushes the fix, and the
+pull request's checks on GitHub say whether it is right. A failed check is the
+next thing to fix and counts as a try. Everything else about a push stays the
+same.
+
+- A pull request without any check on GitHub is not fixed, because nothing could
+  tell whether a fix is right. The dashboard says so. A check that was skipped
+  does not count.
+- After the push, the pull request waits for a check on the new commit, whatever
+  the reviewers say. If none has begun after half an hour, a person has to look.
+- Links and submodules are never pushed this way.
+- The checks run code that a model wrote, on a push to the branch. Look at what
+  they can reach before you choose this, such as secrets and deployments.
 
 ## A trusted executable
 

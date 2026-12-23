@@ -1,7 +1,9 @@
 package v3
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +34,9 @@ var outcomes = map[string]string{
 	OutcomeNothing:   "It changed nothing.",
 	OutcomeKept:      "Its commit is only on the fixer's machine, somebody has to push it.",
 }
+
+// OutcomeText is the sentence for an outcome.
+func OutcomeText(outcome string) string { return outcomes[outcome] }
 
 // TryAgain reports a settled fix after which another one can go better.
 func (w Work) TryAgain() bool {
@@ -119,6 +124,58 @@ func (j *Job) Fixes() []Fix {
 	}
 	slices.Reverse(out)
 	return out
+}
+
+// Tested reports a pull request where a check on GitHub ran, or will.
+func (p Pull) Tested() bool {
+	return slices.ContainsFunc(p.Checks, func(c Check) bool { return c.PassReason == "" })
+}
+
+// UntestedFix is a commit that a fixer may push though nothing has tested it,
+// because only the checks on GitHub do.
+type UntestedFix struct {
+	Granted time.Time `json:"granted"`
+	Seen    time.Time `json:"seen,omitzero"` // first, as the head of a pull request
+}
+
+const (
+	// testWait is how long such a commit may be without any check before a
+	// person looks.
+	testWait = 30 * time.Minute
+	// keepUntested is how long one is remembered that no open pull request has.
+	keepUntested = 90 * 24 * time.Hour
+)
+
+func (s *State) grantUntested(commit string) {
+	if s.untested == nil {
+		s.untested = map[string]UntestedFix{}
+	}
+	open := map[string]bool{}
+	for _, j := range s.Jobs {
+		open[j.Pull.Head] = open[j.Pull.Head] || !j.Pull.Closed
+	}
+	maps.DeleteFunc(s.untested, func(commit string, u UntestedFix) bool {
+		return !open[commit] && s.Now.Sub(u.Granted) > keepUntested
+	})
+	s.untested[commit] = UntestedFix{Granted: s.Now}
+}
+
+func (s *State) seeUntested(commit string) {
+	if u, ok := s.untested[commit]; ok && u.Seen.IsZero() {
+		u.Seen = s.Now
+		s.untested[commit] = u
+	}
+}
+
+// untestedSince is since when p has such a commit without a check of its own. A
+// check on another pull request says nothing here, and one that was skipped in
+// the end says nothing at all.
+func (s *State) untestedSince(p Pull) time.Time {
+	if p.Tested() {
+		return time.Time{}
+	}
+	u := s.untested[p.Head]
+	return cmp.Or(u.Seen, u.Granted)
 }
 
 // tries counts the unattended fixes in a row that led to head: on that commit,

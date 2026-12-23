@@ -67,6 +67,13 @@ func codeFile(name string) bool {
 	return false
 }
 
+var (
+	// ErrUnusable marks an answer of the model that cannot become a commit.
+	ErrUnusable = errors.New("the model's answer cannot be used")
+	// ErrNoEdits is its way to say that it is unsure, or that nothing is wrong.
+	ErrNoEdits = errors.New("the model proposed no change")
+)
+
 const maxSource = 2 << 20
 const maxPrompt = 256 << 10
 const maxEdits = 64 << 10
@@ -215,15 +222,18 @@ func (c Checkout) Propose(ctx context.Context, d v3.Decision, m Model, notes str
 		return Proposal{}, err
 	}
 	if err := p.decode(data); err != nil {
-		return Proposal{}, err
+		return Proposal{}, errors.Join(ErrUnusable, err)
 	}
 	return p, nil
 }
 
 func (p *Proposal) decode(data []byte) error {
 	var edits []json.RawMessage
-	if len(data) > maxEdits || !utf8.Valid(data) || strictFields(data, map[string]any{"edits": &edits}) != nil || len(edits) == 0 || len(edits) > 32 {
+	if len(data) > maxEdits || !utf8.Valid(data) || strictFields(data, map[string]any{"edits": &edits}) != nil || edits == nil || len(edits) > 32 {
 		return errors.New("expected 1 to 32 bounded exact replacements, retaining receipt for inspection")
+	}
+	if len(edits) == 0 {
+		return ErrNoEdits
 	}
 	parsed := make([]replacement, len(edits))
 	for i, raw := range edits {
@@ -287,7 +297,7 @@ func (c Checkout) ApplyProposal(ctx context.Context, w v3.Work, p Proposal) erro
 	}
 	changes, err := p.changes()
 	if err != nil {
-		return err
+		return errors.Join(ErrUnusable, err)
 	}
 	if err = c.Ready(ctx, w.Head); err != nil {
 		return err
@@ -337,7 +347,7 @@ func (c Checkout) ApplyProposal(ctx context.Context, w v3.Work, p Proposal) erro
 		return err
 	}
 	if _, err = c.git(ctx, "diff", "--cached", "--check"); err != nil {
-		return errors.New("proposed patch failed git diff --check")
+		return errors.Join(ErrUnusable, errors.New("proposed patch failed git diff --check"))
 	}
 	_, err = c.git(ctx, "-c", "user.name="+author, "-c", "user.email="+email, "commit", "-q", "-m", fmt.Sprintf("fix: address review findings in PR #%d", p.target.PR))
 	return err

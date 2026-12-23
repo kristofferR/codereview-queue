@@ -47,6 +47,10 @@ type WorkEvent struct {
 	Model   string `json:"model,omitempty"`
 	Effort  string `json:"effort,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
+
+	// NeedsChecks asks for a grant to push what nobody tested, because the
+	// pull request's own checks on GitHub do that.
+	NeedsChecks bool `json:"needs_checks,omitempty"`
 }
 
 // AutomatedRunner identifies runners that must pass the full unattended
@@ -385,6 +389,12 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 			return errors.New("only an automatic fix that did not push ends with an outcome")
 		}
 	}
+	if e.NeedsChecks && (version < 30 || e.Action != "begin_publish") {
+		return errors.New("only a grant to push depends on the checks on GitHub")
+	}
+	if e.NeedsChecks && !j.Pull.Tested() {
+		return errors.New("the pull request has no checks on GitHub that could tell whether a fix is right")
+	}
 	if e.FixBase != "" {
 		manual := e.Action == "claim" && e.Runner == "manual" ||
 			w != nil && w.Runner == "manual" && (e.Action == "heartbeat" || e.Action == "checkpoint" && e.Commit == e.FixBase)
@@ -527,6 +537,9 @@ func (s *State) acceptWork(e WorkEvent) {
 	switch e.Action {
 	case "begin_publish":
 		w.PublishUntil = s.Now.Add(PublishLease)
+		if e.NeedsChecks {
+			s.grantUntested(e.Commit)
+		}
 	case "start":
 		w.Phase, w.ProjectID = "starting", e.ProjectID
 		if s.version >= 6 {

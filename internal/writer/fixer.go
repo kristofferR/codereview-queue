@@ -26,7 +26,13 @@ type fixer struct {
 	validatorID     string
 	coverage        autofix.Coverage
 	propagate       bool
+	wide            bool         // its entry is for an owner's repositories, or for all
+	allowed         *fixerStatus // what may be chosen for it, from a fleet's file
 }
+
+// fixPause is how long the fixer waits after its first failed try, twice that
+// after the second, and so on.
+var fixPause = 5 * time.Minute
 
 func (f fixer) Runner() string {
 	return cmp.Or(f.runner, "t3")
@@ -75,10 +81,10 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 		return errWriterDir
 	}
 	if len(args) == 0 || !v3.ValidRepo(strings.ToLower(args[0])) {
-		return errors.New("usage: crq fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check] | --fleet /absolute/file.json [--once | --check | --check-host]")
+		return errors.New("usage: crq fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check|checks] | --fleet /absolute/file.json [--once | --check | --check-host]")
 	}
 	f := fixer{dir: dir, repo: strings.ToLower(args[0]), host: host}
-	fleet := fixerFleet{}
+	fleet := fixerFleet{dir: dir, host: host}
 	fs := flag.NewFlagSet("fixer", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&f.runner, "runner", "t3", "t3 or codex")
@@ -89,7 +95,7 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 	fs.DurationVar(&fleet.interval, "interval", time.Minute, "time between scans")
 	fs.BoolVar(&fleet.once, "once", false, "run one batch and wait for its results")
 	publish := fs.Bool("publish", false, "publish verified local commits")
-	fs.StringVar(&f.validator, "validate", "", "absolute path to a trusted validation program")
+	fs.StringVar(&f.validator, "validate", "", "absolute path to a trusted validation program, or checks for those on GitHub")
 	fs.Func("prs", "restrict this fixer to a list of pull request numbers", func(s string) error {
 		if f.prs == nil {
 			f.prs = make(map[int]bool)
@@ -132,7 +138,7 @@ type fixCandidates struct {
 	problems       []fixResult
 }
 
-func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string]bool) fixCandidates {
+func (f fixer) candidates(jobs []v3.Decision, active map[string]bool) fixCandidates {
 	var batch fixCandidates
 	problem := func(pr int, receipt uint64, err error) {
 		batch.problems = append(batch.problems, fixResult{Repo: f.repo, PR: pr, Receipt: receipt, Phase: "needs_recovery", Problem: err.Error()})
@@ -149,6 +155,16 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 			w.Phase != "finished" && w.Phase != "canceled" && w.Phase != "failed" && !(w.Phase == "claimed" && w.Expired) {
 			batch.occupied++
 		}
+		if w != nil && !w.Acknowledged && v3.AutomatedRunner(w.Runner) {
+			if w.Host == f.host {
+				if due, err := f.due(d); err != nil {
+					problem(p.PR, w.Receipt, err)
+				} else if due {
+					batch.resume = append(batch.resume, d)
+				}
+			}
+			continue
+		}
 		if f.prs != nil && !f.prs[p.PR] || d.AutofixHost != f.host {
 			continue
 		}
@@ -161,37 +177,9 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 			continue
 		}
 		if w != nil && !w.Acknowledged {
-			if w.Host == f.host && w.Runner == f.Runner() && w.Phase != "failed" && w.Phase != "canceled" {
-				if w.Key() != p.Key() {
-					problem(p.PR, w.Receipt, errors.New("receipt belongs to another pull request, inspect the writer"))
-					continue
-				}
-				if err := resumeProblem(w.Work); err != nil {
-					problem(p.PR, w.Receipt, err)
-					continue
-				}
-				m, err := f.marker(w.Work)
-				if err != nil {
-					problem(p.PR, w.Receipt, err)
-					continue
-				}
-				if m == nil {
-					continue
-				}
-				if w.Phase == "finished" {
-					ok, err := f.canReconcile(d, *m)
-					if err != nil {
-						problem(p.PR, w.Receipt, err)
-					}
-					if !ok {
-						continue
-					}
-				}
-				batch.resume = append(batch.resume, d)
-			}
 			continue
 		}
-		if f.propagate && d.StackPlan != nil && d.PolicyRevision == revision && f.ownsStack(*d.StackPlan, p.Target) {
+		if f.propagate && d.StackPlan != nil && f.ownsStack(*d.StackPlan, p.Target) {
 			path := f.stackMarker(*d.StackPlan)
 			if exists, err := fixRecord(path, nil); err != nil {
 				problem(p.PR, 0, err)
@@ -203,11 +191,18 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 			}
 			continue
 		}
-		if w != nil && w.Head == p.Head || d.Action != "fix" || d.PolicyRevision != revision || !eligibleFix(d) {
+		if d.Action != "fix" || d.FixPlan == nil || !eligibleFix(d) {
+			continue
+		}
+		if w != nil && w.Head == p.Head && w.TryAgain() && time.Since(w.Updated) < time.Duration(d.FixPlan.Tries)*fixPause {
 			continue
 		}
 		var reason string
-		if err := checkCoverage(f.coverage, d); err != nil {
+		if _, err := f.choose(d); err != nil {
+			reason = err.Error()
+		} else if f.validator == autofix.OnGitHub && !p.Tested() {
+			reason = "it " + noChecks
+		} else if err := checkCoverage(f.coverage, d); err != nil {
 			reason = err.Error()
 		} else if f.Runner() == "codex" {
 			reason = d.ProposalBlocked
@@ -225,39 +220,58 @@ func (f fixer) candidates(jobs []v3.Decision, revision uint64, active map[string
 			!slices.ContainsFunc(d.Reviewers, func(r v3.ReviewerStatus) bool { return r.AnsweredHead == p.Head }) {
 			continue
 		}
-		if m, err := f.readMarker(p.Target); err != nil {
-			problem(p.PR, 0, err)
-		} else if m == nil {
-			batch.launch = append(batch.launch, d)
-		}
+		batch.launch = append(batch.launch, d)
 	}
 	return batch
 }
 
+// pushes reports whether this fixer may still publish a fix of d. Its file can
+// have changed since the fix began.
+func (f fixer) pushes(d v3.Decision) bool {
+	return f.validator != "" && d.AutofixHost == f.host && (f.prs == nil || f.prs[d.Pull.PR])
+}
+
+// choose is the model for a fix: what somebody chose for the repository, or its
+// entry's own. A choice that this machine's file does not allow stops the fix.
+// Nothing else ever takes its place.
+func (f fixer) choose(d v3.Decision) (autofix.Model, error) {
+	m := f.model
+	if d.FixPlan == nil || f.allowed == nil {
+		return m, nil
+	}
+	chosen := d.FixPlan.Fixes
+	if err := f.allowed.allows(f.repo, chosen); err != nil {
+		return m, err
+	}
+	if chosen.Model != "" && chosen.Model != m.Name {
+		m.Name, m.Effort = chosen.Model, ""
+	}
+	if chosen.Effort != "" {
+		m.Effort = chosen.Effort
+	}
+	if f.Runner() == "codex" {
+		return m, m.ValidateCodex()
+	}
+	return m, m.Validate()
+}
+
 func (f fixer) canReconcile(d v3.Decision, m fixerReceipt) (bool, error) {
 	w := d.Work
-	if m.Validator == "" || m.Validator != f.validatorID || w.CancelRequested || w.Dirty || w.Commit == "" {
+	granted := !w.PublishUntil.IsZero()
+	if m.Validator == "" || m.Validator != f.validatorID || w.CancelRequested && !granted || w.Dirty || w.Commit == "" {
 		return false, nil
 	}
-	path := f.markerPath(w.Target)
-	if !w.PublishUntil.IsZero() {
+	if granted {
 		if w.PolicyRevision != d.PolicyRevision {
 			return false, errors.New("policy changed after publication was granted, reconcile the receipt manually")
 		}
 		var validated string
-		if present, err := fixRecord(path+".validated", &validated); err != nil || !present || validated != w.Commit {
+		if present, err := fixRecord(f.markerPath(w.Receipt)+".validated", &validated); err != nil || !present || validated != w.Commit {
 			return false, errors.Join(errors.New("no matching validation record for the grant"), err)
 		}
-		if w.Pushed {
-			return d.Pull.Head == w.Commit && !d.Unverified, nil
-		}
-		// An ambiguous send gets one read-only check. After that, normal
-		// discovery will reselect this receipt only if its commit appears.
-		checked, err := fixRecord(path+".rechecked", nil)
-		return !checked && err == nil, err
+		return !w.Pushed || !d.Unverified, nil
 	}
-	spent, err := fixRecord(path+".publish", nil)
-	return err == nil && !spent && !w.Pushed && sameFix(d, w.Work), err
+	return !w.Pushed && sameFix(d, w.Work), nil
 }
 
 func eligibleFix(d v3.Decision) bool {

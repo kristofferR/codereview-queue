@@ -18,14 +18,13 @@ import (
 // writes it beside the journal, so crq serve knows it also while none runs.
 // A page has no login. It may choose from this, and nothing else.
 type fixerStatus struct {
-	Machine     string         `json:"machine"`
-	Since       time.Time      `json:"since"`
-	File        string         `json:"file"`
-	MaxAttempts int            `json:"max_attempts"`
-	Logs        bool           `json:"logs"`
-	Models      []fixerModel   `json:"models"`
-	Entries     []fixerEntry   `json:"entries"`
-	Problems    []fixerProblem `json:"problems"`
+	Machine     string       `json:"machine"`
+	Since       time.Time    `json:"since"`
+	File        string       `json:"file"`
+	MaxAttempts int          `json:"max_attempts"`
+	Logs        bool         `json:"logs"`
+	Models      []fixerModel `json:"models"`
+	Entries     []fixerEntry `json:"entries"`
 }
 
 // fixerModel is a model that may be chosen. It fits the entries that use the
@@ -42,12 +41,13 @@ type fixerEntry struct {
 	Repo     string `json:"repo"` // owner/repo, owner/* or *
 	Provider string `json:"provider"`
 	Model    string `json:"model"` // unless another one is chosen
+	Publish  bool   `json:"publish,omitempty"`
+	Checks   bool   `json:"checks,omitempty"` // those on GitHub decide, nothing runs here
 }
 
-// fixerProblem is something a person has to change. Without a repository it is
-// about the fixer as a whole.
+// fixerProblem is something a person has to change for a repository.
 type fixerProblem struct {
-	Repo string `json:"repo,omitempty"`
+	Repo string `json:"repo"`
 	Text string `json:"text"`
 }
 
@@ -57,6 +57,10 @@ const maxFixerStatus = 4 << 20
 
 // fleetLock is held by whoever wrote that file, as long as it runs.
 func fleetLock(dir string) string { return filepath.Join(dir, "fixer-fleet.lock") }
+
+func (c *control) fleetRuns() bool {
+	return c.dir != "" && errors.Is(checkFixerLock(fleetLock(c.dir)), errHasFixer)
+}
 
 // write replaces the file as a whole, because crq serve reads it at any time.
 func (f fixerStatus) write(dir string) error {
@@ -104,6 +108,9 @@ type allowedFixes struct {
 
 // entry is the one that covers repo. The most precise one counts as a whole.
 func (f *fixerStatus) entry(repo string) *fixerEntry {
+	if f == nil {
+		return nil
+	}
 	owner, _, _ := strings.Cut(repo, "/")
 	for _, name := range []string{repo, owner + "/*", v3.Everywhere} {
 		if i := slices.IndexFunc(f.Entries, func(e fixerEntry) bool { return e.Repo == name }); i >= 0 {
@@ -112,6 +119,9 @@ func (f *fixerStatus) entry(repo string) *fixerEntry {
 	}
 	return nil
 }
+
+// noChecks is why nothing is fixed where the checks on GitHub decide.
+const noChecks = "has no checks on GitHub that could tell whether a fix is right"
 
 // allows checks what somebody chose for a repository, an owner or everywhere.
 func (f *fixerStatus) allows(repo string, chosen v3.Fixes) error {
@@ -163,7 +173,6 @@ func (f *fixerStatus) problems(s *v3.State) []fixerProblem {
 	if f == nil {
 		return out
 	}
-	out = append(out, f.Problems...)
 	for _, r := range s.Repos() {
 		if !s.FixesUnattended(r.Repo) {
 			continue
@@ -171,9 +180,16 @@ func (f *fixerStatus) problems(s *v3.State) []fixerProblem {
 		add := func(format string, args ...any) {
 			out = append(out, fixerProblem{r.Repo, fmt.Sprintf(format, args...)})
 		}
-		if f.entry(r.Repo) == nil {
-			add("Automatic fixes are on, but no entry in %s covers it. Add one there for %s.", f.File, r.Repo)
+		entry := f.entry(r.Repo)
+		if entry == nil {
+			add("Automatic fixes are on, but no entry in %s covers it. Add one there for %s, or for *.", f.File, r.Repo)
 			continue
+		}
+		if !entry.Publish {
+			add("A fix stays on this machine, because its entry in %s does not publish. Somebody has to push it.", f.File)
+		}
+		if entry.Checks && unchecked(s, r.Repo) {
+			add("Nothing is fixed here, because no pull request has a check on GitHub that could tell whether a fix is right. Add one, or name a program under validate in %s.", f.File)
 		}
 		if err := f.allows(r.Repo, r.Fixes); err != nil {
 			add("Nothing is fixed here: %s.", err)
@@ -183,4 +199,19 @@ func (f *fixerStatus) problems(s *v3.State) []fixerProblem {
 		}
 	}
 	return out
+}
+
+// unchecked reports a repository whose open pull requests have no checks.
+func unchecked(s *v3.State, repo string) bool {
+	found := false
+	for _, j := range s.Jobs {
+		if j.Pull.Repo != repo || j.Pull.Closed || !j.HasSnapshot() {
+			continue
+		}
+		if j.Pull.Tested() {
+			return false
+		}
+		found = true
+	}
+	return found
 }

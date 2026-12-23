@@ -38,12 +38,14 @@ func (c coordinator) runCodex(ctx context.Context, d v3.Decision, m autofix.Mode
 		return v3.Decision{}, errors.New("proposal launch no longer authorized")
 	}
 	if err := autofix.CheckSources(d); err != nil {
-		_, recordErr := c.send(ctx, v3.WorkEvent{Action: "failed"})
-		return v3.Decision{}, errors.Join(err, recordErr)
+		return v3.Decision{}, ended{v3.OutcomeOutdated, errors.Join(err, c.failed(ctx, autofix.Result{}))}
 	}
 	// Count the attempt before launching the child. A lost reply must never
 	// cause a second attempt, even when the first child did not start.
 	started, err := c.send(ctx, v3.WorkEvent{Action: "bind"})
+	if err != nil && !serverAway(err) { // it was refused, so nothing runs
+		return v3.Decision{}, ended{v3.OutcomeOutdated, err}
+	}
 	if err != nil {
 		return v3.Decision{}, err
 	}
@@ -55,25 +57,34 @@ func (c coordinator) runCodex(ctx context.Context, d v3.Decision, m autofix.Mode
 	}, v3.WorkLease/6)
 }
 
+// A server that just restarted reads every pull request again. That stops no
+// worker, because nothing is pushed before the read.
 func (c coordinator) activeProposal(d v3.Decision) bool {
-	w, p := d.Work, d.Pull
+	w := d.Work
 	return w != nil && w.Runner == "codex" && w.Phase == "running" && !w.CancelRequested && !w.Acknowledged && !w.Expired &&
-		w.Receipt == c.owner.Receipt && w.Host == c.owner.Host && w.Target == c.owner.Target && p.Target == w.Target &&
-		!p.Closed && !p.Draft && !d.Unverified && d.Hold == "" && d.AutofixHost == w.Host &&
-		d.PolicyRevision == w.PolicyRevision && p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch && p.Stack == w.Stack
+		w.Receipt == c.owner.Receipt && w.Host == c.owner.Host && w.Target == c.owner.Target &&
+		!d.Pull.Draft && d.Hold == "" && d.AutofixHost == w.Host && unchanged(d, w.Work)
 }
 
 func (c coordinator) proposal(ctx context.Context, get func(context.Context) (autofix.Proposal, error), interval time.Duration) (v3.Decision, error) {
 	run, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
+	heard := time.Now()
 	heartbeat := func() error {
+		sent := time.Now()
 		ping, done := context.WithTimeout(run, v3.WorkLease/5)
 		defer done()
 		current, err := c.send(ping, v3.WorkEvent{Action: "heartbeat"})
-		if err != nil || !c.activeProposal(current) {
-			return errors.Join(errors.New("lost authorization for the local worker"), err)
+		switch {
+		case err == nil && c.activeProposal(current):
+			heard = sent
+			return nil
+		case err != nil && run.Err() == nil && serverAway(err) && time.Since(heard) < v3.WorkLease*3/4:
+			return nil // the claim is still this one's, and nothing is pushed without the server
+		case err != nil && serverAway(err):
+			return ended{v3.OutcomeWorker, err}
 		}
-		return nil
+		return ended{v3.OutcomeOutdated, errors.Join(errors.New("lost authorization for the local worker"), err)}
 	}
 	done := make(chan error, 1)
 	var edits autofix.Proposal
@@ -104,29 +115,33 @@ waiting:
 	if err == nil {
 		err = heartbeat()
 	}
+	if err != nil && outcomeOf(err) == "" {
+		err = ended{v3.OutcomeWorker, err}
+	}
 	if err == nil {
-		err = c.checkout.ApplyProposal(run, c.owner, edits)
+		if err = c.checkout.ApplyProposal(run, c.owner, edits); err != nil && outcomeOf(err) == "" {
+			err = ended{v3.OutcomeUnusable, err}
+		}
 	}
 	// Inspect only after the child has exited. Keep the receipt on a
 	// disconnected writer or on any ambiguity about the local checkout.
-	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), v3.WorkLease/2)
 	defer stop()
 	result, inspectErr := c.checkout.Inspect(finish, c.owner.Head)
 	if inspectErr != nil {
 		return v3.Decision{}, errors.Join(err, inspectErr)
 	}
-	action := "finished"
-	if err != nil || result.Dirty || result.Commit == "" {
-		action = "failed"
-		if err == nil {
-			err = errors.New("proposal did not produce a clean local commit")
-		}
+	if err == nil && (result.Dirty || result.Commit == "") {
+		err = ended{v3.OutcomeUnusable, errors.New("proposal did not produce a clean local commit")}
 	}
-	d, reportErr := c.send(finish, v3.WorkEvent{Action: action, Commit: result.Commit, Dirty: &result.Dirty})
-	if reportErr != nil && action == "finished" {
-		// A cancellation may have raced the last local Git operation.
-		// If the writer already recorded completion it rejects this event.
-		_, _ = c.send(finish, v3.WorkEvent{Action: "failed", Commit: result.Commit, Dirty: &result.Dirty})
+	if err != nil {
+		return v3.Decision{}, errors.Join(err, c.failed(finish, result))
 	}
-	return d, errors.Join(err, reportErr)
+	d, err := c.send(finish, v3.WorkEvent{Action: "finished", Commit: result.Commit, Dirty: &result.Dirty})
+	if err != nil && !serverAway(err) {
+		// Somebody stopped it during the last local Git operation. If the
+		// writer already recorded completion it rejects this event.
+		return d, errors.Join(ended{v3.OutcomeOutdated, err}, c.failed(finish, result))
+	}
+	return d, err
 }

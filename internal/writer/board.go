@@ -152,10 +152,12 @@ type board struct {
 
 	host      string
 	fixerRuns func(repo string) bool
+	allowed   *fixerStatus
+	fleetRuns bool // the fixer that allowed is about
 }
 
 func (c *control) board(s *v3.State, now time.Time) *board {
-	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns}
+	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns, allowed: c.fixerStatus(), fleetRuns: c.fleetRuns()}
 	for _, d := range s.Decisions(now) {
 		if !d.Pull.Closed {
 			c.explainWith(s, &d, now, b.refused)

@@ -1,7 +1,6 @@
 package writer
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -156,17 +155,21 @@ func (b *board) releaseAction(p v3.Pull, w *agentClaim) action {
 // fixAction never pretends. Only a running fixer or somebody's agent fixes.
 func (b *board) fixAction(d v3.Decision) action {
 	p, out := d.Pull, action{ID: "fix"}
-	gaveUp := ""
-	if d.FixPlan != nil {
-		gaveUp = d.FixPlan.GaveUp()
+	why, runs := d.AutofixBlocked, d.AutofixHost != "" && b.fixerRuns(p.Repo)
+	if entry := b.allowed.entry(p.Repo); why == "" && b.fleetRuns && entry != nil && entry.Checks && !p.Tested() {
+		why = "it " + noChecks
 	}
-	if gaveUp == "" && d.AutofixHost != "" && d.AutofixBlocked == "" && b.fixerRuns(p.Repo) {
+	if d.FixPlan != nil && d.FixPlan.GaveUp() != "" { // which it says also while none runs
+		why, runs = d.FixPlan.GaveUp(), true
+	}
+	switch {
+	case runs && why == "":
 		out.Unavailable = "The fixer on " + b.host + " takes it by itself."
 		return out
-	}
-	out.Unavailable = "No fixer runs on " + b.host + ", so an agent has to do it."
-	if why := cmp.Or(gaveUp, d.AutofixBlocked); gaveUp != "" || d.AutofixHost != "" && b.fixerRuns(p.Repo) {
+	case runs:
 		out.Unavailable = report.Sentence(why) + " An agent has to do it."
+	default:
+		out.Unavailable = "No fixer runs on " + b.host + ", so an agent has to do it."
 	}
 	out.Command = fmt.Sprintf("crq next %s %d", p.Repo, p.PR)
 	out.Prompt = fmt.Sprintf("Take over https://github.com/%s/pull/%d. Check out its branch %s, run `%s` there and do what it says, until it reports that the pull request is done.",

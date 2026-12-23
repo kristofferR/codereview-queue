@@ -205,3 +205,86 @@ func TestWhatAFixStartsFor(t *testing.T) {
 		}
 	}
 }
+
+// Where only the checks on GitHub test a fix, a clean review alone never makes
+// its commit done. A check that never comes is a person's business.
+func TestAFixWaitsForItsChecks(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true), Merge: new("squash")}}})
+	see := func(result string, findings ...Finding) {
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: result, Observed: j.s.Now.Add(time.Second), Findings: findings}}})
+	}
+	step := func(e WorkEvent) {
+		e.Target, e.Host = p.Target, "studio"
+		if e.Action != "claim" {
+			e.Receipt = j.s.Jobs[p.Key()].Work.Receipt
+		}
+		j.record(Event{Work: &e})
+	}
+	skipped := []Check{{Name: "deploy", State: "pass", PassReason: "skipped"}}
+	p.Checks = skipped
+	see("findings", Finding{ID: "review:1", Title: "bug", Head: p.Head})
+	step(WorkEvent{Action: "claim", Runner: "codex"})
+	step(WorkEvent{Action: "start"})
+	step(WorkEvent{Action: "bind"})
+	commit, clean := strings.Repeat("f", 40), false
+	step(WorkEvent{Action: "finished", Commit: commit, Dirty: &clean})
+	grant := WorkEvent{Target: p.Target, Host: "studio", Receipt: j.s.Jobs[p.Key()].Work.Receipt, Action: "begin_publish", Commit: commit, NeedsChecks: true}
+	j.refuses(Event{Work: &grant}, "has no checks on GitHub")
+	p.Checks = []Check{{Name: "test", State: "pass"}}
+	see("findings", Finding{ID: "review:1", Title: "bug", Head: p.Head})
+	if err := j.s.checkWork(grant, j.s.Now, 29); err == nil {
+		t.Fatal("an older journal knows no such grant")
+	}
+	j.record(Event{Work: &grant})
+
+	old := p.Target
+	p.Head, p.Checks = commit, skipped
+	see("clean")
+	j.record(Event{Work: &WorkEvent{Target: old, Host: "studio", Receipt: grant.Receipt, Action: "ack"}})
+	decide := func(want, turn string, after time.Duration) {
+		t.Helper()
+		for i, s := range j.both() {
+			now := s.Now.Add(after)
+			d, err := s.Why("o/r", 1, now)
+			if got := s.Turn(d, now); err != nil || d.Action != want || got.Code != turn {
+				t.Fatalf("%d: %s (%s), %s %q, %v", i, d.Action, d.Reason, got.Code, got.Reason, err)
+			}
+			if _, err := s.CheckMerge(Merge{Target: p.Target, Base: "main", Method: "squash"}, now); (err == nil) != (want == "done") {
+				t.Fatalf("%d: merges: %v", i, err)
+			}
+		}
+	}
+	decide("wait", "checks_running", time.Minute)
+	decide("blocked", "merge_blocked", time.Hour)
+	p.Merge, p.Reason = "wait", "waiting for CI: test" // which is required, and never began
+	see("clean")
+	decide("wait", "checks_running", time.Minute)
+	decide("blocked", "merge_blocked", time.Hour)
+	p.Merge, p.Reason = "ready", ""
+	see("clean")
+	j.s.Jobs[p.Key()].Work, j.s.Jobs[p.Key()].fixes = nil, nil // however long ago it was, or on whichever pull request
+	decide("blocked", "merge_blocked", time.Hour)
+	// Another one with the same commit, where a check ran. And then a check here
+	// that began, but was skipped in the end.
+	other := p
+	other.PR, other.Branch, other.Checks = 2, "copy", []Check{{Name: "test", State: "pass"}}
+	j.record(Event{Pull: &other, Snapshot: true})
+	p.Merge, p.Checks = "wait", []Check{{Name: "test", State: "pending"}}
+	see("clean")
+	p.Merge, p.Checks = "ready", skipped
+	see("clean")
+	decide("blocked", "merge_blocked", time.Hour)
+	// However long ago it was, as long as the pull request is open.
+	j.s.untested["old"], j.s.untested["gone"] = UntestedFix{Granted: j.s.Now}, UntestedFix{Granted: j.s.Now.Add(-2 * keepUntested)}
+	j.s.untested[commit] = UntestedFix{Granted: j.s.Now.Add(-2 * keepUntested), Seen: j.s.Now.Add(-2 * keepUntested)}
+	j.s.grantUntested("new")
+	if _, kept := j.s.untested[commit]; !kept || len(j.s.untested) != 3 {
+		t.Fatal(j.s.untested)
+	}
+	delete(j.s.untested, "old")
+	delete(j.s.untested, "new")
+	p.Checks = []Check{{Name: "test", State: "pass"}}
+	see("clean")
+	decide("done", "auto_merge", time.Minute)
+}

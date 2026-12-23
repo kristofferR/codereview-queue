@@ -597,6 +597,8 @@ type State struct {
 	settingsRevision uint64 // last change a person made to settings
 	activity         []Activity
 
+	untested map[string]UntestedFix // by commit
+
 	batching map[*Job]bool // to activate once every change of a batch is made
 
 	version uint8 // format of the record being applied
@@ -1234,6 +1236,7 @@ func (s *State) accept(e Event) {
 			if !j.readTimed {
 				j.readStartedAt = s.Now
 			}
+			s.seeUntested(p.Head)
 			if w := j.Work; w != nil && w.Commit == p.Head {
 				// Publication is historical. Cleanup separately requires a
 				// new observation with this commit still at the tip.

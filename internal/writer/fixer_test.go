@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
@@ -62,7 +63,7 @@ func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 	job := func(pr int) v3.Decision {
 		p := v3.Pull{Target: v3.Target{Repo: f.repo, PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: f.repo, ManagedHead: true,
 			BaseHead: strings.Repeat("b", 40), BaseBranch: "main", DefaultBranch: "main", Branch: "fix", Merge: "fix"}
-		return v3.Decision{Action: "fix", Pull: p, PolicyRevision: 1, AutofixHost: f.host}
+		return v3.Decision{Action: "fix", Pull: p, PolicyRevision: 1, AutofixHost: f.host, FixPlan: &v3.FixPlan{}}
 	}
 	first, second, third := job(1), job(2), job(3)
 	first.Work = &v3.WorkStatus{Work: v3.Work{Target: first.Pull.Target, Host: f.host, Receipt: 7, Runner: "t3", Phase: "recovery"}}
@@ -77,27 +78,15 @@ func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 	if got := selected(first, second, third); len(got) != 1 || got[0].Pull.PR != 2 {
 		t.Fatal("did not reserve a slot for an existing out-of-scope worker", got)
 	}
-	if err := reserveFix(f.markerPath(second.Pull.Target), fixerReceipt{Target: second.Pull.Target, Host: f.host, Receipt: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if got := selected(second); len(got) != 0 {
-		t.Fatal("spent a second attempt on a previously seen head")
-	}
-	// One malformed old receipt and one unreadable marker for a new launch
-	// must not discard the other eligible job in the same scan.
+	// One damaged record must not discard the other eligible job in the same scan.
 	broken := job(4)
 	broken.Work = &v3.WorkStatus{Work: v3.Work{Target: broken.Pull.Target, Host: f.host, Runner: "t3", Receipt: 8, Phase: "finished"}}
 	f.prs[4] = true
-	if err := os.WriteFile(f.markerPath(broken.Pull.Target), []byte("{"), 0600); err != nil {
+	if err := os.WriteFile(f.markerPath(8), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	unreadable := job(5)
-	f.prs[5] = true
-	if err := os.Mkdir(f.markerPath(unreadable.Pull.Target), 0700); err != nil {
-		t.Fatal(err)
-	}
-	batch := selectJobs(broken, unreadable, third)
-	if len(batch.jobs) != 1 || batch.jobs[0].Pull.PR != 3 || len(batch.problems) != 2 || batch.problems[0].Receipt != 8 || batch.problems[1].PR != 5 {
+	batch := selectJobs(broken, third)
+	if len(batch.jobs) != 1 || batch.jobs[0].Pull.PR != 3 || len(batch.problems) != 1 || batch.problems[0].Receipt != 8 {
 		t.Fatal("marker failures were not scoped to their PRs", batch)
 	}
 	published := third
@@ -113,7 +102,6 @@ func TestFixerRespectsScopeAndReservesCapacity(t *testing.T) {
 		t.Fatal("fixer ignored review evidence from the new head")
 	}
 	for _, mutate := range []func(*v3.Decision){
-		func(d *v3.Decision) { d.PolicyRevision++ },
 		func(d *v3.Decision) { d.Pull.HeadRepo = "fork/r" },
 		func(d *v3.Decision) { d.Pull.ReviewBlocked = true },
 		func(d *v3.Decision) { d.Pull.ManagedHead = false },
@@ -160,10 +148,6 @@ func TestFixerResume(t *testing.T) {
 
 func testAutomaticFix(t *testing.T, mode string) {
 	dir := t.TempDir()
-	host, err := os.Hostname()
-	if err != nil {
-		t.Fatal(err)
-	}
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +238,8 @@ test %t = false
 	writer := func(active bool) (*control, func()) {
 		return startWith(t, dir, func(c *control) {
 			if active {
-				c.active = &authority{owned: owns(p.Repo), check: func(context.Context, v3.Target, bool) error { return nil }}
+				c.active = &authority{owned: owns(p.Repo), check: func(context.Context, v3.Target, bool) error { return nil },
+					reviewer: func(context.Context, v3.Command) error { return errors.New("this test asks nobody") }}
 			}
 			c.intake, err = intake.New(intake.Config{Repos: []string{p.Repo}, WebhookPerHour: 360000},
 				func(context.Context, []string, func(string, int)) error { return nil },
@@ -265,11 +250,13 @@ test %t = false
 		})
 	}
 	c, stop := writer(false)
-	seed := &v3.Import{SHA256: strings.Repeat("a", 64), FenceID: "test", WriterHost: strings.ToLower(host), Repos: []string{p.Repo}, Primary: "codex", Policy: v3.Policy{
-		Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Scope: v3.Scope{Repo: p.Repo}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}},
-	}}
-	if err := c.store.Apply(v3.Event{Import: seed}); err != nil {
-		t.Fatal(err)
+	for _, e := range []v3.Event{
+		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Scope: v3.Scope{Repo: p.Repo}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}},
+		{Repo: &v3.RepoRecord{Repo: p.Repo, Options: v3.Options{Autofix: new(true), FixAttempts: new(2)}}},
+	} {
+		if err := c.store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := c.intake.Refresh(t.Context(), p.Repo, p.PR); err != nil {
 		t.Fatal(err)
@@ -328,23 +315,126 @@ test %t = false
 	if mode == "invalid" {
 		phase, actions = "idle", "start\nvalidate\n"
 	} else if mode == "unsent" {
-		once("publication unconfirmed")
-		phase = "idle"
+		once("GitHub does not have the push yet")
+		phase = ""
 	}
-	if got := once(""); got.Phase != phase {
+	if got := once(map[string]string{"unsent": "GitHub does not have the push yet"}[mode]); mode != "unsent" && got.Phase != phase {
 		t.Fatal("unexpected outcome after independent observation", got)
+	}
+	if mode == "invalid" {
+		// It has waited for a while now, and tries for the second and last time.
+		pause := fixPause
+		fixPause = 0
+		defer func() { fixPause = pause }()
+		second := once("launch identity unconfirmed")
+		if got := once("validation failed"); got.Receipt != second.Receipt || got.Receipt == r.Receipt || got.Phase != v3.OutcomeChecks {
+			t.Fatal("expected a second try", got)
+		}
+		if got := once(""); got.Phase != phase {
+			t.Fatal("tried more often than it may", got)
+		}
+		r, actions = second, actions+actions
 	}
 	actual, err := os.ReadFile(filepath.Join(dir, "actions"))
 	if err != nil || string(actual) != actions {
 		t.Fatalf("unexpected side effects %q %v", actual, err)
 	}
 	d, err := c.current(p.Repo, 1)
-	confirmed := mode == "sent"
-	if err != nil || d.Work == nil || d.Work.Receipt != r.Receipt || d.Work.Attempts != 1 || d.Work.Acknowledged != confirmed || d.Work.Pushed != confirmed {
+	confirmed, tries := mode == "sent", strings.Count(actions, "start")
+	if err != nil || d.Work == nil || d.Work.Receipt != r.Receipt || d.Work.Attempts != tries || d.Work.Acknowledged != (mode != "unsent") || d.Work.Pushed != confirmed {
 		t.Fatal("incorrect final receipt", d.Work, err)
+	}
+	if gaveUp := "The fixer tried 2 times. Its commit did not pass the checks."; mode == "invalid" && d.AutofixBlocked != gaveUp {
+		t.Fatal(d.AutofixBlocked)
+	}
+	if d.Work.Model != "test" {
+		t.Fatal("the journal does not know the model", d.Work.Model)
 	}
 	_, err = os.Stat(filepath.Join(dir, fmt.Sprintf("fix-%d", r.Receipt), "checkout"))
 	if !confirmed && err != nil || confirmed && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("unexpected checkout retention", err)
+	}
+}
+
+// A worker of this machine goes on while crq serve is restarted, though every
+// pull request is read again after that. The fixer then settles what became of it.
+func TestLocalWorkerOutlivesTheServer(t *testing.T) {
+	dir := t.TempDir()
+	p := fleetJob("o/r", "studio", 1).Pull
+	p.Threads = map[string]bool{"thread:1": false}
+	seen := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "findings",
+		Observed: time.Now().UTC(), Body: "A bug", Findings: []v3.Finding{{ID: "thread:1", Title: "A bug", Path: "main.go"}}}}}
+	reads := true
+	serve := func() (*control, func()) {
+		return startWith(t, dir, func(c *control) {
+			c.host, c.dir = "studio", dir
+			c.active = &authority{owned: owns("o/r"), check: func(context.Context, v3.Target, bool) error { return nil }}
+			var err error
+			c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
+				func(context.Context, []string, func(string, int)) error { return nil },
+				func(context.Context, string, int) error {
+					if !reads {
+						return errors.New("GitHub is away")
+					}
+					return c.store.Apply(seen)
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	c, stop := serve()
+	for _, e := range []v3.Event{
+		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Scope: v3.Scope{Repo: "o/r"}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}},
+		{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Autofix: new(true)}}},
+		seen,
+	} {
+		if err := c.store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := fixer{dir: dir, repo: "o/r", host: "studio", runner: "codex", model: autofix.Model{Provider: "codex", Name: "sol", Effort: "high"}}
+	co := coordinator{socket: filepath.Join(dir, "control.sock"), automatic: true}
+	send := func(e v3.WorkEvent) v3.Decision {
+		t.Helper()
+		d, err := co.send(t.Context(), e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		co.owner = d.Work.Work
+		return d
+	}
+	send(claim(p.Target, "studio", "codex", f.model))
+	f.mark(t, co.owner)
+	var err error
+	if co.checkout, err = autofix.Local(dir, co.owner.Receipt); err != nil {
+		t.Fatal(err)
+	}
+	send(v3.WorkEvent{Action: "start"})
+	send(v3.WorkEvent{Action: "bind"})
+	reads = false
+	_, err = co.proposal(t.Context(), func(ctx context.Context) (autofix.Proposal, error) {
+		stop()
+		time.Sleep(200 * time.Millisecond) // a few heartbeats find nobody
+		c, stop = serve()
+		time.Sleep(200 * time.Millisecond)
+		return autofix.Proposal{}, errors.Join(ctx.Err(), autofix.ErrNoEdits)
+	}, 20*time.Millisecond)
+	if !errors.Is(err, autofix.ErrNoEdits) || errors.Is(err, context.Canceled) {
+		t.Fatal("the restart stopped the worker", err)
+	}
+	d, err := c.current("o/r", 1)
+	if err != nil || d.Work.Phase != "running" || !d.Unverified {
+		t.Fatal(d.Work, err)
+	}
+	var r fixResult
+	if err := f.settle(t.Context(), co, outcomeOf(err), &r); err != nil || r.Phase != "" {
+		t.Fatal("settled a claim without knowing how it ended", r, err)
+	}
+	if err := f.settle(t.Context(), co, v3.OutcomeNothing, &r); err != nil || r.Phase != v3.OutcomeNothing {
+		t.Fatal(r, err)
+	}
+	if d, err = c.current("o/r", 1); err != nil || !d.Work.Acknowledged || d.Work.Outcome != v3.OutcomeNothing || d.Work.Effort != "high" {
+		t.Fatal(d.Work, err)
 	}
 }

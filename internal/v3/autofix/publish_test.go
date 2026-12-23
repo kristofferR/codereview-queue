@@ -309,3 +309,59 @@ func TestSensitivePublicationRetainsCommit(t *testing.T) {
 		t.Fatal("local commit lost")
 	}
 }
+
+// Where the pull request's own checks decide, nothing runs here. So it has to
+// have some, and a commit may not touch what decides which ones run.
+func TestPublishForTheChecksOnGitHub(t *testing.T) {
+	c, p, w, remote := localPublication(t)
+	ref, onGitHub := "refs/heads/"+p.Branch, Validator{Path: OnGitHub, ID: OnGitHub}
+	allow := func(context.Context) (time.Time, error) { return time.Now().Add(time.Minute), nil }
+	refuse := func(context.Context) (time.Time, error) {
+		t.Fatal("asked for a push that must not happen")
+		return time.Time{}, nil
+	}
+	change := func(add func()) {
+		t.Helper()
+		git(t, c.Path, "checkout", "-q", "--detach", w.Head)
+		add()
+		commit(t, c.Path)
+		w.Commit = git(t, c.Path, "rev-parse", "HEAD")
+	}
+	file := func(name string) func() {
+		return func() {
+			if err := errors.Join(os.MkdirAll(filepath.Dir(filepath.Join(c.Path, name)), 0700), os.WriteFile(filepath.Join(c.Path, name), []byte("a fix"), 0600)); err != nil {
+				t.Fatal(err)
+			}
+			git(t, c.Path, "add", name)
+		}
+	}
+	p.Checks = []v3.Check{{Name: "test", State: "pass"}}
+	for _, add := range []func(){
+		file(".github/actions/setup/action.yml"), file("sub/.gitlab-ci.yml"), file("Jenkinsfile"), file(".gitmodules"),
+		func() { git(t, c.Path, "update-index", "--add", "--cacheinfo", "160000,"+w.Head+",vendored") },
+		func() {
+			if err := os.Symlink("/etc/passwd", filepath.Join(c.Path, "link")); err != nil {
+				t.Fatal(err)
+			}
+			git(t, c.Path, "add", "link")
+		},
+	} {
+		change(add)
+		git(t, c.Path, "reset", "-q", "--hard")
+		if err := c.Publish(t.Context(), p, w, onGitHub, refuse); !errors.Is(err, ErrSensitive) {
+			t.Fatal(err)
+		}
+	}
+	change(file("main.go"))
+	p.Checks = nil
+	if err := c.Publish(t.Context(), p, w, onGitHub, refuse); err == nil || !strings.Contains(err.Error(), "no checks on GitHub") {
+		t.Fatal(err)
+	}
+	p.Checks = []v3.Check{{Name: "test", State: "fail"}}
+	if err := c.Publish(t.Context(), p, w, onGitHub, allow); err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, remote, "rev-parse", ref); got != w.Commit {
+		t.Fatal("not pushed", got)
+	}
+}

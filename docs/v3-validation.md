@@ -393,9 +393,11 @@ change.
 
 - The combined wall-time budget defaults to 300 seconds and accepts 1–1800.
 - Each command gets 512 MiB of temporary space and 64 MiB of shared memory.
+- `memory_gib` is the address space each process may use, from 4 to 64 GiB and 4
+  unless set. The type check of a large project can need more. Bun always gets at
+  least 16 GiB, as its engine reserves address space it never touches.
 - Linux process limits cap CPU time at the configured number of seconds,
-  address space at 4 GiB (16 GiB for Bun, whose engine reserves address space
-  it never touches), an individual file at 128 MiB, open descriptors at
+  an individual file at 128 MiB, open descriptors at
   256 and user processes at 128. Core dumps are disabled. Address space and
   CPU limits apply per process. Use host resource controls for an aggregate
   job budget.

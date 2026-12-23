@@ -101,14 +101,15 @@ func (p validationProfile) tool(name string) (*os.File, string, error) {
 	return file, mount, nil
 }
 
-// addressSpace caps a command's virtual memory. JavaScriptCore reserves
+// addressSpace caps the virtual memory of each process. JavaScriptCore reserves
 // address space it never touches, and Bun 1.2 aborts at startup below about
 // 7 GiB, so Bun gets more room. The cap still bounds a runaway test.
-func addressSpace(tool string) string {
+func (p validationProfile) addressSpace(tool string) string {
+	gib := p.memory
 	if tool == "bun" {
-		return "17179869184"
+		gib = max(gib, 16)
 	}
-	return "4294967296"
+	return strconv.FormatInt(int64(gib)<<30, 10)
 }
 
 func (p validationProfile) run(ctx context.Context, log *Log, tree string, argv []string) error {
@@ -150,11 +151,11 @@ func (p validationProfile) run(ctx context.Context, log *Log, tree string, argv 
 	}
 	if runsVitest(argv) {
 		// Inline Wasm bounds checks avoid a large virtual address reservation
-		// in Node and its test workers under the 4 GiB address-space limit.
+		// in Node and its test workers under the address-space limit.
 		args = append(args, "--setenv", "NODE_OPTIONS", "--disable-wasm-trap-handler")
 	}
 	args = append(args, "--remount-ro", "/", "--", prlimit,
-		"--as="+addressSpace(argv[0]), "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
+		"--as="+p.addressSpace(argv[0]), "--core=0", "--nproc=128", "--nofile=256", "--fsize=134217728",
 		"--cpu="+strconv.Itoa(p.timeout), "--", bin)
 	if argv[0] == "python3" {
 		// Resolve the test runner before the candidate is on sys.path.

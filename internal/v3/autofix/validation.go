@@ -119,6 +119,7 @@ func (p validationProfile) probeOne(ctx context.Context, candidate string) error
 type validationProfile struct {
 	repo         string
 	timeout      int
+	memory       int // GiB for each process
 	commands     [][]string
 	coverage     Coverage
 	tools        map[string]string
@@ -148,10 +149,10 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 	var version int
 	var allowed []string
 	var tools, dependencies json.RawMessage
-	p.timeout = 300
+	p.timeout, p.memory = 300, 4
 	if err := strictFields(data, map[string]any{
 		"version": &version, "repo": &p.repo, "commands": &p.commands, "allowed_paths": &allowed,
-		"timeout_seconds": &p.timeout, "toolchains": &tools, "dependencies": &dependencies,
+		"timeout_seconds": &p.timeout, "memory_gib": &p.memory, "toolchains": &tools, "dependencies": &dependencies,
 	}); err != nil {
 		return p, "", err
 	}
@@ -163,6 +164,9 @@ func readProfile(path, repo string) (validationProfile, string, error) {
 	}
 	if p.timeout < 1 || p.timeout > 1800 || len(p.commands) == 0 || len(p.commands) > 8 {
 		return p, "", errors.New("validation needs 1 to 8 commands and a timeout of 1 to 1800 seconds")
+	}
+	if p.memory < 4 || p.memory > 64 {
+		return p, "", errors.New("memory_gib needs to be 4 to 64")
 	}
 	for i, argv := range p.commands {
 		if !testCommand(argv) {

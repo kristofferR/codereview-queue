@@ -164,6 +164,36 @@ func TestBunAddressSpace(t *testing.T) {
 	}
 }
 
+// A type check of a large project needs more than the 4 GiB that are enough
+// for most tests.
+func TestMemoryLimit(t *testing.T) {
+	requireSandbox(t)
+	root, tree := t.TempDir(), t.TempDir()
+	const reserve = `import mmap, unittest
+
+class Reserve(unittest.TestCase):
+    def test_reserve(self):
+        mmap.mmap(-1, 8 << 30, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, prot=0)
+`
+	if err := os.WriteFile(filepath.Join(tree, "test_reserve.py"), []byte(reserve), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for field, fits := range map[string]bool{"": false, `"memory_gib":7,`: false, `"memory_gib":12,`: true} {
+		path := filepath.Join(root, "check.json")
+		body := `{"version":1,"repo":"o/r",` + field + `"commands":[["python3","-m","unittest"]]}`
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		p, _, err := readProfile(path, "o/r")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.run(t.Context(), nil, tree, p.commands[0]); (err == nil) != fits {
+			t.Errorf("%q: %v", field, err)
+		}
+	}
+}
+
 func TestOffscreenQtRunner(t *testing.T) {
 	requireSandbox(t)
 	root, tree := t.TempDir(), t.TempDir()
@@ -183,7 +213,7 @@ if test -f results.xml; then cat results.xml; fi
 		t.Fatal(err)
 	}
 	argv := []string{"qmltestrunner", "-input", "tests"}
-	p := validationProfile{commands: [][]string{argv}, timeout: 10}
+	p := validationProfile{commands: [][]string{argv}, timeout: 10, memory: 4}
 	if !testCommand(argv) || testCommand(append(argv, "-platform", "xcb")) || p.checkHost() == nil {
 		t.Fatal("expected the fixed offscreen command and an explicit Qt toolchain")
 	}

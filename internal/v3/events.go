@@ -900,8 +900,8 @@ func (s *State) Check(e Event) error {
 		if p.ChangedPaths != nil && (e.Version < 14 || !ValidChangedPaths(p.ChangedPaths)) {
 			return fmt.Errorf("expected a complete changed file list at journal version 14 or later")
 		}
-		if (!p.Opened.IsZero() || p.Size != nil) && e.Version < 22 {
-			return fmt.Errorf("an opening time and a size need journal version 22 or later")
+		if (!p.Opened.IsZero() || p.Size != nil) && e.Version < 23 {
+			return fmt.Errorf("an opening time and a size need journal version 23 or later")
 		}
 		if p.Merged && (e.Version < 21 || !p.Closed) {
 			return fmt.Errorf("a merged pull request is closed and needs journal version 21 or later")

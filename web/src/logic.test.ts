@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { untilNext } from "./api/client";
 import type { Pull, ReviewerSettings, Settings, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
+import { whoMerges } from "./pull/PullPage";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
 import { ruled, ruleWhere } from "./repos/words";
@@ -120,6 +121,17 @@ it("writes only what was changed about a reviewer", () => {
     cents: 125,
     lease: "30m0s",
   });
+});
+
+it("says who merges, also when crq will not", () => {
+  expect(whoMerges()).toContain("A person");
+  expect(whoMerges("not done: awaiting required reviews")).toBe(
+    "crq merges it by itself when everything above is done.",
+  );
+  expect(whoMerges("squash on the next pass")).toContain("in a moment");
+  expect(whoMerges("it is part of a stack")).toBe(
+    "crq does not merge it by itself: it is part of a stack.",
+  );
 });
 
 describe("the queue", () => {

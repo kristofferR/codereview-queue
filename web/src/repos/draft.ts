@@ -270,7 +270,10 @@ const field = (edit: Edit) =>
  * back when somebody else changes that value.
  */
 export function add(settings: Settings, edits: Edit[], edit: Edit): Edit[] {
-  const others = edits.filter((e) => e.at !== edit.at || field(e) !== field(edit));
+  // Following again builds on what is there, so it replaces nothing.
+  const others = edits.filter(
+    (e) => "follow" in edit || e.at !== edit.at || field(e) !== field(edit),
+  );
   const flags =
     "mode" in edit
       ? others.filter((e) => e.at === edit.at && "flag" in e && e.reviewer === edit.reviewer)

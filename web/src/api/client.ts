@@ -1,0 +1,97 @@
+import { QueryClient, queryOptions } from "@tanstack/react-query";
+import type {
+  Activity,
+  Change,
+  Dashboard,
+  Discovered,
+  PullPage,
+  Settings,
+  System,
+  Timeline,
+} from "./types";
+
+/** crq's own sentence about what went wrong, and a code when a page can act on it. */
+export class ApiError extends Error {
+  readonly code?: string;
+  readonly command?: string;
+  readonly prompt?: string;
+  constructor(answer: { error?: string; code?: string; command?: string; prompt?: string }) {
+    super(answer.error ?? "crq did not say why.");
+    this.code = answer.code;
+    this.command = answer.command;
+    this.prompt = answer.prompt;
+  }
+}
+
+async function answer<T>(response: Response): Promise<T> {
+  const body = await response.json().catch(() => undefined);
+  if (response.ok && body !== undefined) return body as T;
+  throw new ApiError(body ?? { error: `crq answered ${response.status} without a reason.` });
+}
+
+async function read<T>(path: string, signal: AbortSignal): Promise<T> {
+  return answer<T>(await fetch(path, { signal, headers: { Accept: "application/json" } }));
+}
+
+export async function write<T = { accepted: boolean }>(path: string, body: unknown): Promise<T> {
+  const response = await fetch(`/api/dashboard/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CRQ-Dashboard": "1" },
+    body: JSON.stringify(body),
+  }).catch(() => {
+    throw new ApiError({ error: "crq did not answer. Look again before you repeat it." });
+  });
+  return answer<T>(response);
+}
+
+const view = <T>(key: readonly unknown[], path: string) =>
+  queryOptions({ queryKey: key, queryFn: ({ signal }) => read<T>(path, signal) });
+
+export const queries = {
+  dashboard: () => view<Dashboard>(["dashboard"], "/api/dashboard"),
+  pull: (repo: string, pr: number) => view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`),
+  settings: () => view<Settings>(["settings"], "/api/settings"),
+  preview: (revision: number, changes: Change[]) =>
+    queryOptions({
+      queryKey: ["preview", revision, changes],
+      queryFn: () =>
+        write<import("./types").Preview>(`settings/preview?revision=${revision}`, { changes }),
+      staleTime: Number.POSITIVE_INFINITY,
+      retry: false,
+    }),
+  timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45"),
+  system: () => view<System>(["system"], "/api/system"),
+  log: (receipt: number) =>
+    view<{ text: string; bytes: number; truncated: boolean }>(
+      ["log", receipt],
+      `/api/system/log/${receipt}`,
+    ),
+  discover: (owner: string) =>
+    view<Discovered>(["discover", owner], `/api/discover?owner=${encodeURIComponent(owner)}`),
+};
+
+export const readActivity = (before: number | undefined, repo: string, signal: AbortSignal) => {
+  const q = new URLSearchParams({ limit: "60" });
+  if (before) q.set("before", String(before));
+  if (repo) q.set("repo", repo);
+  return read<Activity>(`/api/activity?${q}`, signal);
+};
+
+/** What changes with the queue, and so is read again after an event. */
+export const LIVE = new Set<unknown>([
+  "dashboard",
+  "pull",
+  "timeline",
+  "activity",
+  "system",
+  "log",
+]);
+
+export const client = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 2000,
+      retry: (count, error) => count < 2 && !(error instanceof ApiError),
+    },
+  },
+});

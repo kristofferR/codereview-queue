@@ -1,0 +1,158 @@
+import { describe, expect, it } from "vitest";
+import type { Options, RepoRow, Settings } from "../api/types";
+import { apply, base, changes, type Edit, EVERYWHERE, origin, result, selected } from "./draft";
+
+const options: Options = {
+  autofix: false,
+  merge: "",
+  keep_requests: false,
+  commands: true,
+  auto_report: false,
+  auto_cleanup: false,
+};
+const row = (repo: string, own: RepoRow["own"]): RepoRow => ({
+  repo,
+  open: 0,
+  waiting: 0,
+  own,
+  result: { reviewers: [], options },
+  other_rules: [],
+});
+const must = { mode: "required", must_answer: true } as const;
+const settings = (repositories: RepoRow[], owners: Settings["owners"] = []): Settings => ({
+  now: "2026-12-23T00:04:00Z",
+  revision: 1,
+  everywhere: {
+    reviewers: { codex: must, coderabbit: { mode: "optional" } },
+    deadline: "12h0m0s",
+    options,
+  },
+  repositories,
+  owners,
+  removed: [],
+  filters: { skip_authors: [], skip_labels: [] },
+  rules: [],
+  reviewers: [],
+});
+const edit = (from: Settings, ...edits: Edit[]) => edits.reduce(apply, base(from));
+
+const plain = settings([row("o/app", {})]);
+
+describe("unsaved settings", () => {
+  it("writes nothing until something is different", () => {
+    expect(changes(plain, base(plain))).toEqual([]);
+    const back = edit(
+      plain,
+      { at: "o/app", reviewer: "greptile", mode: "required" },
+      { at: "o/app", reviewer: "greptile", mode: "off" },
+      { at: "o/app", option: "merge", value: "squash" },
+      { at: "o/app", option: "merge", value: "" },
+    );
+    expect(changes(plain, back)).toEqual([]);
+  });
+
+  it("writes only what a repository does differently", () => {
+    const draft = edit(
+      plain,
+      { at: "o/app", reviewer: "coderabbit", mode: "required" },
+      { at: "o/app", option: "auto_report", value: true },
+      { at: "o/app", deadline: "3h0m0s" },
+      { at: "o/app", late: "skip" },
+    );
+    expect(changes(plain, draft)).toEqual([
+      { repo: { repo: "o/app", auto_report: true } },
+      {
+        reviewers: {
+          repo: "o/app",
+          reviewers: { coderabbit: must },
+          deadline: "3h0m0s",
+          on_timeout: "skip",
+        },
+      },
+    ]);
+    expect(origin(draft, "o/app", { reviewer: "coderabbit" })).toBe("own");
+    expect(origin(draft, "o/app", { reviewer: "codex" })).toBe("same");
+  });
+
+  it("lets a repository follow again", () => {
+    const from = settings([
+      row("o/app", {
+        reviewers: { coderabbit: must },
+        options: { merge: "squash", commands: false },
+      }),
+    ]);
+    expect(changes(from, edit(from, { at: "o/app", follow: "all" }))).toEqual([
+      { repo: { repo: "o/app", inherit: ["merge", "commands"] } },
+      { clear_reviewers: "o/app" },
+    ]);
+  });
+
+  it("reaches repositories that follow, and not a complete list of their own", () => {
+    const from = settings([
+      row("o/app", {}),
+      row("o/own", { only: true, reviewers: { codex: must, coderabbit: { mode: "off" } } }),
+    ]);
+    const draft = edit(from, { at: EVERYWHERE, reviewer: "greptile", mode: "optional" });
+    expect(selected(draft, "o/app", "greptile").mode).toBe("optional");
+    expect(selected(draft, "o/own", "greptile").mode).toBe("off");
+    expect(origin(draft, "o/own", { reviewer: "greptile" })).toBe("own");
+    expect(origin(draft, "o/own", { reviewer: "codex" })).toBe("kept");
+  });
+
+  it("keeps the result when a complete list becomes differences", () => {
+    const from = settings([
+      row("o/own", {
+        only: true,
+        reviewers: { codex: must, coderabbit: { mode: "off" }, greptile: { ...must, once: true } },
+      }),
+    ]);
+    const draft = edit(from, { at: "o/own", follow: "differences" });
+    expect(changes(from, draft)).toEqual([
+      {
+        reviewers: {
+          repo: "o/own",
+          reviewers: { coderabbit: { mode: "off" }, greptile: { ...must, once: true } },
+        },
+      },
+    ]);
+    for (const name of ["codex", "coderabbit", "greptile"])
+      expect(selected(draft, "o/own", name)).toEqual(selected(base(from), "o/own", name));
+  });
+
+  it("keeps once and the stage when only the mode changes", () => {
+    const from = settings([
+      row("o/app", { reviewers: { greptile: { ...must, once: true, stage: 1 } } }),
+    ]);
+    const draft = edit(from, { at: "o/app", reviewer: "greptile", mode: "optional" });
+    expect(selected(draft, "o/app", "greptile")).toEqual({
+      mode: "optional",
+      once: true,
+      stage: 1,
+    });
+  });
+
+  it("puts an owner between everywhere and a repository", () => {
+    const from = settings(
+      [row("o/app", {}), row("x/app", {})],
+      [{ repo: "o/*", own: { options: { merge: "rebase" } }, repositories: 1 }],
+    );
+    expect(result(base(from), "o/app").options.merge).toBe("rebase");
+    expect(result(base(from), "x/app").options.merge).toBe("");
+    // Its own value may be the one for everywhere again.
+    const draft = edit(from, { at: "o/app", option: "merge", value: "" });
+    expect(changes(from, draft)).toEqual([{ repo: { repo: "o/app", merge: "" } }]);
+  });
+
+  it("applies the same edits to settings that somebody else changed", () => {
+    const mine: Edit[] = [{ at: "o/app", reviewer: "greptile", mode: "optional" }];
+    const theirs = settings([row("o/app", { reviewers: { coderabbit: must } })]);
+    expect(changes(theirs, edit(theirs, ...mine))).toEqual([
+      {
+        reviewers: {
+          repo: "o/app",
+          reviewers: { coderabbit: must, greptile: { mode: "optional" } },
+        },
+      },
+    ]);
+  });
+});

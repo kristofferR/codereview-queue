@@ -1,0 +1,145 @@
+import { describe, expect, it } from "vitest";
+import type { Pull, Timeline } from "./api/types";
+import { mainAction } from "./pull/actions";
+import { details, plain } from "./pull/prose";
+import { ruleName } from "./repos/Extra";
+import { ruleWords } from "./repos/words";
+import { inLine } from "./reviewers/Reviewers";
+import { stack } from "./reviewers/Timetable";
+import { headline } from "./ui/parts";
+import { duration, minutes } from "./ui/time";
+
+const pull = (over: Partial<Pull>): Pull => ({
+  key: "o/app#1",
+  repo: "o/app",
+  pr: 1,
+  title: "x",
+  author: "a",
+  url: "",
+  branch: "b",
+  base: "main",
+  head: "f".repeat(40),
+  findings: 0,
+  problems: [],
+  reviewers: [],
+  ...over,
+});
+
+describe("words", () => {
+  it("reads and writes durations the way Go does", () => {
+    expect(minutes("1h30m0s")).toBe(90);
+    expect(minutes("soon")).toBeUndefined();
+    expect(["0s", "30s", "1m30s", "30m0s", "3h0m0s", "24h0m0s"].map(duration)).toEqual([
+      "no limit",
+      "30 seconds",
+      "2 minutes",
+      "30 minutes",
+      "3 hours",
+      "1 day",
+    ]);
+  });
+
+  it("drops the prefix of a title, and nothing else", () => {
+    expect(headline("feat(app)!: add a page")).toBe("Add a page");
+    expect(headline("core: replay the bed")).toBe("core: replay the bed");
+    expect(headline("fix:")).toBe("fix:");
+  });
+
+  it("shows a bot's text without markup, and never twice", () => {
+    expect(plain("<b>Hi</b> <!-- x -->[there](https://x.y) ![b](c)")).toBe("Hi there");
+    expect(details("Sleep ignores it", "**![P2](u)  Sleep ignores it**")).toEqual([]);
+    expect(details("T", "Why.\n```go\nx := 1\n```\nThen.")).toEqual([
+      { code: false, text: "Why." },
+      { code: true, text: "x := 1" },
+      { code: false, text: "Then." },
+    ]);
+  });
+
+  it("names a rule after what it covers", () => {
+    expect(ruleName({ repo: "o/app", prs: [12, 14] }, [])).toBe("app-12-14");
+    expect(ruleName({ label: "Needs docs" }, ["needs-docs"])).toBe("needs-docs-2");
+    const words = ruleWords(
+      {
+        id: "x",
+        scope: { repo: "o/app", label: "docs" },
+        reviewers: { a: { mode: "off" } },
+        deadline: "3h0m0s",
+        on_timeout: "skip",
+      },
+      (name) => name.toUpperCase(),
+    );
+    expect(words).toEqual({
+      where: 'app, label "docs"',
+      what: "without A, 3 hours to answer, then goes on without it",
+    });
+  });
+});
+
+describe("the queue", () => {
+  it("offers one action, and only one that crq offers", () => {
+    const actions = [
+      { id: "pause" },
+      { id: "fix" },
+      { id: "merge" },
+      { id: "without", reviewer: "a" },
+    ];
+    expect(mainAction(pull({ turn: "you", actions }))?.id).toBe("merge");
+    expect(mainAction(pull({ turn: "nobody", actions }))?.id).toBe("fix");
+    expect(mainAction(pull({ turn: "nobody", actions: [] }))).toBeUndefined();
+    const waiting = {
+      name: "a",
+      title: "A",
+      mode: "required",
+      state: "asked",
+      findings: 0,
+    } as const;
+    expect(mainAction(pull({ turn: "reviewer", actions, reviewers: [waiting] }))).toBeUndefined();
+    expect(
+      mainAction(pull({ turn: "reviewer", actions, reviewers: [{ ...waiting, overdue: true }] }))
+        ?.id,
+    ).toBe("without");
+  });
+
+  it("puts agents that work at the same time on their own rows", () => {
+    const rows = stack([
+      { from: 5, to: 9 },
+      { from: 0, to: 4 },
+      { from: 2, to: 6 },
+    ]);
+    expect(rows.map((r) => [r.from, r.row])).toEqual([
+      [0, 0],
+      [2, 1],
+      [5, 0],
+    ]);
+  });
+
+  it("lists who waits for a reviewer in the order it is asked", () => {
+    const wait = (pr: number, state: string, over = {}) =>
+      pull({
+        key: `o/app#${pr}`,
+        pr,
+        reviewers: [{ name: "a", title: "A", mode: "required", state, findings: 0, ...over }],
+      });
+    const timeline = {
+      reviewers: [
+        {
+          name: "a",
+          planned: [{ key: "o/app#3", start: "2026-12-23T00:19:00Z" }, { key: "o/app#2" }],
+        },
+      ],
+    } as Timeline;
+    const line = inLine(
+      "a",
+      [
+        wait(1, "asked", { overdue: true }),
+        wait(2, "limited"),
+        wait(3, "limited"),
+        wait(4, "running"),
+        wait(5, "clean"),
+      ],
+      timeline,
+    );
+    expect(line.map((l) => l.pull.pr)).toEqual([4, 3, 2, 1]);
+    expect(line[1].time).toBe("2026-12-23T00:19:00Z");
+  });
+});

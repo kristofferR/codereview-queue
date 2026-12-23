@@ -1,20 +1,26 @@
 import { describe, expect, it } from "vitest";
-import type { Mode, Options, RepoRow, Settings } from "../api/types";
+import type { Mode, OptionName, Options, RepoRow, Settings } from "../api/types";
 import {
   add,
-  apply,
   base,
   changes,
+  compact,
   DEFAULTS,
-  type Edit,
+  draftOf,
   EVERYWHERE,
   type Flag,
+  followAll,
+  followOption,
   inMode,
+  onlyDifferences,
   origin,
   pickFlag,
   pickMode,
+  pickOption,
+  pickTime,
   result,
   selected,
+  type Unsaved,
 } from "./draft";
 
 const options: Options = { ...DEFAULTS, commands: true };
@@ -42,22 +48,30 @@ const settings = (repositories: RepoRow[], owners: Settings["owners"] = []): Set
   rules: [],
   reviewers: [],
 });
-type Click =
-  | Exclude<Edit, { selection: unknown }>
-  | { at: string; reviewer: string; mode: Mode }
-  | { at: string; reviewer: string; flag: Flag; on: boolean };
+type Click = { at: string } & (
+  | { reviewer: string; mode: Mode }
+  | { reviewer: string; flag: Flag; on: boolean }
+  | { time: Parameters<typeof pickTime>[1] }
+  | { option: OptionName; value: Options[OptionName] | undefined }
+  | { follow: "all" | "differences" }
+);
 /** What the page makes of clicks, one after the other. */
 const list = (from: Settings, ...clicks: Click[]) =>
-  clicks.reduce<Edit[]>((all, click) => {
-    const draft = all.reduce(apply, base(from));
-    if ("mode" in click)
-      return add(from, all, pickMode(from, draft, click.at, click.reviewer, click.mode));
-    if ("flag" in click)
-      return add(from, all, pickFlag(draft, click.at, click.reviewer, click.flag, click.on));
-    return add(from, all, click);
-  }, []);
-const edit = (from: Settings, ...clicks: Click[]) =>
-  list(from, ...clicks).reduce(apply, base(from));
+  clicks.reduce<Unsaved>((unsaved, click) => {
+    const { at } = click;
+    const draft = draftOf(from, unsaved);
+    const edit = () => {
+      if ("mode" in click) return pickMode(from, draft, at, click.reviewer, click.mode);
+      if ("flag" in click) return pickFlag(draft, at, click.reviewer, click.flag, click.on);
+      if ("time" in click) return pickTime(at, click.time);
+      if ("follow" in click)
+        return click.follow === "all" ? followAll(draft, at) : onlyDifferences(draft, at);
+      if (click.value === undefined) return followOption(at, click.option);
+      return pickOption(draft, at, click.option, click.value);
+    };
+    return compact(from, add(unsaved, edit()));
+  }, {});
+const edit = (from: Settings, ...clicks: Click[]) => draftOf(from, list(from, ...clicks));
 
 const plain = settings([row("o/app", {})]);
 
@@ -170,7 +184,7 @@ describe("unsaved settings", () => {
   it("applies the same edits to settings that somebody else changed", () => {
     const mine = list(plain, { at: "o/app", reviewer: "greptile", mode: "optional" });
     const theirs = settings([row("o/app", { reviewers: { coderabbit: must } })]);
-    expect(changes(theirs, mine.reduce(apply, base(theirs)))).toEqual([
+    expect(changes(theirs, draftOf(theirs, mine))).toEqual([
       {
         reviewers: {
           repo: "o/app",
@@ -202,10 +216,10 @@ describe("unsaved settings", () => {
       mode,
     }));
     // All the way round is where it began, with everything else it said.
-    expect(list(from, ...around)).toEqual([]);
-    expect(list(from, ...around.slice(0, 2))).toEqual([
-      { at: "o/app", reviewer: "greptile", selection: { mode: "off" } },
-    ]);
+    expect(list(from, ...around)).toEqual({});
+    expect(list(from, ...around.slice(0, 2))).toEqual({
+      "o/app": { reviewers: { greptile: { mode: "off" } } },
+    });
   });
 
   it("does not lose when a reviewer runs, or that it blocks", () => {
@@ -259,7 +273,7 @@ describe("unsaved settings", () => {
       { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } },
       { at: "o/app", time: undefined },
     ];
-    expect(list(plain, ...steps)).toEqual([]);
+    expect(list(plain, ...steps)).toEqual({});
   });
 
   it("changes one thing about a reviewer at a time", () => {
@@ -271,7 +285,7 @@ describe("unsaved settings", () => {
       { at: "o/app", reviewer: "codex", flag: "if_out", on: false },
     );
     expect(selected(draft, "o/app", "codex")).toEqual({ ...must, once: true });
-    expect(list(from, { at: "o/app", reviewer: "codex", flag: "once", on: false })).toEqual([]);
+    expect(list(from, { at: "o/app", reviewer: "codex", flag: "once", on: false })).toEqual({});
   });
 
   it("gives up a time that is all a repository has of its own", () => {
@@ -307,5 +321,48 @@ describe("unsaved settings", () => {
       mode("o/app", "off"),
     );
     expect(selected(off, "o/app", "greptile").mode).toBe("off");
+  });
+
+  it("does what a click did at that moment, also when a wider value moves later", () => {
+    const from = settings(
+      [row("o/app", { options: { fix_model: "mine" } })],
+      [{ repo: "o/*", own: {}, repositories: 1 }],
+    );
+    const model = (at: string, value: string): Click => ({ at, option: "fix_model", value });
+    // It followed its owner when it was picked, so it still does.
+    const picked = edit(from, model("o/*", "one"), model("o/app", "one"), model("o/*", "two"));
+    expect(changes(from, picked)).toEqual([
+      { repo: { repo: "o/*", fix_model: "two" } },
+      { repo: { repo: "o/app", inherit: ["fix_model"] } },
+    ]);
+  });
+
+  it("gives back an inherited reviewer after a flag was set and cleared", () => {
+    const from = settings([row("o/app", {})]);
+    const flag = (on: boolean): Click => ({ at: "o/app", reviewer: "codex", flag: "once", on });
+    expect(list(from, flag(true), flag(false))).toEqual({});
+    const off = edit(from, flag(true), { at: "o/app", reviewer: "codex", mode: "off" });
+    expect(selected(off, "o/app", "codex")).toEqual({ mode: "off" });
+  });
+
+  it("starts from nothing after following again", () => {
+    const own = { greptile: { ...must, once: true, stage: 1 } };
+    const from = settings([row("o/app", { reviewers: own })]);
+    const again = edit(
+      from,
+      { at: "o/app", follow: "all" },
+      { at: "o/app", reviewer: "greptile", mode: "optional" },
+    );
+    expect(selected(again, "o/app", "greptile")).toEqual({ mode: "optional" });
+  });
+
+  it("can switch the only reviewer off everywhere", () => {
+    const from = settings([]);
+    from.everywhere = { only: true, reviewers: { codex: must }, options };
+    const off = edit(from, { at: EVERYWHERE, reviewer: "codex", mode: "off" });
+    // A whole list without anybody would be refused.
+    expect(changes(from, off)).toEqual([
+      { reviewers: { repo: "*", only: true, reviewers: { codex: { mode: "off" } } } },
+    ]);
   });
 });

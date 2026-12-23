@@ -3,7 +3,18 @@ import { createContext, use, useEffect, useMemo, useState, useSyncExternalStore 
 import { ApiError, client, queries, write } from "../api/client";
 import type { Change, Settings } from "../api/types";
 import { complain, say } from "../ui/toast";
-import { add, apply, base, changes, type Draft, type Edit, EVERYWHERE } from "./draft";
+import {
+  add,
+  base,
+  changes,
+  compact,
+  type Draft,
+  draftOf,
+  type Edit,
+  EVERYWHERE,
+  since,
+  type Unsaved,
+} from "./draft";
 
 export type Editing = {
   settings: Settings;
@@ -24,52 +35,49 @@ export function useEditing() {
 }
 
 /**
- * The unsaved edits. They are kept outside the page, so they survive a look at
+ * The unsaved work. It is kept outside the page, so it survives a look at
  * another one, but not a reload.
  */
-type Unsaved = { edits: Edit[]; saving: boolean; saved: number };
-let unsaved: Unsaved = { edits: [], saving: false, saved: 0 };
+type Store = { unsaved: Unsaved; saving: boolean; saved: number };
+let store: Store = { unsaved: {}, saving: false, saved: 0 };
 const listeners = new Set<() => void>();
-const keep = (next: Partial<Unsaved>) => {
-  unsaved = { ...unsaved, ...next };
+const keep = (next: Partial<Store>) => {
+  store = { ...store, ...next };
   for (const tell of listeners) tell();
 };
-const useUnsaved = () =>
+const useStore = () =>
   useSyncExternalStore(
     (tell) => {
       listeners.add(tell);
       return () => listeners.delete(tell);
     },
-    () => unsaved,
+    () => store,
   );
 
-const compact = (settings: Settings, edits: Edit[]) =>
-  edits.reduce<Edit[]>((all, edit) => add(settings, all, edit), []);
-
 /** Until the page has read what it saved, an edit cannot be compared with that. */
-const behind = (settings: Settings) => unsaved.saving || settings.revision < unsaved.saved;
+const behind = (settings: Settings) => store.saving || settings.revision < store.saved;
 
 export function useSettingsDraft(): Editing {
   const { data: settings } = useSuspenseQuery(queries.settings());
-  const { edits, saving, saved } = useUnsaved();
-  const { kept, gone } = useMemo(() => {
-    const places = base(settings).places;
-    const here = (edit: Edit) => edit.at === EVERYWHERE || places.has(edit.at);
-    return { kept: edits.filter(here), gone: edits.filter((edit) => !here(edit)) };
-  }, [settings, edits]);
-  const draft = useMemo(() => kept.reduce(apply, base(settings)), [settings, kept]);
+  const { unsaved, saving, saved } = useStore();
+  const draft = useMemo(() => draftOf(settings, unsaved), [settings, unsaved]);
   const pending = useMemo(() => changes(settings, draft), [settings, draft]);
+  const gone = useMemo(() => {
+    const { places } = base(settings);
+    return Object.keys(unsaved).find((at) => at !== EVERYWHERE && !places.has(at));
+  }, [settings, unsaved]);
 
   useEffect(() => {
     if (saving || !saved || settings.revision < saved) return;
-    keep({ saved: 0, edits: compact(settings, unsaved.edits) });
+    keep({ saved: 0, unsaved: compact(settings, store.unsaved) });
   }, [settings, saving, saved]);
   useEffect(() => {
-    if (!gone.length) return;
-    keep({ edits: unsaved.edits.filter((edit) => !gone.includes(edit)) });
-    complain(`${gone[0].at} was removed meanwhile, so your change there is gone too.`);
+    if (!gone) return;
+    const { [gone]: _, ...rest } = store.unsaved;
+    keep({ unsaved: rest });
+    complain(`${gone} was removed meanwhile, so your change there is gone too.`);
   }, [gone]);
-  const unsafe = edits.length > 0;
+  const unsafe = Object.keys(unsaved).length > 0;
   useEffect(() => {
     if (!unsafe) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -83,25 +91,21 @@ export function useSettingsDraft(): Editing {
     pending,
     saving,
     waiting: unsafe && settings.revision < saved,
-    save: () => void save(settings.revision, pending, kept),
-    edit: (edit) =>
-      keep({
-        edits: behind(settings) ? [...unsaved.edits, edit] : add(settings, unsaved.edits, edit),
-      }),
-    discard: () => keep({ edits: [] }),
+    save: () => void save(settings.revision, pending, unsaved),
+    edit: (edit) => {
+      const next = add(store.unsaved, edit);
+      keep({ unsaved: behind(settings) ? next : compact(settings, next) });
+    },
+    discard: () => keep({ unsaved: {} }),
   };
 }
 
-async function save(revision: number, list: Change[], sent: Edit[]) {
+async function save(revision: number, list: Change[], sent: Unsaved) {
   keep({ saving: true });
   try {
     const saved = await saveChanges(revision, list);
     // What was changed while it was being saved is still unsaved.
-    keep({
-      saving: false,
-      saved: saved.revision,
-      edits: unsaved.edits.filter((edit) => !sent.includes(edit)),
-    });
+    keep({ saving: false, saved: saved.revision, unsaved: since(store.unsaved, sent) });
     saved.say("Saved.");
   } catch (error) {
     keep({ saving: false });

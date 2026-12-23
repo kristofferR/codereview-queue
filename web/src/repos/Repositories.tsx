@@ -10,9 +10,11 @@ import {
   hasOwn,
   isComplete,
   type Origin,
+  onlyDifferences,
   origin,
   type Place,
   pickMode,
+  pickOption,
   result,
   selected,
 } from "./draft";
@@ -240,14 +242,17 @@ function Row({
         {...cell({ option: "merge" })}
         label={`${name}: merged ${MERGES.find(([v]) => v === options.merge)?.[2]}`}
         onClick={() =>
-          edit({
-            at,
-            option: "merge",
-            value: next(
-              MERGES.map(([v]) => v),
-              options.merge,
+          edit(
+            pickOption(
+              draft,
+              at,
+              "merge",
+              next(
+                MERGES.map(([v]) => v),
+                options.merge,
+              ),
             ),
-          })
+          )
         }
       >
         {MERGES.find(([v]) => v === options.merge)?.[1]}
@@ -259,7 +264,7 @@ function Row({
             key={t.name}
             {...cell({ option: t.name })}
             label={`${name}: ${t.title} ${on ? "on" : "off"}`}
-            onClick={() => edit({ at, option: t.name, value: !options[t.name] })}
+            onClick={() => edit(pickOption(draft, at, t.name, !options[t.name]))}
           >
             {on ? "✓" : "–"}
           </Cell>
@@ -318,7 +323,7 @@ function Complete() {
       </span>
       <Button
         onClick={() => {
-          for (const { repo } of places) edit({ at: repo, follow: "differences" });
+          for (const { repo } of places) edit(onlyDifferences(draft, repo));
         }}
       >
         Only keep what is different

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { client } from "../api/client";
 import type { Options, Settings } from "../api/types";
 import { Toasts } from "../ui/toast";
-import { DEFAULTS } from "./draft";
+import { DEFAULTS, pickOption } from "./draft";
 import { type Editing, useSettingsDraft } from "./edits";
 
 const options: Options = DEFAULTS;
@@ -70,7 +70,8 @@ const open = async () => {
   await screen.findByText("0 unsaved");
   return page;
 };
-const report = (value: boolean) => act(() => now.edit({ at: "*", option: "auto_report", value }));
+const report = (value: boolean) =>
+  act(() => now.edit(pickOption(now.draft, "*", "auto_report", value)));
 
 it("keeps what is undone while it is being saved", async () => {
   await open();

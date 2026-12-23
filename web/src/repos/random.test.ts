@@ -1,18 +1,24 @@
 import { expect, it } from "vitest";
-import type { Change, Mode, Options, RepoRow, Settings } from "../api/types";
+import type { Change, Mode, RepoRow, Settings } from "../api/types";
 import {
   add,
-  apply,
   base,
   changes,
+  compact,
   DEFAULTS,
+  draftOf,
   type Edit,
   EVERYWHERE,
   type Flag,
+  followAll,
+  onlyDifferences,
   pickFlag,
   pickMode,
+  pickOption,
+  pickTime,
   result,
   selected,
+  type Unsaved,
 } from "./draft";
 
 /** The same numbers every time. */
@@ -84,65 +90,73 @@ it("shows and saves what was picked last, whatever came before", () => {
       rules: [],
       reviewers: [],
     };
-    let edits: Edit[] = [];
-    const draft = () => edits.reduce(apply, base(settings));
+    let unsaved: Unsaved = {};
+    const draft = () => draftOf(settings, unsaved);
     const see = (at: string, d = draft()) => {
       const { options, deadline, on_timeout } = result(d, at);
       const reviewers = at.endsWith("/*") ? [] : NAMES.map((name) => selected(d, at, name));
       return { model: options.fix_model, deadline, on_timeout, reviewers };
     };
-    for (let i = 0; i < 7; i++) {
+    const clicks: string[] = [];
+    for (let i = 0; i < 8; i++) {
       const at = pick(PLACES);
       const owner = at.endsWith("/*");
       const kind = pick(owner ? ["model"] : ["model", "mode", "mode", "flag", "time", "follow"]);
       const reviewer = pick(NAMES);
-      let edit: Edit;
-      let mode: Mode | undefined;
-      let flag: [Flag, boolean] | undefined;
+      const before = see(at);
+      const others = () => PLACES.filter((p) => p !== at).map((p) => draft().places.get(p));
+      const untouched = others();
+      const about = () => `seed ${seed}: ${clicks.join(" ")}`;
+      const click = (what: string, edit: Edit) => {
+        clicks.push(`${at} ${what},`);
+        unsaved = compact(settings, add(unsaved, edit));
+      };
       if (kind === "model") {
-        const value = pick<Options["fix_model"]>(["base", "one", "two"]);
-        edit = { at, option: "fix_model", value };
+        const model = pick(["base", "one", "two"]);
+        click(model, pickOption(draft(), at, "fix_model", model));
+        expect(see(at), about()).toEqual({ ...before, model });
       } else if (kind === "mode") {
-        mode = pick(["required", "optional", "off"] as const);
-        edit = pickMode(settings, draft(), at, reviewer, mode);
+        const mode = pick<Mode>(["required", "optional", "off"]);
+        click(`${reviewer} ${mode}`, pickMode(settings, draft(), at, reviewer, mode));
+        expect(selected(draft(), at, reviewer).mode, about()).toBe(mode);
       } else if (kind === "flag") {
         // The page only shows this for one that is not off.
-        if (selected(draft(), at, reviewer).mode === "off") continue;
-        flag = [pick(["once", "if_out"] as const), pick([true, false])];
-        edit = pickFlag(draft(), at, reviewer, ...flag);
+        const was = selected(draft(), at, reviewer);
+        if (was.mode === "off") continue;
+        const flag = pick<Flag>(["once", "if_out"]);
+        const on = pick([true, false]);
+        click(`${reviewer} ${flag} ${on}`, pickFlag(draft(), at, reviewer, flag, on));
+        const { [flag]: now, ...rest } = selected(draft(), at, reviewer);
+        const { [flag]: _, ...kept } = was;
+        expect([!!now, rest], about()).toEqual([on, kept]);
       } else if (kind === "time") {
-        edit = {
-          at,
-          time: pick([
-            undefined,
-            { deadline: "1h0m0s" },
-            { deadline: "2h0m0s", late: "halt" },
-          ] as const),
-        };
+        const time = pick([
+          undefined,
+          { deadline: "1h0m0s" },
+          { deadline: "2h0m0s", late: "halt" as const },
+        ]);
+        click(`time ${time?.deadline}`, pickTime(at, time));
+        if (time) {
+          const want = { ...before, deadline: time.deadline, on_timeout: time.late };
+          expect(see(at), about()).toEqual(want);
+        }
       } else {
         if (at === EVERYWHERE) continue;
-        edit = { at, follow: pick(["all", "differences"] as const) };
+        if (pick([true, false])) {
+          click("follow", followAll(draft(), at));
+          const { list, options } = draft().places.get(at) ?? {};
+          expect([list, options], about()).toEqual([{ reviewers: {} }, {}]);
+        } else {
+          click("differences", onlyDifferences(draft(), at));
+          expect(see(at), about()).toEqual(before);
+        }
       }
-      const before = see(at);
-      edits = add(settings, edits, edit);
-      const now = see(at);
-      const about = `seed ${seed}, step ${i}: ${JSON.stringify(edits)}`;
-      if ("option" in edit) expect(now.model, about).toBe(edit.value);
-      if (mode) expect(selected(draft(), at, reviewer).mode, about).toBe(mode);
-      if (flag) {
-        const { [flag[0]]: on, ...rest } = selected(draft(), at, reviewer);
-        expect(!!on, about).toBe(flag[1]);
-        // And nothing else about that reviewer moved.
-        const { [flag[0]]: _, ...was } = before.reviewers[NAMES.indexOf(reviewer)];
-        expect(rest, about).toEqual(was);
-      }
-      if ("time" in edit && edit.time) expect(now.deadline, about).toBe(edit.time.deadline);
-      if ("follow" in edit && edit.follow === "differences")
-        expect(now.reviewers, about).toEqual(before.reviewers);
+      // What another place has of its own never moves.
+      expect(others(), about()).toEqual(untouched);
     }
     // Saving it gives every place what the page showed.
     const after = base(saved(settings, changes(settings, draft())));
     for (const at of PLACES)
-      expect(see(at, after), `seed ${seed}, ${at}: ${JSON.stringify(edits)}`).toEqual(see(at));
+      expect(see(at, after), `seed ${seed}, saving ${at}: ${clicks.join(" ")}`).toEqual(see(at));
   }
 });

@@ -13,19 +13,24 @@ import type {
 export type Place = string;
 export const EVERYWHERE = "*";
 
-/**
- * One thing a person changed. Unsaved work is the list of these, applied again
- * whenever the settings are read, so somebody else's change is never undone.
- * Each says the whole value that was picked, never a step from another one.
- */
 /** "once": one answer per pull request is enough. "if_out": wait also while its account cannot review. */
 export type Flag = "once" | "if_out";
-export type Edit = { at: Place } & (
-  | { reviewer: string; selection: Selection }
-  | { time: { deadline: string; late?: "skip" | "halt" } | undefined }
-  | { [K in OptionName]: { option: K; value: Options[K] | undefined } }[OptionName]
-  | { follow: "all" | "differences" }
-);
+
+/** What a person set in one place. `null` has nothing of its own, so it follows. */
+export type Patch = {
+  options?: { [K in OptionName]?: Options[K] | null };
+  reviewers?: Record<string, Selection | null>;
+  /** The reviewers are the whole list, instead of what is different here. */
+  only?: boolean;
+  time?: { deadline: string; late?: "skip" | "halt" } | null;
+};
+/**
+ * The unsaved work. It is what every place will have, never how it came to be,
+ * so the order of clicks does not matter, and what somebody else saves in the
+ * meantime stays unless it is the very same thing.
+ */
+export type Unsaved = Readonly<Record<Place, Patch>>;
+export type Edit = { at: Place; patch: Patch };
 
 type Own = { list: ReviewerList; options: Partial<Options> };
 export type Draft = {
@@ -50,8 +55,9 @@ export const DEFAULTS: Options = {
 const drop = <T extends object>(from: T, key: PropertyKey) =>
   Object.fromEntries(Object.entries(from).filter(([k]) => k !== key)) as T;
 
-const put = <T extends object, K extends keyof T>(into: T, key: K, value: T[K] | undefined): T =>
-  value === undefined ? drop(into, key) : { ...into, [key]: value };
+/** Lays values over others. `null` takes one away. */
+const over = <T extends object>(under: T, top: { [K in keyof T]?: T[K] | null } = {}): T =>
+  Object.fromEntries(Object.entries({ ...under, ...top }).filter(([, v]) => v !== null)) as T;
 
 const list = ({ reviewers = {}, only, deadline, on_timeout }: ReviewerList): ReviewerList => ({
   reviewers,
@@ -151,29 +157,6 @@ export const ownDeadline = (draft: Draft, at: Place) => own(draft, at).list.dead
 const blank = (l: ReviewerList) =>
   !l.only && l.deadline === undefined && !l.on_timeout && !Object.keys(l.reviewers ?? {}).length;
 
-function choose(draft: Draft, at: Place, name: string, next: Selection): ReviewerList {
-  const from = at === EVERYWHERE ? draft.everywhere.list : own(draft, at).list;
-  const reviewers = from.reviewers ?? {};
-  const gone =
-    at === EVERYWHERE
-      ? next.mode === "off"
-      : !from.only && same(next, selected(draft, EVERYWHERE, name));
-  return { ...from, reviewers: gone ? drop(reviewers, name) : { ...reviewers, [name]: next } };
-}
-
-/** The same reviewers as now, written as what is different from everywhere. */
-function differences(draft: Draft, at: Place): ReviewerList {
-  const now = result(draft, at).reviewers;
-  const wide = draft.everywhere.list.reviewers ?? {};
-  const names = new Set([...Object.keys(now), ...Object.keys(wide)]);
-  const reviewers = Object.fromEntries(
-    [...names]
-      .map((name) => [name, now[name] ?? OFF] as const)
-      .filter(([name, selection]) => !same(selection, wide[name] ?? OFF)),
-  );
-  return { ...drop(own(draft, at).list, "only"), reviewers };
-}
-
 /** Another mode, with everything else that was said about that reviewer. */
 export function inMode(before: Selection | undefined, mode: Mode, wide = OFF): Selection {
   if (mode === before?.mode) return before;
@@ -183,7 +166,19 @@ export function inMode(before: Selection | undefined, mode: Mode, wide = OFF): S
   return { ...rest, mode, ...(must && { must_answer: true }) };
 }
 
-/** Picks another mode in a place. One that was off gets back what is saved there. */
+const listed = (draft: Draft, at: Place) =>
+  (at === EVERYWHERE ? draft.everywhere.list : own(draft, at).list).reviewers ?? {};
+
+/** A selection as it is kept in a place: nothing, where it only follows. */
+function keep(draft: Draft, at: Place, reviewer: string, selection: Selection): Edit {
+  const follows =
+    at !== EVERYWHERE &&
+    !isComplete(draft, at) &&
+    same(selection, selected(draft, EVERYWHERE, reviewer));
+  return { at, patch: { reviewers: { [reviewer]: follows ? null : selection } } };
+}
+
+/** Picks another mode in a place. */
 export function pickMode(
   settings: Settings,
   draft: Draft,
@@ -191,56 +186,169 @@ export function pickMode(
   reviewer: string,
   mode: Mode,
 ): Edit {
-  const now = selected(draft, at, reviewer);
-  const before = now.mode === "off" ? selected(base(settings), at, reviewer) : now;
+  const saved = base(settings);
   const wide = selected(draft, EVERYWHERE, reviewer);
-  // Nothing of its own to keep, so it follows.
-  const follows = at !== EVERYWHERE && before.mode === "off" && mode === wide.mode;
-  return { at, reviewer, selection: follows ? wide : inMode(before, mode, wide) };
+  // Switched off, it stays listed as that where something is saved about it. So
+  // the way back from off knows the rest, and a place that follows does not.
+  if (mode === "off" && listed(saved, at)[reviewer])
+    return { at, patch: { reviewers: { [reviewer]: OFF } } };
+  const now = selected(draft, at, reviewer);
+  const back = now.mode === "off" && (isComplete(draft, at) || listed(draft, at)[reviewer]);
+  const before = back ? selected(saved, at, reviewer) : now;
+  // Nothing of its own to keep, so it is the same as everywhere.
+  const next = before.mode === "off" && mode === wide.mode ? wide : inMode(before, mode, wide);
+  return keep(draft, at, reviewer, next);
 }
 
 export function pickFlag(draft: Draft, at: Place, reviewer: string, flag: Flag, on: boolean): Edit {
-  const selection: Selection = drop(selected(draft, at, reviewer), flag);
-  if (on && flag === "once") selection.once = true;
-  if (on && flag === "if_out") selection.if_out = "block";
-  return { at, reviewer, selection };
+  const next: Selection = drop(selected(draft, at, reviewer), flag);
+  if (on && flag === "once") next.once = true;
+  if (on && flag === "if_out") next.if_out = "block";
+  return keep(draft, at, reviewer, next);
 }
 
-export function apply(draft: Draft, edit: Edit): Draft {
-  const { at } = edit;
-  const set = (change: Partial<Own>): Draft =>
-    at === EVERYWHERE
-      ? { ...draft, everywhere: { ...draft.everywhere, ...change } as Draft["everywhere"] }
-      : { ...draft, places: new Map(draft.places).set(at, { ...own(draft, at), ...change }) };
-  const from = at === EVERYWHERE ? draft.everywhere : own(draft, at);
+export function pickOption<K extends OptionName>(
+  draft: Draft,
+  at: Place,
+  option: K,
+  value: Options[K],
+): Edit {
+  const follows = at !== EVERYWHERE && value === inherited(draft, at)[option];
+  return { at, patch: { options: { [option]: follows ? null : value } } };
+}
 
-  if ("follow" in edit)
-    return edit.follow === "all"
-      ? set({ list: { reviewers: {} }, options: {} })
-      : set({ list: differences(draft, at) });
-  if ("option" in edit) {
-    // The same as without it, so it follows again.
-    const value =
-      at !== EVERYWHERE && edit.value === inherited(draft, at)[edit.option]
-        ? undefined
-        : edit.value;
-    return set({ options: put(from.options, edit.option, value as never) });
+export const followOption = (at: Place, option: OptionName): Edit => ({
+  at,
+  patch: { options: { [option]: null } },
+});
+
+export const pickTime = (at: Place, time: NonNullable<Patch["time"]> | undefined): Edit => ({
+  at,
+  patch: { time: time ?? null },
+});
+
+const nothing = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, null]));
+
+/** Gives up everything a place has of its own. */
+export function followAll(draft: Draft, at: Place): Edit {
+  const { list, options } = own(draft, at);
+  return {
+    at,
+    patch: {
+      options: nothing(Object.keys(options)),
+      reviewers: nothing(Object.keys(list.reviewers ?? {})),
+      only: false,
+      time: null,
+    },
+  };
+}
+
+/** The same reviewers as now, kept as what is different from everywhere. */
+export function onlyDifferences(draft: Draft, at: Place): Edit {
+  const now = result(draft, at).reviewers;
+  const wide = draft.everywhere.list.reviewers ?? {};
+  const reviewers = Object.fromEntries(
+    Object.keys({ ...now, ...wide }).map((name) => {
+      const selection = now[name] ?? OFF;
+      return [name, same(selection, wide[name] ?? OFF) ? null : selection];
+    }),
+  );
+  return { at, patch: { reviewers, only: false } };
+}
+
+/** The settings with the unsaved work on top. */
+export function draftOf(settings: Settings, unsaved: Unsaved): Draft {
+  const saved = base(settings);
+  const lay = <T extends Own>(from: T, patch: Patch): T => ({
+    ...from,
+    options: over(from.options, patch.options),
+    list: list({
+      ...from.list,
+      ...(patch.only !== undefined && { only: patch.only }),
+      ...(patch.time !== undefined && {
+        deadline: patch.time?.deadline,
+        on_timeout: patch.time?.late,
+      }),
+      reviewers: over(from.list.reviewers ?? {}, patch.reviewers),
+    }),
+  });
+  const places = new Map(saved.places);
+  for (const [at, patch] of Object.entries(unsaved)) {
+    const from = places.get(at);
+    if (from) places.set(at, lay(from, patch));
   }
-  if ("time" in edit) {
-    const { deadline: _, on_timeout: __, ...rest } = from.list;
-    return set({
-      list: list({ ...rest, deadline: edit.time?.deadline, on_timeout: edit.time?.late }),
+  const everywhere = unsaved[EVERYWHERE];
+  return {
+    everywhere: everywhere ? lay(saved.everywhere, everywhere) : saved.everywhere,
+    places,
+  };
+}
+
+/** Adds what was picked. The newest value of a field is the only one there is. */
+export function add(unsaved: Unsaved, { at, patch }: Edit): Unsaved {
+  const was = unsaved[at] ?? {};
+  const next: Patch = { ...was, ...patch };
+  if (was.options || patch.options) next.options = { ...was.options, ...patch.options };
+  if (was.reviewers || patch.reviewers) next.reviewers = { ...was.reviewers, ...patch.reviewers };
+  return { ...unsaved, [at]: next };
+}
+
+/** Leaves out every field for which `gone` says so, and places without any. */
+function without(
+  unsaved: Unsaved,
+  gone: (at: Place, field: string, value: unknown, name?: string) => boolean,
+): Unsaved {
+  const out: Record<Place, Patch> = {};
+  for (const [at, patch] of Object.entries(unsaved)) {
+    const kept = Object.entries(patch).flatMap(([field, value]) => {
+      if (field !== "options" && field !== "reviewers")
+        return value === undefined || gone(at, field, value) ? [] : [[field, value]];
+      const rest = Object.entries(value ?? {}).filter(([name, v]) => !gone(at, field, v, name));
+      return rest.length ? [[field, Object.fromEntries(rest)]] : [];
     });
+    if (kept.length) out[at] = Object.fromEntries(kept);
   }
-
-  return set({ list: choose(draft, at, edit.reviewer, edit.selection) });
+  return out;
 }
+
+/**
+ * Forgets what is the same as saved, so that it cannot come back when somebody
+ * else changes that value.
+ */
+export function compact(settings: Settings, unsaved: Unsaved): Unsaved {
+  const saved = base(settings);
+  return without(unsaved, (at, field, value, name = "") => {
+    const here = at === EVERYWHERE ? saved.everywhere : own(saved, at);
+    if (field === "options")
+      return stable(value) === stable(here.options[name as OptionName] ?? null);
+    if (field === "only") return value === !!here.list.only;
+    if (field === "time") {
+      const { deadline, on_timeout: late } = here.list;
+      return stable(value) === stable(deadline === undefined ? null : { deadline, late });
+    }
+    // Without a list that is the whole one, off is something else than nothing.
+    const whole = at === EVERYWHERE || (unsaved[at]?.only ?? here.list.only);
+    const nothingThere = whole ? OFF : null;
+    return stable(value ?? nothingThere) === stable(here.list.reviewers?.[name] ?? nothingThere);
+  });
+}
+
+/** What was picked after that was sent. */
+export const since = (unsaved: Unsaved, sent: Unsaved): Unsaved =>
+  without(unsaved, (at, field, value, name) => {
+    const then = sent[at]?.[field as keyof Patch];
+    const old = name === undefined ? then : (then as Record<string, unknown> | undefined)?.[name];
+    return old !== undefined && stable(old) === stable(value);
+  });
 
 /** What has to be written so that the settings become the draft. */
 export function changes(settings: Settings, draft: Draft): Change[] {
   const before = base(settings);
   const out: Change[] = [];
-  for (const at of [EVERYWHERE, ...before.places.keys()]) {
+  // The wider ones first, so that a narrower one is judged by what it will follow.
+  const wider = (at: Place) => (at.endsWith("/*") ? 0 : 1);
+  const places = [...before.places.keys()].sort((a, b) => wider(a) - wider(b));
+  for (const at of [EVERYWHERE, ...places]) {
     const was = at === EVERYWHERE ? before.everywhere : own(before, at);
     const is = at === EVERYWHERE ? draft.everywhere : own(draft, at);
     const names = Object.keys({ ...was.options, ...is.options }) as OptionName[];
@@ -265,29 +373,4 @@ export function changes(settings: Settings, draft: Draft): Change[] {
       });
   }
   return out;
-}
-
-const field = (edit: Edit) =>
-  "reviewer" in edit
-    ? `reviewer ${edit.reviewer}`
-    : "option" in edit
-      ? edit.option
-      : Object.keys(edit).find((key) => key !== "at");
-
-/**
- * Adds an edit after everything it was chosen on top of, instead of an earlier
- * one of the same thing. An edit that changes nothing is forgotten, so that it
- * cannot come back when somebody else changes that value.
- */
-export function add(settings: Settings, edits: Edit[], edit: Edit): Edit[] {
-  // Following again builds on what is there, so it replaces nothing.
-  const others = edits.filter(
-    (e) => "follow" in edit || e.at !== edit.at || field(e) !== field(edit),
-  );
-  const draft = (list: Edit[]) => {
-    const { everywhere, places } = list.reduce(apply, base(settings));
-    return stable([everywhere, [...places]]);
-  };
-  const next = [...others, edit];
-  return draft(others) === draft(next) ? others : next;
 }

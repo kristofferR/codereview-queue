@@ -366,7 +366,12 @@ export type Settings = {
   revision: number;
   everywhere: ReviewerList & { options: Partial<Options> };
   repositories: RepoRow[];
-  owners: { repo: string; own: { options?: Partial<Options> }; repositories: number }[];
+  owners: {
+    repo: string;
+    own: { options?: Partial<Options> };
+    repositories: number;
+    fixer?: RepoRow["fixer"];
+  }[];
   removed: { repo: string; reason?: string }[];
   filters: Filters;
   /** `list` is one that only holds the reviewers and the time of a place. */

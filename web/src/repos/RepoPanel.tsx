@@ -7,15 +7,19 @@ import { Dialog } from "../ui/Dialog";
 import { Button, Input, Mute, Select, Switch, split } from "../ui/parts";
 import { clock, duration, many } from "../ui/time";
 import {
-  type Edit,
   EVERYWHERE,
+  followAll,
+  followOption,
   hasOwn,
   isComplete,
+  onlyDifferences,
   origin,
   ownDeadline,
   type Place,
   pickFlag,
   pickMode,
+  pickOption,
+  pickTime,
   result,
   selected,
 } from "./draft";
@@ -76,7 +80,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 added here.
               </p>
               <span>
-                <Button onClick={() => edit({ at, follow: "differences" })}>
+                <Button onClick={() => edit(onlyDifferences(draft, at))}>
                   Only keep what is different
                 </Button>
               </span>
@@ -120,7 +124,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 const deadline = event.target.value;
                 // Without a limit nothing happens after it.
                 const late = deadline === "0s" ? undefined : now.on_timeout;
-                edit({ at, time: deadline ? { deadline, late } : undefined });
+                edit(pickTime(at, deadline ? { deadline, late } : undefined));
               }}
             >
               <option value="">
@@ -141,13 +145,12 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 aria-label="When the time is up"
                 value={now.on_timeout ?? ""}
                 onChange={(event) =>
-                  edit({
-                    at,
-                    time: {
+                  edit(
+                    pickTime(at, {
                       deadline: now.deadline ?? "30m0s",
                       late: (event.target.value || undefined) as "skip" | "halt" | undefined,
-                    },
-                  })
+                    }),
+                  )
                 }
               >
                 {LATE.map(([value, words]) => (
@@ -177,11 +180,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
             aria-label="Merged"
             value={now.options.merge}
             onChange={(event) =>
-              edit({
-                at,
-                option: "merge",
-                value: event.target.value as (typeof MERGES)[number][0],
-              })
+              edit(pickOption(draft, at, "merge", event.target.value as (typeof MERGES)[number][0]))
             }
           >
             {MERGES.map(([value, , words]) => (
@@ -202,7 +201,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 <Switch
                   on={on}
                   aria-label={t.title}
-                  onChange={(value) => edit({ at, option: t.name, value: value !== !!t.inverted })}
+                  onChange={(value) => edit(pickOption(draft, at, t.name, value !== !!t.inverted))}
                 />
                 <div>
                   <b className="font-semibold">{t.title}</b> {undo(t.name)}
@@ -236,7 +235,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 
       {!wide && hasOwn(draft, at) && (
         <span>
-          <Button onClick={() => edit({ at, follow: "all" })}>Follow everywhere again</Button>
+          <Button onClick={() => edit(followAll(draft, at))}>Follow everywhere again</Button>
         </span>
       )}
       {!wide && <Remove at={at} onDone={onClose} />}
@@ -344,7 +343,7 @@ const Line = ({
 function Reset({ at, option }: { at: Place; option: OptionName }) {
   const { draft, edit } = useEditing();
   if (origin(draft, at, { option }) === "same") return null;
-  return <Undo onClick={() => edit({ at, option, value: undefined } as Edit)} />;
+  return <Undo onClick={() => edit(followOption(at, option))} />;
 }
 
 const FROM: [Options["fix_from"], string][] = [
@@ -364,7 +363,7 @@ function Fixes({ at }: { at: Place }) {
   const { options } = result(draft, at);
   const fixer = system?.fixer;
   // Which entry of the fixer's file covers it, and so what it may choose.
-  const here = settings.repositories.find((r) => r.repo === at)?.fixer;
+  const here = [...settings.repositories, ...settings.owners].find((r) => r.repo === at)?.fixer;
   const models = (fixer?.models ?? []).filter((m) => !here || here.models.includes(m.name));
   const title = (name: string) => models.find((m) => m.name === name)?.title ?? name;
   const model = models.find((m) => m.name === (options.fix_model || here?.model));
@@ -375,7 +374,7 @@ function Fixes({ at }: { at: Place }) {
   const known = (list: string[], value: string) =>
     value && !list.includes(value) ? [...list, value] : list;
   const set = (option: "fix_model" | "fix_effort") => (event: ChangeEvent<HTMLSelectElement>) =>
-    edit({ at, option, value: event.target.value });
+    edit(pickOption(draft, at, option, event.target.value));
   const problems = (fixer?.problems ?? []).filter((p) => !p.repo || p.repo === at);
   return (
     <Group title="Automatic fixes">
@@ -383,7 +382,7 @@ function Fixes({ at }: { at: Place }) {
         <Switch
           on={options.autofix}
           aria-label="Automatic fixes"
-          onChange={(value) => edit({ at, option: "autofix", value })}
+          onChange={(value) => edit(pickOption(draft, at, "autofix", value))}
         />
         <div>
           <b className="font-semibold">A fixer may start by itself</b>{" "}
@@ -432,7 +431,7 @@ function Fixes({ at }: { at: Place }) {
               aria-label="Tries for a pull request"
               value={options.fix_attempts}
               onChange={(event) =>
-                edit({ at, option: "fix_attempts", value: Number(event.target.value) })
+                edit(pickOption(draft, at, "fix_attempts", Number(event.target.value)))
               }
             >
               {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (
@@ -452,11 +451,7 @@ function Fixes({ at }: { at: Place }) {
               aria-label="It starts for"
               value={options.fix_from}
               onChange={(event) =>
-                edit({
-                  at,
-                  option: "fix_from",
-                  value: event.target.value as Options["fix_from"],
-                })
+                edit(pickOption(draft, at, "fix_from", event.target.value as Options["fix_from"]))
               }
             >
               {FROM.map(([value, words]) => (

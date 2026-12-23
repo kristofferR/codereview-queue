@@ -285,18 +285,30 @@ const SEVERITY: Record<string, [square: string, word: string]> = {
   minor: ["bg-parked", "minor"],
 };
 
-function Findings({ pull, findings }: { pull: Pull; findings: Finding[] }) {
-  const [closing, setClosing] = useState<Finding>();
+export function Findings({ pull, findings }: { pull: Pull; findings: Finding[] }) {
+  // The commit belongs to what was on screen when it was opened.
+  const [open, setOpen] = useState<{ id: string; head: string }>();
+  const closing = findings.find((f) => f.id === open?.id);
   if (!findings.length) return <Mute>None open.</Mute>;
   return (
     <>
       <ul>
         {findings.map((f) => (
-          <FindingRow key={f.id} pull={pull} finding={f} onClose={() => setClosing(f)} />
+          <FindingRow
+            key={f.id}
+            pull={pull}
+            finding={f}
+            onClose={() => setOpen({ id: f.id, head: pull.head })}
+          />
         ))}
       </ul>
-      {closing && (
-        <CloseFinding pull={pull} finding={closing} onClose={() => setClosing(undefined)} />
+      {open && closing && (
+        <CloseFinding
+          pull={pull}
+          head={open.head}
+          finding={closing}
+          onClose={() => setOpen(undefined)}
+        />
       )}
     </>
   );
@@ -360,28 +372,46 @@ function FindingRow({
   );
 }
 
-/** Three honest ways to close a finding. They differ in who gets to see it. */
+const WAYS = [
+  ["resolve", "It is fixed", "Resolves the thread on GitHub."],
+  [
+    "decline",
+    "It is wrong",
+    "Answers the reviewer on GitHub with your reason, and resolves the thread.",
+  ],
+  ["dismiss", "Ignore it here", "Only crq forgets it, for this commit. GitHub does not change."],
+] as const;
+
+/** The ways to close a finding differ in who gets to see it. */
 function CloseFinding({
   pull,
+  head,
   finding,
   onClose,
 }: {
   pull: Pull;
+  head: string;
   finding: Finding;
   onClose: () => void;
 }) {
-  const can = (id: string) => finding.actions?.some((a) => a.id === id);
-  const ids = [finding.id, ...(finding.also ?? []).map((a) => a.id)];
-  const [how, setHow] = useState(can("resolve") ? "resolve" : "dismiss");
+  const ways = WAYS.filter(([id]) => finding.actions?.some((a) => a.id === id));
+  const [chosen, setChosen] = useState<string>();
+  const how = ways.find(([id]) => id === chosen)?.[0] ?? ways[0]?.[0];
   const [reason, setReason] = useState("");
   const at = { repo: pull.repo, pr: pull.pr };
+  const also = finding.also ?? [];
   const mutation = useMutation({
     mutationFn: () =>
       how === "dismiss"
-        ? write("dismiss", { ...at, head: pull.head, findings: ids, reason })
+        ? write("dismiss", {
+            ...at,
+            head,
+            findings: [finding.id, ...also.map((a) => a.id)],
+            reason,
+          })
         : write("threads", {
             ...at,
-            threads: ids,
+            threads: [finding.id, ...also.filter((a) => a.thread).map((a) => a.id)],
             do: how,
             reason: how === "decline" ? reason : undefined,
           }),
@@ -392,15 +422,6 @@ function CloseFinding({
     onError: complain,
     onSettled: reread,
   });
-  const ways = [
-    ["resolve", "It is fixed", "Resolves the thread on GitHub."],
-    [
-      "decline",
-      "It is wrong",
-      "Answers the reviewer on GitHub with your reason, and resolves the thread.",
-    ],
-    ["dismiss", "Ignore it here", "Only crq forgets it, for this commit. GitHub does not change."],
-  ].filter(([id]) => can(id));
   return (
     <Dialog title="Close this problem" onClose={onClose}>
       <p>{finding.title}</p>
@@ -420,7 +441,7 @@ function CloseFinding({
                 name="how"
                 className="mt-1 accent-accent"
                 checked={how === id}
-                onChange={() => setHow(id)}
+                onChange={() => setChosen(id)}
               />
               <span>
                 <b className="block font-semibold">{label}</b>
@@ -435,7 +456,7 @@ function CloseFinding({
             <Area required value={reason} onChange={(event) => setReason(event.target.value)} />
           </label>
         )}
-        <Button type="submit" look="primary" disabled={mutation.isPending}>
+        <Button type="submit" look="primary" disabled={mutation.isPending || !how}>
           Close it
         </Button>
       </form>

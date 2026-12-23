@@ -192,7 +192,12 @@ const METHODS: Record<MergeMethod, string> = {
 };
 const REMEMBER = "crq.merge-method";
 
-/** Merges after a second click. Every one is checked again by crq before it is merged. */
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Merges after a second click, and exactly what was there at the first one. A
+ * new commit or another method in between takes the question back.
+ */
 export function MergeButton({
   pulls,
   look,
@@ -202,20 +207,22 @@ export function MergeButton({
   look?: Look;
   children?: ReactNode;
 }) {
-  const [asking, setAsking] = useState(false);
+  const now = pulls.map((pull) => ({
+    ...target(pull),
+    base: pull.base,
+    action: find(pull, "merge"),
+  }));
+  const [asked, setAsked] = useState<typeof now>();
   const [method, setMethod] = useState(
     () => (localStorage.getItem(REMEMBER) as MergeMethod | null) ?? "squash",
   );
-  const actions = pulls.map((pull) => find(pull, "merge"));
-  const needsMethod = actions.some((a) => a && !a.method);
   const mutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (these: typeof now) =>
       write<{ results: MergeResult[] }>("merge", {
-        pulls: pulls.map(target),
-        method: needsMethod ? method : undefined,
+        pulls: these.map(({ repo, pr, head }) => ({ repo, pr, head })),
+        method: these.some(({ action }) => !action?.method) ? method : undefined,
       }),
     onSuccess: ({ results }) => {
-      setAsking(false);
       const problems = results.filter((r) => r.result !== "merged" && r.result !== "accepted");
       const done = results.length - problems.length;
       if (problems.length)
@@ -225,11 +232,20 @@ export function MergeButton({
       else say(results.length === 1 ? results[0].text : `Merged ${many(done, "pull request")}.`);
     },
     onError: complain,
-    onSettled: reread,
+    onSettled: () => {
+      setAsked(undefined);
+      reread();
+    },
   });
 
-  const only = actions.length === 1 ? actions[0] : undefined;
   const [instead, setInstead] = useState(false);
+  const only = now.length === 1 ? now[0].action : undefined;
+  if (mutation.isPending)
+    return (
+      <Button look={look} disabled>
+        Merging
+      </Button>
+    );
   if (only?.unavailable)
     return (
       <>
@@ -245,16 +261,24 @@ export function MergeButton({
         )}
       </>
     );
-  if (!asking)
+  if (!asked || !same(asked, now))
     return (
-      <Button look={look} onClick={() => setAsking(true)}>
-        {children}
-      </Button>
+      <span className="inline-flex flex-wrap items-center justify-end gap-2">
+        {asked && (
+          <span role="status" className="text-[0.92em] text-mute">
+            It changed. Look again.
+          </span>
+        )}
+        <Button look={look} onClick={() => setAsked(now)}>
+          {children}
+        </Button>
+      </span>
     );
+  const needsMethod = asked.some(({ action }) => !action?.method);
   return (
     <span className="inline-flex flex-wrap items-center justify-end gap-2 font-semibold">
       <span>
-        {pulls.length > 1 ? `Merge all ${pulls.length}` : `Merge into ${pulls[0].base}`}
+        {asked.length > 1 ? `Merge all ${asked.length}` : `Merge into ${asked[0].base}`}
         {needsMethod ? "" : "?"}
       </span>
       {needsMethod && (
@@ -274,15 +298,10 @@ export function MergeButton({
           ))}
         </Select>
       )}
-      <Button
-        look="primary"
-        autoFocus
-        disabled={mutation.isPending}
-        onClick={() => mutation.mutate()}
-      >
-        {mutation.isPending ? "Merging" : "Merge"}
+      <Button look="primary" autoFocus onClick={() => mutation.mutate(asked)}>
+        Merge
       </Button>
-      <Button look="quiet" disabled={mutation.isPending} onClick={() => setAsking(false)}>
+      <Button look="quiet" onClick={() => setAsked(undefined)}>
         Cancel
       </Button>
       <MergeNotes pulls={pulls} />

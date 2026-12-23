@@ -1,0 +1,1 @@
+import{u as e,v as t}from"./time-s2hWthYY.js";function n(n,r){return e(n,t,r)}export{n as t};

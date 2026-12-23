@@ -1,6 +1,5 @@
-import type { Mode, OptionName, Options, Rule, Selection } from "../api/types";
+import type { Mode, OptionName, Options, Rule, Selection, Settings } from "../api/types";
 import { split } from "../ui/parts";
-import { duration, many } from "../ui/time";
 
 export const MODES: [Mode, string][] = [
   ["required", "has to answer"],
@@ -66,9 +65,8 @@ export const LATE: [string, string][] = [
   ["halt", "wait for you"],
 ];
 
-/** A rule in one sentence: which pull requests, and what is different there. */
-export function ruleWords(rule: Rule, title: (name: string) => string) {
-  const { scope } = rule;
+/** Which pull requests a rule is for. */
+export function ruleWhere({ scope }: Rule) {
   const which = [
     scope.prs &&
       `${scope.prs.length === 1 ? "pull request" : "pull requests"} ${scope.prs.map((n) => `#${n}`).join(", ")}`,
@@ -77,23 +75,16 @@ export function ruleWords(rule: Rule, title: (name: string) => string) {
     scope.author && `by ${scope.author}`,
     scope.stack && `stack ${scope.stack}`,
   ].filter(Boolean);
-  const gives = [
-    ...Object.entries(rule.reviewers ?? {}).map(([name, s]) =>
-      s.mode === "off"
-        ? `without ${title(name)}`
-        : `${title(name)} ${s.mode === "required" ? "has to answer" : "is asked"}${s.once ? " once" : ""}${s.stage ? `, in round ${s.stage + 1}` : ""}`,
-    ),
-    rule.only && "nobody else",
-    rule.deadline !== undefined &&
-      `${rule.deadline_for ? `${title(rule.deadline_for)} gets ` : ""}${duration(rule.deadline)} to answer`,
-    rule.on_timeout &&
-      `then ${rule.on_timeout === "skip" ? "goes on without it" : "waits for you"}`,
-    rule.max_review_rounds !== undefined && `at most ${many(rule.max_review_rounds, "round")}`,
-    rule.budget_cents !== undefined && `at most $${(rule.budget_cents / 100).toFixed(2)}`,
-    rule.one_pass && "one pass only",
-  ].filter(Boolean);
-  return {
-    where: `${scope.repo ? split(scope.repo).name : "Every repository"}${which.length ? `, ${which.join(", ")}` : ""}`,
-    what: gives.join(", ") || "nothing yet",
-  };
+  return [scope.repo ? split(scope.repo).name : "Every repository", ...which].join(", ");
 }
+
+/** The ones a person made for something else than the table shows. */
+export const otherRules = (settings: Settings) => {
+  const named = new Set(settings.repositories.flatMap((r) => r.other_rules));
+  return settings.rules.filter(
+    ({ rule }) =>
+      named.has(rule.id) || (rule.id !== "reviewers" && !(rule.scope.repo && onlyRepo(rule))),
+  );
+};
+export const onlyRepo = ({ scope }: Rule) =>
+  !scope.prs && !scope.label && !scope.branch && !scope.author && !scope.stack;

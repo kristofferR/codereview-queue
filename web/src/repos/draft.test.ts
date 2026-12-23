@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { Options, RepoRow, Settings } from "../api/types";
-import { apply, base, changes, type Edit, EVERYWHERE, origin, result, selected } from "./draft";
+import {
+  add,
+  apply,
+  base,
+  changes,
+  type Edit,
+  EVERYWHERE,
+  origin,
+  result,
+  selected,
+} from "./draft";
 
 const options: Options = {
   autofix: false,
@@ -34,7 +44,9 @@ const settings = (repositories: RepoRow[], owners: Settings["owners"] = []): Set
   rules: [],
   reviewers: [],
 });
-const edit = (from: Settings, ...edits: Edit[]) => edits.reduce(apply, base(from));
+const list = (from: Settings, ...edits: Edit[]) =>
+  edits.reduce<Edit[]>((all, edit) => add(from, all, edit), []);
+const edit = (from: Settings, ...edits: Edit[]) => list(from, ...edits).reduce(apply, base(from));
 
 const plain = settings([row("o/app", {})]);
 
@@ -64,6 +76,7 @@ describe("unsaved settings", () => {
       {
         reviewers: {
           repo: "o/app",
+          only: false,
           reviewers: { coderabbit: must },
           deadline: "3h0m0s",
           on_timeout: "skip",
@@ -111,6 +124,7 @@ describe("unsaved settings", () => {
       {
         reviewers: {
           repo: "o/own",
+          only: false,
           reviewers: { coderabbit: { mode: "off" }, greptile: { ...must, once: true } },
         },
       },
@@ -150,7 +164,65 @@ describe("unsaved settings", () => {
       {
         reviewers: {
           repo: "o/app",
+          only: false,
           reviewers: { coderabbit: must, greptile: { mode: "optional" } },
+        },
+      },
+    ]);
+  });
+
+  it("gives an option up and sets another in two entries", () => {
+    const from = settings([row("o/app", { options: { merge: "squash" } })]);
+    const draft = edit(
+      from,
+      { at: "o/app", option: "merge", value: undefined },
+      { at: "o/app", option: "auto_report", value: true },
+    );
+    expect(changes(from, draft)).toEqual([
+      { repo: { repo: "o/app", auto_report: true } },
+      { repo: { repo: "o/app", inherit: ["merge"] } },
+    ]);
+  });
+
+  it("forgets an edit that is back at the saved value", () => {
+    const from = settings([row("o/app", { reviewers: { greptile: { ...must, once: true } } })]);
+    const around = (["optional", "off", "required"] as const).map((mode) => ({
+      at: "o/app",
+      reviewer: "greptile",
+      mode,
+    }));
+    // All the way round is where it began, with everything else it said.
+    expect(list(from, ...around)).toEqual([]);
+    expect(list(from, ...around.slice(0, 2))).toEqual([around[1]]);
+  });
+
+  it("does not lose when a reviewer runs, or that it blocks", () => {
+    const later = { ...must, stage: 1 };
+    const blocks = { mode: "optional", if_out: "block" } as const;
+    const from = settings([
+      row("o/own", { only: true, reviewers: { codex: later, coderabbit: blocks } }),
+    ]);
+    expect(changes(from, edit(from, { at: "o/own", follow: "differences" }))).toEqual([
+      {
+        reviewers: { repo: "o/own", only: false, reviewers: { codex: later, coderabbit: blocks } },
+      },
+    ]);
+  });
+
+  it("takes what happens after the time from whoever set the time", () => {
+    const from = settings([row("o/app", {}), row("o/own", { deadline: "1h0m0s" })]);
+    from.everywhere.on_timeout = "skip";
+    expect(result(base(from), "o/app").on_timeout).toBe("skip");
+    expect(result(base(from), "o/own").on_timeout).toBeUndefined();
+    // Another time for one repository still ends the same way.
+    expect(changes(from, edit(from, { at: "o/app", deadline: "3h0m0s" }))).toEqual([
+      {
+        reviewers: {
+          repo: "o/app",
+          only: false,
+          reviewers: {},
+          deadline: "3h0m0s",
+          on_timeout: "skip",
         },
       },
     ]);

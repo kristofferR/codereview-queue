@@ -1,10 +1,10 @@
 import { type ReactNode, useState } from "react";
-import type { Mode, Rule, Scope, Selection } from "../api/types";
+import type { Mode, Rule, Scope, Selection, Settings } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import { Button, Count, Field, Input, Mute, Panel, Select, split } from "../ui/parts";
 import { clock, duration, many } from "../ui/time";
 import { useEditing, useWrite } from "./edits";
-import { DEADLINES, LATE, ruleWords } from "./words";
+import { DEADLINES, LATE, onlyRepo, otherRules, ruleWhere } from "./words";
 
 const Heading = ({
   title,
@@ -30,19 +30,20 @@ const Heading = ({
 
 export function Rules() {
   const { settings } = useEditing();
+  const rules = otherRules(settings);
   const [adding, setAdding] = useState(false);
   return (
     <section>
       <Heading
         title="Rules for some pull requests"
-        count={settings.rules.length}
+        count={rules.length}
         hint="They win over the table above. The narrower one wins."
         action={<Button onClick={() => setAdding(true)}>Add a rule</Button>}
       />
-      {settings.rules.length > 0 && (
+      {rules.length > 0 && (
         <Panel>
           <ul>
-            {settings.rules.map((item) => (
+            {rules.map((item) => (
               <RuleItem key={item.rule.id} {...item} padded />
             ))}
           </ul>
@@ -53,15 +54,14 @@ export function Rules() {
   );
 }
 
-const useTitle = () => {
-  const { settings } = useEditing();
-  return (name: string) => settings.reviewers.find((r) => r.name === name)?.title ?? name;
-};
-
-export function RuleItem({ rule, open, padded }: { rule: Rule; open: number; padded?: boolean }) {
+export function RuleItem({
+  rule,
+  gives,
+  open,
+  padded,
+}: Settings["rules"][number] & { padded?: boolean }) {
   const [editing, setEditing] = useState(false);
   const remove = useWrite("The rule is gone.");
-  const words = ruleWords(rule, useTitle());
   return (
     <li
       className={
@@ -71,9 +71,9 @@ export function RuleItem({ rule, open, padded }: { rule: Rule; open: number; pad
       }
     >
       <div className="min-w-0 flex-1 basis-56">
-        <b className="font-semibold">{words.where}</b>
+        <b className="font-semibold">{ruleWhere(rule)}</b>
         <p className="text-mute">
-          {words.what}. {open ? many(open, "open pull request") : "Nothing open"}
+          {gives.join(", ")}. {open ? many(open, "open pull request") : "Nothing open"}
           {rule.expires && `, until ${clock(rule.expires)}`}.
         </p>
       </div>
@@ -130,7 +130,11 @@ export function RuleDialog({
   const { settings } = useEditing();
   const write = useWrite(rule ? "The rule is changed." : "The rule is added.", onClose);
   const [problem, setProblem] = useState("");
+  // The fields show the rule as it was when this was opened.
+  const [from] = useState(() => JSON.stringify(rule));
   const submit = (form: FormData) => {
+    if (JSON.stringify(settings.rules.find((r) => r.rule.id === rule?.id)?.rule) !== from)
+      return setProblem("Somebody changed this rule meanwhile. Close this and open it again.");
     const prs = numbers(text(form, "prs") ?? "");
     const next: Scope = {
       repo: text(form, "repo"),
@@ -152,8 +156,7 @@ export function RuleDialog({
     }
     const rounds = Number(text(form, "rounds"));
     const dollars = Number(text(form, "budget"));
-    const { prs: _p, label, branch, author, stack } = next;
-    if (!prs.length && !label && !branch && !author && !stack)
+    if (onlyRepo({ id: "", scope: next }) && !(rule && onlyRepo(rule)))
       return setProblem("Say which pull requests it is for. The table is for whole repositories.");
     if (prs.length && !next.repo) return setProblem("Numbers need a repository.");
     const made: Rule = {

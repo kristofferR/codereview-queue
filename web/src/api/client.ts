@@ -4,6 +4,8 @@ import type {
   Change,
   Dashboard,
   Discovered,
+  Preview,
+  Pull,
   PullPage,
   Settings,
   System,
@@ -15,7 +17,11 @@ export class ApiError extends Error {
   readonly code?: string;
   readonly command?: string;
   readonly prompt?: string;
-  constructor(answer: { error?: string; code?: string; command?: string; prompt?: string }) {
+  constructor(
+    answer: { error?: string; code?: string; command?: string; prompt?: string },
+    /** 0 when there was no answer at all. */
+    readonly status = 0,
+  ) {
     super(answer.error ?? "crq did not say why.");
     this.code = answer.code;
     this.command = answer.command;
@@ -26,7 +32,10 @@ export class ApiError extends Error {
 async function answer<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => undefined);
   if (response.ok && body !== undefined) return body as T;
-  throw new ApiError(body ?? { error: `crq answered ${response.status} without a reason.` });
+  throw new ApiError(
+    body ?? { error: `crq answered ${response.status} without a reason.` },
+    response.status,
+  );
 }
 
 async function read<T>(path: string, signal: AbortSignal): Promise<T> {
@@ -47,19 +56,41 @@ export async function write<T = { accepted: boolean }>(path: string, body: unkno
 const view = <T>(key: readonly unknown[], path: string) =>
   queryOptions({ queryKey: key, queryFn: ({ signal }) => read<T>(path, signal) });
 
+/** Some answers change with the clock alone, so they are read again just after that. */
+function untilNext(pulls: Pull[] | undefined) {
+  const now = Date.now();
+  const times = (pulls ?? [])
+    .map((pull) => Date.parse(pull.next?.at ?? ""))
+    .filter((at) => at + LATER > now);
+  return times.length ? Math.min(Math.max(Math.min(...times) + LATER - now, 5000), HOUR) : false;
+}
+const LATER = 2000;
+const HOUR = 3_600_000;
+
 export const queries = {
-  dashboard: () => view<Dashboard>(["dashboard"], "/api/dashboard"),
-  pull: (repo: string, pr: number) => view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`),
+  dashboard: () =>
+    queryOptions({
+      ...view<Dashboard>(["dashboard"], "/api/dashboard"),
+      refetchInterval: ({ state }) => untilNext(state.data?.pulls),
+    }),
+  pull: (repo: string, pr: number) =>
+    queryOptions({
+      ...view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`),
+      refetchInterval: ({ state }) => untilNext(state.data && [state.data.pull]),
+    }),
   settings: () => view<Settings>(["settings"], "/api/settings"),
   preview: (revision: number, changes: Change[]) =>
     queryOptions({
       queryKey: ["preview", revision, changes],
-      queryFn: () =>
-        write<import("./types").Preview>(`settings/preview?revision=${revision}`, { changes }),
+      queryFn: () => write<Preview>(`settings/preview?revision=${revision}`, { changes }),
       staleTime: Number.POSITIVE_INFINITY,
       retry: false,
     }),
-  timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45"),
+  timeline: () =>
+    queryOptions({
+      ...view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45"),
+      refetchInterval: 60_000,
+    }),
   system: () => view<System>(["system"], "/api/system"),
   log: (receipt: number) =>
     view<{ text: string; bytes: number; truncated: boolean }>(

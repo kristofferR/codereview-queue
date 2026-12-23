@@ -170,7 +170,7 @@ export type Finding = {
   at?: string;
   text?: string;
   thread?: boolean;
-  also?: { id: string; reviewer: string; title: string; url?: string }[];
+  also?: { id: string; reviewer: string; title: string; url?: string; thread?: boolean }[];
   actions?: Action[];
 };
 
@@ -322,12 +322,12 @@ export type Filters = { skip_authors: string[]; skip_labels: string[]; skip_mark
 export type Settings = {
   now: string;
   revision: number;
-  everywhere: ReviewerList & { options: Options };
+  everywhere: ReviewerList & { options: Partial<Options> };
   repositories: RepoRow[];
   owners: { repo: string; own: { options?: Partial<Options> }; repositories: number }[];
   removed: { repo: string; reason?: string }[];
   filters: Filters;
-  rules: { rule: Rule; open: number }[];
+  rules: { rule: Rule; gives: string[]; open: number }[];
   reviewers: ReviewerSettings[];
 };
 
@@ -341,7 +341,7 @@ export type Change =
         inherit?: OptionName[];
       };
     }
-  | { reviewers: ReviewerList & { repo?: string } }
+  | { reviewers: ReviewerList & { repo: string } }
   | { clear_reviewers: string }
   | { rule: Rule }
   | { remove_rule: string }

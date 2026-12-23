@@ -32,6 +32,15 @@ export type Draft = {
   places: ReadonlyMap<Place, Own>;
 };
 
+const DEFAULTS: Options = {
+  autofix: false,
+  merge: "",
+  keep_requests: false,
+  commands: false,
+  auto_report: false,
+  auto_cleanup: false,
+};
+
 const drop = <T extends object>(from: T, key: PropertyKey) =>
   Object.fromEntries(Object.entries(from).filter(([k]) => k !== key)) as T;
 
@@ -46,7 +55,10 @@ const list = ({ reviewers = {}, only, deadline, on_timeout }: ReviewerList): Rev
 });
 
 export const base = (settings: Settings): Draft => ({
-  everywhere: { list: list(settings.everywhere), options: settings.everywhere.options },
+  everywhere: {
+    list: list(settings.everywhere),
+    options: { ...DEFAULTS, ...settings.everywhere.options },
+  },
   places: new Map(
     [...settings.repositories, ...settings.owners].map(
       ({ repo, own }: { repo: string; own: RepoRow["own"] }) => [
@@ -73,8 +85,10 @@ export function result(draft: Draft, at: Place) {
     reviewers: here.list.only
       ? (here.list.reviewers ?? {})
       : { ...wide.list.reviewers, ...here.list.reviewers },
-    deadline: here.list.deadline ?? wide.list.deadline,
-    on_timeout: here.list.on_timeout ?? wide.list.on_timeout,
+    // What happens after the time belongs to whoever set the time.
+    ...(here.list.deadline === undefined
+      ? { deadline: wide.list.deadline, on_timeout: wide.list.on_timeout }
+      : { deadline: here.list.deadline, on_timeout: here.list.on_timeout }),
     options: { ...wide.options, ...between, ...here.options },
   };
 }
@@ -88,9 +102,16 @@ export const inherited = (draft: Draft, at: Place) => ({
   ...(at.endsWith("/*") ? {} : own(draft, ownerOf(at)).options),
 });
 
+const stable = (value: unknown): string =>
+  JSON.stringify(value, (_, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)))
+      : v,
+  );
+
+/** The same for everything a selection can say, and off is off. */
 const same = (a: Selection, b: Selection) =>
-  a.mode === b.mode &&
-  (a.mode === "off" || (!!a.once === !!b.once && !!a.must_answer === !!b.must_answer));
+  (a.mode === "off" && b.mode === "off") || stable(a) === stable(b);
 
 /**
  * How a cell looks: "own" has another value than everywhere, "kept" is set for
@@ -120,7 +141,6 @@ export const hasOwn = (draft: Draft, at: Place) => {
   return !blank(here.list) || Object.keys(here.options).length > 0;
 };
 export const ownDeadline = (draft: Draft, at: Place) => own(draft, at).list.deadline;
-export const ownLate = (draft: Draft, at: Place) => own(draft, at).list.on_timeout;
 
 const blank = (l: ReviewerList) =>
   !l.only && l.deadline === undefined && !l.on_timeout && !Object.keys(l.reviewers ?? {}).length;
@@ -168,8 +188,17 @@ export function apply(draft: Draft, edit: Edit): Draft {
         : edit.value;
     return set({ options: put(from.options, edit.option, value as never) });
   }
-  if ("deadline" in edit) return set({ list: put(from.list, "deadline", edit.deadline) });
-  if ("late" in edit) return set({ list: put(from.list, "on_timeout", edit.late) });
+  if ("deadline" in edit) {
+    const { on_timeout } = result(draft, at);
+    const next = put(from.list, "deadline", edit.deadline);
+    return set({
+      list: put(next, "on_timeout", edit.deadline === undefined ? undefined : on_timeout),
+    });
+  }
+  if ("late" in edit) {
+    const { deadline = "30m0s" } = result(draft, at);
+    return set({ list: put({ ...from.list, deadline }, "on_timeout", edit.late) });
+  }
 
   const before = selected(draft, at, edit.reviewer);
   if ("once" in edit) {
@@ -177,53 +206,68 @@ export function apply(draft: Draft, edit: Edit): Draft {
     return set({ list: choose(draft, at, edit.reviewer, next) });
   }
   const { must_answer: _, ...rest } = before;
+  const wide = selected(draft, EVERYWHERE, edit.reviewer);
   const next: Selection =
     edit.mode === "off"
       ? OFF
       : edit.mode === before.mode
         ? before
-        : { ...rest, mode: edit.mode, ...(edit.mode === "required" && { must_answer: true }) };
+        : at !== EVERYWHERE && edit.mode === wide.mode
+          ? wide
+          : { ...rest, mode: edit.mode, ...(edit.mode === "required" && { must_answer: true }) };
   return set({ list: choose(draft, at, edit.reviewer, next) });
 }
-
-const stable = (value: unknown): string =>
-  JSON.stringify(value, (_, v) =>
-    v && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)))
-      : v,
-  );
 
 /** What has to be written so that the settings become the draft. */
 export function changes(settings: Settings, draft: Draft): Change[] {
   const before = base(settings);
   const out: Change[] = [];
-  const places = [EVERYWHERE, ...draft.places.keys()];
-  for (const at of places) {
+  for (const at of [EVERYWHERE, ...before.places.keys()]) {
     const was = at === EVERYWHERE ? before.everywhere : own(before, at);
     const is = at === EVERYWHERE ? draft.everywhere : own(draft, at);
-    if (stable(was.options) !== stable(is.options)) {
-      const names = Object.keys({ ...was.options, ...is.options }) as OptionName[];
-      const inherit = names.filter((name) => !(name in is.options));
+    const names = Object.keys({ ...was.options, ...is.options }) as OptionName[];
+    const inherit = names.filter((name) => !(name in is.options));
+    const set = names.filter(
+      (name) => name in is.options && is.options[name] !== was.options[name],
+    );
+    // One entry either sets options or gives them up.
+    if (set.length)
       out.push({
-        repo: {
-          repo: at,
-          ...Object.fromEntries(
-            names
-              .filter((name) => name in is.options && is.options[name] !== was.options[name])
-              .map((name) => [name, is.options[name]]),
-          ),
-          ...(inherit.length && { inherit }),
-        },
+        repo: { repo: at, ...Object.fromEntries(set.map((name) => [name, is.options[name]])) },
       });
-    }
+    if (inherit.length) out.push({ repo: { repo: at, inherit } });
     if (stable(was.list) !== stable(is.list))
       out.push(
-        at === EVERYWHERE
-          ? { reviewers: is.list }
-          : blank(is.list)
-            ? { clear_reviewers: at }
-            : { reviewers: { repo: at, ...is.list } },
+        blank(is.list) && at !== EVERYWHERE
+          ? { clear_reviewers: at }
+          : // Without `only` the list is the whole one.
+            { reviewers: { repo: at, only: at === EVERYWHERE, ...is.list } },
       );
   }
   return out;
+}
+
+const field = (edit: Edit) =>
+  "reviewer" in edit
+    ? `${edit.reviewer} ${"once" in edit ? "once" : "mode"}`
+    : "option" in edit
+      ? edit.option
+      : Object.keys(edit).find((key) => key !== "at");
+
+/**
+ * Adds an edit. It takes the place of an earlier one of the same thing, and an
+ * edit that is back at the saved value is forgotten, so that it cannot come
+ * back when somebody else changes that value.
+ */
+export function add(settings: Settings, edits: Edit[], edit: Edit): Edit[] {
+  const at = edits.findLastIndex((e) => e.at === edit.at && field(e) === field(edit));
+  const followed = edits.findLastIndex((e) => e.at === edit.at && "follow" in e);
+  const [next, i] =
+    at >= 0 && at > followed ? [edits.with(at, edit), at] : [[...edits, edit], edits.length];
+  const draft = (list: Edit[]) => {
+    const { everywhere, places } = list.reduce(apply, base(settings));
+    return stable([everywhere, [...places]]);
+  };
+  const without = next.toSpliced(i, 1);
+  return draft(without) === draft(next) ? without : next;
 }

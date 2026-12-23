@@ -3,7 +3,7 @@ import type { Pull, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
-import { ruleWords } from "./repos/words";
+import { ruleWhere } from "./repos/words";
 import { inLine } from "./reviewers/Reviewers";
 import { stack } from "./reviewers/Timetable";
 import { headline } from "./ui/parts";
@@ -58,20 +58,9 @@ describe("words", () => {
   it("names a rule after what it covers", () => {
     expect(ruleName({ repo: "o/app", prs: [12, 14] }, [])).toBe("app-12-14");
     expect(ruleName({ label: "Needs docs" }, ["needs-docs"])).toBe("needs-docs-2");
-    const words = ruleWords(
-      {
-        id: "x",
-        scope: { repo: "o/app", label: "docs" },
-        reviewers: { a: { mode: "off" } },
-        deadline: "3h0m0s",
-        on_timeout: "skip",
-      },
-      (name) => name.toUpperCase(),
+    expect(ruleWhere({ id: "x", scope: { repo: "o/app", label: "docs" } })).toBe(
+      'app, label "docs"',
     );
-    expect(words).toEqual({
-      where: 'app, label "docs"',
-      what: "without A, 3 hours to answer, then goes on without it",
-    });
   });
 });
 

@@ -10,7 +10,6 @@ import {
   isComplete,
   origin,
   ownDeadline,
-  ownLate,
   type Place,
   result,
   selected,
@@ -18,7 +17,7 @@ import {
 import { RuleDialog, RuleItem } from "./Extra";
 import { useEditing, useWrite } from "./edits";
 import { SaveBar } from "./SaveBar";
-import { DEADLINES, LATE, MERGES, MODES, TOGGLES } from "./words";
+import { DEADLINES, LATE, MERGES, MODES, otherRules, TOGGLES } from "./words";
 
 /** Everything about one place, also what has no room in the table. */
 export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
@@ -28,7 +27,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
   const owner = at.endsWith("/*");
   const row = settings.repositories.find((r) => r.repo === at);
   const now = result(draft, at);
-  const rules = settings.rules.filter(({ rule }) => rule.scope.repo === at);
+  const rules = otherRules(settings).filter(({ rule }) => rule.scope.repo === at);
   // Which list one is in stays the same while the panel is open.
   const [used] = useState(() =>
     settings.reviewers.filter((r) => selected(draft, at, r.name).mode !== "off").map((r) => r.name),
@@ -41,7 +40,6 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
     origin(draft, at, { option }) !== "same" && (
       <Undo onClick={() => edit({ at, option, value: undefined } as Parameters<typeof edit>[0])} />
     );
-  const late = wide ? (now.on_timeout ?? "") : (ownLate(draft, at) ?? "");
   const deadline = wide ? now.deadline : ownDeadline(draft, at);
 
   if (!wide && !row && !settings.owners.some((o) => o.repo === at)) return null;
@@ -129,14 +127,14 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
           <Line label="After that, crq will">
             <Select
               aria-label="When the time is up"
-              value={late}
+              value={now.on_timeout ?? ""}
               onChange={(event) =>
                 edit({ at, late: (event.target.value || undefined) as "skip" | "halt" | undefined })
               }
             >
               {LATE.map(([value, words]) => (
                 <option key={value} value={value}>
-                  {!wide && !value ? "do as everywhere" : words}
+                  {words}
                 </option>
               ))}
             </Select>

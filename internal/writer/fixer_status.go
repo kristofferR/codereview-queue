@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -75,14 +76,30 @@ func (f fixerStatus) write(dir string) error {
 
 // fixerStatus is nil if no fixer has run on this machine.
 func (c *control) fixerStatus() *fixerStatus {
-	var f fixerStatus
 	if c.dir == "" {
 		return nil
 	}
-	if known, err := privateRecord(fixerStatusPath(c.dir), maxFixerStatus, &f); !known || err != nil {
+	info, err := os.Lstat(fixerStatusPath(c.dir))
+	if err != nil {
 		return nil
 	}
-	return &f
+	c.allowed.Lock()
+	defer c.allowed.Unlock()
+	if was := c.allowed.read; was == nil || !os.SameFile(info, was) || !info.ModTime().Equal(was.ModTime()) || info.Size() != was.Size() {
+		var f fixerStatus
+		if known, err := privateRecord(fixerStatusPath(c.dir), maxFixerStatus, &f); !known || err != nil {
+			return nil
+		}
+		c.allowed.read, c.allowed.status = info, &f
+	}
+	return c.allowed.status
+}
+
+// allowedFixes keeps the last answer, because every pull request asks for it.
+type allowedFixes struct {
+	sync.Mutex
+	read   os.FileInfo
+	status *fixerStatus
 }
 
 // entry is the one that covers repo. The most precise one counts as a whole.

@@ -227,6 +227,7 @@ func (s *State) acceptPropagation(e Propagation) {
 		j.propagated = map[string]bool{}
 	}
 	j.propagated[e.Head], j.propagated[e.Parent.Head] = true, true
+	s.retire(j)
 	j.Work = &Work{
 		Target: e.Target, Host: e.Host, Receipt: s.Seq, Runner: "stack", Phase: "finished", Updated: s.Now, Claimed: s.Now,
 		Commit: e.Commit, Stack: e.Stack, BaseHead: e.Parent.Head, Branch: e.Branch, BaseBranch: e.ParentBranch,

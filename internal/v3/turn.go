@@ -57,7 +57,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		// last seen stays true until then, or a restart would empty every group.
 		seen := *j
 		seen.Unverified = false
+		plan := cmp.Or(d.FixPlan, s.fixPlan(j)) // d has what this machine allows
 		j, d = &seen, refusedAgain(d, s.evaluate(&seen, now, s.occupied(now)))
+		d.FixPlan = plan
 	}
 	github := func(code, reason string, since time.Time) Turn {
 		return Turn{Turn: TurnGitHub, Code: code, Reason: reason, Since: since}
@@ -232,6 +234,11 @@ func (w Work) Who() string {
 
 func (s *State) fixTurn(j *Job, d Decision) Turn {
 	p := d.Pull
+	if d.FixPlan != nil {
+		if why := d.FixPlan.GaveUp(); why != "" {
+			return Turn{Turn: TurnYou, Code: "fix_gave_up", Reason: why, Since: d.FixPlan.last.Ended}
+		}
+	}
 	t, failed := Turn{Turn: TurnNobody, Since: j.gateSince}, p.checks("fail")
 	switch {
 	case len(d.Findings) > 0:

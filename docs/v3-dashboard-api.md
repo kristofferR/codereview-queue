@@ -39,7 +39,7 @@ An open pull request waits for exactly one party.
 
 `turn` | `reason_code`
 --- | ---
-`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
+`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `fix_gave_up` (crq's own fixer does not try again), `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
 `nobody` | `findings`, `conflict`, `check_failed`, `behind`, `agent_lost` (its claim ran out)
 `agent` | `agent_fixing`, `agent_finishing` (pushed, not reported yet), `stack_fix` (the claim is on another layer)
 `reviewer` | `reviewer_running`, `reviewer_asked`, `reviewer_limited` (no allowance left for now), `reviewer_queued` (its turn in the queue has not come), `reviewer_awaited` (crq cannot ask it, so it has to come by itself), `reviewer_optional` (crq merges once an optional review is in)
@@ -239,6 +239,11 @@ Everything of the row above, and:
     {"id": "reviewers-example-app", "scope": {"repo": "example/app"},
      "gives": ["CodeRabbit is required", "3 hours to answer, then crq goes on without it"]}
   ],
+  "fixes": [
+    {"receipt": 402, "runner": "codex", "model": "gpt-6.2-sol", "effort": "high", "machine": "studio",
+     "head": "77aa…", "started": "2026-12-22T21:20:00Z", "ended": "2026-12-22T21:26:10Z",
+     "result": "pushed", "text": "Pushed a commit for 3 findings.", "commit": "91b7d1e4…", "log": true}
+  ],
   "log": [
     {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on omarchy started a fix", "who": "Claude"}
   ]
@@ -255,9 +260,30 @@ Everything of the row above, and:
 - `rounds` is newest first. `state` is as for a reviewer.
 - `rules` is in the order they apply. A later one wins. One that ends by itself
   has `expires`.
+- `fixes` are the fixes that crq's own fixer began here, newest first, at most 20
+  and the one that runs. `result` is `running`, `pushed`, `nothing`, `failed`, `asked`
+  (a T3 session has a question) or `interrupted`, and `text` says it in a sentence.
+  `head` is the commit it began with, and `thread` is there for a T3 session. `log`
+  says that there is [a log](#get-apilogreceipt), and is left out if there is none
+  or the machine keeps it to itself. `pull.agent` has it too.
 - A closed pull request has `closed` and perhaps `merged`, and no `turn`.
 - `log` is the newest 50 entries of [the activity](#get-apiactivitylimit50beforeseqkeyrepo),
   without `key` and `title`. `/api/activity?key=…` has the rest.
+
+`pr-fixes.json` has the whole answer for one with several fixes.
+
+## `GET /api/log/{receipt}`
+
+```json
+{"receipt": 402, "text": "21:20:00 Fixing example/app#1858 …", "bytes": 48211, "truncated": false, "live": true}
+```
+
+- What one fix did, in lines that begin with a time. It is untrusted text, and can hold
+  source. So it needs the header `X-CRQ-Dashboard: 1`, as `/api/discover` does.
+- `live` says that it still grows. Read it again every few seconds until it is `false`.
+- A log keeps its beginning and its end. `truncated` says that the middle is missing.
+- 404 `unknown` when there is none: it is older than 14 days, or not among the last
+  100, or the machine keeps its logs to itself.
 
 ## `GET /api/settings`
 
@@ -493,7 +519,8 @@ Everything of the row above, and:
   A model fits the repositories that this file fixes with the same `provider`.
 - `fixer.problems` is what does not fit together, for a person. `repo` is left out
   when it is about the fixer as a whole.
-- `sessions` are the claims of crq's own fixer that are not settled.
+- `sessions` are the claims of crq's own fixer that are not settled. `log` is as in
+  `fixes`.
 
 ## `GET /api/discover?owner=NAME`
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
@@ -244,4 +245,58 @@ func TestFixLaunchDisabledByDefault(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+// What the reviewers wrote and this machine's own file are checked with the
+// claim, in the same step, because both can change after a fixer has looked.
+func TestAutomaticClaimAsksThisMachine(t *testing.T) {
+	dir := t.TempDir()
+	p := fleetJob("o/r", "studio", 1).Pull
+	req := v3.Request{Target: p.Target, Reviewer: "codex"}
+	p.Threads = map[string]bool{"thread:1": false}
+	seen := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: req, Result: "findings", Observed: time.Now().UTC(),
+		Body: "![P3 Badge](https://img.shields.io/badge/P3-green) A nit", Findings: []v3.Finding{{ID: "thread:1", Title: "A nit", Path: "main.go"}}}}}
+	c, _ := startWith(t, dir, func(c *control) {
+		c.host, c.dir = "studio", dir
+		c.active = &authority{owned: owns("o/r"), check: func(context.Context, v3.Target, bool) error { return nil }}
+		var err error
+		c.intake, err = intake.New(intake.Config{Repos: []string{"o/r"}, WebhookPerHour: 360000},
+			func(context.Context, []string, func(string, int)) error { return nil },
+			func(context.Context, string, int) error { return c.store.Apply(seen) })
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, e := range []v3.Event{
+		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "gate", Scope: v3.Scope{Repo: "o/r"}, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}},
+		{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Autofix: new(true), FixFrom: new("major")}}},
+		seen,
+	} {
+		if err := c.store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	try := func(retry bool, want string) *v3.WorkStatus {
+		t.Helper()
+		d, err := c.work(t.Context(), workRequest{WorkEvent: v3.WorkEvent{Target: p.Target, Host: "studio", Runner: "codex", Action: "auto_claim", Retry: retry}})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Fatalf("expected %q, got %v", want, err)
+		}
+		return d.Work
+	}
+	try(false, "no open finding is major")
+	if err := c.store.Apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Autofix: new(true)}}}); err != nil {
+		t.Fatal(err)
+	}
+	w := try(false, "")
+	for _, action := range []string{"failed", "ack"} {
+		if _, err := c.work(t.Context(), workRequest{WorkEvent: v3.WorkEvent{Target: p.Target, Host: "studio", Receipt: w.Receipt, Action: action, Outcome: v3.OutcomeWorker}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := (fixerStatus{MaxAttempts: 1}).write(dir); err != nil {
+		t.Fatal(err)
+	}
+	try(false, "The fixer tried once.")
+	try(true, "") // because somebody asked for it
 }

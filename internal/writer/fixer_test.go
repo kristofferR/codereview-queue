@@ -204,12 +204,17 @@ case "$1 $2" in
     git add change
     git -c user.name=Test -c user.email=test@example.invalid commit -qm "fix: address the fixture"
     echo '{}' ;;
- "thread list") printf '[{"threadId":"thread","projectId":"project","title":"%s"}]' "$(cat ../title)" ;;
+ "thread list")
+    state='"status":"running"'
+    if test -e "$HOME/answered"; then state='"status":"completed","latestRunId":"run"'; fi
+    printf '[{"threadId":"mcp:thread","projectId":"project","title":"%s",%s}]' "$(cat ../title)" "$state" ;;
  "thread show")
     if test -e "$HOME/answered"; then
-        echo '{"thread":{"threadId":"thread","projectId":"project","status":"idle","latestRunId":"run"}}'
+        # T3 keeps the program of a session open for a while.
+        if test -e "$HOME/lingers"; then rm "$HOME/lingers"; sleep 3 >/dev/null 2>&1 & fi
+        echo '{"thread":{"threadId":"mcp:thread","projectId":"project","status":"completed","latestRunId":"run"}}'
     else
-        echo '{"thread":{"threadId":"thread","projectId":"project","status":"running","pendingRequestCount":1}}'
+        echo '{"thread":{"threadId":"mcp:thread","projectId":"project","status":"running","pendingRequestCount":1}}'
     fi ;;
  *) exit 1 ;;
 esac
@@ -304,6 +309,11 @@ test %t = false
 	if err := os.WriteFile(filepath.Join(dir, "answered"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if mode == "sent" {
+		if err := os.WriteFile(filepath.Join(dir, "lingers"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if mode == "invalid" {
 		once("validation failed")
 	} else {
@@ -354,7 +364,7 @@ test %t = false
 	}
 	text := string(log)
 	for _, line := range map[string][]string{
-		"sent":    {"This is try 1 of 2.", "The check CI fails.", "T3 thread thread.", "asks something in T3", "It made the commit", "Running validate", "  looks good", "It passed.", "Pushing it to patch.", "Nobody confirmed the push", "GitHub has it."},
+		"sent":    {"This is try 1 of 2.", "The check CI fails.", "T3 thread mcp:thread.", "asks something in T3", "It made the commit", "Running validate", "  looks good", "It passed.", "Pushing it to patch.", "Nobody confirmed the push", "GitHub has it."},
 		"unsent":  {"This is try 1 of 2.", "Nobody confirmed the push"},
 		"invalid": {"This is try 2 of 2.", "Its commit did not pass the checks.", "  validation failed"},
 	}[mode] {

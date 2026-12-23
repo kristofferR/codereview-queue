@@ -134,7 +134,7 @@ func (c Checkout) Start(ctx context.Context, d v3.Decision, m Model, instruction
 	if err := json.Unmarshal([]byte(out), &t); err != nil {
 		return "", errors.New("T3 launch acknowledgement missing, recover this receipt")
 	}
-	if !optionName.MatchString(t.ID) || t.Project != w.ProjectID {
+	if !v3.ValidThread(t.ID) || t.Project != w.ProjectID {
 		return "", errors.New("T3 launch identity unconfirmed, recover this receipt")
 	}
 	return t.ID, nil
@@ -148,22 +148,31 @@ func (c Checkout) Recover(ctx context.Context, w v3.Work) (string, error) {
 	if w.Runner != "t3" || !c.matches(w) || w.ThreadID != "" || w.ProjectID == "" {
 		return "", errors.New("no pending T3 launch")
 	}
-	out, err := run(ctx, c.Path, nil, "t3", "thread", "list", "--json", "--project", w.ProjectID)
+	threads, err := c.threads(ctx, w)
 	if err != nil {
 		return "", err
-	}
-	var threads []thread
-	if err := json.Unmarshal([]byte(out), &threads); err != nil || threads == nil {
-		return "", errors.New("invalid T3 thread listing")
 	}
 	if len(threads) == 0 {
 		return "", ErrNoThread
 	}
 	if len(threads) != 1 || threads[0].Project != w.ProjectID ||
-		!threads[0].launched(w) || !optionName.MatchString(threads[0].ID) {
+		!threads[0].launched(w) || !v3.ValidThread(threads[0].ID) {
 		return "", errors.New("cannot identify exactly one existing T3 thread, keep the claim for reconciliation")
 	}
 	return threads[0].ID, nil
+}
+
+// threads lists the dedicated project, which has the one thread of a receipt.
+func (c Checkout) threads(ctx context.Context, w v3.Work) ([]thread, error) {
+	out, err := run(ctx, c.Path, nil, "t3", "thread", "list", "--json", "--project", w.ProjectID)
+	if err != nil {
+		return nil, err
+	}
+	var threads []thread
+	if err := json.Unmarshal([]byte(out), &threads); err != nil || threads == nil {
+		return nil, errors.New("invalid T3 thread listing")
+	}
+	return threads, nil
 }
 
 // Polling is read-only, including when the coordinator has requested
@@ -187,6 +196,20 @@ func (c Checkout) Progress(ctx context.Context, w v3.Work) (string, error) {
 	if t.ID != w.ThreadID || t.Project != w.ProjectID || t.Worktree != "" && filepath.Clean(t.Worktree) != c.Path {
 		return "", errors.New("T3 thread identity or checkout changed")
 	}
+	// Only the listing says whether it waits for an answer or for work of its
+	// own in the background. It leaves out an archived thread, which does neither.
+	threads, err := c.threads(ctx, w)
+	if err != nil {
+		return "", err
+	}
+	for _, l := range threads {
+		if l.ID == t.ID {
+			if l.Status != t.Status || l.Latest != t.Latest {
+				return "heartbeat", nil // it went on between the two answers
+			}
+			t.Waiting, t.Blocked, t.Background = l.Waiting, l.Blocked, l.Background
+		}
+	}
 	switch {
 	case t.Pending > 0 || t.Waiting:
 		return "question", nil
@@ -203,8 +226,8 @@ func (c Checkout) Progress(ctx context.Context, w v3.Work) (string, error) {
 			return "recovery", nil
 		}
 		return "failed", nil
-	case t.Status == "idle" && t.Latest != "":
-		// An idle run is ready to inspect. This never certifies its code.
+	case t.Status == "completed" && t.Latest != "":
+		// A completed run is ready to inspect. This never certifies its code.
 		return "finished", nil
 	default:
 		return "", errors.New("unrecognized or incomplete T3 state, keep the claim for reconciliation")

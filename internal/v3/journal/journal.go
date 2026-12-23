@@ -113,6 +113,14 @@ func (s *Store) Read(fn func(*v3.State)) {
 	fn(s.state)
 }
 
+// Size is how large the journal is, and how large it gets before it starts over
+// from a snapshot.
+func (s *Store) Size() (size, limit int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.size, s.trimAt
+}
+
 // Apply records an event, using the writer clock when At is absent.
 func (s *Store) Apply(e v3.Event) error {
 	_, err := s.update(e, nil, nil)

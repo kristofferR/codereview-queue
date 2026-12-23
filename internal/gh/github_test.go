@@ -901,12 +901,12 @@ func TestViewerLoginRetriesAfterATransientFailureButNotARefusal(t *testing.T) {
 	defer srv.Close()
 
 	g := &GitHub{token: "t", httpClient: srv.Client(), apiBase: srv.URL, maxRetries: 1, maxWait: time.Millisecond, backoffBase: time.Millisecond, networkMaxWait: time.Millisecond}
-	if got, err := g.viewerLogin(context.Background()); err == nil || got != "" {
-		t.Fatalf("viewerLogin = %q, err %v, want the transient failure propagated", got, err)
+	if got, err := g.Login(context.Background()); err == nil || got != "" {
+		t.Fatalf("Login = %q, err %v, want the transient failure propagated", got, err)
 	}
 	atomic.StoreInt32(&down, 0)
-	if got, err := g.viewerLogin(context.Background()); err != nil || got != "kristofferR" {
-		t.Errorf("viewerLogin = %q, err %v, want the identity once GitHub answers again", got, err)
+	if got, err := g.Login(context.Background()); err != nil || got != "kristofferR" {
+		t.Errorf("Login = %q, err %v, want the identity once GitHub answers again", got, err)
 	}
 
 	// A refusal IS an answer, and asking again every time would spend quota on
@@ -919,15 +919,15 @@ func TestViewerLoginRetriesAfterATransientFailureButNotARefusal(t *testing.T) {
 	}))
 	defer denied.Close()
 	d := &GitHub{token: "t", httpClient: denied.Client(), apiBase: denied.URL, maxRetries: 1, maxWait: time.Millisecond, backoffBase: time.Millisecond, networkMaxWait: time.Millisecond}
-	if got, err := d.viewerLogin(context.Background()); err != nil || got != "" {
-		t.Fatalf("viewerLogin = %q, err %v, want none from a refused token", got, err)
+	if got, err := d.Login(context.Background()); err != nil || got != "" {
+		t.Fatalf("Login = %q, err %v, want none from a refused token", got, err)
 	}
 	// Counted from here: send retries a 401 once with a refreshed token, so the
 	// question is whether a SECOND call asks again, not how many requests the
 	// first one took.
 	asked := atomic.LoadInt32(&denials)
-	if got, err := d.viewerLogin(context.Background()); err != nil || got != "" {
-		t.Fatalf("viewerLogin = %q, err %v, want none from a refused token", got, err)
+	if got, err := d.Login(context.Background()); err != nil || got != "" {
+		t.Fatalf("Login = %q, err %v, want none from a refused token", got, err)
 	}
 	if got := atomic.LoadInt32(&denials); got != asked {
 		t.Errorf("asked %d more times, want the refusal remembered", got-asked)
@@ -965,7 +965,7 @@ func TestViewerLoginDoesNotOverwriteConcurrentIdentity(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		firstLogin, firstErr = g.viewerLogin(t.Context())
+		firstLogin, firstErr = g.Login(t.Context())
 	}()
 	<-firstEntered
 	secondResult := make(chan struct {
@@ -973,7 +973,7 @@ func TestViewerLoginDoesNotOverwriteConcurrentIdentity(t *testing.T) {
 		err   error
 	}, 1)
 	go func() {
-		login, err := g.viewerLogin(t.Context())
+		login, err := g.Login(t.Context())
 		secondResult <- struct {
 			login string
 			err   error
@@ -989,7 +989,7 @@ func TestViewerLoginDoesNotOverwriteConcurrentIdentity(t *testing.T) {
 	if second.err != nil || second.login != "alice" {
 		t.Fatalf("concurrent refusal returned %q, %v; want cached identity", second.login, second.err)
 	}
-	if got, err := g.viewerLogin(t.Context()); err != nil || got != "alice" {
+	if got, err := g.Login(t.Context()); err != nil || got != "alice" {
 		t.Fatalf("cached viewer = %q, %v; successful identity was overwritten", got, err)
 	}
 }
@@ -1018,14 +1018,14 @@ func TestViewerLoginConcurrentIdentityReplacesRefusal(t *testing.T) {
 		err   error
 	}, 1)
 	go func() {
-		login, err := g.viewerLogin(t.Context())
+		login, err := g.Login(t.Context())
 		successResult <- struct {
 			login string
 			err   error
 		}{login, err}
 	}()
 	<-successEntered
-	if login, err := g.viewerLogin(t.Context()); err != nil || login != "" {
+	if login, err := g.Login(t.Context()); err != nil || login != "" {
 		t.Fatalf("concurrent refusal = %q, %v; want an unreadable identity", login, err)
 	}
 	close(releaseSuccess)
@@ -1034,7 +1034,7 @@ func TestViewerLoginConcurrentIdentityReplacesRefusal(t *testing.T) {
 	if success.err != nil || success.login != "alice" {
 		t.Fatalf("successful viewer lookup = %q, %v", success.login, success.err)
 	}
-	if got, err := g.viewerLogin(t.Context()); err != nil || got != "alice" {
+	if got, err := g.Login(t.Context()); err != nil || got != "alice" {
 		t.Fatalf("cached viewer = %q, %v; successful identity did not replace refusal", got, err)
 	}
 }

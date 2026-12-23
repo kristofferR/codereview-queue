@@ -97,7 +97,7 @@ func serveCommand(ctx context.Context, args []string, out io.Writer) error {
 // in one process. They share one GitHub client, so one cache and one backoff.
 func serve(ctx context.Context, cfg config.Config, client *gh.GitHub, listen net.Listener, allowHosts []string, dir string, opts writer.Options) error {
 	defer listen.Close()
-	opts.WebhookSecret = cfg.Env()["CRQ_V3_WEBHOOK_SECRET"]
+	opts.WebhookSecret, opts.Version = cfg.Env()["CRQ_V3_WEBHOOK_SECRET"], version
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err

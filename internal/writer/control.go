@@ -42,8 +42,10 @@ type control struct {
 	// reload applies this journal's own settings to a running native writer.
 	reload func()
 	// owners lists what an "owner/*" record covers, and adopt asks for it now.
-	owners ownerLister
-	adopt  chan struct{}
+	owners   ownerLister
+	adopt    chan struct{}
+	process  process
+	stopping chan struct{} // closed once it ends, for whoever listens
 	// applying keeps an older settings snapshot from replacing a newer one.
 	applying sync.Mutex
 }
@@ -84,7 +86,7 @@ func (c *control) refusals() map[string]refusal {
 
 func newControl(store *journal.Store) *control {
 	host, _ := localHost() // without a name it just cannot fix anything
-	return &control{store: store, host: host, branches: map[string]*branchLookup{}, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
+	return &control{store: store, host: host, branches: map[string]*branchLookup{}, changed: make(chan struct{}), stopping: make(chan struct{}), process: process{started: time.Now().UTC()}, adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
 }
 
 type snapshot struct {
@@ -279,6 +281,7 @@ func (c *control) policy(p v3.Policy) error {
 func (c *control) reads(mux *http.ServeMux) {
 	c.boardRoutes(mux)
 	c.historyRoutes(mux)
+	c.systemRoutes(mux)
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)

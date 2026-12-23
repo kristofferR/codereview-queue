@@ -2,13 +2,19 @@
   "now": "2026-12-23T00:04:00Z",
   "version": "3.0.0",
   "host": "omarchy",
-  "started": "2026-12-22T20:15:00Z",
+  "started": "2026-12-22T20:04:00Z",
   "checks": [
     {
       "id": "github_login",
       "label": "GitHub",
       "state": "ok",
       "detail": "signed in as alex"
+    },
+    {
+      "id": "github_reads",
+      "label": "Reading pull requests",
+      "state": "warn",
+      "detail": "1 could not be read, and crq tries again"
     },
     {
       "id": "fixer",
@@ -27,32 +33,45 @@
         "limit": 5000,
         "remaining": 3871,
         "resets": "2026-12-23T00:41:00Z"
+      },
+      {
+        "name": "graphql",
+        "limit": 5000,
+        "remaining": 4410,
+        "resets": "2026-12-23T00:16:00Z"
       }
     ],
-    "paused_until": "2026-12-23T00:20:00Z",
     "requests": {
       "window": "1h0m0s",
       "total": 902,
       "by_caller": [
         {
           "name": "crq@omarchy",
-          "count": 611
+          "count": 791
+        },
+        {
+          "name": "crq-resolve@laptop",
+          "count": 111
         }
       ],
       "by_endpoint": [
         {
-          "name": "graphql",
-          "count": 540
+          "name": "/graphql",
+          "count": 651
+        },
+        {
+          "name": "/repos/*/*/pulls",
+          "count": 251
         }
       ]
     },
     "reads": {
-      "next_sweep": "2026-12-23T00:06:00Z",
-      "waiting": 2,
-      "failed": [
+      "waiting": 0,
+      "failed": [],
+      "unlisted": [
         {
-          "key": "example/site#44",
-          "reason": "read timed out"
+          "repo": "example/site",
+          "reason": "missing or inaccessible"
         }
       ]
     }
@@ -60,8 +79,8 @@
   "journal": {
     "path": "/home/me/.local/state/crq/journal",
     "bytes": 6487190,
-    "revision": 41872,
-    "limit_bytes": 8388608
+    "limit_bytes": 8388608,
+    "revision": 96
   },
   "machines": [
     {
@@ -77,46 +96,38 @@
     {
       "name": "laptop",
       "roles": [
-        "agents"
+        "commands"
       ],
       "here": false,
-      "seen": "2026-12-22T23:58:31Z"
+      "seen": "2026-12-22T23:55:00Z"
     }
   ],
   "tools": [
     {
       "name": "gh",
-      "purpose": "signs in to GitHub",
+      "purpose": "signs crq in to GitHub",
       "required": true,
       "found": true,
       "path": "/usr/bin/gh",
       "version": "2.94.0"
-    },
-    {
-      "name": "coderabbit",
-      "purpose": "checks a change before a push",
-      "required": false,
-      "found": false,
-      "fix": [
-        "curl -fsSL https://cli.coderabbit.ai/install.sh | sh"
-      ]
     }
   ],
   "fixer": {
     "running": false,
     "repositories": [
-      "example/queue"
+      "example/app"
     ]
   },
   "sessions": [
     {
-      "key": "example/panel#115",
-      "receipt": 402,
+      "key": "example/app#104",
+      "title": "Retry a dropped connection",
+      "receipt": 96,
       "machine": "omarchy",
-      "runner": "codex",
-      "phase": "running",
-      "since": "2026-12-22T23:33:00Z",
-      "log": true
+      "runner": "t3",
+      "phase": "claimed",
+      "since": "2026-12-23T00:04:00Z",
+      "seen": "2026-12-23T00:04:00Z"
     }
   ]
 }

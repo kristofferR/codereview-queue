@@ -27,7 +27,7 @@ func checkFixerLock(path string) error {
 	}
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return errors.New("this repository already has a fixer")
+		return errHasFixer
 	}
 	return err
 }

@@ -480,6 +480,7 @@ type pullPage struct {
 	Rounds      []roundRow     `json:"rounds"`
 	RoundsLimit int            `json:"rounds_limit,omitempty"`
 	Rules       []ruleRow      `json:"rules"`
+	Log         []activityItem `json:"log"`
 }
 
 type findingRow struct {
@@ -544,6 +545,9 @@ type ruleRow struct {
 	Expires *time.Time `json:"expires,omitempty"`
 }
 
+// pageLog is how much of what happened comes with the page itself.
+const pageLog = 50
+
 // verdicts are the states of a review that is part of the history.
 var verdicts = map[string]string{"": "asked", "running": "running", "clean": "clean", "findings": "findings",
 	"retry": "limited", "unavailable": "unavailable", "failed": "unavailable"}
@@ -591,6 +595,10 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 		if i := slices.IndexFunc(s.Policy.Rules, func(r v3.Rule) bool { return r.ID == id }); i >= 0 {
 			page.Rules = append(page.Rules, ruleRow{id, s.Policy.Rules[i].Scope, gives(s.Policy.Rules[i]), s.Policy.Rules[i].Expires})
 		}
+	}
+	page.Log = activityOf(s, func(a v3.Activity) bool { return a.Key == key }, 0, pageLog).Items
+	for i := range page.Log {
+		page.Log[i].Key, page.Log[i].Title = "", "" // all are this one's
 	}
 	return page, nil
 }

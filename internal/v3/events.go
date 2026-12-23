@@ -233,6 +233,7 @@ func Decode(data []byte, out any) error {
 }
 
 type Round struct {
+	came              time.Time // when crq first saw this commit
 	Started           time.Time // first eligibility, possibly at a future rule expiry
 	early             *earlyReview
 	Sequence          uint64
@@ -589,6 +590,7 @@ type State struct {
 	busy       map[string][]span    // when each reviewer could not be asked, oldest first
 
 	settingsRevision uint64 // last change a person made to settings
+	activity         []Activity
 
 	batching map[*Job]bool // to activate once every change of a batch is made
 
@@ -1090,6 +1092,9 @@ func (s *State) Accept(e Event) uint64 {
 }
 
 func (s *State) accept(e Event) {
+	if s.Native() {
+		defer s.note(e, s.glimpse(e))
+	}
 	if s.Native() && s.batching == nil {
 		s.keepStages(e)
 	}

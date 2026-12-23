@@ -256,7 +256,8 @@ Everything of the row above, and:
 - `rules` is in the order they apply. A later one wins. One that ends by itself
   has `expires`.
 - A closed pull request has `closed` and perhaps `merged`, and no `turn`.
-- `log` is the newest 50 entries, and `/api/activity?key=…` has the rest.
+- `log` is the newest 50 entries of [the activity](#get-apiactivitylimit50beforeseqkeyrepo),
+  without `key` and `title`. `/api/activity?key=…` has the rest.
 
 ## `GET /api/settings`
 
@@ -381,8 +382,12 @@ Everything of the row above, and:
 
 - `minutes` is 1 to 1440 and `ahead` 0 to 720. A span that began before `from`
   keeps its real start.
+- `reviewers` has everyone some rule asks. A request has the `state` of a review in
+  `rounds`, or `unanswered`: its time ran out, or the pull request moved on. It
+  starts when it ends if nobody saw it begin. Of one that was asked again on the
+  same commit only the last request is there.
 - `blocked` is when crq could not ask it: its allowance, its pacing, or every
-  slot taken.
+  slot taken. One that is not over yet ends when that is expected.
 - `planned` is in the order they are asked. It assumes that everything takes the
   median. One without `end` is for a reviewer that has none, and one without
   `start` waits for something nobody can predict.
@@ -405,8 +410,13 @@ Everything of the row above, and:
 ```
 
 - Newest first. Pass `next` as `before` for the page after it. Without `next`
-  there is no more.
-- `limit` is 1 to 200.
+  there is no more. crq keeps the last 5000, some days for most queues.
+- `limit` is 1 to 200. What happened at once stays on one page, so a page can have a
+  few more.
+- `settings` has `repo` instead of `key` when it is about one place: a repository,
+  `owner/*` or `*`. `repo=…` finds both kinds.
+- `title` is left out for a pull request that was merged long ago.
+- `who` is a reviewer, an agent or a GitHub name, and left out if nobody knows.
 - `kind`: `opened`, `pushed`, `asked`, `ask_failed`, `answered`, `limited`,
   `account_out`, `account_back`, `claimed`, `fixed`, `claim_ended`, `paused`,
   `resumed`, `prioritized`, `dismissed`, `merged`, `merge_failed`, `closed`,

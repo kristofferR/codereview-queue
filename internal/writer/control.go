@@ -278,6 +278,7 @@ func (c *control) policy(p v3.Policy) error {
 // exposes handoffs, rule edits, raw event input or long-lived waits.
 func (c *control) reads(mux *http.ServeMux) {
 	c.boardRoutes(mux)
+	c.historyRoutes(mux)
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)

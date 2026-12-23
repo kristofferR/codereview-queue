@@ -190,3 +190,18 @@ func (s *State) Expected(req Request, pace Pace, now time.Time) (at time.Time, l
 	}
 	return time.Time{}, true
 }
+
+// Span is a stretch of time. One that is not over ends when that is expected.
+type Span struct{ From, To time.Time }
+
+// Blocked lists when crq could not ask a reviewer since then, for its
+// allowance, its pace, or because every slot was taken.
+func (s *State) Blocked(name string, since time.Time) []Span {
+	var out []Span
+	for _, b := range s.busy[name] {
+		if !b.to.Before(since) && b.to.After(b.from) {
+			out = append(out, Span{b.from, b.to})
+		}
+	}
+	return out
+}

@@ -39,7 +39,7 @@ async function answer<T>(response: Response): Promise<T> {
 }
 
 async function read<T>(path: string, signal: AbortSignal): Promise<T> {
-  const response = await fetch(path, { signal, headers: { Accept: "application/json" } }).catch(
+  const response = await fetch(path, { signal, headers: { "X-CRQ-Dashboard": "1" } }).catch(
     (error) => {
       if (signal.aborted) throw error;
       throw new ApiError({ error: "crq does not answer." });
@@ -73,7 +73,8 @@ const view = <T>(
   });
 
 const LATER = 2000;
-const HOUR = 3_600_000;
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 
 /**
  * Some answers change with the clock alone, so they are read again just after
@@ -88,7 +89,9 @@ export function untilNext(now: string, pulls: Pull[]) {
 
 export const queries = {
   dashboard: () =>
-    view<Dashboard>(["dashboard"], "/api/dashboard", ({ now, pulls }) => untilNext(now, pulls)),
+    view<Dashboard>(["dashboard"], "/api/dashboard", ({ now, pulls }) =>
+      Math.min(untilNext(now, pulls) || MINUTE, MINUTE),
+    ),
   pull: (repo: string, pr: number) =>
     view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`, ({ now, pull }) =>
       untilNext(now, [pull]),
@@ -101,8 +104,9 @@ export const queries = {
       staleTime: Number.POSITIVE_INFINITY,
       retry: false,
     }),
-  timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45", () => 60_000),
-  system: () => view<System>(["system"], "/api/system"),
+  timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45", () => MINUTE),
+  // A fixer that starts makes no event.
+  system: () => view<System>(["system"], "/api/system", () => MINUTE),
   discover: (owner: string) =>
     view<Discovered>(["discover", owner], `/api/discover?owner=${encodeURIComponent(owner)}`),
 };

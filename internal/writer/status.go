@@ -23,6 +23,9 @@ func statusLine(data []byte, single bool, out io.Writer) error {
 			return err
 		}
 		parts = append(parts, d.Pull.Key()+"@"+d.Pull.Head, d.Action, d.Reason)
+		if d.Whose != nil {
+			parts = append(parts, turnLabels[d.Whose.Turn]+": "+d.Whose.Reason)
+		}
 		if d.AutofixHost != "" {
 			parts = append(parts, "fix host "+d.AutofixHost)
 		}
@@ -59,22 +62,26 @@ func statusLine(data []byte, single bool, out io.Writer) error {
 		if err := json.Unmarshal(data, &view); err != nil {
 			return err
 		}
-		var open, ready, attention, workers int
+		counts := map[string]int{}
+		var open, workers int
 		for _, d := range view.Jobs {
 			if !d.Pull.Closed {
 				open++
 			}
-			switch d.Action {
-			case "done":
-				ready++
-			case "fix", "blocked", "advance":
-				attention++
+			if d.Whose != nil {
+				counts[d.Whose.Turn]++
 			}
 			if d.Work != nil && !d.Work.Acknowledged {
 				workers++
 			}
 		}
-		parts = append(parts, fmt.Sprintf("%d open, %d ready, %d need attention, %d outstanding fixes", open, ready, attention, workers))
+		line := fmt.Sprintf("%d open", open)
+		for _, turn := range v3.Turns {
+			if n := counts[turn]; n > 0 {
+				line += fmt.Sprintf(", %d %s", n, turnLabels[turn])
+			}
+		}
+		parts = append(parts, line, fmt.Sprintf("%d outstanding fixes", workers))
 		if st := view.Intake; st != nil {
 			failed := 0
 			for _, r := range st.Repositories {
@@ -94,30 +101,64 @@ func statusLine(data []byte, single bool, out io.Writer) error {
 	return err
 }
 
-// statusTable is every open pull request in one line each, those that need
-// somebody first.
+var turnLabels = map[string]string{
+	v3.TurnYou: "your turn", v3.TurnNobody: "nobody on it", v3.TurnAgent: "agent",
+	v3.TurnReviewer: "reviewer", v3.TurnGitHub: "github", v3.TurnParked: "parked",
+}
+
+// statusTable is every open pull request in one line each, by whose turn it
+// is and the longest wait first.
 func statusTable(data []byte, out io.Writer) error {
 	var view snapshot
 	if err := json.Unmarshal(data, &view); err != nil {
 		return err
 	}
-	order := []string{"blocked", "fix", "advance", "review", "wait", "done"}
 	jobs := slices.DeleteFunc(view.Jobs, func(d v3.Decision) bool { return d.Pull.Closed })
-	slices.SortStableFunc(jobs, func(a, b v3.Decision) int {
-		return cmp.Or(cmp.Compare(slices.Index(order, a.Action), slices.Index(order, b.Action)), cmp.Compare(a.Pull.Repo, b.Pull.Repo), cmp.Compare(a.Pull.PR, b.Pull.PR))
-	})
+	for i, d := range jobs {
+		if d.Whose == nil { // crq serve is still the version before
+			jobs[i].Whose = &v3.Turn{Turn: d.Action, Reason: d.Reason}
+		}
+	}
+	slices.SortStableFunc(jobs, byTurn)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for _, d := range jobs {
-		why := d.Reason
-		if d.Hold != "" {
-			why = "on hold: " + d.Hold
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", d.Pull.Key(), d.Action, oneLine(why))
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", d.Pull.Key(), cmp.Or(turnLabels[d.Whose.Turn], d.Whose.Turn), waited(view.Now, d.Whose.Since), oneLine(d.Whose.Reason))
 	}
 	if err := w.Flush(); err != nil {
 		return err
 	}
 	return statusLine(data, false, out)
+}
+
+// byTurn sorts explained decisions of open pull requests.
+func byTurn(a, b v3.Decision) int {
+	return cmp.Or(cmp.Compare(slices.Index(v3.Turns, a.Whose.Turn), slices.Index(v3.Turns, b.Whose.Turn)),
+		cmp.Compare(b.Priority, a.Priority), compareSince(a.Whose.Since, b.Whose.Since),
+		cmp.Compare(a.Pull.Repo, b.Pull.Repo), cmp.Compare(a.Pull.PR, b.Pull.PR))
+}
+
+// compareSince puts a wait that nobody knows the start of last.
+func compareSince(a, b time.Time) int {
+	if a.IsZero() != b.IsZero() {
+		if a.IsZero() {
+			return 1
+		}
+		return -1
+	}
+	return a.Compare(b)
+}
+
+func waited(now, since time.Time) string {
+	switch d := now.Sub(since); {
+	case since.IsZero():
+		return ""
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
 }
 
 // oneLine keeps a title or a reason from moving the cursor.

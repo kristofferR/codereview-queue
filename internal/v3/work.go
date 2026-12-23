@@ -36,6 +36,11 @@ type WorkEvent struct {
 
 	// Older claims omit the lease and keep their original WorkLease.
 	Lease Duration `json:"lease,omitempty"`
+
+	// Machine and Agent name a manual claim for people. Host identifies its
+	// checkout, and nothing else may depend on these.
+	Machine string `json:"machine,omitempty"`
+	Agent   string `json:"agent,omitempty"`
 }
 
 // AutomatedRunner identifies runners that must pass the full unattended
@@ -58,8 +63,11 @@ type Work struct {
 	Host            string      `json:"host"`
 	Receipt         uint64      `json:"receipt"`
 	Runner          string      `json:"runner"`
+	Machine         string      `json:"machine,omitempty"`
+	Agent           string      `json:"agent,omitempty"`
 	Phase           string      `json:"phase"`
 	Updated         time.Time   `json:"updated"`
+	Claimed         time.Time   `json:"claimed_at,omitzero"`
 	ProjectID       string      `json:"project_id,omitempty"`
 	ThreadID        string      `json:"thread_id,omitempty"`
 	Commit          string      `json:"commit,omitempty"`
@@ -334,6 +342,11 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 	if e.Lease != 0 && (e.Action != "claim" || e.Runner != "manual" || time.Duration(e.Lease) != ManualLease) {
 		return errors.New("only a new manual claim may request the interactive lease")
 	}
+	if e.Machine != "" || e.Agent != "" {
+		if version < 22 || e.Action != "claim" || e.Runner != "manual" || e.Machine != "" && !nameRE.MatchString(e.Machine) || e.Agent != "" && !nameRE.MatchString(e.Agent) {
+			return errors.New("only a new manual claim names its machine and agent, in one word each")
+		}
+	}
 	if e.FixBase != "" {
 		manual := e.Action == "claim" && e.Runner == "manual" ||
 			w != nil && w.Runner == "manual" && (e.Action == "heartbeat" || e.Action == "checkpoint" && e.Commit == e.FixBase)
@@ -448,9 +461,9 @@ func (s *State) acceptWork(e WorkEvent) {
 		if j.Work != nil && j.Work.Head == e.Head {
 			attempts = j.Work.Attempts
 		}
-		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
+		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Machine: e.Machine, Agent: e.Agent, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
 			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyFor(j.Pull.Repo),
-			Phase: "claimed", Updated: s.Now, Attempts: attempts, lease: time.Duration(e.Lease)}
+			Phase: "claimed", Updated: s.Now, Claimed: s.Now, Attempts: attempts, lease: time.Duration(e.Lease)}
 		j.recordAssignment(e)
 		return
 	}

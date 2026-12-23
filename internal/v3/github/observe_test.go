@@ -486,9 +486,9 @@ func TestQueuedCheckIsNotABlocker(t *testing.T) {
 	p := pullPage()
 	p["mergeStateStatus"] = "BLOCKED"
 	p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(
-		fields{"__typename": "CheckRun", "name": "deploy", "status": "WAITING", "checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}}})}
+		fields{"__typename": "CheckRun", "name": "changes requested by release", "status": "WAITING", "checkSuite": fields{"app": fields{"slug": "github-actions"}, "commit": fields{"oid": head}}})}
 	pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
-	if err != nil || pull.Merge != "blocked" || !strings.Contains(pull.Reason, "deploy waits for someone") {
+	if err != nil || pull.Merge != "blocked" || !strings.HasPrefix(pull.Reason, "changes requested by release ") || v3.BlockedBy(pull.Reason) != "check_needs_approval" {
 		t.Fatal("waits forever for a person nobody told", pull.Merge, pull.Reason, err)
 	}
 }
@@ -502,24 +502,25 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 		name    string
 		changes fields
 		merge   string
+		blocked string // and what the pages call it
 	}{
-		{"live request", fields{"reviews": connectionOf(request, person("sam", "DISMISSED", at))}, "blocked"},
-		{"simultaneous approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(-time.Hour)))}, "blocked"},
-		{"unobserved approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(time.Hour)))}, "blocked"},
-		{"new approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at))}, "fix"},
+		{"live request", fields{"reviews": connectionOf(request, person("sam", "DISMISSED", at))}, "blocked", "changes_requested"},
+		{"simultaneous approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(-time.Hour)))}, "blocked", "changes_requested"},
+		{"unobserved approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at.Add(time.Hour)))}, "blocked", "changes_requested"},
+		{"new approval", fields{"reviews": connectionOf(request, person("sam", "APPROVED", at))}, "fix", ""},
 		{"open discussion", fields{"reviewThreads": connectionOf(fields{"id": "1", "comments": connectionOf(fields{
 			"author": fields{"__typename": "User", "login": "sam"}, "url": "https://example.org/discussion",
-		})})}, "blocked"},
-		{"branch protection", fields{"mergeStateStatus": "BLOCKED"}, "blocked"},
-		{"approval required", fields{"reviewDecision": "REVIEW_REQUIRED"}, "blocked"},
-		{"approval recorded", fields{"reviewDecision": "APPROVED"}, "fix"},
-		{"conflict and failed build", fields{"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "fix"},
-		{"changes required", fields{"reviewDecision": "CHANGES_REQUESTED"}, "blocked"},
-		{"draft", fields{"isDraft": true}, "blocked"},
-		{"unknown review", fields{"reviewDecision": "UNKNOWN"}, "wait"},
-		{"unknown mergeable", fields{"mergeable": "COMPUTING"}, "wait"},
-		{"unknown merge state", fields{"mergeStateStatus": "UNKNOWN"}, "wait"},
-		{"missing review decision", nil, "wait"},
+		})})}, "blocked", "open_threads"},
+		{"branch protection", fields{"mergeStateStatus": "BLOCKED"}, "blocked", "merge_blocked"},
+		{"approval required", fields{"reviewDecision": "REVIEW_REQUIRED"}, "blocked", "merge_blocked"},
+		{"approval recorded", fields{"reviewDecision": "APPROVED"}, "fix", ""},
+		{"conflict and failed build", fields{"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}, "fix", ""},
+		{"changes required", fields{"reviewDecision": "CHANGES_REQUESTED"}, "blocked", "merge_blocked"},
+		{"draft", fields{"isDraft": true}, "blocked", "merge_blocked"},
+		{"unknown review", fields{"reviewDecision": "UNKNOWN"}, "wait", ""},
+		{"unknown mergeable", fields{"mergeable": "COMPUTING"}, "wait", ""},
+		{"unknown merge state", fields{"mergeStateStatus": "UNKNOWN"}, "wait", ""},
+		{"missing review decision", nil, "wait", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := pullPage()
@@ -534,7 +535,8 @@ func TestReviewBarrierTakesPrecedenceOverFailedCI(t *testing.T) {
 				fields{"__typename": "StatusContext", "context": "preview", "state": "PENDING"},
 			)}
 			pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, v3.Policy{}, "org/app", 7, at)
-			if err != nil || pull.Merge != tc.merge || pull.ReviewBlocked != (tc.merge != "fix") || len(pull.Checks) != 2 {
+			if err != nil || pull.Merge != tc.merge || pull.ReviewBlocked != (tc.merge != "fix") || len(pull.Checks) != 2 ||
+				tc.blocked != "" && v3.BlockedBy(pull.Reason) != tc.blocked {
 				t.Fatalf("pull=%+v err=%v", pull, err)
 			}
 			if pull.Conflict != (p["mergeable"] == "CONFLICTING") {

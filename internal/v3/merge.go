@@ -156,6 +156,10 @@ func (s *State) canMerge(m Merge, now time.Time) (time.Time, error) {
 	if j == nil {
 		return time.Time{}, errors.New("unknown pull request")
 	}
+	return s.mayMerge(j, m, now)
+}
+
+func (s *State) mayMerge(j *Job, m Merge, now time.Time) (time.Time, error) {
 	if last := j.merge; last != nil {
 		switch {
 		case j.mergedHead():

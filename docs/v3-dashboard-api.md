@@ -1,0 +1,660 @@
+# The dashboard's API
+
+This is the contract for the 3.0 dashboard. Its routes are being built, so one
+that answers 404 does not exist yet.
+
+What the pages of `crq serve` read and what they may do. Every answer comes
+from the journal under one lock, so one answer is one moment.
+
+- Times are UTC in RFC 3339. Durations are Go durations such as `"45m0s"`.
+- **A field that is not known, or would be a guess, is left out.** It is never
+  `null`, and an empty time is never sent. Lists are always there, also empty.
+- `key` is `owner/repo#123` and identifies a pull request everywhere.
+- Text such as a title comes from GitHub or a person. Show it as text.
+- Sentences never contain a clock time. That is always in a field of its own.
+- New fields, codes and kinds may be added. Show the sentence for a code you do
+  not know.
+- An error is `{"error": "one sentence", "code": "…"}` with a status from 400.
+  `code` is only there when a page can act on it, see [Errors](#errors).
+
+## Whose turn it is
+
+An open pull request waits for exactly one party.
+
+`turn` | Meaning
+--- | ---
+`you` | A person has to decide something.
+`nobody` | There is something to fix, and nobody is fixing it.
+`agent` | An agent has claimed it.
+`reviewer` | A review it needs has not come in.
+`github` | GitHub or crq itself is about to do the next step.
+`parked` | Nothing happens until it changes: a draft, one that is not reviewed, or a layer waiting for the one below it.
+
+`reason_code` says why, and never changes its meaning.
+
+`turn` | `reason_code`
+--- | ---
+`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
+`nobody` | `findings`, `conflict`, `check_failed`, `behind`, `agent_lost` (its claim ran out)
+`agent` | `agent_fixing`, `agent_finishing` (pushed, not reported yet), `stack_fix` (the claim is on another layer)
+`reviewer` | `reviewer_running`, `reviewer_asked`, `reviewer_limited` (no allowance left for now), `reviewer_queued` (its turn in the queue has not come), `reviewer_awaited` (crq cannot ask it, so it has to come by itself), `reviewer_optional` (crq merges once an optional review is in)
+`github` | `checks_running`, `merge_check` (GitHub works out whether it can be merged), `reading` (crq has to read it first), `settling` (crq checks whether its last comment arrived), `merging`, `auto_merge` (crq merges it on its next pass)
+`parked` | `draft`, `excluded` (author, label or marker), `stack_parent` (a layer below is held or behind), `stack_claim` (the claim on another layer has to be settled)
+
+## `GET /api/dashboard`
+
+```json
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 41872,
+  "settings_revision": 41020,
+  "host": "omarchy",
+  "counts": {"open": 52, "you": 20, "nobody": 14, "agent": 2, "reviewer": 9, "github": 3, "parked": 4},
+  "pulls": [
+    {
+      "key": "example/app#1861",
+      "repo": "example/app",
+      "pr": 1861,
+      "title": "Support a second remote",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/1861",
+      "branch": "second-remote",
+      "base": "main",
+      "head": "4f0c2a9b7d1e4f0c2a9b7d1e4f0c2a9b7d1e4f0c",
+      "size": {"additions": 812, "deletions": 96, "files": 14},
+      "opened": "2026-12-22T19:40:11Z",
+      "turn": "reviewer",
+      "reason_code": "reviewer_limited",
+      "reason": "CodeRabbit has no allowance left for now.",
+      "since": "2026-12-22T23:52:40Z",
+      "next": {"who": "coderabbit", "what": "ask", "at": "2026-12-23T00:19:00Z"},
+      "findings": 0,
+      "problems": ["check_failed"],
+      "reviewers": [
+        {"name": "codex", "title": "Codex", "mode": "required", "state": "clean",
+         "since": "2026-12-22T23:52:40Z", "findings": 0},
+        {"name": "coderabbit", "title": "CodeRabbit", "mode": "required", "state": "limited",
+         "since": "2026-12-22T23:50:02Z", "asks_at": "2026-12-23T00:19:00Z", "expected": "2026-12-23T00:25:00Z",
+         "deadline": "2026-12-23T02:50:02Z", "late_action": "skip", "findings": 0}
+      ],
+      "actions": [
+        {"id": "pause"},
+        {"id": "prioritize"},
+        {"id": "ask", "reviewer": "codex"},
+        {"id": "without", "reviewer": "coderabbit"},
+        {"id": "refresh"}
+      ]
+    },
+    {
+      "key": "example/app#1858",
+      "repo": "example/app",
+      "pr": 1858,
+      "title": "Reconnect after a dropped notification",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/1858",
+      "branch": "reconnect",
+      "base": "main",
+      "head": "91b7d1e4f0c2a9b7d1e4f0c2a9b7d1e4f0c4f0c2",
+      "turn": "agent",
+      "reason_code": "agent_fixing",
+      "reason": "Claude on omarchy is fixing 3 findings.",
+      "since": "2026-12-22T23:52:00Z",
+      "findings": 3,
+      "problems": [],
+      "agent": {"name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+                "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"},
+      "reviewers": [
+        {"name": "codex", "title": "Codex", "mode": "required", "state": "findings",
+         "since": "2026-12-22T23:42:19Z", "findings": 3}
+      ],
+      "actions": [{"id": "pause"}, {"id": "refresh"}]
+    }
+  ],
+  "reviewers": [
+    {"name": "coderabbit", "title": "CodeRabbit", "state": "limited", "until": "2026-12-23T00:19:00Z",
+     "usual": {"median_seconds": 360, "slow_seconds": 720, "samples": 41},
+     "slots": 1, "busy": 0, "waiting": 3, "accounts_out": []},
+    {"name": "greptile", "title": "Greptile", "state": "out", "slots": 0, "busy": 0, "waiting": 0,
+     "accounts_out": [{"owner": "example", "since": "2026-12-21T08:00:00Z", "reason": "out of credits",
+                       "evidence": "example/site#41", "by_hand": false}]}
+  ],
+  "agents": [
+    {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
+     "name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+     "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"}
+  ],
+  "notices": [
+    {"code": "github_paused", "level": "bad", "text": "GitHub is not read for now, the hourly allowance is used up.",
+     "until": "2026-12-23T00:20:00Z"}
+  ]
+}
+```
+
+- `pulls` is sorted by turn in the order of the table above, then by priority,
+  and then the longest wait first.
+- `revision` moves with everything that is recorded, `settings_revision` only
+  with settings.
+- `problems` lists what else is wrong while it waits for something else:
+  `findings`, `conflict`, `check_failed`, `behind`.
+- `waits_for` is the `key` of another pull request, with `stack_fix`,
+  `stack_parent` and `stack_claim`.
+- `priority: true` says that somebody moved it to the front. `hold` holds the
+  `reason` and `since` of one that is paused.
+- `reading: true` says that crq is reading it again, as it does with everything
+  after a restart. Until then the row shows what was last seen.
+- `findings` counts what each reviewer reported. The page of one pull request
+  puts two reports of the same problem together.
+- `next.who` is a reviewer, `github`, `crq` or `agent`. `next.what` is `ask`,
+  `answer`, `deadline`, `merge` or `claim_ends`.
+- `reviewers[].mode` is `required` or `optional`. `state` is `clean`,
+  `findings`, `running`, `asked`, `limited`, `queued`, `late`, `silent`,
+  `unavailable`, `out` (its account), `budget`, `refused`, `skipped` (its limit
+  passed), `answered_before` (once per pull request), `summary_only` or `idle`
+  (not asked, and nobody will for now), or `awaited` (crq cannot ask it).
+- `expected` is when its answer usually comes: the median of its own answers,
+  from at least five, after its place in the queue. It is left out once that has
+  passed, and `overdue: true` is there instead.
+- `late_action` says what happens at `deadline`: `skip` goes on without it,
+  `halt` waits for a person, and without it the pull request stops and says so.
+- `reviewers` has everyone some rule asks. The state of one as a whole is
+  `ready`, `busy` (every slot is taken), `limited`, or `out` (on every account).
+- `agent.runner` is `manual` for one that ran `crq next`, and `t3` or `codex` for
+  crq's own fixer. `name` is `Claude` or `Codex` when it said so, and `machine`
+  is left out for a claim from before 3.0. `thread` is there for a T3 thread.
+- `notices` replaces the banner and the "needs attention" list. `level` is `bad`
+  or `warn`. Codes: `github_paused`, `scan_failed`, `read_failed`,
+  `account_out`, `reviewer_refused`, `no_fixer`. They carry
+  `repo`, `key` or `reviewer` when they are about one.
+
+### Actions
+
+`actions` is everything that can be done with it now. Never offer another one.
+
+`id` | Fields | Request
+--- | --- | ---
+`merge` | `method` when the repository has one, `still_running`, `went_without`, or `unavailable` and `command` | [merge](#merge)
+`pause` | | [hold](#pause-and-resume)
+`resume` | | [hold](#pause-and-resume)
+`prioritize` | | [prioritize](#move-to-the-front)
+`ask` | `reviewer`, `again: true` when it has answered this commit | [ask](#ask-one-reviewer)
+`without` | `reviewer` | [without](#go-on-without-a-reviewer)
+`with` | `reviewer`, takes `without` back | [without](#go-on-without-a-reviewer)
+`dismiss` | on the page of one pull request, on each finding | [dismiss](#dismiss-findings)
+`fix` | `runner`, or `unavailable`, `command` and `prompt` | [fix](#start-a-fix)
+`release` | `receipt`, for a claim that ran out | [release](#give-up-a-claim)
+`refresh` | | [refresh](#read-it-again)
+
+An action with `unavailable` cannot be done from here. That is one sentence for
+a person, and `command` is what to run instead, if there is something. `merge`
+is there in one of these forms whenever the turn is `ready_to_merge`:
+
+```json
+[
+  {"id": "merge", "method": "squash", "still_running": ["coderabbit"],
+   "went_without": [{"reviewer": "greptile", "why": "out of credits"}]},
+  {"id": "merge", "unavailable": "It is part of a stack, which is merged as a whole.",
+   "command": "gh stack merge 4 --squash"}
+]
+```
+
+`still_running` are optional reviewers that were asked and have not answered.
+
+## `GET /api/pr/{owner}/{name}/{pr}`
+
+Everything of the row above, and:
+
+```json
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 41872,
+  "pull": {"key": "example/app#1858", "…": "the row of /api/dashboard"},
+  "body": {"labels": ["bug"], "stack": "", "merge": {"state": "ready"}, "auto_merge": "squash on the next pass"},
+  "summary": {"before": "…", "after": "…", "points": ["…"], "by": "GPT-6.2 Luna"},
+  "findings": [
+    {"id": "PRRT_kwDOA1", "reviewer": "codex", "title": "Retry forever when the adapter is gone",
+     "severity": "major", "path": "app/reconnect.go", "line": 214,
+     "url": "https://github.com/example/app/pull/1858#discussion_r100", "earlier": false,
+     "at": "2026-12-22T23:42:19Z", "text": "The loop has no upper bound …", "thread": true,
+     "also": [{"id": "PRRT_kwDOA2", "reviewer": "coderabbit", "title": "Unbounded retry", "url": "https://github.com/…#discussion_r101"}],
+     "actions": [{"id": "dismiss"}, {"id": "resolve"}, {"id": "decline"}]}
+  ],
+  "dismissed": [{"id": "PRRT_kwDOA0", "commit": "77aa…", "reason": "covered by a test"}],
+  "checks": [{"name": "build", "app": "github-actions", "state": "pass", "url": "https://github.com/…/runs/9"}],
+  "rounds": [
+    {"commit": "91b7d1e4…", "current": true, "number": 2, "started": "2026-12-22T23:40:02Z",
+     "reviews": [{"reviewer": "codex", "asked": "2026-12-22T23:40:09Z", "started": "2026-12-22T23:40:15Z",
+                  "answered": "2026-12-22T23:42:19Z", "state": "findings", "findings": 3,
+                  "url": "https://github.com/…#pullrequestreview-8"}]},
+    {"commit": "77aa…", "number": 1, "started": "2026-12-22T21:02:44Z", "reviews": []}
+  ],
+  "rounds_limit": 10,
+  "rules": [
+    {"id": "reviewers", "scope": {}, "gives": ["Codex is required", "CodeRabbit is optional", "12 hours to answer"]},
+    {"id": "reviewers-example-app", "scope": {"repo": "example/app"},
+     "gives": ["CodeRabbit is required", "3 hours to answer, then crq goes on without it"]}
+  ],
+  "log": [
+    {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on omarchy started a fix", "who": "Claude"}
+  ]
+}
+```
+
+- `severity` is `critical`, `major`, `potential`, `minor`, or left out.
+- Findings two reviewers made about the same place are one, with `also`.
+  `earlier` says that it was filed on a commit before the current one.
+- `text` is what the bot wrote, as Markdown it does not control. It is left out
+  when that text is about more than this finding.
+- `thread` says that it is a review thread on GitHub. Only those can be resolved
+  or declined. A finding from a local review has no `url`.
+- `rounds` is newest first. `state` is as for a reviewer.
+- `rules` is in the order they apply. A later one wins. One that ends by itself
+  has `expires`.
+- A closed pull request has `closed` and perhaps `merged`, and no `turn`.
+- `log` is the newest 50 entries, and `/api/activity?key=…` has the rest.
+
+## `GET /api/settings`
+
+```json
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 41020,
+  "everywhere": {
+    "reviewers": {"codex": {"mode": "required"}, "coderabbit": {"mode": "optional"}},
+    "deadline": "12h0m0s",
+    "options": {"autofix": false, "merge": "", "keep_requests": false, "commands": true,
+                "auto_report": false, "auto_cleanup": false}
+  },
+  "repositories": [
+    {
+      "repo": "example/app",
+      "open": 9,
+      "waiting": 3,
+      "own": {
+        "reviewers": {"coderabbit": {"mode": "required"}, "greptile": {"mode": "required"}},
+        "only": false,
+        "deadline": "3h0m0s",
+        "on_timeout": "skip",
+        "options": {"merge": "squash"}
+      },
+      "result": {
+        "reviewers": [
+          {"name": "codex", "title": "Codex", "mode": "required", "rule": "reviewers"},
+          {"name": "coderabbit", "title": "CodeRabbit", "mode": "required", "rule": "reviewers-example-app"}
+        ],
+        "deadline": "3h0m0s",
+        "on_timeout": "skip",
+        "options": {"autofix": false, "merge": "squash", "keep_requests": false, "commands": true,
+                    "auto_report": false, "auto_cleanup": false}
+      },
+      "other_rules": ["docs-only"],
+      "read": {"at": "2026-12-23T00:01:07Z", "archived": false},
+      "suggestions": ["codzee"]
+    }
+  ],
+  "owners": [{"repo": "example/*", "own": {"options": {}}, "repositories": 34}],
+  "removed": [{"repo": "example/old", "reason": "archived"}],
+  "filters": {"skip_authors": ["dependabot[bot]"], "skip_labels": [], "skip_marker": "<!-- crq:skip-autoreview -->"},
+  "rules": [
+    {"rule": {"id": "docs-only", "scope": {"repo": "example/app", "label": "docs"},
+              "reviewers": {"coderabbit": {"mode": "off"}}}, "open": 1}
+  ],
+  "reviewers": [
+    {
+      "name": "coderabbit",
+      "title": "CodeRabbit",
+      "login": "coderabbitai[bot]",
+      "asked_by": "comment",
+      "command": "@coderabbitai review",
+      "slots": 1,
+      "interval": "1m30s",
+      "cleanup": "keep",
+      "state": "limited",
+      "until": "2026-12-23T00:19:00Z",
+      "usual": {"median_seconds": 360, "slow_seconds": 720, "samples": 41},
+      "required_in": 6,
+      "optional_in": 24,
+      "last_answer": {"at": "2026-12-22T23:31:00Z", "key": "example/site#44"},
+      "accounts": [{"owner": "example", "out": false}],
+      "about": {"pitch": "…", "cost": "Free for public repositories …", "suited_to": "…", "checked": "2026-12-01",
+                "site": "https://coderabbit.ai", "docs": "https://docs.coderabbit.ai", "setup": ["Install the GitHub app …"]}
+    }
+  ]
+}
+```
+
+- `own` holds only what was set for that repository itself. What it does not
+  name comes from everywhere. `only: true` makes its list of reviewers the
+  whole list, instead of changes to the one for everywhere.
+- `result` is what applies now to a pull request that no narrower rule covers.
+  `other_rules` names those narrower ones.
+- `deadline` is how long a reviewer has. `"0s"` is no limit. Left out it is
+  30 minutes in `result`, and "as everywhere" in `own`.
+- `merge` is `""` (people merge), `merge`, `squash` or `rebase`.
+- `asked_by` is `comment`, `itself` (it cannot be asked), or `worker` (a local
+  model through `crq review`).
+- `required_in` and `optional_in` count repositories, `open` pull requests.
+- `estimate_cents` is there when somebody set a price for it.
+
+## `GET /api/timeline?minutes=60&ahead=45`
+
+```json
+{
+  "now": "2026-12-23T00:04:00Z",
+  "from": "2026-12-22T23:04:00Z",
+  "to": "2026-12-23T00:49:00Z",
+  "reviewers": [
+    {
+      "name": "coderabbit",
+      "title": "CodeRabbit",
+      "slots": 1,
+      "requests": [
+        {"key": "example/site#44", "title": "Keep panes on reload", "commit": "77aa…",
+         "start": "2026-12-22T23:25:00Z", "end": "2026-12-22T23:31:00Z", "state": "clean"},
+        {"key": "example/tool#201", "title": "Probe HLS variants", "commit": "0c4f…",
+         "start": "2026-12-23T00:02:00Z", "state": "running", "expected": "2026-12-23T00:08:00Z"}
+      ],
+      "blocked": [{"from": "2026-12-22T23:31:00Z", "to": "2026-12-23T00:02:00Z"}],
+      "planned": [
+        {"key": "example/app#1861", "title": "Support a second remote",
+         "start": "2026-12-23T00:19:00Z", "end": "2026-12-23T00:25:00Z"}
+      ]
+    }
+  ],
+  "agents": [
+    {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
+     "name": "Claude", "machine": "omarchy", "runner": "manual", "start": "2026-12-22T23:52:00Z"}
+  ]
+}
+```
+
+- `minutes` is 1 to 1440 and `ahead` 0 to 720. A span that began before `from`
+  keeps its real start.
+- `blocked` is when crq could not ask it: its allowance, its pacing, or every
+  slot taken.
+- `planned` is in the order they are asked. It assumes that everything takes the
+  median. One without `end` is for a reviewer that has none, and one without
+  `start` waits for something nobody can predict.
+- `agents` has the latest claim of each pull request. One without `end` still
+  goes on.
+
+## `GET /api/activity?limit=50&before=SEQ&key=…&repo=…`
+
+```json
+{
+  "items": [
+    {"seq": 41870, "at": "2026-12-23T00:03:11Z", "kind": "asked", "key": "example/queue#127",
+     "title": "Read a new pull request at once", "who": "codex", "text": "Asked Codex"},
+    {"seq": 41866, "at": "2026-12-23T00:01:59Z", "kind": "answered", "level": "ok",
+     "key": "example/queue#135", "title": "Manage the queue from another machine",
+     "who": "codex", "text": "Codex found nothing"}
+  ],
+  "next": 41790
+}
+```
+
+- Newest first. Pass `next` as `before` for the page after it. Without `next`
+  there is no more.
+- `limit` is 1 to 200.
+- `kind`: `opened`, `pushed`, `asked`, `ask_failed`, `answered`, `limited`,
+  `account_out`, `account_back`, `claimed`, `fixed`, `claim_ended`, `paused`,
+  `resumed`, `prioritized`, `dismissed`, `merged`, `merge_failed`, `closed`,
+  `settings`.
+- `level` is `ok`, `warn` or `bad`, and left out when it is neither good nor bad.
+
+## `GET /api/system`
+
+```json
+{
+  "now": "2026-12-23T00:04:00Z",
+  "version": "3.0.0",
+  "host": "omarchy",
+  "started": "2026-12-22T20:15:00Z",
+  "checks": [
+    {"id": "github_login", "label": "GitHub", "state": "ok", "detail": "signed in as alex"},
+    {"id": "fixer", "label": "Fixer", "state": "warn", "detail": "no fixer runs on this machine",
+     "fix": ["crq fixer --fleet ~/.config/crq/fixer-fleet.json"]}
+  ],
+  "github": {
+    "allowances": [{"name": "core", "limit": 5000, "remaining": 3871, "resets": "2026-12-23T00:41:00Z"}],
+    "paused_until": "2026-12-23T00:20:00Z",
+    "requests": {"window": "1h0m0s", "total": 902,
+                 "by_caller": [{"name": "crq@omarchy", "count": 611}],
+                 "by_endpoint": [{"name": "graphql", "count": 540}]},
+    "reads": {"next_sweep": "2026-12-23T00:06:00Z", "waiting": 2,
+              "failed": [{"key": "example/site#44", "reason": "read timed out"}]}
+  },
+  "journal": {"path": "/home/me/.local/state/crq/journal", "bytes": 6487190, "revision": 41872, "limit_bytes": 8388608},
+  "machines": [
+    {"name": "omarchy", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
+    {"name": "laptop", "roles": ["agents"], "here": false, "seen": "2026-12-22T23:58:31Z"}
+  ],
+  "tools": [
+    {"name": "gh", "purpose": "signs in to GitHub", "required": true, "found": true, "path": "/usr/bin/gh", "version": "2.94.0"},
+    {"name": "coderabbit", "purpose": "checks a change before a push", "required": false, "found": false,
+     "fix": ["curl -fsSL https://cli.coderabbit.ai/install.sh | sh"]}
+  ],
+  "fixer": {"running": false, "repositories": ["example/queue"]},
+  "sessions": [
+    {"key": "example/panel#115", "receipt": 402, "machine": "omarchy", "runner": "codex",
+     "phase": "running", "since": "2026-12-22T23:33:00Z", "log": true}
+  ]
+}
+```
+
+`GET /api/system/log/{receipt}` is the end of one fix session's log:
+
+```json
+{"text": "…", "bytes": 48211, "truncated": true}
+```
+
+## `GET /api/discover?owner=NAME`
+
+Repositories on GitHub that crq could review, for adding one.
+
+```json
+{"repositories": [{"repo": "example/new", "private": false, "archived": false, "fork": false,
+                   "open": 2, "pushed": "2026-12-22T18:00:00Z", "language": "Go", "state": "new"}],
+ "truncated": false}
+```
+
+`state` is `new`, `reviewed` or `removed`.
+
+## `GET /api/events`
+
+A stream of server-sent events. One comes when it is opened, and one after every
+change:
+
+```text
+event: change
+data: {"revision": 41873, "settings_revision": 41020}
+```
+
+It says that something changed and not what. Read the page's own route again,
+at most once a second. When it reconnects, compare `revision`. Some answers also
+change with the clock alone, so read again when the time in a `next` has come.
+
+## Writes
+
+Every write is sent to `/api/dashboard/…` with
+
+```text
+Origin: <the scheme and host of this page, which a browser adds itself>
+Content-Type: application/json
+X-CRQ-Dashboard: 1
+```
+
+All three are required, and the host has to be one this server is known by.
+There is no token. The rest of the path is a route of the
+[commands](v3.md), so a page and a command do the same thing.
+
+A write about one pull request takes `repo`, `pr` and `head`. With `head`, it is
+refused when there is a newer commit than the one on the screen.
+
+### Pause and resume
+
+```http
+POST /api/dashboard/hold
+{"repo": "example/site", "pr": 44, "head": "77aa…", "reason": "waiting for the design"}
+{"repo": "example/site", "pr": 44, "release": true}
+
+200 {"accepted": true}
+```
+
+### Move to the front
+
+```http
+POST /api/dashboard/prioritize
+{"repo": "example/site", "pr": 44, "head": "77aa…"}
+
+200 {"accepted": true}
+```
+
+### Ask one reviewer
+
+```http
+POST /api/dashboard/ask
+{"repo": "example/site", "pr": 44, "head": "77aa…", "reviewer": "codex"}
+
+200 {"accepted": true}
+```
+
+It is asked when its turn comes, not at once.
+
+### Go on without a reviewer
+
+```http
+POST /api/dashboard/without
+{"repo": "example/site", "pr": 44, "reviewer": "coderabbit"}
+{"repo": "example/site", "pr": 44, "reviewer": "coderabbit", "undo": true}
+
+200 {"accepted": true, "rule": "without-example-site-44"}
+```
+
+This is a rule for this one pull request. It also applies to its later commits.
+The last required reviewer cannot be left out this way.
+
+### Dismiss findings
+
+```http
+POST /api/dashboard/dismiss
+{"repo": "example/site", "pr": 44, "head": "77aa…", "findings": ["PRRT_kwDOA1"], "reason": "covered by a test"}
+
+POST /api/dashboard/threads
+{"repo": "example/site", "pr": 44, "threads": ["PRRT_kwDOA1"], "do": "resolve"}
+{"repo": "example/site", "pr": 44, "threads": ["PRRT_kwDOA1"], "do": "decline", "reason": "…", "keep_open": false}
+
+200 {"accepted": true}
+```
+
+`dismiss` only tells crq. `threads` writes on GitHub, and `decline` posts the
+reason there.
+
+### Merge
+
+```http
+POST /api/dashboard/merge
+{"pulls": [{"repo": "example/site", "pr": 44, "head": "77aa…"}], "method": "squash"}
+
+200 {"results": [{"key": "example/site#44", "result": "merged", "text": "Merged with squash."}]}
+```
+
+They are merged one after the other. Each is read from GitHub and checked again
+first, and a refusal does not stop the next one. Without `method` each repository's
+own is used, and one that has none is refused. `result` is `merged`, `accepted`
+(GitHub is merging it), `refused`, or `unknown` (sent, but no answer came. crq
+finds out and does not send it again).
+
+### Start a fix
+
+```http
+POST /api/dashboard/fix
+{"repo": "example/site", "pr": 44, "head": "77aa…"}
+
+200 {"accepted": true, "receipt": 412}
+409 {"error": "No fixer runs on omarchy.", "code": "no_runner",
+     "command": "crq next example/site 44", "prompt": "Fix the findings on …"}
+```
+
+### Give up a claim
+
+```http
+POST /api/dashboard/release
+{"repo": "example/site", "pr": 44, "receipt": 398, "reason": "that session is gone"}
+
+200 {"accepted": true}
+```
+
+Only for a claim that ran out.
+
+### Read it again
+
+```http
+POST /api/dashboard/refresh?repo=example/site&pr=44
+{}
+
+200 {"…": "the decision, as from crq why"}
+```
+
+### Settings
+
+A page saves a list of changes. They are recorded together or not at all.
+
+```http
+POST /api/dashboard/settings?revision=41020
+{"changes": [
+  {"repo": {"repo": "*", "auto_report": true}},
+  {"repo": {"repo": "example/site", "merge": "squash", "inherit": ["autofix"]}},
+  {"repo": {"repo": "example/old", "removed": true, "reason": "archived"}},
+  {"reviewers": {"reviewers": {"codex": {"mode": "required"}}, "deadline": "12h0m0s"}},
+  {"reviewers": {"repo": "example/site", "reviewers": {"greptile": {"mode": "off"}}, "only": false}},
+  {"clear_reviewers": "example/tool"},
+  {"rule": {"id": "docs-only", "scope": {"label": "docs"}, "reviewers": {"coderabbit": {"mode": "off"}}}},
+  {"remove_rule": "old-rule"},
+  {"reviewer": {"name": "coderabbit", "slots": 2}},
+  {"filters": {"skip_authors": ["dependabot[bot]"], "skip_labels": [], "skip_marker": "<!-- skip -->"}},
+  {"account": {"reviewer": "greptile", "owner": "example", "out": true, "reason": "no credits"}}
+]}
+
+200 {"accepted": true, "revision": 41901}
+```
+
+- `revision` is the one from `GET /api/settings`. If settings changed since, the
+  answer is 409 with the code `changed`, and nothing is recorded.
+- In `repo`, `*` is everywhere, `owner/*` covers every repository of an owner,
+  and a name that is not known yet adds that repository. Only the options that
+  are named change. `inherit` removes the repository's own value of an option.
+- `reviewers` replaces the list of that place, its `deadline` and its
+  `on_timeout`.
+
+### What a change would do
+
+```http
+POST /api/dashboard/settings/preview?revision=41020
+{"changes": ["…"]}
+
+200 {
+  "repositories": ["example/site"],
+  "pulls": 4,
+  "asked": [{"reviewer": "greptile", "title": "Greptile", "pulls": 4}],
+  "stop_waiting": 2,
+  "start_waiting": 0,
+  "text": "1 repository changes. Greptile will be asked about 4 open pull requests. 2 pull requests stop waiting for a reviewer."
+}
+```
+
+It records nothing. A change that would be refused is refused here with the same
+sentence.
+
+## Errors
+
+Status | `code` | What to do
+--- | --- | ---
+400 | | The request or the change makes no sense. Show the sentence.
+403 | `not_allowed` | The headers above are missing, or the host is not known.
+404 | `unknown` | crq does not know that pull request or repository.
+409 | `changed` | Settings changed meanwhile. Read them again.
+409 | `moved` | There is a newer commit. Read the pull request again.
+409 | `sending` | A request is on its way right now. Try again in a moment.
+409 | `not_now` | The action is no longer possible. The sentence says why.
+409 | `no_runner` | See [Start a fix](#start-a-fix).
+503 | `github` | GitHub could not be read, so nothing was done.

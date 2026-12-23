@@ -59,6 +59,8 @@ type Decision struct {
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
 	AutoMerge         string            `json:"auto_merge,omitempty"`   // supplied by the live writer
+	Whose             *Turn             `json:"whose_turn,omitempty"`   // supplied by the live writer
+	Blame             Blame             `json:"-"`                      // why a person has to act
 	ProposalBlocked   string            `json:"proposal_blocked,omitempty"`
 	Reason            string            `json:"reason"`
 	StartedAt         time.Time         `json:"started_at,omitzero"`
@@ -84,6 +86,10 @@ type Decision struct {
 	RestackOnto       *Target           `json:"restack_onto,omitempty"`
 	StackPlan         *StackPlan        `json:"stack_plan,omitempty"`
 }
+
+// Blame is the cause of a decision only a person can move on from: a reviewer
+// and what is wrong with it, or one of the other reasons in Turn.Code.
+type Blame struct{ Reviewer, Code string }
 
 type Budget struct {
 	Rule       string `json:"rule"`
@@ -230,7 +236,7 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 	// the same stage still needs. Dispatch uses reviewDecision directly.
 	for _, r := range d.Reviewers {
 		if r.Status == "stalled" {
-			d.Action, d.Reason = "blocked", r.Name+" has not acknowledged either request, inspect the outstanding review"
+			d.Action, d.Reason, d.Blame = "blocked", r.Name+" has not acknowledged either request, inspect the outstanding review", Blame{Reviewer: r.Name}
 			break
 		}
 	}
@@ -452,6 +458,15 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 			}
 		}
 	}
+	blame := func(guilty func(ReviewerStatus) bool) bool {
+		i := slices.IndexFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Mode == "required" && guilty(r) })
+		if i >= 0 {
+			d.Blame.Reviewer = d.Reviewers[i].Name
+		}
+		return i >= 0
+	}
+	cannot := func(r ReviewerStatus) bool { return r.Status == "unavailable" || r.Status == "budget" }
+	late := func(r ReviewerStatus) bool { return r.Status == "timed_out" }
 	switch {
 	case j.Unverified:
 		d.Action, d.Reason = "wait", "waiting for a complete GitHub observation"
@@ -471,24 +486,31 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	case len(d.Findings) > 0:
 		d.Action, d.Reason = "fix", "unresolved reviewer findings"
 	case r.repeatedDismissal:
-		d.Action, d.Reason = "blocked", "confirmation findings were dismissed again, push a new head or request a ruling"
+		d.Action, d.Reason, d.Blame.Code = "blocked", "confirmation findings were dismissed again, push a new head or request a ruling", "disputed_findings"
 	case p.Behind:
 		d.Action, d.Reason = "fix", "branch is behind its base"
 		if onto := d.RestackOnto; onto != nil {
 			d.Reason = "restack onto " + onto.Key() + "@" + onto.Head
 		}
 	case !required:
-		d.Action, d.Reason = "blocked", "no required reviewer selected"
+		d.Action, d.Reason, d.Blame.Code = "blocked", "no required reviewer selected", "no_reviewer"
 	case refused:
 		d.Action, d.Reason = "blocked", "a mandatory reviewer is unavailable or over budget"
+		blame(func(r ReviewerStatus) bool { return r.MustAnswer && r.Account == nil && cannot(r) })
 	case hard && !owed: // one reviewer's window says nothing about another's
 		d.Action, d.Reason = "blocked", "a mandatory reviewer missed the deadline"
+		if !blame(func(r ReviewerStatus) bool { return r.MustAnswer && late(r) }) {
+			blame(late) // its stage never cleared, so the mandatory one was not asked
+		}
 	case outBlocked != "" && denied:
 		d.Action, d.Reason = "blocked", "a required reviewer's account is out"+outBlocked
+		blame(func(r ReviewerStatus) bool { return r.Account != nil })
 	case expired && !owed:
 		d.Action, d.Reason = "advance", "deadline elapsed with missing reviews"
+		blame(late)
 	case denied:
 		d.Action, d.Reason = "blocked", "a required reviewer is unavailable or over budget"
+		blame(cannot)
 	case ready && pending:
 		d.Action, d.Reason = "review", "reviewer ready for handoff"
 	case pending:
@@ -496,6 +518,7 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 	case len(waived) > 0 && !answeredGate:
 		// The other gates were skipped at their deadline. A waiver must not
 		// add up to a head nobody reviewed.
+		d.Blame.Code = "reviewer_unavailable"
 		d.Action, d.Reason = "blocked", "no required reviewer answered, and "+strings.Join(waived, ", ")+" is waived while its account is out"
 	case p.Merge == "ready":
 		d.Action, d.Reason = "done", "required reviews complete and merge gate passed"

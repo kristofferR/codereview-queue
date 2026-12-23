@@ -176,7 +176,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 					return reportBlocked("checkout changed during verification, rerun next")
 				}
 			}
-			v, err = agentRequest[agentView](ctx, link, "/api/agent", &intent)
+			v, err = agentRequest[agentView](ctx, link, "/api/agent?"+url.Values{"machine": {local.machine}, "agent": {local.agent}}.Encode(), &intent)
 			if err != nil {
 				return err
 			}

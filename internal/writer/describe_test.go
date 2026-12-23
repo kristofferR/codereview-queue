@@ -44,7 +44,7 @@ func TestDescribeCurrentCommit(t *testing.T) {
 	if _, err := describe(worker, "--model", "gpt-6-astra", "--effort", "low"); err != nil || calls != 1 {
 		t.Fatal(err)
 	}
-	if s := cli(t, dir, "summary", "o/r", "1"); !strings.HasPrefix(s, "> [!NOTE]\n> 🤖 **GPT-6-Astra responding on behalf of Kristoffer**") || !strings.Contains(s, "**After:** It has content.") {
+	if s := cli(t, dir, "summary", "o/r", "1"); !strings.HasPrefix(s, "> [!NOTE]\n> 🤖 **GPT-6-Astra wrote the description of this change**") || !strings.Contains(s, "**After:** It has content.") {
 		t.Fatalf("description missing from the report:\n%s", s)
 	}
 	args[5] = strings.Repeat("0", 40)

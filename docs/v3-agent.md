@@ -111,7 +111,7 @@ A reviewer whose account is out of credits, at its usage limit or unable to
 bill shows `waived` and drops out of `pending` for as long as the account is
 out. Its `account` object names the account, since when, the notice that
 said so and the restore command, for example
-`crq reviewers restore greptile --account kristofferr`. Report it; do not
+`crq reviewers restore greptile --account example`. Report it; do not
 post its trigger to test whether it is back. If the repository waits for it,
 or it is the last required reviewer, it shows `unavailable` and the action is
 `blocked` until someone restores the account. A reviewer crq cannot ask shows

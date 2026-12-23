@@ -49,7 +49,7 @@ func TestSummarySuggestedChecks(t *testing.T) {
 	p := v3.Pull{Target: target, Merge: "ready", ChangedPaths: []string{"private/source"}, Checks: []v3.Check{{Name: "Layout", AppSlug: "github-actions", State: "pass"}}}
 	p.Checks = append(p.Checks, v3.Check{Name: "Smoke", AppSlug: "github-actions", State: "pass", PassReason: "skipped"})
 	record(t, s, v3.Event{Version: 14, Pull: &p})
-	got, err := Summary(s, target.Repo, target.PR, s.Now)
+	got, err := Summary(s, target.Repo, target.PR, s.Now, "")
 	if err != nil || !strings.Contains(got, "Checks on this commit · 1 passed, 1 skipped") || !strings.Contains(got, "Smoke, skipped") ||
 		!strings.Contains(got, "1 suggested check for these files did not run here") || strings.Contains(got, "private") || strings.Contains(got, "ui") {
 		t.Fatalf("wrong check advice, %v:\n%s", err, got)
@@ -71,7 +71,7 @@ func TestReportShowsStateFindingsAndHistory(t *testing.T) {
 			t.Fatal(err)
 		}
 		at = at.Add(time.Hour)
-		body, err := Summary(s, p.Repo, p.PR, at)
+		body, err := Summary(s, p.Repo, p.PR, at, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,7 +157,7 @@ func TestSameLineMeansTheSameProblemOnlyOnOneCommit(t *testing.T) {
 func TestReportFollowsAPullRequestToTheEnd(t *testing.T) {
 	s := fixture(t)
 	live := Snapshot{Target: target, Actor: "owner", Complete: true, Verified: true, Comments: []Comment{{ID: 5, Author: "owner", Owner: true}}}
-	live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now)
+	live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now, "")
 	for _, test := range []struct {
 		pull v3.Pull
 		edit func(*Snapshot)
@@ -176,7 +176,7 @@ func TestReportFollowsAPullRequestToTheEnd(t *testing.T) {
 		if err != nil || p.Action != Update || p.SummaryID != 5 || !strings.Contains(p.Body, test.want) || strings.Contains(p.Body, "private text") {
 			t.Errorf("want %q, got %s, %v", test.want, p.Action, err)
 		}
-		if view, err := View(s, target.Repo, target.PR, s.Now); err != nil || p.View != view {
+		if view, err := View(s, target.Repo, target.PR, s.Now, ""); err != nil || p.View != view {
 			t.Error("the plan and the journal disagree about the view", err)
 		}
 		now.Comments = nil
@@ -223,7 +223,7 @@ func TestReportExplainsMissingReviewers(t *testing.T) {
 		s := fixture(t)
 		d, err := s.Why(target.Repo, target.PR, time.Now())
 		test.edit(&d)
-		body := preview(s, d)
+		body := preview(s, d, "")
 		if err != nil || !strings.Contains(body, test.want) || strings.Contains(body, "private text") {
 			t.Errorf("want %q, %v, in\n%s", test.want, err, body)
 		}
@@ -346,7 +346,7 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 		record(t, s, v3.Event{Pull: &v3.Pull{Target: live.Target, Merge: "ready"}, Snapshot: true, Reviews: []v3.Review{r}})
 		live.Comments = append(live.Comments, Comment{ID: r.CommentID, Author: "two[bot]", Body: r.Body})
 	}
-	body, err := Summary(s, live.Repo, live.PR, s.Now)
+	body, err := Summary(s, live.Repo, live.PR, s.Now, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestPlanPreservesCurrentReviewEvidence(t *testing.T) {
 	prior := v3.Witness{Head: live.Head, Observed: s.Now}
 	live.Head = "abcd12345"
 	record(t, s, v3.Event{Snapshot: true, Pull: &v3.Pull{Target: live.Target, Merge: "ready", Prior: map[string]v3.Witness{"two": prior}}})
-	live.Comments[2].Body, err = Summary(s, live.Repo, live.PR, s.Now)
+	live.Comments[2].Body, err = Summary(s, live.Repo, live.PR, s.Now, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestKeepCommentsWithOpenOrOversizedEvidence(t *testing.T) {
 			r.Body, r.Findings, r.Result = strings.Repeat("🧪", 20_000), nil, "clean"
 		}
 		record(t, s, v3.Event{Review: &r})
-		body, err := Summary(s, target.Repo, target.PR, s.Now)
+		body, err := Summary(s, target.Repo, target.PR, s.Now, "")
 		if err != nil || strings.Contains(body, "<pre>") {
 			t.Fatalf("oversized %t: archived a comment that has to stay, %v", oversized, err)
 		}
@@ -448,7 +448,7 @@ func TestArchiveOutlivesItsEvidenceWithinTheLimit(t *testing.T) {
 		record(t, s, v3.Event{Review: &r})
 		live.Comments = append(live.Comments, Comment{ID: r.CommentID, Author: "one[bot]", Body: r.Body})
 		if live.Comments[0].Body == "" {
-			live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now)
+			live.Comments[0].Body, _ = Summary(s, target.Repo, target.PR, s.Now, "")
 		}
 		p, err := Plan(s, live, s.Now)
 		if err != nil || len(p.Body) > bodyLimit || !utf8.ValidString(p.Body) || strings.Contains(p.Body, "@") {
@@ -480,9 +480,17 @@ func TestModelTextOpensWithItsAttribution(t *testing.T) {
 	}
 	record(t, s, v3.Event{Version: v3.JournalVersion, ChangeText: &v3.ChangeText{Target: target, Model: "GPT-6-Astra", Before: "It called @team.", After: "It stays <b>quiet</b>.", Points: []string{"See #12."}, Seen: 2, Files: 3}})
 	p, err := Plan(s, live, s.Now)
-	if err != nil || !strings.HasPrefix(p.Body, "> [!NOTE]\n> 🤖 **GPT-6-Astra responding on behalf of Kristoffer**\n\n"+marker) || p.View == plain.View {
+	if err != nil || !strings.HasPrefix(p.Body, "> [!NOTE]\n> 🤖 **GPT-6-Astra wrote the description of this change**\n\n"+marker) || p.View == plain.View {
 		t.Fatalf("model text without attribution, %v:\n%.300s", err, p.Body)
+	}	// The person in the settings is named in the same place, and nothing else
+	// about the plan depends on it.
+	named := live
+	named.Behalf = "Alex"
+	view, _ := View(s, live.Repo, live.PR, s.Now, "Alex")
+	if q, err := Plan(s, named, s.Now); err != nil || !strings.HasPrefix(q.Body, "> [!NOTE]\n> 🤖 **GPT-6-Astra responding on behalf of Alex**\n\n"+marker) || q.View != view || q.View == p.View {
+		t.Fatalf("%v\n%s", err, q.Body)
 	}
+
 	const want = summary.Described + "\n\n**Before:** It called &#64;\u200bteam.\n\n**After:** It stays &#60;b&#62;quiet&#60;/b&#62;.\n\n- See &#35;\u200b12.\n\nIt saw the diff of 2 of 3 changed files.\n\nCompared with `main`"
 	if !strings.Contains(p.Body, want) {
 		t.Fatalf("missing %q in\n%s", want, p.Body)
@@ -534,7 +542,7 @@ func TestSecondLookReplacesTheFirstAnswer(t *testing.T) {
 	}
 	see("findings", false, "1")
 	see("findings", true, "1")
-	body, _ := Summary(s, next.Repo, next.PR, s.Now)
+	body, _ := Summary(s, next.Repo, next.PR, s.Now, "")
 	if !strings.Contains(body, "One | ⏳ Not asked yet | –") {
 		t.Fatalf("the dismissed review still speaks for the commit:\n%s", body)
 	}
@@ -542,7 +550,7 @@ func TestSecondLookReplacesTheFirstAnswer(t *testing.T) {
 	late := v3.Review{Request: v3.Request{Target: next, Reviewer: "one"}, Result: "clean", CheckID: "CR_1", CheckStartedAt: s.Now.Add(-time.Hour),
 		Observed: s.Now.Add(time.Millisecond), URL: link + "1"}
 	see("clean", true, "2", late)
-	if body, _ = Summary(s, next.Repo, next.PR, s.Now); !strings.Contains(body, "One | ✅ No findings | [") || !strings.Contains(body, link+"2)") || strings.Contains(body, link+"1)") {
+	if body, _ = Summary(s, next.Repo, next.PR, s.Now, ""); !strings.Contains(body, "One | ✅ No findings | [") || !strings.Contains(body, link+"2)") || strings.Contains(body, link+"1)") {
 		t.Fatalf("the second look is not linked:\n%s", body)
 	}
 }

@@ -16,6 +16,7 @@ import (
 )
 
 type reportPace struct {
+	behalf string // the person a report names beside a model, or nobody
 	// A comment changes at most this often. Editing is silent on GitHub, but
 	// each edit costs a read of the PR's comments and a write.
 	interval time.Duration
@@ -88,7 +89,7 @@ func (k *reportKeeper) next(s *v3.State, now time.Time) *reportJob {
 			continue
 		}
 		var err error
-		if job.view, err = report.View(s, p.Repo, p.PR, now); err != nil {
+		if job.view, err = report.View(s, p.Repo, p.PR, now, k.behalf); err != nil {
 			continue
 		}
 		done = done && last.Grant.View == job.view

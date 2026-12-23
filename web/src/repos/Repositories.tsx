@@ -165,7 +165,10 @@ export function Repositories() {
 
 const inUse = (draft: Draft, settings: Settings, name: string) =>
   selected(draft, EVERYWHERE, name).mode !== "off" ||
-  settings.repositories.some((r) => selected(draft, r.repo, name).mode !== "off");
+  settings.repositories.some(
+    ({ repo, result: { reviewers } }) =>
+      selected(draft, repo, name).mode !== "off" || reviewers.some((r) => r.name === name),
+  );
 
 const next = <T,>(all: readonly T[], now: T) => all[(all.indexOf(now) + 1) % all.length];
 const MODE_ORDER: Mode[] = ["required", "optional", "off"];

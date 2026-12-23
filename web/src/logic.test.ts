@@ -132,6 +132,10 @@ describe("the queue", () => {
     ];
     expect(mainAction(pull({ turn: "you", actions }))?.id).toBe("merge");
     expect(mainAction(pull({ turn: "nobody", actions }))?.id).toBe("fix");
+    // Ready, and crq is reading it again: no way around a reviewer that has answered.
+    const without = [{ id: "without", reviewer: "a" }];
+    const ready = pull({ turn: "you", reason_code: "ready_to_merge", actions: without });
+    expect(mainAction(ready)).toBeUndefined();
     expect(mainAction(pull({ turn: "nobody", actions: [] }))).toBeUndefined();
     const waiting = {
       name: "a",

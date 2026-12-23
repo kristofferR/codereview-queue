@@ -44,9 +44,16 @@ export function System() {
           <Row
             name="Allowance"
             lamp={
-              github.paused_until ? "out" : hour.remaining < hour.limit / 10 ? "limited" : "ready"
+              !github.allowances.length && !github.paused_until
+                ? "unused"
+                : github.paused_until
+                  ? "out"
+                  : hour.remaining < hour.limit / 10
+                    ? "limited"
+                    : "ready"
             }
           >
+            {!github.allowances.length && <Mute>Not known yet.</Mute>}
             {github.paused_until && <b>Paused until {clock(github.paused_until, now)}. </b>}
             {github.allowances
               .map(

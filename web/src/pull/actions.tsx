@@ -43,6 +43,8 @@ export function mainAction(pull: Pull): Action | undefined {
     case "nobody":
       return find(pull, "release") ?? find(pull, "fix");
     case "you":
+      // Everybody it needs has answered, so nothing else is of use.
+      if (pull.reason_code === "ready_to_merge") return find(pull, "merge");
       return (
         find(pull, "merge") ??
         find(pull, "resume") ??

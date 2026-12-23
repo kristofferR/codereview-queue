@@ -245,7 +245,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 }
 
 function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) {
-  const { settings, draft, edit } = useEditing();
+  const { settings, saved, draft, edit } = useEditing();
   const over = ruled(settings, at, r.name);
   const s = selected(draft, at, r.name);
   if (over)
@@ -266,9 +266,7 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
       <Select
         aria-label={r.title}
         value={s.mode}
-        onChange={(event) =>
-          edit(pickMode(settings, draft, at, r.name, event.target.value as Mode))
-        }
+        onChange={(event) => edit(pickMode(saved, draft, at, r.name, event.target.value as Mode))}
       >
         {MODES.map(([value, words]) => (
           <option key={value} value={value}>

@@ -59,9 +59,10 @@ type Click = { at: string } & (
 const list = (from: Settings, ...clicks: Click[]) =>
   clicks.reduce<Unsaved>((unsaved, click) => {
     const { at } = click;
-    const draft = draftOf(from, unsaved);
+    const saved = base(from);
+    const draft = draftOf(saved, unsaved);
     const edit = () => {
-      if ("mode" in click) return pickMode(from, draft, at, click.reviewer, click.mode);
+      if ("mode" in click) return pickMode(saved, draft, at, click.reviewer, click.mode);
       if ("flag" in click) return pickFlag(draft, at, click.reviewer, click.flag, click.on);
       if ("time" in click) return pickTime(at, click.time);
       if ("follow" in click)
@@ -69,15 +70,15 @@ const list = (from: Settings, ...clicks: Click[]) =>
       if (click.value === undefined) return followOption(at, click.option);
       return pickOption(draft, at, click.option, click.value);
     };
-    return compact(from, add(unsaved, edit()));
+    return compact(saved, add(unsaved, edit()));
   }, {});
-const edit = (from: Settings, ...clicks: Click[]) => draftOf(from, list(from, ...clicks));
+const edit = (from: Settings, ...clicks: Click[]) => draftOf(base(from), list(from, ...clicks));
 
 const plain = settings([row("o/app", {})]);
 
 describe("unsaved settings", () => {
   it("writes nothing until something is different", () => {
-    expect(changes(plain, base(plain))).toEqual([]);
+    expect(changes(base(plain), base(plain))).toEqual([]);
     const back = edit(
       plain,
       { at: "o/app", reviewer: "greptile", mode: "required" },
@@ -85,7 +86,7 @@ describe("unsaved settings", () => {
       { at: "o/app", option: "merge", value: "squash" },
       { at: "o/app", option: "merge", value: "" },
     );
-    expect(changes(plain, back)).toEqual([]);
+    expect(changes(base(plain), back)).toEqual([]);
   });
 
   it("writes only what a repository does differently", () => {
@@ -95,7 +96,7 @@ describe("unsaved settings", () => {
       { at: "o/app", option: "auto_report", value: true },
       { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } },
     );
-    expect(changes(plain, draft)).toEqual([
+    expect(changes(base(plain), draft)).toEqual([
       { repo: { repo: "o/app", auto_report: true } },
       {
         reviewers: {
@@ -118,7 +119,7 @@ describe("unsaved settings", () => {
         options: { merge: "squash", commands: false },
       }),
     ]);
-    expect(changes(from, edit(from, { at: "o/app", follow: "all" }))).toEqual([
+    expect(changes(base(from), edit(from, { at: "o/app", follow: "all" }))).toEqual([
       { repo: { repo: "o/app", inherit: ["merge", "commands"] } },
       { reviewers: { repo: "o/app" } },
     ]);
@@ -144,7 +145,7 @@ describe("unsaved settings", () => {
       }),
     ]);
     const draft = edit(from, { at: "o/own", follow: "differences" });
-    expect(changes(from, draft)).toEqual([
+    expect(changes(base(from), draft)).toEqual([
       {
         reviewers: {
           repo: "o/own",
@@ -178,13 +179,13 @@ describe("unsaved settings", () => {
     expect(result(base(from), "x/app").options.merge).toBe("");
     // Its own value may be the one for everywhere again.
     const draft = edit(from, { at: "o/app", option: "merge", value: "" });
-    expect(changes(from, draft)).toEqual([{ repo: { repo: "o/app", merge: "" } }]);
+    expect(changes(base(from), draft)).toEqual([{ repo: { repo: "o/app", merge: "" } }]);
   });
 
   it("applies the same edits to settings that somebody else changed", () => {
     const mine = list(plain, { at: "o/app", reviewer: "greptile", mode: "optional" });
     const theirs = settings([row("o/app", { reviewers: { coderabbit: must } })]);
-    expect(changes(theirs, draftOf(theirs, mine))).toEqual([
+    expect(changes(base(theirs), draftOf(base(theirs), mine))).toEqual([
       {
         reviewers: {
           repo: "o/app",
@@ -202,7 +203,7 @@ describe("unsaved settings", () => {
       { at: "o/app", option: "merge", value: undefined },
       { at: "o/app", option: "auto_report", value: true },
     );
-    expect(changes(from, draft)).toEqual([
+    expect(changes(base(from), draft)).toEqual([
       { repo: { repo: "o/app", inherit: ["merge"] } },
       { repo: { repo: "o/app", auto_report: true } },
     ]);
@@ -228,7 +229,7 @@ describe("unsaved settings", () => {
     const from = settings([
       row("o/own", { only: true, reviewers: { codex: later, coderabbit: blocks } }),
     ]);
-    expect(changes(from, edit(from, { at: "o/own", follow: "differences" }))).toEqual([
+    expect(changes(base(from), edit(from, { at: "o/own", follow: "differences" }))).toEqual([
       {
         reviewers: { repo: "o/own", only: false, reviewers: { codex: later, coderabbit: blocks } },
       },
@@ -241,7 +242,7 @@ describe("unsaved settings", () => {
     expect(result(base(from), "o/app").on_timeout).toBe("skip");
     expect(result(base(from), "o/own").on_timeout).toBeUndefined();
     expect(
-      changes(from, edit(from, { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } })),
+      changes(base(from), edit(from, { at: "o/app", time: { deadline: "3h0m0s", late: "skip" } })),
     ).toEqual([
       {
         reviewers: {
@@ -290,7 +291,7 @@ describe("unsaved settings", () => {
 
   it("gives up a time that is all a repository has of its own", () => {
     const from = settings([row("o/app", { deadline: "3h0m0s", on_timeout: "skip" })]);
-    expect(changes(from, edit(from, { at: "o/app", time: undefined }))).toEqual([
+    expect(changes(base(from), edit(from, { at: "o/app", time: undefined }))).toEqual([
       { reviewers: { repo: "o/app" } },
     ]);
   });
@@ -331,7 +332,7 @@ describe("unsaved settings", () => {
     const model = (at: string, value: string): Click => ({ at, option: "fix_model", value });
     // It followed its owner when it was picked, so it still does.
     const picked = edit(from, model("o/*", "one"), model("o/app", "one"), model("o/*", "two"));
-    expect(changes(from, picked)).toEqual([
+    expect(changes(base(from), picked)).toEqual([
       { repo: { repo: "o/*", fix_model: "two" } },
       { repo: { repo: "o/app", inherit: ["fix_model"] } },
     ]);
@@ -361,7 +362,7 @@ describe("unsaved settings", () => {
     from.everywhere = { only: true, reviewers: { codex: must }, options };
     const off = edit(from, { at: EVERYWHERE, reviewer: "codex", mode: "off" });
     // A whole list without anybody would be refused.
-    expect(changes(from, off)).toEqual([
+    expect(changes(base(from), off)).toEqual([
       { reviewers: { repo: "*", only: true, reviewers: { codex: { mode: "off" } } } },
     ]);
   });

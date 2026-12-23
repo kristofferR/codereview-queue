@@ -12,17 +12,17 @@ import {
   draftOf,
   type Edit,
   EVERYWHERE,
-  since,
+  onto,
   type Unsaved,
 } from "./draft";
 
 export type Editing = {
   settings: Settings;
+  /** What is saved, also what the page has not read again yet. */
+  saved: Draft;
   draft: Draft;
   pending: Change[];
   saving: boolean;
-  /** There is an edit that cannot be shown before the page has read what was saved. */
-  waiting: boolean;
   edit: (edit: Edit) => void;
   save: () => void;
   discard: () => void;
@@ -35,11 +35,18 @@ export function useEditing() {
 }
 
 /**
- * The unsaved work. It is kept outside the page, so it survives a look at
- * another one, but not a reload.
+ * The work on the settings, in layers on top of what was read: what is written
+ * but not read again yet, what is being written, and what is unsaved. It is
+ * kept outside the page, so it survives a look at another one, but not a reload.
  */
-type Store = { unsaved: Unsaved; saving: boolean; saved: number };
-let store: Store = { unsaved: {}, saving: false, saved: 0 };
+type Store = {
+  written: Unsaved;
+  sending?: Unsaved;
+  unsaved: Unsaved;
+  /** The revision that has what is written. */
+  revision: number;
+};
+let store: Store = { written: {}, unsaved: {}, revision: 0 };
 const listeners = new Set<() => void>();
 const keep = (next: Partial<Store>) => {
   store = { ...store, ...next };
@@ -54,30 +61,36 @@ const useStore = () =>
     () => store,
   );
 
-/** Until the page has read what it saved, an edit cannot be compared with that. */
-const behind = (settings: Settings) => store.saving || settings.revision < store.saved;
-
 export function useSettingsDraft(): Editing {
   const { data: settings } = useSuspenseQuery(queries.settings());
-  const { unsaved, saving, saved } = useStore();
-  const draft = useMemo(() => draftOf(settings, unsaved), [settings, unsaved]);
-  const pending = useMemo(() => changes(settings, draft), [settings, draft]);
+  const { written, sending, unsaved, revision } = useStore();
+  const saved = useMemo(
+    () => draftOf(base(settings), onto(written, sending ?? {})),
+    [settings, written, sending],
+  );
+  const draft = useMemo(() => draftOf(saved, unsaved), [saved, unsaved]);
+  const pending = useMemo(() => changes(saved, draft), [saved, draft]);
   const gone = useMemo(() => {
     const { places } = base(settings);
     return Object.keys(unsaved).find((at) => at !== EVERYWHERE && !places.has(at));
   }, [settings, unsaved]);
 
   useEffect(() => {
-    if (saving || !saved || settings.revision < saved) return;
-    keep({ saved: 0, unsaved: compact(settings, store.unsaved) });
-  }, [settings, saving, saved]);
+    if (!revision || settings.revision < revision) return;
+    keep({
+      written: {},
+      revision: 0,
+      // Somebody else may have changed it since.
+      unsaved: compact(draftOf(base(settings), store.sending ?? {}), store.unsaved),
+    });
+  }, [settings, revision]);
   useEffect(() => {
     if (!gone) return;
     const { [gone]: _, ...rest } = store.unsaved;
     keep({ unsaved: rest });
     complain(`${gone} was removed meanwhile, so your change there is gone too.`);
   }, [gone]);
-  const unsafe = Object.keys(unsaved).length > 0;
+  const unsafe = Object.keys(unsaved).length > 0 || !!sending;
   useEffect(() => {
     if (!unsafe) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -87,28 +100,26 @@ export function useSettingsDraft(): Editing {
 
   return {
     settings,
+    saved,
     draft,
     pending,
-    saving,
-    waiting: unsafe && settings.revision < saved,
-    save: () => void save(settings.revision, pending, unsaved),
-    edit: (edit) => {
-      const next = add(store.unsaved, edit);
-      keep({ unsaved: behind(settings) ? next : compact(settings, next) });
-    },
+    saving: !!sending,
+    save: () => void save(Math.max(settings.revision, revision), pending),
+    edit: (edit) => keep({ unsaved: compact(saved, add(store.unsaved, edit)) }),
     discard: () => keep({ unsaved: {} }),
   };
 }
 
-async function save(revision: number, list: Change[], sent: Unsaved) {
-  keep({ saving: true });
+async function save(from: number, list: Change[]) {
+  const sending = store.unsaved;
+  keep({ sending, unsaved: {} });
   try {
-    const saved = await saveChanges(revision, list);
-    // What was changed while it was being saved is still unsaved.
-    keep({ saving: false, saved: saved.revision, unsaved: since(store.unsaved, sent) });
-    saved.say("Saved.");
+    const { revision, say } = await saveChanges(from, list);
+    keep({ sending: undefined, written: onto(store.written, sending), revision });
+    say("Saved.");
   } catch (error) {
-    keep({ saving: false });
+    // Not written, so it is unsaved again, under what was picked meanwhile.
+    keep({ sending: undefined, unsaved: onto(sending, store.unsaved) });
     complain(error);
   }
 }
@@ -127,10 +138,7 @@ async function saveChanges(from: number, list: Change[]) {
     const seen = (client.getQueryData(settings)?.revision ?? 0) >= revision;
     return {
       revision,
-      say: (text: string) =>
-        say(
-          seen ? text : `${text} The page still has to read it, until then it shows the old one.`,
-        ),
+      say: (text: string) => say(seen ? text : `${text} The page could not read it again yet.`),
     };
   } catch (error) {
     await client.invalidateQueries({ queryKey: settings });

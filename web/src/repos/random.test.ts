@@ -90,8 +90,9 @@ it("shows and saves what was picked last, whatever came before", () => {
       rules: [],
       reviewers: [],
     };
+    const from = base(settings);
     let unsaved: Unsaved = {};
-    const draft = () => draftOf(settings, unsaved);
+    const draft = () => draftOf(from, unsaved);
     const see = (at: string, d = draft()) => {
       const { options, deadline, on_timeout } = result(d, at);
       const reviewers = at.endsWith("/*") ? [] : NAMES.map((name) => selected(d, at, name));
@@ -109,7 +110,7 @@ it("shows and saves what was picked last, whatever came before", () => {
       const about = () => `seed ${seed}: ${clicks.join(" ")}`;
       const click = (what: string, edit: Edit) => {
         clicks.push(`${at} ${what},`);
-        unsaved = compact(settings, add(unsaved, edit));
+        unsaved = compact(from, add(unsaved, edit));
       };
       if (kind === "model") {
         const model = pick(["base", "one", "two"]);
@@ -117,7 +118,7 @@ it("shows and saves what was picked last, whatever came before", () => {
         expect(see(at), about()).toEqual({ ...before, model });
       } else if (kind === "mode") {
         const mode = pick<Mode>(["required", "optional", "off"]);
-        click(`${reviewer} ${mode}`, pickMode(settings, draft(), at, reviewer, mode));
+        click(`${reviewer} ${mode}`, pickMode(from, draft(), at, reviewer, mode));
         expect(selected(draft(), at, reviewer).mode, about()).toBe(mode);
       } else if (kind === "flag") {
         // The page only shows this for one that is not off.
@@ -155,7 +156,7 @@ it("shows and saves what was picked last, whatever came before", () => {
       expect(others(), about()).toEqual(untouched);
     }
     // Saving it gives every place what the page showed.
-    const after = base(saved(settings, changes(settings, draft())));
+    const after = base(saved(settings, changes(from, draft())));
     for (const at of PLACES)
       expect(see(at, after), `seed ${seed}, saving ${at}: ${clicks.join(" ")}`).toEqual(see(at));
   }

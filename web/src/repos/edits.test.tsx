@@ -12,10 +12,12 @@ const options: Options = DEFAULTS;
 let saved: Settings;
 let finish: () => void;
 let reads = true;
+let refuse = false;
 const bodies: unknown[] = [];
 
 beforeEach(() => {
   reads = true;
+  refuse = false;
   bodies.length = 0;
   client.clear();
   saved = {
@@ -37,6 +39,7 @@ beforeEach(() => {
     await new Promise<void>((done) => {
       finish = done;
     });
+    if (refuse) return Response.json({ error: "no" }, { status: 409 });
     const { repo: _place, ...set } = changes[0].repo;
     saved = {
       ...saved,
@@ -85,7 +88,7 @@ it("keeps what is undone while it is being saved", async () => {
   expect(now.pending).toEqual([{ repo: { repo: "*", auto_report: false } }]);
 });
 
-it("keeps an undo until the page has read what it saved", async () => {
+it("goes on from what is saved, also before the page has read it again", async () => {
   await open();
   report(true);
   act(() => now.save());
@@ -93,17 +96,62 @@ it("keeps an undo until the page has read what it saved", async () => {
   report(false);
   reads = false;
   await act(async () => finish());
-  await screen.findByText(/still has to read it/);
+  await screen.findByText(/could not read it again/);
+  const undo = [{ repo: { repo: "*", auto_report: false } }];
+  expect(now.settings.revision).toBe(1);
+  expect(now.saved.everywhere.options.auto_report).toBe(true);
+  expect(now.pending).toEqual(undo);
   report(true);
+  expect(now.pending).toEqual([]);
   report(false);
-  expect(now.waiting).toBe(true);
   const leave = new Event("beforeunload", { cancelable: true });
   dispatchEvent(leave);
   expect(leave.defaultPrevented).toBe(true);
   reads = true;
   await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
   await waitFor(() => expect(now.settings.revision).toBe(2));
-  expect(now.pending).toEqual([{ repo: { repo: "*", auto_report: false } }]);
+  expect(now.pending).toEqual(undo);
+});
+
+it("judges a click by what is written, not by what was read before", async () => {
+  saved.owners = [{ repo: "o/*", own: { options: {} }, repositories: 1 }];
+  saved.repositories = [
+    {
+      repo: "o/app",
+      open: 0,
+      waiting: 0,
+      own: { options: { merge: "rebase" } },
+      result: { reviewers: [], options },
+      other_rules: [],
+    },
+  ];
+  await open();
+  act(() => now.edit(pickOption(now.draft, "*", "merge", "squash")));
+  act(() => now.save());
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  reads = false;
+  await act(async () => finish());
+  await waitFor(() => expect(now.saving).toBe(false));
+  // Everywhere is squash by now, so "by you" is this repository's own choice.
+  act(() => now.edit(pickOption(now.draft, "o/app", "merge", "")));
+  expect(now.pending).toEqual([{ repo: { repo: "o/app", merge: "" } }]);
+  reads = true;
+  await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
+  await waitFor(() => expect(now.settings.revision).toBe(2));
+  expect(now.pending).toEqual([{ repo: { repo: "o/app", merge: "" } }]);
+});
+
+it("puts the work back when it could not be saved", async () => {
+  await open();
+  report(true);
+  refuse = true;
+  act(() => now.save());
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  act(() => now.edit(pickOption(now.draft, "*", "merge", "squash")));
+  await act(async () => finish());
+  await waitFor(() => expect(now.saving).toBe(false));
+  await screen.findByText("no");
+  expect(now.pending).toEqual([{ repo: { repo: "*", merge: "squash", auto_report: true } }]);
 });
 
 it("does not bring a saved edit back on a page that was opened again meanwhile", async () => {
@@ -113,8 +161,8 @@ it("does not bring a saved edit back on a page that was opened again meanwhile",
   await waitFor(() => expect(bodies).toHaveLength(1));
   unmount();
   render(app);
-  await screen.findByText("1 unsaved");
-  expect(now.saving).toBe(true);
+  await waitFor(() => expect(now.saving).toBe(true));
+  expect(now.draft.everywhere.options.auto_report).toBe(true);
   await act(async () => finish());
   await screen.findByText("0 unsaved");
   saved = {

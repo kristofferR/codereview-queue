@@ -187,7 +187,7 @@ function Row({
   onOpen: () => void;
   children?: ReactNode;
 }) {
-  const { draft, edit, settings } = useEditing();
+  const { saved, draft, edit, settings } = useEditing();
   const { options } = result(draft, at);
   const wide = at === EVERYWHERE;
   const owner = at.endsWith("/*");
@@ -228,9 +228,7 @@ function Row({
             {...(over && { origin: "own" as const })}
             label={`${name}: ${title} ${modeWord(s)}${over ? `, by the rule "${over.rule.id}"` : ""}`}
             onClick={() =>
-              over
-                ? onOpen()
-                : edit(pickMode(settings, draft, at, reviewer, next(MODE_ORDER, s.mode)))
+              over ? onOpen() : edit(pickMode(saved, draft, at, reviewer, next(MODE_ORDER, s.mode)))
             }
           >
             {s.mode === "required" ? "●" : s.mode === "optional" ? "○" : "–"}

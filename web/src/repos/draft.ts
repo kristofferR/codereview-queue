@@ -180,13 +180,12 @@ function keep(draft: Draft, at: Place, reviewer: string, selection: Selection): 
 
 /** Picks another mode in a place. */
 export function pickMode(
-  settings: Settings,
+  saved: Draft,
   draft: Draft,
   at: Place,
   reviewer: string,
   mode: Mode,
 ): Edit {
-  const saved = base(settings);
   const wide = selected(draft, EVERYWHERE, reviewer);
   // Switched off, it stays listed as that where something is saved about it. So
   // the way back from off knows the rest, and a place that follows does not.
@@ -256,9 +255,8 @@ export function onlyDifferences(draft: Draft, at: Place): Edit {
   return { at, patch: { reviewers, only: false } };
 }
 
-/** The settings with the unsaved work on top. */
-export function draftOf(settings: Settings, unsaved: Unsaved): Draft {
-  const saved = base(settings);
+/** What is saved with other values on top. */
+export function draftOf(saved: Draft, unsaved: Unsaved): Draft {
   const lay = <T extends Own>(from: T, patch: Patch): T => ({
     ...from,
     options: over(from.options, patch.options),
@@ -293,57 +291,51 @@ export function add(unsaved: Unsaved, { at, patch }: Edit): Unsaved {
   return { ...unsaved, [at]: next };
 }
 
-/** Leaves out every field for which `gone` says so, and places without any. */
-function without(
-  unsaved: Unsaved,
-  gone: (at: Place, field: string, value: unknown, name?: string) => boolean,
-): Unsaved {
-  const out: Record<Place, Patch> = {};
-  for (const [at, patch] of Object.entries(unsaved)) {
-    const kept = Object.entries(patch).flatMap(([field, value]) => {
-      if (field !== "options" && field !== "reviewers")
-        return value === undefined || gone(at, field, value) ? [] : [[field, value]];
-      const rest = Object.entries(value ?? {}).filter(([name, v]) => !gone(at, field, v, name));
-      return rest.length ? [[field, Object.fromEntries(rest)]] : [];
-    });
-    if (kept.length) out[at] = Object.fromEntries(kept);
-  }
-  return out;
-}
+/** Lays one set of values over another. */
+export const onto = (under: Unsaved, top: Unsaved): Unsaved =>
+  Object.entries(top).reduce((all, [at, patch]) => add(all, { at, patch }), under);
 
 /**
  * Forgets what is the same as saved, so that it cannot come back when somebody
  * else changes that value.
  */
-export function compact(settings: Settings, unsaved: Unsaved): Unsaved {
-  const saved = base(settings);
-  return without(unsaved, (at, field, value, name = "") => {
+export function compact(saved: Draft, unsaved: Unsaved): Unsaved {
+  const out: Record<Place, Patch> = {};
+  for (const [at, patch] of Object.entries(unsaved)) {
     const here = at === EVERYWHERE ? saved.everywhere : own(saved, at);
-    if (field === "options")
-      return stable(value) === stable(here.options[name as OptionName] ?? null);
-    if (field === "only") return value === !!here.list.only;
-    if (field === "time") {
-      const { deadline, on_timeout: late } = here.list;
-      return stable(value) === stable(deadline === undefined ? null : { deadline, late });
-    }
-    // Without a list that is the whole one, off is something else than nothing.
-    const whole = at === EVERYWHERE || (unsaved[at]?.only ?? here.list.only);
-    const nothingThere = whole ? OFF : null;
-    return stable(value ?? nothingThere) === stable(here.list.reviewers?.[name] ?? nothingThere);
-  });
+    const { options, reviewers, only, time } = patch;
+    // In a list that is the whole one, off is the same as nothing.
+    const absent = at === EVERYWHERE || (only ?? here.list.only) ? OFF : null;
+    const { deadline, on_timeout: late } = here.list;
+    const kept: Patch = {
+      options: differing(options, (name) => here.options[name as OptionName] ?? null),
+      reviewers: differing(reviewers, (name) => here.list.reviewers?.[name] ?? absent, absent),
+      only: only === !!here.list.only ? undefined : only,
+      time:
+        time === undefined ||
+        stable(time) === stable(deadline === undefined ? null : { deadline, late })
+          ? undefined
+          : time,
+    };
+    const fields = Object.entries(kept).filter(([, value]) => value !== undefined);
+    if (fields.length) out[at] = Object.fromEntries(fields);
+  }
+  return out;
 }
 
-/** What was picked after that was sent. */
-export const since = (unsaved: Unsaved, sent: Unsaved): Unsaved =>
-  without(unsaved, (at, field, value, name) => {
-    const then = sent[at]?.[field as keyof Patch];
-    const old = name === undefined ? then : (then as Record<string, unknown> | undefined)?.[name];
-    return old !== undefined && stable(old) === stable(value);
-  });
+function differing<T extends object>(
+  values: T | undefined,
+  saved: (name: string) => unknown,
+  absent: unknown = null,
+): T | undefined {
+  const rest = Object.entries(values ?? {}).filter(
+    ([name, value]) => stable(value ?? absent) !== stable(saved(name)),
+  );
+  return rest.length ? (Object.fromEntries(rest) as T) : undefined;
+}
 
-/** What has to be written so that the settings become the draft. */
-export function changes(settings: Settings, draft: Draft): Change[] {
-  const before = base(settings);
+/** What has to be written so that what is saved becomes the draft. */
+export function changes(before: Draft, draft: Draft): Change[] {
   const out: Change[] = [];
   // The wider ones first, so that a narrower one is judged by what it will follow.
   const wider = (at: Place) => (at.endsWith("/*") ? 0 : 1);

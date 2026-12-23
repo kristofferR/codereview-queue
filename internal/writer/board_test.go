@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -276,7 +277,7 @@ func TestBoard(t *testing.T) {
 	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/site", Options: v3.Options{Autofix: new(true), Merge: new("squash")}}})
 	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "omarchy", Runner: "t3"}})
 	c.dir = t.TempDir()
-	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10,
+	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10, Logs: true,
 		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
 			{Name: "gpt-6.2-luna", Title: "GPT-6.2 Luna", Provider: "codex", Efforts: []string{"low", "medium"}}},
 		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna"}}}
@@ -298,6 +299,67 @@ func TestBoard(t *testing.T) {
 	system := c.system(q.s, q.at, c.process.account.Requests(time.Hour))
 	system.Journal.Path, system.Journal.Bytes, system.Journal.Limit = "/home/me/.local/state/crq/journal", 6_487_190, 8<<20
 	example(t, "system.json", system)
+
+	// And one that the fixer has tried twice, and is on for the third time.
+	idle := app(110, "Close idle connections")
+	found := func(minute int, titles ...string) {
+		q.clock(0, minute)
+		var all []v3.Finding
+		for i, title := range titles {
+			all = append(all, v3.Finding{ID: fmt.Sprintf("review:%d%d", minute, i), Title: title, Path: "net/pool.go", Line: 40 + 30*i, Head: idle.Head})
+		}
+		q.see(idle, q.review(idle, "codex", "findings", all...))
+	}
+	fix := func(minute int, model string, steps ...v3.WorkEvent) {
+		q.clock(0, minute)
+		receipt := q.do(v3.Event{Work: &v3.WorkEvent{Target: idle.Target, Action: "claim", Host: "studio", Runner: "codex", Model: model, Effort: "high"}})
+		for _, step := range append([]v3.WorkEvent{{Action: "start"}, {Action: "bind"}}, steps...) {
+			step.Target, step.Host, step.Receipt = idle.Target, "studio", receipt
+			q.at = q.at.Add(50 * time.Second)
+			q.do(v3.Event{Work: &step})
+		}
+	}
+	commit, clean := strings.Repeat("7", 40), false
+	found(6, "Close the pool on shutdown", "Count idle connections once", "The timer is never stopped")
+	fix(7, "gpt-6.2-luna", v3.WorkEvent{Action: "failed", Outcome: v3.OutcomeChecks}, v3.WorkEvent{Action: "ack", Outcome: v3.OutcomeChecks, Reason: "settled by the fixer"})
+	fix(15, "gpt-6.2-sol", v3.WorkEvent{Action: "finished", Commit: commit, Dirty: &clean})
+	last2 := idle.Target
+	idle.Head = commit
+	found(19, "The timer is never stopped")
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: last2, Action: "ack", Host: "studio", Receipt: q.s.Jobs[idle.Key()].Work.Receipt}})
+	fix(24, "gpt-6.2-sol")
+	receipt := q.s.Jobs[idle.Key()].Work.Receipt
+	if err := errors.Join(os.Mkdir(filepath.Join(c.dir, "fixes"), 0o700), os.WriteFile(fixLogPath(c.dir, receipt), []byte("00:24:00 Fixing example/app#110 at 7777777\n00:24:00 1 finding:\n  net/pool.go:40 The timer is never stopped\n00:25:40 gpt-6.2-sol, high, is at work\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if page, err = c.pullPage(q.s, idle.Key(), q.at); err != nil {
+		t.Fatal(err)
+	}
+	example(t, "pr-fixes.json", page)
+	log, err := c.fixLog(q.s, receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	example(t, "log.json", log)
+
+	// This machine allows no more tries, also while the pull request is read again.
+	if allowed.MaxAttempts = 3; allowed.write(c.dir) != nil {
+		t.Fatal("not written")
+	}
+	for _, action := range []string{"failed", "ack"} {
+		q.do(v3.Event{Work: &v3.WorkEvent{Target: idle.Target, Action: action, Host: "studio", Receipt: receipt, Outcome: v3.OutcomeUnusable}})
+	}
+	for range 2 {
+		if page, err = c.pullPage(q.s, idle.Key(), q.at); err != nil {
+			t.Fatal(err)
+		}
+		const tried = "The fixer tried 3 times. The model's answer could not be used."
+		i := slices.IndexFunc(page.Pull.Actions, func(a action) bool { return a.ID == "fix" })
+		if page.Pull.Code != "fix_gave_up" || page.Pull.Reason != tried || i < 0 || page.Pull.Actions[i].Unavailable != tried+" An agent has to do it." {
+			t.Fatalf("%+v %+v", page.Pull.Turn, page.Pull.Actions)
+		}
+		q.do(v3.Event{Invalidate: []v3.Target{idle.Target}})
+	}
 }
 
 // evenGitHub is a client that has been at it for a while.
@@ -330,6 +392,30 @@ func TestBoardRoutes(t *testing.T) {
 		t.Fatal("an empty list is still a list:", got)
 	}
 	if got := get("/api/pr/o/r/1", 404); !strings.Contains(got, `"code":"unknown"`) {
+		t.Fatal(got)
+	}
+	// A log can hold private source, so a page has to ask for it itself.
+	c.dir = dir
+	if err := errors.Join((fixerStatus{Logs: true}).write(dir), os.Mkdir(filepath.Join(dir, "fixes"), 0o700), os.WriteFile(fixLogPath(dir, 7), []byte("text"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	get("/api/log/7", 403)
+	log := func(want int) string {
+		t.Helper()
+		rec, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "http://"+host+"/api/log/7", nil)
+		r.Header.Set("X-CRQ-Dashboard", "1")
+		if c.web(host).ServeHTTP(rec, r); rec.Code != want {
+			t.Fatal(rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	if got := log(200); !strings.Contains(got, `"text":"text"`) || !strings.Contains(got, `"live":false`) {
+		t.Fatal(got)
+	}
+	if err := (fixerStatus{Logs: false}).write(dir); err != nil { // it stays on that machine
+		t.Fatal(err)
+	}
+	if got := log(404); !strings.Contains(got, `"code":"unknown"`) {
 		t.Fatal(got)
 	}
 	// What the journal could not do may name a local path. Pages get a sentence.

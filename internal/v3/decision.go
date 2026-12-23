@@ -63,6 +63,7 @@ type Decision struct {
 	Hold              string            `json:"hold,omitempty"`
 	Work              *WorkStatus       `json:"work,omitempty"`
 	AutofixBlocked    string            `json:"autofix_blocked,omitempty"`
+	FixPlan           *FixPlan          `json:"fix_plan,omitempty"`     // where it may be fixed unattended
 	AutofixHost       string            `json:"autofix_host,omitempty"` // supplied by the live writer
 	AutoMerge         string            `json:"auto_merge,omitempty"`   // supplied by the live writer
 	Whose             *Turn             `json:"whose_turn,omitempty"`   // supplied by the live writer
@@ -231,9 +232,20 @@ func (s *State) decide(j *Job, now time.Time, used map[string]occupancy) Decisio
 	if j.mergedHead() && !j.Pull.Closed {
 		d.Action, d.Reason = "wait", "merging this commit automatically"
 	}
+	if d.Action == "fix" || j.Unverified { // then Turn asks what it was before
+		d.FixPlan = s.fixPlan(j)
+	}
 	if d.Action == "fix" {
 		if err := s.canFix(j, d, j.Pull.Target, "t3", JournalVersion); err != nil {
 			d.AutofixBlocked = err.Error()
+		}
+		// One that runs already began under what was set then.
+		if d.FixPlan != nil && s.workOwner(j.Pull) == nil {
+			if why := d.FixPlan.GaveUp(); why != "" {
+				d.AutofixBlocked = why
+			} else if d.AutofixBlocked == "" && !s.seriousEnough(j, d, d.FixPlan.From) {
+				d.AutofixBlocked = "no open finding is " + d.FixPlan.From + " or more serious, which is what a fix starts for here"
+			}
 		}
 	}
 	s.explainWork(j, &d, now)

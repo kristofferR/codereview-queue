@@ -33,6 +33,31 @@ type Finding struct {
 	CreatedAt time.Time `json:"created_at,omitempty"`
 }
 
+// ListedFindings lists what a review's own text names, whether it was submitted
+// as a review or written as a comment. One without a severity did not say.
+func ListedFindings(login, body string) []Finding {
+	if items := V3CommentReview(login, body).Findings; len(items) > 0 {
+		return items
+	}
+	return SubmittedFindings(login, body, ReviewMeta{})
+}
+
+// SubmittedFindings lists what a submitted review says only in its own text.
+func SubmittedFindings(login, body string, review ReviewMeta) []Finding {
+	var items []Finding
+	if login == CodeRabbitLogin {
+		items = ParseCodeRabbitSubmittedFindings(body, review)
+	} else if co, found := CoReviewerByName(login); found && login == co.Login && co.ReviewBodyFindings != nil {
+		items = co.ReviewBodyFindings(body, review)
+	}
+	for i := range items {
+		if items[i].Title == "" {
+			items[i].Title = TitleOf(items[i].Body)
+		}
+	}
+	return items
+}
+
 // ReviewMeta carries the fields of a submitted review that the body parsers
 // attach to extracted findings. It exists so this package needs no GitHub
 // wire types.

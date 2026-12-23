@@ -76,6 +76,7 @@ type agentClaim struct {
 	Seen    time.Time `json:"seen"`
 	Until   time.Time `json:"until,omitzero"`
 	Thread  string    `json:"thread,omitempty"`
+	Log     bool      `json:"log,omitempty"` // see serveLog
 }
 
 type agentRow struct {
@@ -496,7 +497,14 @@ type pullPage struct {
 	Rounds      []roundRow     `json:"rounds"`
 	RoundsLimit int            `json:"rounds_limit,omitempty"`
 	Rules       []ruleRow      `json:"rules"`
+	Fixes       []fixRow       `json:"fixes"`
 	Log         []activityItem `json:"log"`
+}
+
+// fixRow is one unattended fix.
+type fixRow struct {
+	v3.Fix
+	Log bool `json:"log,omitempty"`
 }
 
 type findingRow struct {
@@ -586,7 +594,13 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 	note, _ := s.MergeNote(key, now)
 	page := &pullPage{Now: now, Revision: s.Seq, Pull: b.row(d), Findings: []findingRow{}, RoundsLimit: d.MaxReviewRounds,
 		Body:      pullBody{Labels: append([]string{}, p.Labels...), Stack: p.Stack, Merge: mergeState{p.Merge, p.Reason}, AutoMerge: note},
-		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}}
+		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}, Fixes: []fixRow{}}
+	for _, f := range j.Fixes() {
+		page.Fixes = append(page.Fixes, fixRow{f, c.hasLog(f.Receipt)})
+	}
+	if a := page.Pull.Agent; a != nil {
+		a.Log = c.hasLog(a.Receipt)
+	}
 	for _, f := range report.Findings(d, j, s.Policy) {
 		page.Findings = append(page.Findings, findingRow{f, findingActions(d, f)})
 	}

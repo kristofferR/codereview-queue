@@ -92,6 +92,7 @@ type SnapshotJob struct {
 	Merge         *MergeRecord                  `json:"merge,omitzero"`
 	Propagated    map[string]bool               `json:"propagated,omitzero"`
 	Work          *SnapshotWork                 `json:"work,omitzero"`
+	Fixes         []Fix                         `json:"fixes,omitzero"`
 	LastStack     *SnapshotWork                 `json:"last_stack,omitzero"`
 	WorkIsStack   bool                          `json:"work_is_stack,omitzero"` // the last stack grant is Work itself
 	ChildGrant    string                        `json:"child_grant,omitzero"`   // the child PR whose Work reserves this one
@@ -282,7 +283,7 @@ func compareRequests(a, b Request) int {
 func (s *State) snapshotJob(j *Job) (SnapshotJob, error) {
 	n := SnapshotJob{
 		Pull: j.Pull, Hold: j.Hold, HeldAt: j.heldAt, V2Repaired: j.v2Repaired, Merge: j.merge, Propagated: j.propagated,
-		Work: snapshotWork(j.Work), ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
+		Work: snapshotWork(j.Work), Fixes: j.fixes, ObservedHead: j.observedHead, ReadStartedAt: j.readStartedAt, ReadTimed: j.readTimed,
 		ReviewedHeads: j.ReviewedHeads, Updated: j.Updated, GateSince: j.gateSince, ReadySince: j.readySince, Changed: j.changed, Revision: j.Revision, Unverified: j.Unverified,
 		History: j.History, Resolutions: j.Resolutions, ChangeText: j.changeText, Threads: j.threads, Reopened: j.reopened,
 	}
@@ -758,7 +759,7 @@ func keep[M ~map[K]V, K comparable, V any](dst *M, src M) {
 
 func (n *SnapshotJob) job() *Job {
 	j := &Job{
-		Pull: n.Pull, Hold: n.Hold, heldAt: n.HeldAt, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), lastStack: n.LastStack.work(),
+		Pull: n.Pull, Hold: n.Hold, heldAt: n.HeldAt, v2Repaired: n.V2Repaired, merge: n.Merge, propagated: n.Propagated, Work: n.Work.work(), fixes: n.Fixes, lastStack: n.LastStack.work(),
 		observedHead: n.ObservedHead, readStartedAt: n.ReadStartedAt, readTimed: n.ReadTimed,
 		ReviewedHeads: n.ReviewedHeads, Updated: n.Updated, gateSince: n.GateSince, readySince: n.ReadySince, changed: n.Changed, Revision: n.Revision, Unverified: n.Unverified,
 		History: n.History, Resolutions: n.Resolutions, changeText: n.ChangeText, reopened: n.Reopened,

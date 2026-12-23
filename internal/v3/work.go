@@ -41,6 +41,12 @@ type WorkEvent struct {
 	// checkout, and nothing else may depend on these.
 	Machine string `json:"machine,omitempty"`
 	Agent   string `json:"agent,omitempty"`
+
+	// Model and Effort are what an automatic claim runs with. Outcome says
+	// how one ended that did not push.
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // AutomatedRunner identifies runners that must pass the full unattended
@@ -65,6 +71,9 @@ type Work struct {
 	Runner          string      `json:"runner"`
 	Machine         string      `json:"machine,omitempty"`
 	Agent           string      `json:"agent,omitempty"`
+	Model           string      `json:"model,omitempty"`
+	Effort          string      `json:"effort,omitempty"`
+	Outcome         string      `json:"outcome,omitempty"`
 	Phase           string      `json:"phase"`
 	Updated         time.Time   `json:"updated"`
 	Claimed         time.Time   `json:"claimed_at,omitzero"`
@@ -352,6 +361,16 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 			return errors.New("only a new manual claim names its machine and agent, in one word each")
 		}
 	}
+	if e.Model != "" || e.Effort != "" {
+		if version < 28 || e.Action != "claim" || !AutomatedRunner(e.Runner) || !modelRE.MatchString(e.Model) || e.Effort != "" && !nameRE.MatchString(strings.Replace(e.Effort, "=", "-", 1)) {
+			return errors.New("only a new automatic claim names its model")
+		}
+	}
+	if e.Outcome != "" {
+		if version < 28 || e.Action != "failed" && e.Action != "abandon" && e.Action != "ack" || w == nil || !AutomatedRunner(w.Runner) || outcomes[e.Outcome] == "" || w.Pushed {
+			return errors.New("only an automatic fix that did not push ends with an outcome")
+		}
+	}
 	if e.FixBase != "" {
 		manual := e.Action == "claim" && e.Runner == "manual" ||
 			w != nil && w.Runner == "manual" && (e.Action == "heartbeat" || e.Action == "checkpoint" && e.Commit == e.FixBase)
@@ -375,10 +394,17 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 		if owner := s.workOwner(j.Pull); owner != nil {
 			return fmt.Errorf("work already owned by %s using receipt %d", owner.Host, owner.Receipt)
 		}
-		if AutomatedRunner(e.Runner) && w != nil && w.Head == e.Head && w.Attempts != 0 && !e.Retry {
-			return errors.New("this head already had a fix attempt, use an explicit retry")
+		d := s.evaluate(j, now, s.occupied(now))
+		if AutomatedRunner(e.Runner) && !e.Retry {
+			if plan := s.fixPlan(j); version >= 28 && plan != nil {
+				if why := plan.GaveUp(); why != "" {
+					return errors.New(why)
+				}
+			} else if w != nil && w.Head == e.Head && w.Attempts != 0 {
+				return errors.New("this head already had a fix attempt, use an explicit retry")
+			}
 		}
-		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, e.Runner, version)
+		return s.canFix(j, d, e.Target, e.Runner, version)
 	}
 	if w == nil || w.Receipt != e.Receipt || w.Target != e.Target || w.Host != e.Host || w.Acknowledged {
 		return errors.New("work needs the original host, head and active receipt")
@@ -466,7 +492,8 @@ func (s *State) acceptWork(e WorkEvent) {
 		if j.Work != nil && j.Work.Head == e.Head {
 			attempts = j.Work.Attempts
 		}
-		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Machine: e.Machine, Agent: e.Agent, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
+		s.retire(j)
+		j.Work = &Work{Target: e.Target, Host: e.Host, Runner: e.Runner, Machine: e.Machine, Agent: e.Agent, Model: e.Model, Effort: e.Effort, Receipt: s.Seq, Stack: j.Pull.Stack, BaseHead: j.Pull.BaseHead,
 			Branch: j.Pull.Branch, BaseBranch: j.Pull.BaseBranch, PolicyRevision: s.PolicyFor(j.Pull.Repo),
 			Phase: "claimed", Updated: s.Now, Claimed: s.Now, Attempts: attempts, lease: time.Duration(e.Lease)}
 		j.recordAssignment(e)
@@ -479,6 +506,9 @@ func (s *State) acceptWork(e WorkEvent) {
 	j.recordAssignment(e)
 	if e.Action != "cancel" {
 		w.Updated = s.Now
+	}
+	if e.Outcome != "" {
+		w.Outcome = e.Outcome
 	}
 	switch e.Action {
 	case "begin_publish":

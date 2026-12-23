@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -59,7 +60,7 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 	if merge, ok := b.mergeAction(d, row); ok {
 		out = append(out, merge)
 	}
-	if row.Turn.Turn == v3.TurnNobody && row.Code != "agent_lost" {
+	if row.Turn.Turn == v3.TurnNobody && row.Code != "agent_lost" || row.Code == "fix_gave_up" {
 		out = append(out, b.fixAction(d))
 	}
 	if claim := row.Agent; claim != nil && row.Code == "agent_lost" && claim.Runner != "stack" {
@@ -141,11 +142,18 @@ func (b *board) releaseAction(p v3.Pull, w *agentClaim) action {
 // fixAction never pretends. Only a running fixer or somebody's agent fixes.
 func (b *board) fixAction(d v3.Decision) action {
 	p, out := d.Pull, action{ID: "fix"}
-	if d.AutofixHost != "" && d.AutofixBlocked == "" && b.fixerRuns(p.Repo) {
+	gaveUp := ""
+	if d.FixPlan != nil {
+		gaveUp = d.FixPlan.GaveUp()
+	}
+	if gaveUp == "" && d.AutofixHost != "" && d.AutofixBlocked == "" && b.fixerRuns(p.Repo) {
 		out.Unavailable = "The fixer on " + b.host + " takes it by itself."
 		return out
 	}
 	out.Unavailable = "No fixer runs on " + b.host + ", so an agent has to do it."
+	if why := cmp.Or(gaveUp, d.AutofixBlocked); gaveUp != "" || d.AutofixHost != "" && b.fixerRuns(p.Repo) {
+		out.Unavailable = report.Sentence(why) + " An agent has to do it."
+	}
 	out.Command = fmt.Sprintf("crq next %s %d", p.Repo, p.PR)
 	out.Prompt = fmt.Sprintf("Take over https://github.com/%s/pull/%d. Check out its branch %s, run `%s` there and do what it says, until it reports that the pull request is done.",
 		p.Repo, p.PR, p.Branch, out.Command)

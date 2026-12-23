@@ -45,7 +45,7 @@ func codzeeReview(body string) CommentReview {
 	r := CommentReview{Head: heads[0][1]}
 	r.Complete = len(rows)+len(codzeeThreadRE.FindAllString(body, -1)) == strings.Count(body, "\n"+codzeeOpen)
 	for _, row := range rows {
-		f := Finding{Title: row[2], Path: row[3]}
+		f := Finding{Severity: severityFromLabel(row[1]), Title: row[2], Path: row[3]}
 		if path, err := url.PathUnescape(row[3]); err == nil {
 			f.Path = path
 		}

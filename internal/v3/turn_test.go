@@ -386,6 +386,19 @@ func TestWhoseTurn(t *testing.T) {
 		{name: "about to merge", turn: "github", code: "auto_merge", reason: "crq merges it in a moment.", since: 5 * time.Second,
 			play: func(j *journal, p Pull) { j.record(merge, see(p, review(p, "codex", "clean"))) }},
 
+		{name: "the fixer gave up", turn: "you", code: "fix_gave_up", reason: "The fixer tried once. Its commit did not pass the checks.", since: 10 * time.Second,
+			play: func(j *journal, p Pull) {
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true), FixAttempts: new(1)}}}, see(p, review(p, "codex", "findings", bug(p))))
+				r := claim(j, p, "codex")
+				w := WorkEvent{Target: p.Target, Host: "desk", Receipt: r}
+				for _, step := range []struct{ action, outcome string }{{"start", ""}, {"bind", ""}, {"failed", OutcomeChecks}, {"ack", OutcomeChecks}} {
+					next := w
+					if next.Action, next.Outcome = step.action, step.outcome; step.action == "ack" {
+						next.Reason = "the fixer settled it"
+					}
+					j.record(Event{Work: &next})
+				}
+			}},
 		{name: "draft", turn: "parked", code: "draft", reason: "It is a draft.", since: 5 * time.Second,
 			play: func(j *journal, p Pull) {
 				p.Draft = true

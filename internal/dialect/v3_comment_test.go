@@ -23,7 +23,7 @@ func TestGoldenV3CommentReviews(t *testing.T) {
 		{"v3/qodo-history.md", QodoOSSLogin, "290c68e98ed2bc1e66e0c5e78bf227c95ab731ff", "findings", "2026-12-22T19:53:00Z", []Finding{
 			{Title: "Add-follower step expects a refusal the fixture no longer gives", Path: "apps/mobile/maestro/failure-notice.yaml", Line: 71}}},
 		{"v3/codzee-summary.md", CodzeeLogin, "6f7263b93af91d66b67a5faa7e05d729af7b6bef", "findings", "", []Finding{
-			{Title: "Undisclosed switch to a different backend host", Path: "frontend/src/App.jsx", Line: 13}}},
+			{Severity: SeverityMajor, Title: "Undisclosed switch to a different backend host", Path: "frontend/src/App.jsx", Line: 13}}},
 		{"v3/panto-suggestion.md", PantoLogin, "65c8137b10568f42550b89c98ed6b7a2c6e80ff1", "findings", "", []Finding{
 			{Title: "Add a brief comment in the PR or directly above the top-level permissions block stating the intent and the tracked ti..."}}},
 		// Inline findings accompanied this completion, which never says so.

@@ -428,6 +428,7 @@ type Job struct {
 	childGrant    *Work           // still reserved if a new observation removes the stack
 	lastStack     *Work           // inspect the last grant even after a new fix starts
 	Work          *Work
+	fixes         []Fix // unattended ones before Work, the latest last
 	observedHead  string
 	readStartedAt time.Time
 	readTimed     bool

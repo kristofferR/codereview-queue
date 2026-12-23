@@ -127,6 +127,7 @@ type sessionView struct {
 	Since   time.Time `json:"since,omitzero"`
 	Seen    time.Time `json:"seen"`
 	Thread  string    `json:"thread,omitempty"`
+	Log     bool      `json:"log,omitempty"`
 }
 
 // githubAccount is what the GitHub client knows about itself.
@@ -265,7 +266,7 @@ func (c *control) system(s *v3.State, now time.Time, report gh.RequestReport) sy
 		j := s.Jobs[key]
 		if w := j.Work; w != nil && !w.Acknowledged && v3.AutomatedRunner(w.Runner) {
 			view.Sessions = append(view.Sessions, sessionView{Key: key, Title: j.Pull.Title, Receipt: w.Receipt, Machine: w.Host, Runner: w.Runner,
-				Phase: w.Phase, Since: w.Claimed, Seen: w.Updated, Thread: w.ThreadID})
+				Phase: w.Phase, Since: w.Claimed, Seen: w.Updated, Thread: w.ThreadID, Log: c.hasLog(w.Receipt)})
 		}
 	}
 	return view

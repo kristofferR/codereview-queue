@@ -229,6 +229,7 @@ func (c *control) save(revision *uint64, changes ...settingsChange) (uint64, err
 // ones before it.
 func (c *control) events(s *v3.State, now time.Time, changes []settingsChange) ([]v3.Event, error) {
 	var out []v3.Event
+	before, fixes := s, slices.ContainsFunc(changes, func(change settingsChange) bool { return change.Repo != nil })
 	for i, change := range changes {
 		events, err := c.changeEvents(s, now, change)
 		if err != nil {
@@ -236,7 +237,7 @@ func (c *control) events(s *v3.State, now time.Time, changes []settingsChange) (
 		}
 		out = append(out, events...)
 		for _, e := range events {
-			if i == len(changes)-1 {
+			if i == len(changes)-1 && !fixes {
 				break // nobody looks any more
 			}
 			e.At = now
@@ -244,6 +245,9 @@ func (c *control) events(s *v3.State, now time.Time, changes []settingsChange) (
 				return nil, err
 			}
 		}
+	}
+	if fixes {
+		return out, c.fixerStatus().fits(before, s)
 	}
 	return out, nil
 }
@@ -347,15 +351,6 @@ func (c *control) repoEvents(s *v3.State, in repoPatch) ([]v3.Event, error) {
 	}
 	if known && sameJSON(record, next) {
 		return nil, nil
-	}
-	allowed := c.fixerStatus()
-	if in.FixModel != nil || in.FixEffort != nil {
-		if err := allowed.allows(in.Repo, s.RepoSettingsWith(next).Fixes); err != nil {
-			return nil, err
-		}
-	}
-	if allowed != nil && in.FixAttempts != nil && *in.FixAttempts > allowed.MaxAttempts {
-		return nil, fmt.Errorf("the fixer on %s allows at most %d tries", allowed.Machine, allowed.MaxAttempts)
 	}
 	if next.ID == 0 && !record.Removed && c.intake != nil {
 		next.ID = c.intake.Status().Repositories[in.Repo].ID // removing it drops the scan that knows

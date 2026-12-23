@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ type fixerEntry struct {
 	Repo     string `json:"repo"` // owner/repo, owner/* or *
 	Provider string `json:"provider"`
 	Model    string `json:"model"` // unless another one is chosen
+	Effort   string `json:"effort,omitempty"`
 	Publish  bool   `json:"publish,omitempty"`
 	Checks   bool   `json:"checks,omitempty"` // those on GitHub decide, nothing runs here
 }
@@ -123,6 +125,27 @@ func (f *fixerStatus) entry(repo string) *fixerEntry {
 // noChecks is why nothing is fixed where the checks on GitHub decide.
 const noChecks = "has no checks on GitHub that could tell whether a fix is right"
 
+// fixerChoice is what one entry of the file leaves to choose from.
+type fixerChoice struct {
+	Models []string `json:"models"`
+	Model  string   `json:"model"` // what it takes by itself
+	Effort string   `json:"effort,omitempty"`
+}
+
+func (f *fixerStatus) choice(repo string) *fixerChoice {
+	entry := f.entry(repo)
+	if entry == nil {
+		return nil
+	}
+	out := &fixerChoice{Models: []string{}, Model: entry.Model, Effort: entry.Effort}
+	for _, m := range f.Models {
+		if m.Provider == entry.Provider {
+			out.Models = append(out.Models, m.Name)
+		}
+	}
+	return out
+}
+
 // allows checks what somebody chose for a repository, an owner or everywhere.
 func (f *fixerStatus) allows(repo string, chosen v3.Fixes) error {
 	if chosen.Model == "" && chosen.Effort == "" { // its file decides both
@@ -151,9 +174,82 @@ func (f *fixerStatus) allows(repo string, chosen v3.Fixes) error {
 		fit = slices.DeleteFunc(fit, func(m fixerModel) bool { return m.Name != entry.Model })
 	}
 	if chosen.Effort != "" && !slices.ContainsFunc(fit, func(m fixerModel) bool { return slices.Contains(m.Efforts, chosen.Effort) }) {
-		return fmt.Errorf("the fixer on %s does not allow the effort %s with this model", f.Machine, chosen.Effort)
+		var efforts []string
+		for _, m := range fit {
+			efforts = append(efforts, m.Efforts...)
+		}
+		return fmt.Errorf("the fixer on %s does not allow the effort %s with this model. It allows %s", f.Machine, chosen.Effort, listed(efforts, func(e string) string { return e }))
 	}
 	return nil
+}
+
+// fits refuses changes that lead from before to after if a place then has a model,
+// an effort or more tries than the file allows there. It looks at every place,
+// because a wider change can break a narrower one. What did not fit before is no
+// reason: the page shows that as a problem, and it must not stop anything else.
+func (f *fixerStatus) fits(before, after *v3.State) error {
+	places := []string{v3.Everywhere}
+	for _, r := range after.Owners() {
+		places = append(places, r.Repo)
+	}
+	for _, r := range after.Repos() {
+		places = append(places, r.Repo)
+	}
+	for _, place := range places {
+		old, known := before.RepoRecord(place)
+		if !known || old.Removed {
+			old = v3.RepoRecord{Repo: place} // what it had does not count any more
+		}
+		own, _ := after.RepoRecord(place)
+		was := before.RepoSettingsWith(old)
+		now, _ := after.RepoSettings(place)
+		// A value that is new here has to be allowed. Otherwise this place must only
+		// not get worse, where fixes are on or somebody gave up a value.
+		isNew := func(own *string, was string) bool { return own != nil && *own != "" && *own != was }
+		chose := isNew(own.FixModel, was.Model) || isNew(own.FixEffort, was.Effort)
+		changed := now.Autofix || !sameJSON(old.FixModel, own.FixModel) || !sameJSON(old.FixEffort, own.FixEffort)
+		covered := f == nil || f.entry(place) != nil || !v3.ValidRepo(place)
+		switch err := f.allows(place, now.Fixes); {
+		case !covered && chose:
+			return fmt.Errorf("no entry in %s covers %s, so nothing is fixed there and no model can be chosen", f.File, place)
+		case !covered || err == nil:
+		case f == nil && chose:
+			return err
+		case f != nil && (chose || changed && f.allows(place, was.Fixes) == nil):
+			return fmt.Errorf("%s would use %s: %w", placeName(place), f.pair(place, now.Fixes), err)
+		}
+		if f == nil || now.Attempts <= f.MaxAttempts {
+			continue
+		}
+		chose = own.FixAttempts != nil && *own.FixAttempts != was.Attempts
+		if changed := now.Autofix || !sameJSON(old.FixAttempts, own.FixAttempts); chose || changed && was.Attempts <= f.MaxAttempts {
+			return fmt.Errorf("%s would get %d tries: the fixer on %s allows at most %d tries", placeName(place), now.Attempts, f.Machine, f.MaxAttempts)
+		}
+	}
+	return nil
+}
+
+func placeName(place string) string {
+	if place == v3.Everywhere {
+		return "Everywhere"
+	}
+	return place
+}
+
+// pair names what a fix would really run with.
+func (f *fixerStatus) pair(place string, chosen v3.Fixes) string {
+	model, effort := chosen.Model, chosen.Effort
+	if entry := f.entry(place); entry != nil && (model == "" || model == entry.Model) {
+		model, effort = entry.Model, cmp.Or(effort, entry.Effort)
+	}
+	out := "the model " + model
+	if model == "" {
+		out = "each entry's own model"
+	}
+	if effort != "" {
+		out += " with the effort " + effort
+	}
+	return out
 }
 
 func listed[T any](list []T, name func(T) string) string {

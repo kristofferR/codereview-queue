@@ -330,10 +330,12 @@ Everything of the row above, and:
       },
       "other_rules": ["docs-only"],
       "read": {"at": "2026-12-23T00:01:07Z", "archived": false},
-      "suggestions": ["codzee"]
+      "suggestions": ["codzee"],
+      "fixer": {"models": ["gpt-6.2-sol", "gpt-6.2-luna"], "model": "gpt-6.2-luna", "effort": "medium"}
     }
   ],
-  "owners": [{"repo": "example/*", "own": {"options": {}}, "repositories": 34}],
+  "owners": [{"repo": "example/*", "own": {"options": {}}, "repositories": 34,
+              "fixer": {"models": ["gpt-6.2-sol"], "model": "gpt-6.2-sol"}}],
   "removed": [{"repo": "example/old", "reason": "archived"}],
   "filters": {"skip_authors": ["dependabot[bot]"], "skip_labels": [], "skip_marker": "<!-- crq:skip-autoreview -->"},
   "rules": [
@@ -370,6 +372,10 @@ Everything of the row above, and:
   `only: true` it is the whole list instead.
 - `result` is what applies now to a pull request that no narrower rule covers.
   `other_rules` names the rules in this repository that say anything else.
+- `fixer` is what the fixer's file allows for this repository or owner: the `models` to
+  choose from, and the `model` and `effort` it takes if nobody chooses. It is left out if
+  no entry there covers it, or no fixer ever ran on that machine. A repository can have a
+  more precise entry than its owner, and then other models fit it.
 - `deadline` is how long a reviewer has, and `"0s"` is no limit. In `result` it is
   always there, 30 minutes if nobody set one.
 - `waiting` counts pull requests that wait for a reviewer.
@@ -728,7 +734,11 @@ POST /api/dashboard/refresh?repo=example/site&pr=44
 
 ### Settings
 
-A page saves a list of changes. They are recorded together or not at all.
+A page saves a list of changes. They are recorded together or not at all. What
+the fixer's file allows is checked by what the whole list leads to, for every place: a
+wider change is refused if a repository or an owner with fixes on would no longer fit.
+The sentence names that place and what does not fit there: the model and the effort, or
+the tries. What did not fit before stops nothing else.
 
 ```http
 POST /api/dashboard/settings?revision=41020

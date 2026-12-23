@@ -59,7 +59,15 @@
       "other_rules": [
         "large"
       ],
-      "suggestions": []
+      "suggestions": [],
+      "fixer": {
+        "models": [
+          "gpt-6.2-sol",
+          "gpt-6.2-luna"
+        ],
+        "model": "gpt-6.2-luna",
+        "effort": "medium"
+      }
     },
     {
       "repo": "example/site",

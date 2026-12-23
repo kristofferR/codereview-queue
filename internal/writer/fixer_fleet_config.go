@@ -185,7 +185,7 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 		} else {
 			fleet.repos = append(fleet.repos, f)
 		}
-		fleet.status.Entries = append(fleet.status.Entries, fixerEntry{Repo: repo, Provider: entry.Provider, Model: entry.Model,
+		fleet.status.Entries = append(fleet.status.Entries, fixerEntry{Repo: repo, Provider: entry.Provider, Model: entry.Model, Effort: entry.Effort,
 			Publish: entry.Publish, Checks: entry.Validate == autofix.OnGitHub})
 	}
 	return fleet, nil

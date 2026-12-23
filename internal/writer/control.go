@@ -466,6 +466,10 @@ func (c *control) localRoutes() *http.ServeMux {
 			return
 		}
 		d, err := c.work(r.Context(), e)
+		if errors.Is(err, context.Canceled) { // before anything was recorded
+			http.Error(w, "writer shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})

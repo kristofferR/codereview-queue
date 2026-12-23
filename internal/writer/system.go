@@ -348,7 +348,7 @@ func (c *control) fixer(s *v3.State) fixerView {
 			out.Running = out.Running || c.fixerRuns(r.Repo)
 		}
 	}
-	if allowed != nil && errors.Is(checkFixerLock(fleetLock(c.dir)), errHasFixer) {
+	if allowed != nil && c.fleetRuns() {
 		out.Running, out.Since = true, allowed.Since
 	}
 	return out

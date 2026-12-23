@@ -148,7 +148,7 @@
       },
       {
         "repo": "example/site",
-        "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site."
+        "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site, or for *."
       }
     ]
   },

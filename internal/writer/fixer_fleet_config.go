@@ -39,7 +39,9 @@ type fixerRepo struct {
 	Effort    string `json:"effort"`
 	Publish   bool   `json:"publish"`
 	Propagate bool   `json:"propagate"`
-	Validate  string `json:"validate"`
+	// Validate is a profile, a program, or "checks" for those of the pull
+	// request on GitHub.
+	Validate string `json:"validate"`
 }
 
 func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out io.Writer) error {
@@ -134,8 +136,8 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 	if cfg.MaxAttempts < 1 || cfg.MaxAttempts > v3.MaxFixAttempts {
 		return nil, fmt.Errorf("max_attempts is 1 to %d", v3.MaxFixAttempts)
 	}
-	fleet := &fixerFleet{interval: interval, concurrency: cfg.Concurrency,
-		status: fixerStatus{Machine: host, MaxAttempts: cfg.MaxAttempts, Logs: cfg.Logs, Models: []fixerModel{}, Problems: []fixerProblem{}}}
+	fleet := &fixerFleet{dir: dir, host: host, interval: interval, concurrency: cfg.Concurrency,
+		status: fixerStatus{Machine: host, MaxAttempts: cfg.MaxAttempts, Logs: cfg.Logs, Models: []fixerModel{}}}
 	for i, raw := range cfg.Models {
 		m, err := parseFixerModel(raw)
 		if err == nil && slices.ContainsFunc(fleet.status.Models, func(have fixerModel) bool { return have.Name == m.Name && have.Provider == m.Provider }) {
@@ -153,11 +155,15 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 			return nil, fmt.Errorf("repos[%d]: %w", i, err)
 		}
 		repo := strings.ToLower(entry.Repo)
-		if !v3.ValidRepo(repo) || seen[repo] {
-			return nil, fmt.Errorf("repos[%d]: expected a unique owner/repo, got %q", i, entry.Repo)
+		owner, wide := strings.CutSuffix(repo, "/*")
+		if wide = repo == v3.Everywhere || wide && v3.ValidRepo(owner+"/x"); !wide && !v3.ValidRepo(repo) || seen[repo] {
+			return nil, fmt.Errorf("repos[%d]: expected a unique owner/repo, owner/* or *, got %q", i, entry.Repo)
+		}
+		if wide && (entry.PRs != nil || entry.Propagate || autofix.IsValidationProfile(entry.Validate)) {
+			return nil, fmt.Errorf("%s: prs, propagate and a validation profile belong to one repository", repo)
 		}
 		seen[repo] = true
-		f := fixer{dir: dir, host: host, repo: repo, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
+		f := fixer{dir: dir, host: host, repo: repo, wide: wide, allowed: &fleet.status, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
 			model: autofix.Model{Provider: entry.Provider, Name: entry.Model, Effort: entry.Effort}}
 		if entry.PRs != nil {
 			if len(entry.PRs) == 0 {
@@ -174,11 +180,13 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 		if err := f.validate(entry.Publish); err != nil {
 			return nil, fmt.Errorf("%s: %w", repo, err)
 		}
-		fleet.repos = append(fleet.repos, f)
-		fleet.status.Entries = append(fleet.status.Entries, fixerEntry{Repo: repo, Provider: entry.Provider, Model: entry.Model})
-		if !entry.Publish {
-			fleet.status.Problems = append(fleet.status.Problems, fixerProblem{repo, "A fix stays on this machine, because its entry does not publish. Somebody has to push it."})
+		if wide {
+			fleet.wide = append(fleet.wide, f)
+		} else {
+			fleet.repos = append(fleet.repos, f)
 		}
+		fleet.status.Entries = append(fleet.status.Entries, fixerEntry{Repo: repo, Provider: entry.Provider, Model: entry.Model,
+			Publish: entry.Publish, Checks: entry.Validate == autofix.OnGitHub})
 	}
 	return fleet, nil
 }

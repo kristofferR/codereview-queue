@@ -466,8 +466,8 @@ func exchange(ctx context.Context, tr http.RoundTripper, method, path string, bo
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusServiceUnavailable && method == http.MethodGet &&
-		(req.URL.Path == "/api/wait" || req.URL.Path == "/api/agent/wait") {
+	if resp.StatusCode == http.StatusServiceUnavailable && (path == "/api/work" || method == http.MethodGet &&
+		(req.URL.Path == "/api/wait" || req.URL.Path == "/api/agent/wait")) {
 		return errRestart
 	}
 	if resp.StatusCode != http.StatusOK {

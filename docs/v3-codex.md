@@ -71,5 +71,5 @@ Cleanup has [separate checks](v3.md#opt-in-t3-fixes).
 For unattended publication, first verify the worker and a
 [repository-specific validation profile](v3-validation.md) on the fix
 host. The fleet entry needs both publication and validation enabled.
-An unverified head, a changed assignment, a failed check or an ambiguous
-push response keeps the receipt for inspection.
+The fixer settles [what did not work out](v3-fixer-fleet.md#when-a-fix-does-not-work-out)
+and tries again. An ambiguous push response keeps the receipt for inspection.

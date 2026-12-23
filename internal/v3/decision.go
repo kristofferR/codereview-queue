@@ -613,6 +613,14 @@ func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy)
 		// add up to a head nobody reviewed.
 		d.Blame.Code = "reviewer_unavailable"
 		d.Action, d.Reason = "blocked", "no required reviewer answered, and "+strings.Join(waived, ", ")+" is waived while its account is out"
+	case (p.Merge == "ready" || p.Merge == "wait") && !s.untestedSince(p).IsZero():
+		// Also while GitHub waits for a required check that never began.
+		if until := s.untestedSince(p).Add(testWait); now.Before(until) {
+			d.Action, d.Reason = "wait", "waiting for the checks on GitHub, nothing else tests this fix"
+			d.recheck(until, now)
+		} else {
+			d.Action, d.Reason = "blocked", "no check on GitHub ran for this fix, and nothing else tested it"
+		}
 	case p.Merge == "ready":
 		d.Action, d.Reason = "done", "required reviews complete and merge gate passed"
 		if skipped {

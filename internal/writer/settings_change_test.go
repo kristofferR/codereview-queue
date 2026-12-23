@@ -449,7 +449,7 @@ func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
 	allowed := fixerStatus{Machine: "studio", File: "/etc/fixer.json", MaxAttempts: 9, Models: []fixerModel{
 		{Name: "sol", Provider: "codex", Efforts: []string{"low", "high"}}, {Name: "luna", Provider: "codex", Efforts: []string{"low"}}, {Name: "opus", Provider: "claude", Efforts: []string{"high"}},
 		{Name: "both", Provider: "codex", Efforts: []string{"low"}}, {Name: "both", Provider: "claude", Efforts: []string{"high"}}},
-		Entries: []fixerEntry{{Repo: "example/*", Provider: "codex", Model: "luna"}, {Repo: "example/site", Provider: "claude", Model: "opus"}}}
+		Entries: []fixerEntry{{Repo: "example/*", Provider: "codex", Model: "luna", Publish: true, Checks: true}, {Repo: "example/site", Provider: "claude", Model: "opus"}}}
 	if err := allowed.write(c.dir); err != nil {
 		t.Fatal(err)
 	}
@@ -484,13 +484,34 @@ func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
 	}
 	want := []string{
 		"example/app: It is set to 9 tries, and /etc/fixer.json allows 6.",
+		"example/site: A fix stays on this machine, because its entry in /etc/fixer.json does not publish. Somebody has to push it.",
 		"example/site: Nothing is fixed here: the fixer on studio does not allow the model sol here. It allows opus, both.",
-		"other/app: Automatic fixes are on, but no entry in /etc/fixer.json covers it. Add one there for other/app.",
+		"other/app: Automatic fixes are on, but no entry in /etc/fixer.json covers it. Add one there for other/app, or for *.",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("%q", got)
 	}
 
+	// Its entry leaves it to the checks on GitHub, and there are none.
+	bare := q.pull("example/app", 5, "No checks")
+	bare.Checks = nil
+	q.see(bare, q.review(bare, "codex", "findings", v3.Finding{ID: "bug", Title: "Bug", Head: bare.Head}))
+	if got := c.fixerStatus().problems(q.s); !strings.Contains(got[0].Text, "no pull request has a check on GitHub") {
+		t.Fatal(got)
+	}
+	c.host = "studio"
+	for _, path := range []string{fleetLock(c.dir), fixer{dir: c.dir, repo: "example/app"}.lockPath()} {
+		lock, err := lockFixer(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+	}
+	if page, err := c.pullPage(q.s, "example/app#5", q.at); err != nil || !slices.ContainsFunc(page.Pull.Actions, func(a action) bool {
+		return a.ID == "fix" && a.Unavailable == "It "+noChecks+". An agent has to do it."
+	}) {
+		t.Fatalf("%+v %v", page.Pull.Actions, err)
+	}
 	// A fix that runs keeps what it began with, so it is in nobody's way.
 	p := q.pull("example/app", 7, "Broken")
 	q.see(p, q.review(p, "codex", "findings", v3.Finding{ID: "one", Title: "Bug", Head: p.Head}))

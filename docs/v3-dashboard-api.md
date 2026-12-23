@@ -500,7 +500,7 @@ Everything of the row above, and:
     "repositories": ["example/app", "example/site"],
     "models": [{"name": "gpt-6.2-sol", "title": "GPT-6.2 Sol", "provider": "codex", "efforts": ["low", "medium", "high"]}],
     "max_attempts": 10,
-    "problems": [{"repo": "example/site", "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site."}]
+    "problems": [{"repo": "example/site", "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site, or for *."}]
   },
   "sessions": [
     {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "studio", "runner": "t3",
@@ -525,8 +525,7 @@ Everything of the row above, and:
   `max_attempts` come from the fixer's own file on that machine, also while it does
   not run. If none ever ran there, `models` is empty and `max_attempts` is left out.
   A model fits the repositories that this file fixes with the same `provider`.
-- `fixer.problems` is what does not fit together, for a person. `repo` is left out
-  when it is about the fixer as a whole.
+- `fixer.problems` is what does not fit together in a repository, for a person.
 - `sessions` are the claims of crq's own fixer that are not settled. `log` is as in
   `fixes`.
 

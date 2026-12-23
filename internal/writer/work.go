@@ -196,6 +196,9 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 				return v3.Event{}, errors.New(current.AutofixBlocked)
 			}
 		}
+		if j := s.Jobs[e.Key()]; e.Outcome != "" && j != nil && j.Work != nil && j.Work.CancelRequested {
+			e.Outcome = "" // a person stopped it, whatever else happened
+		}
 		return v3.Event{Work: &e}, nil
 	}, func(s *v3.State) {
 		// The prompt and the publication assignment must describe the

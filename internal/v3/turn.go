@@ -133,6 +133,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		}
 		return t
 	}
+	if since := s.untestedSince(p); !since.IsZero() {
+		return github("checks_running", "Waits for the checks on GitHub. Nothing else tests this fix.", since)
+	}
 	if running := p.checks("pending"); len(running) > 0 {
 		return github("checks_running", "Waits for "+names(running, 3)+" on GitHub.", j.gateSince)
 	}
@@ -327,6 +330,9 @@ func (s *State) readyTurn(j *Job, d Decision, now time.Time) Turn {
 func (s *State) personTurn(j *Job, d Decision) Turn {
 	if i := slices.IndexFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Name == d.Blame.Reviewer }); i >= 0 {
 		return s.culpritTurn(j, d, d.Reviewers[i])
+	}
+	if since := s.untestedSince(d.Pull); d.Pull.Merge != "blocked" && d.Blame.Code == "" && !since.IsZero() {
+		return Turn{Turn: TurnYou, Code: "merge_blocked", Reason: "No check on GitHub ran for this fix, and nothing else tested it.", Since: since}
 	}
 	code, since := d.Blame.Code, time.Time{}
 	if code == "" || code == "no_reviewer" {

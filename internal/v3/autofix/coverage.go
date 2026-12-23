@@ -124,6 +124,10 @@ func (c Coverage) checkRange(ctx context.Context, staged Checkout, w v3.Work) er
 	if !c.Scoped() {
 		return nil
 	}
+	return checkRange(ctx, staged, w, c.Allows)
+}
+
+func checkRange(ctx context.Context, staged Checkout, w v3.Work, allows func(path string) bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	mergeDiff := "--diff-merges=separate"
@@ -142,7 +146,7 @@ func (c Coverage) checkRange(ctx context.Context, staged Checkout, w v3.Work) er
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	if err := c.checkChanges(out); err != nil {
+	if err := checkChanges(out, allows); err != nil {
 		cancel()
 		_ = cmd.Wait()
 		return err
@@ -157,7 +161,7 @@ func (c Coverage) checkRange(ctx context.Context, staged Checkout, w v3.Work) er
 // links or traverse submodules, even for files removed from the final tree.
 var regularChange = regexp.MustCompile(`^:(000000|100644|100755) (000000|100644|100755) [0-9a-f]{40} [0-9a-f]{40} [ADM]\x00$`)
 
-func (c Coverage) checkChanges(out io.Reader) error {
+func checkChanges(out io.Reader, allows func(path string) bool) error {
 	r := bufio.NewReader(out)
 	for seen := false; ; seen = true {
 		header, err := r.ReadSlice(0)
@@ -168,7 +172,7 @@ func (c Coverage) checkChanges(out io.Reader) error {
 			return errors.New("allowed_paths requires a complete history of regular file changes")
 		}
 		path, err := r.ReadSlice(0)
-		if err != nil || !c.Allows(string(path[:len(path)-1])) {
+		if err != nil || !allows(string(path[:len(path)-1])) {
 			return errors.New("change outside allowed_paths, retain this commit for manual review")
 		}
 	}

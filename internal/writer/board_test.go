@@ -286,7 +286,7 @@ func TestBoard(t *testing.T) {
 	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10, Logs: true,
 		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
 			{Name: "gpt-6.2-luna", Title: "GPT-6.2 Luna", Provider: "codex", Efforts: []string{"low", "medium"}}},
-		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna"}}}
+		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna", Publish: true}}}
 	if err := allowed.write(c.dir); err != nil {
 		t.Fatal(err)
 	}

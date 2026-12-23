@@ -53,7 +53,7 @@ export const Lamp = ({ state }: { state: LaneState }) => (
     aria-hidden
     className={clsx(
       "mr-2 inline-block size-[9px] flex-none rounded-[2px]",
-      LAMP[state] ?? "border-2 border-parked",
+      look(LAMP, state) ?? "border-2 border-parked",
     )}
   />
 );
@@ -65,6 +65,10 @@ export const Count = ({ children }: { children: ReactNode }) => (
 export const Mute = ({ children, className }: { children: ReactNode; className?: string }) => (
   <span className={clsx("text-mute", className)}>{children}</span>
 );
+
+/** What we say for a code, or nothing for one that came later. */
+export const look = <T,>(table: Record<string, T>, code = ""): T | undefined =>
+  Object.hasOwn(table, code) ? table[code] : undefined;
 
 const PREFIX = /^(?:feat|fix|docs|chore|refactor|perf|test|build|ci|style)(?:\([^)]*\))?!?:\s*/i;
 
@@ -131,7 +135,7 @@ const WORDS: Record<string, [tone: string, words: string]> = {
   awaited: ["text-reviewer", "starts by itself"],
 };
 
-export const stateWords = (state: ReviewState) => WORDS[state] ?? ["text-mute", state];
+export const stateWords = (state: ReviewState) => look(WORDS, state) ?? ["text-mute", state];
 
 export const State = ({ state, findings }: { state: ReviewState; findings?: number }) => {
   const [tone, words] = stateWords(state);

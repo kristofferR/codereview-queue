@@ -1,16 +1,25 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
-import type { Mode, OptionName, ReviewerSettings } from "../api/types";
+import { type ChangeEvent, type ReactNode, useState } from "react";
+import { queries } from "../api/client";
+import type { Mode, OptionName, Options, ReviewerSettings } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import { Button, Input, Mute, Select, Switch, split } from "../ui/parts";
 import { clock, duration, many } from "../ui/time";
 import {
   EVERYWHERE,
+  followAll,
+  followOption,
   hasOwn,
   isComplete,
+  onlyDifferences,
   origin,
   ownDeadline,
   type Place,
+  pickFlag,
+  pickMode,
+  pickOption,
+  pickTime,
   result,
   selected,
 } from "./draft";
@@ -40,11 +49,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
   const chosen = settings.reviewers.filter((r) => used.includes(r.name));
   const others = settings.reviewers.filter((r) => !used.includes(r.name));
   const title = (name: string) => settings.reviewers.find((r) => r.name === name)?.title ?? name;
-  const undo = (option: OptionName) =>
-    !wide &&
-    origin(draft, at, { option }) !== "same" && (
-      <Undo onClick={() => edit({ at, option, value: undefined } as Parameters<typeof edit>[0])} />
-    );
+  const undo = (option: OptionName) => <Reset at={at} option={option} />;
   const deadline = wide ? now.deadline : ownDeadline(draft, at);
 
   if (!wide && !row && !settings.owners.some((o) => o.repo === at)) return null;
@@ -75,7 +80,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 added here.
               </p>
               <span>
-                <Button onClick={() => edit({ at, follow: "differences" })}>
+                <Button onClick={() => edit(onlyDifferences(draft, at))}>
                   Only keep what is different
                 </Button>
               </span>
@@ -119,7 +124,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 const deadline = event.target.value;
                 // Without a limit nothing happens after it.
                 const late = deadline === "0s" ? undefined : now.on_timeout;
-                edit({ at, time: deadline ? { deadline, late } : undefined });
+                edit(pickTime(at, deadline ? { deadline, late } : undefined));
               }}
             >
               <option value="">
@@ -140,13 +145,12 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
                 aria-label="When the time is up"
                 value={now.on_timeout ?? ""}
                 onChange={(event) =>
-                  edit({
-                    at,
-                    time: {
+                  edit(
+                    pickTime(at, {
                       deadline: now.deadline ?? "30m0s",
                       late: (event.target.value || undefined) as "skip" | "halt" | undefined,
-                    },
-                  })
+                    }),
+                  )
                 }
               >
                 {LATE.map(([value, words]) => (
@@ -176,11 +180,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
             aria-label="Merged"
             value={now.options.merge}
             onChange={(event) =>
-              edit({
-                at,
-                option: "merge",
-                value: event.target.value as (typeof MERGES)[number][0],
-              })
+              edit(pickOption(draft, at, "merge", event.target.value as (typeof MERGES)[number][0]))
             }
           >
             {MERGES.map(([value, , words]) => (
@@ -194,14 +194,14 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 
       <Group title="Extras">
         <ul className="grid gap-3">
-          {TOGGLES.map((t) => {
+          {TOGGLES.filter((t) => t.name !== "autofix").map((t) => {
             const on = now.options[t.name] !== !!t.inverted;
             return (
               <li key={t.name} className="flex gap-3">
                 <Switch
                   on={on}
                   aria-label={t.title}
-                  onChange={(value) => edit({ at, option: t.name, value: value !== !!t.inverted })}
+                  onChange={(value) => edit(pickOption(draft, at, t.name, value !== !!t.inverted))}
                 />
                 <div>
                   <b className="font-semibold">{t.title}</b> {undo(t.name)}
@@ -212,6 +212,8 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
           })}
         </ul>
       </Group>
+
+      <Fixes at={at} />
 
       {!wide && !owner && (
         <Group title="Rules for some pull requests here">
@@ -233,7 +235,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 
       {!wide && hasOwn(draft, at) && (
         <span>
-          <Button onClick={() => edit({ at, follow: "all" })}>Follow everywhere again</Button>
+          <Button onClick={() => edit(followAll(draft, at))}>Follow everywhere again</Button>
         </span>
       )}
       {!wide && <Remove at={at} onDone={onClose} />}
@@ -243,7 +245,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 }
 
 function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) {
-  const { settings, draft, edit } = useEditing();
+  const { settings, saved, draft, edit } = useEditing();
   const over = ruled(settings, at, r.name);
   const s = selected(draft, at, r.name);
   if (over)
@@ -264,7 +266,7 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
       <Select
         aria-label={r.title}
         value={s.mode}
-        onChange={(event) => edit({ at, reviewer: r.name, mode: event.target.value as Mode })}
+        onChange={(event) => edit(pickMode(saved, draft, at, r.name, event.target.value as Mode))}
       >
         {MODES.map(([value, words]) => (
           <option key={value} value={value}>
@@ -274,13 +276,13 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
       </Select>
       {s.mode !== "off" && (
         <div className="col-span-2 text-[0.94em] text-mute">
-          <Tick on={!!s.once} onChange={(on) => edit({ at, reviewer: r.name, flag: "once", on })}>
+          <Tick on={!!s.once} onChange={(on) => edit(pickFlag(draft, at, r.name, "once", on))}>
             One answer per pull request is enough
           </Tick>
           {s.mode === "required" && (
             <Tick
               on={s.if_out === "block"}
-              onChange={(on) => edit({ at, reviewer: r.name, flag: "if_out", on })}
+              onChange={(on) => edit(pickFlag(draft, at, r.name, "if_out", on))}
             >
               Wait for it also while its account cannot review
             </Tick>
@@ -334,6 +336,137 @@ const Line = ({
     {children}
   </div>
 );
+
+/** For a value that was set here, to follow again. */
+function Reset({ at, option }: { at: Place; option: OptionName }) {
+  const { draft, edit } = useEditing();
+  if (origin(draft, at, { option }) === "same") return null;
+  return <Undo onClick={() => edit(followOption(at, option))} />;
+}
+
+const FROM: [Options["fix_from"], string][] = [
+  ["minor", "every problem"],
+  ["potential", "medium and worse"],
+  ["major", "serious and worse"],
+  ["critical", "critical only"],
+];
+
+/**
+ * How a fixer works. A page may choose among the models that the owner of the
+ * machine allows. What an agent may do there is only in the fixer's own file.
+ */
+function Fixes({ at }: { at: Place }) {
+  const { settings, draft, edit } = useEditing();
+  const { data: system } = useQuery(queries.system());
+  const { options } = result(draft, at);
+  const fixer = system?.fixer;
+  // Which entry of the fixer's file covers it, and so what it may choose.
+  const here = [...settings.repositories, ...settings.owners].find((r) => r.repo === at)?.fixer;
+  const models = (fixer?.models ?? []).filter((m) => !here || here.models.includes(m.name));
+  const title = (name: string) => models.find((m) => m.name === name)?.title ?? name;
+  const model = models.find((m) => m.name === (options.fix_model || here?.model));
+  const efforts = model
+    ? (model.efforts ?? [])
+    : [...new Set(models.flatMap((m) => m.efforts ?? []))];
+  const cap = fixer?.max_attempts ?? 20;
+  const known = (list: string[], value: string) =>
+    value && !list.includes(value) ? [...list, value] : list;
+  const set = (option: "fix_model" | "fix_effort") => (event: ChangeEvent<HTMLSelectElement>) =>
+    edit(pickOption(draft, at, option, event.target.value));
+  const problems = (fixer?.problems ?? []).filter((p) => !p.repo || p.repo === at);
+  return (
+    <Group title="Automatic fixes">
+      <div className="flex gap-3">
+        <Switch
+          on={options.autofix}
+          aria-label="Automatic fixes"
+          onChange={(value) => edit(pickOption(draft, at, "autofix", value))}
+        />
+        <div>
+          <b className="font-semibold">A fixer may start by itself</b>{" "}
+          <Reset at={at} option="autofix" />
+          <p className="text-[0.94em] text-mute">
+            {fixer && !fixer.running
+              ? "No fixer runs right now, so nothing starts yet."
+              : "It works in a checkout of its own, runs the checks, and pushes."}
+          </p>
+        </div>
+      </div>
+      {problems.map((p) => (
+        <p key={p.text} className="text-bad">
+          {p.text}
+        </p>
+      ))}
+      {options.autofix && (
+        <>
+          <Line label="Model" extra={<Reset at={at} option="fix_model" />}>
+            <Select aria-label="Model" value={options.fix_model} onChange={set("fix_model")}>
+              <option value="">
+                the fixer's own choice{here?.model && `, ${title(here.model)}`}
+              </option>
+              {known(
+                models.map((m) => m.name),
+                options.fix_model,
+              ).map((name) => (
+                <option key={name} value={name}>
+                  {title(name)}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <Line label="Effort" extra={<Reset at={at} option="fix_effort" />}>
+            <Select aria-label="Effort" value={options.fix_effort} onChange={set("fix_effort")}>
+              <option value="">the fixer's own choice{here?.effort && `, ${here.effort}`}</option>
+              {known(efforts, options.fix_effort).map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <Line label="Tries for a pull request" extra={<Reset at={at} option="fix_attempts" />}>
+            <Select
+              aria-label="Tries for a pull request"
+              value={options.fix_attempts}
+              onChange={(event) =>
+                edit(pickOption(draft, at, "fix_attempts", Number(event.target.value)))
+              }
+            >
+              {Array.from({ length: cap }, (_, i) => i + 1).map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+              {options.fix_attempts > cap && (
+                <option value={options.fix_attempts} disabled>
+                  {options.fix_attempts}, more than allowed
+                </option>
+              )}
+            </Select>
+          </Line>
+          <Line label="It starts for" extra={<Reset at={at} option="fix_from" />}>
+            <Select
+              aria-label="It starts for"
+              value={options.fix_from}
+              onChange={(event) =>
+                edit(pickOption(draft, at, "fix_from", event.target.value as Options["fix_from"]))
+              }
+            >
+              {FROM.map(([value, words]) => (
+                <option key={value} value={value}>
+                  {words}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <p className="text-[0.94em] text-mute">
+            After the last try, a person has to look. A running fix keeps what it began with.
+          </p>
+        </>
+      )}
+    </Group>
+  );
+}
 
 const Undo = ({ onClick }: { onClick: () => void }) => (
   <button

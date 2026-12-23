@@ -10,8 +10,11 @@ import {
   hasOwn,
   isComplete,
   type Origin,
+  onlyDifferences,
   origin,
   type Place,
+  pickMode,
+  pickOption,
   result,
   selected,
 } from "./draft";
@@ -184,7 +187,7 @@ function Row({
   onOpen: () => void;
   children?: ReactNode;
 }) {
-  const { draft, edit, settings } = useEditing();
+  const { saved, draft, edit, settings } = useEditing();
   const { options } = result(draft, at);
   const wide = at === EVERYWHERE;
   const owner = at.endsWith("/*");
@@ -225,7 +228,7 @@ function Row({
             {...(over && { origin: "own" as const })}
             label={`${name}: ${title} ${modeWord(s)}${over ? `, by the rule "${over.rule.id}"` : ""}`}
             onClick={() =>
-              over ? onOpen() : edit({ at, reviewer, mode: next(MODE_ORDER, s.mode) })
+              over ? onOpen() : edit(pickMode(saved, draft, at, reviewer, next(MODE_ORDER, s.mode)))
             }
           >
             {s.mode === "required" ? "●" : s.mode === "optional" ? "○" : "–"}
@@ -237,14 +240,17 @@ function Row({
         {...cell({ option: "merge" })}
         label={`${name}: merged ${MERGES.find(([v]) => v === options.merge)?.[2]}`}
         onClick={() =>
-          edit({
-            at,
-            option: "merge",
-            value: next(
-              MERGES.map(([v]) => v),
-              options.merge,
+          edit(
+            pickOption(
+              draft,
+              at,
+              "merge",
+              next(
+                MERGES.map(([v]) => v),
+                options.merge,
+              ),
             ),
-          })
+          )
         }
       >
         {MERGES.find(([v]) => v === options.merge)?.[1]}
@@ -256,7 +262,7 @@ function Row({
             key={t.name}
             {...cell({ option: t.name })}
             label={`${name}: ${t.title} ${on ? "on" : "off"}`}
-            onClick={() => edit({ at, option: t.name, value: !options[t.name] })}
+            onClick={() => edit(pickOption(draft, at, t.name, !options[t.name]))}
           >
             {on ? "✓" : "–"}
           </Cell>
@@ -315,7 +321,7 @@ function Complete() {
       </span>
       <Button
         onClick={() => {
-          for (const { repo } of places) edit({ at: repo, follow: "differences" });
+          for (const { repo } of places) edit(onlyDifferences(draft, repo));
         }}
       >
         Only keep what is different

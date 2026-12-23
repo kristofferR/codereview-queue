@@ -32,7 +32,7 @@ func serveCommand(ctx context.Context, args []string, out io.Writer) error {
 	dir := fs.String("journal", journalDir(), "directory of the journal")
 	var opts writer.Options
 	opts.Register(fs)
-	var o service.Options
+	o := service.Options{Name: "serve"}
 	if install {
 		fs.BoolVar(&o.DryRun, "dry-run", false, "only show what it would do")
 		fs.BoolVar(&o.SkipAuthCheck, "skip-auth-check", false, "the service will find a GitHub credential that this shell cannot read")

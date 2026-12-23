@@ -5,16 +5,18 @@ repositories where that is on, with [`crq repos add example/app
 --autofix`](v3-settings.md#automatic-fixes) or on the dashboard, and shares one
 limit across them. Its own file says what a fix may do on this machine:
 
-- `"runner": "codex"` makes a [bounded proposal](v3-codex.md). The model receives
-  excerpts for located findings. Only crq edits the checkout.
-- `t3`, the default, runs a full T3 session. Verify the provider's actual
-  permissions first. A checkout path and a prompt cannot restrict what an agent
-  does on the machine.
+- `"runner": "codex"` makes a [bounded proposal](v3-codex.md), and is the one we
+  recommend. The model receives excerpts for located findings. Only crq edits the
+  checkout. It needs Linux and a Codex subscription.
+- `"runner": "t3"`, or no `runner`, starts a full T3 session. So far it has only
+  been tested with a stand-in for T3, not with real sessions. Verify the
+  provider's actual permissions first. A checkout path and a prompt cannot
+  restrict what an agent does on the machine.
 
 Copy [the example](../examples/v3/fixer-fleet.json) outside any worker
 checkout. Replace the repository names, PR numbers, provider and model names.
-The example keeps results local. Its second entry uses the Linux-only Codex
-runner. Use an absolute path and keep the file writable only by its owner.
+The example keeps results local. Its first entry uses the Codex runner, and its
+second one T3. Use an absolute path and keep the file writable only by its owner.
 Keep credentials out of this file.
 
 ## Check the machine
@@ -73,6 +75,8 @@ publish still need verification at execution time.
   uses its entry's own `model` and `effort`.
 - `max_attempts` caps how often one pull request is tried, whatever was chosen
   there. It is 20 unless set.
+- `instructions` in an entry are added to what every fix there is asked, such as
+  `"Use bun, never npm."`, up to 8 KB.
 - `"logs": false` keeps the [log of a fix](#read-what-a-fix-did) on this machine.
   Otherwise the dashboard shows it to everyone who can open the dashboard.
 - To push fixes, set `"publish": true` and say under `validate` who decides
@@ -96,9 +100,25 @@ publish still need verification at execution time.
 # Run one batch of up to the shared limit. This can spend provider quota.
 crq fixer --fleet "$config" --once
 
-# For continuous operation, omit --once.
+# Until it is stopped.
 crq fixer --fleet "$config"
+
+# As a service of its own, on Linux and macOS. Show first what that would do.
+crq fixer install --fleet "$config" --dry-run
+crq fixer install --fleet "$config"
 ```
+
+`install` first asks whether the fixer can work as a service, and changes nothing
+if not. The service has its own short `PATH`: the folders of `git`, `gh` and `t3`
+as this shell finds them, and the system's. It does not see what else is set in
+this shell. Put such settings into crq's settings file, `~/.config/crq/env`. Run
+`install` again after a change to either file, or for a new version of crq. The
+settings of the [Codex runner](v3-codex.md) and `T3CODE_HOME` are copied into the service.
+
+It does not depend on `crq serve`, so an update or a restart there leaves a
+running fix alone. Stop it with `systemctl --user disable --now crq-fixer`, or on
+macOS `launchctl bootout "gui/$(id -u)/no.kristofferr.crq-fixer"`. What it writes
+is in `~/.local/state/crq/fixer.log`.
 
 The fixer reads the file when it starts, so restart it after a change. It locks
 every repository it works on, one that only a wide entry covers as soon as fixes

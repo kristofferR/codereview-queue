@@ -100,6 +100,19 @@ func command(ctx context.Context, args []string, in io.Reader, out io.Writer) er
 	case "requests":
 		return requestsCommand(ctx, args, out)
 	}
+	if cmd == "fixer" && len(args) > 0 && args[0] == "install" {
+		return installFixer(ctx, args[1:], out)
+	}
+	if cmd == "fixer" || cmd == "autofix" || cmd == "review" { // these start models
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		cfg.Export(modelSettings...)
+		if cmd != "review" { // and fetch and push with git
+			cfg.ExportToken()
+		}
+	}
 	link, dir, done := connect()
 	defer done()
 	return writer.Command(ctx, link, dir, cmd, writer.ForAgents(cmd, args), in, out)

@@ -42,7 +42,12 @@ type fixerRepo struct {
 	// Validate is a profile, a program, or "checks" for those of the pull
 	// request on GitHub.
 	Validate string `json:"validate"`
+	// Instructions are what every fix has to know, such as how a repository
+	// is built. Only the owner of the machine can write them.
+	Instructions string `json:"instructions"`
 }
+
+const maxInstructions = 8 << 10
 
 func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("fixer --fleet", flag.ContinueOnError)
@@ -67,22 +72,11 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 	if !*hostOnly && dir == "" {
 		return errWriterDir
 	}
-	info, err := os.Stat(path)
+	fleet, err := readFixerFleet(path, dir, host)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
-		return errors.New("fixer fleet configuration must be a regular file not writable by group or others")
-	}
-	data, err := readInput(path, nil)
-	if err != nil {
-		return err
-	}
-	fleet, err := parseFixerFleet(data, dir, host)
-	if err != nil {
-		return fmt.Errorf("fixer fleet %s: %w", path, err)
-	}
-	fleet.once, fleet.status.File = *once, path
+	fleet.once = *once
 	if *hostOnly {
 		return fleet.checkHost(ctx, out)
 	}
@@ -90,6 +84,39 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 		return fleet.check(ctx, out)
 	}
 	return fleet.run(ctx, out)
+}
+
+func readFixerFleet(path, dir, host string) (*fixerFleet, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
+		return nil, errors.New("fixer fleet configuration must be a regular file not writable by group or others")
+	}
+	data, err := readInput(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	fleet, err := parseFixerFleet(data, dir, host)
+	if err != nil {
+		return nil, fmt.Errorf("fixer fleet %s: %w", path, err)
+	}
+	fleet.status.File = path
+	return fleet, nil
+}
+
+// FixerPrograms are the programs that a fixer with this file runs, by name.
+func FixerPrograms(path, dir string) ([]string, error) {
+	fleet, err := readFixerFleet(path, dir, "")
+	if err != nil {
+		return nil, err
+	}
+	programs := []string{"git"}
+	if slices.ContainsFunc(fleet.entries(), func(f fixer) bool { return f.Runner() == "t3" }) {
+		programs = append(programs, "t3")
+	}
+	return programs, nil
 }
 
 // encoding/json normally merges duplicate keys and treats null like an
@@ -162,8 +189,11 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 		if wide && (entry.PRs != nil || entry.Propagate || autofix.IsValidationProfile(entry.Validate)) {
 			return nil, fmt.Errorf("%s: prs, propagate and a validation profile belong to one repository", repo)
 		}
+		if len(entry.Instructions) > maxInstructions {
+			return nil, fmt.Errorf("%s: instructions can have at most %d bytes", repo, maxInstructions)
+		}
 		seen[repo] = true
-		f := fixer{dir: dir, host: host, repo: repo, wide: wide, allowed: &fleet.status, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
+		f := fixer{instructions: strings.TrimSpace(entry.Instructions), dir: dir, host: host, repo: repo, wide: wide, allowed: &fleet.status, runner: entry.Runner, validator: entry.Validate, propagate: entry.Propagate,
 			model: autofix.Model{Provider: entry.Provider, Name: entry.Model, Effort: entry.Effort}}
 		if entry.PRs != nil {
 			if len(entry.PRs) == 0 {

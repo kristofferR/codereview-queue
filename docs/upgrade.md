@@ -55,6 +55,10 @@ If you have already installed 3.0 over it, take `crq` from the
    repositories it had there, here and in step 4. Fixing starts switched off
    in the others.
 
+   How fixes were made goes along: the preferred model, the effort, the tries and
+   from which severity on. 3.0 never fixes with another model instead, so the
+   fixer's file in step 7 has to allow the ones it names.
+
    `blockers` have to be cleared first, and each says how. `notes` are the
    few things that will differ. `changes` has to be empty. It lists every
    pull request where 3.0 would decide something else.
@@ -121,6 +125,15 @@ If you have already installed 3.0 over it, take `crq` from the
    crq doctor
    ```
 
+7. If 2.x fixed findings unattended, nothing does that yet. In 3.0 it is a service
+   of its own, with a file that says what it may do on this machine. Write [that
+   file](v3-fixer-fleet.md), then, only where `crq serve` runs:
+
+   ```sh
+   crq fixer --fleet ~/.config/crq/fixer-fleet.json --check
+   crq fixer install --fleet ~/.config/crq/fixer-fleet.json
+   ```
+
 `to_verify` in the output of the move lists pull requests that stay on hold,
 because 2.x may have asked for a review without writing it down. Look at the
 pull request, then:
@@ -159,10 +172,12 @@ Two queues would ask for everything twice.
 
 ```sh
 # Linux
-systemctl --user disable --now crq-serve
+systemctl --user disable --now crq-serve crq-fixer
 # macOS
-launchctl bootout "gui/$(id -u)/no.kristofferr.crq-serve"
+for s in serve fixer; do launchctl bootout "gui/$(id -u)/no.kristofferr.crq-$s"; done
 ```
+
+One of them is not there if you never installed it.
 
 Then on every machine. `pkill` ends the commands that still wait for 3.0. Leave
 out of the list each service that did not run on that machine.
@@ -199,7 +214,7 @@ early or not at all.
 | --- | --- |
 | `crq loop` | `crq next`, and `crq wait` when it says `wait` |
 | `crq autoreview`, `crq init` | `crq serve install`, then `crq repos add` |
-| `crq watch`, `crq autofix install` | `crq fixer --fleet FILE` |
+| `crq watch`, `crq autofix install` | [`crq fixer install --fleet FILE`](v3-fixer-fleet.md) |
 | `crq autofix on\|off REPO` | `crq repos add REPO --autofix`, or `--autofix=false` |
 | `crq-v3 serve --allow-…` | the options of `crq repos add`, and the fixer's configuration file |
 | `crq fleet`, `CRQ_REQUIRED_BOTS`, `CRQ_COBOTS` | `crq reviewers set '*'` |

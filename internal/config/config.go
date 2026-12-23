@@ -91,7 +91,7 @@ func New(file, env map[string]string) Config {
 func (c Config) Env() map[string]string { return maps.Clone(c.env) }
 
 // ExportToken lets the GitHub client and git find a token that is only in the
-// settings file. Only the process that talks to GitHub may do this. A token
+// settings file. Only the processes that talk to GitHub may do this. A token
 // in the environment, under either name, stays the one in use.
 func (c Config) ExportToken() {
 	if os.Getenv("GITHUB_TOKEN") != "" || os.Getenv("GH_TOKEN") != "" {
@@ -99,6 +99,16 @@ func (c Config) ExportToken() {
 	}
 	for _, key := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
 		if v := strings.TrimSpace(c.env[key]); v != "" {
+			os.Setenv(key, v)
+		}
+	}
+}
+
+// Export puts settings into the environment for code that looks only there. What
+// the environment already has stays.
+func (c Config) Export(keys ...string) {
+	for _, key := range keys {
+		if v := strings.TrimSpace(c.env[key]); v != "" && os.Getenv(key) == "" {
 			os.Setenv(key, v)
 		}
 	}

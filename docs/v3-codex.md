@@ -15,11 +15,14 @@ Create an empty directory outside the checkout, writer directory and your
 normal Codex home, with permissions `0700`. Use an absolute, canonical path.
 
 ```sh
-export CRQ_V3_CODEX_HOME="$HOME/.local/share/crq/worker-codex"
-export CRQ_V3_GIT_NAME="example-maintainer"
-export CRQ_V3_GIT_EMAIL="example-maintainer@users.noreply.github.com"
-install -d -m 700 "$CRQ_V3_CODEX_HOME"
-CODEX_HOME="$CRQ_V3_CODEX_HOME" /usr/bin/codex login
+home="$HOME/.local/share/crq/worker-codex"
+install -d -m 700 "$home"
+CODEX_HOME="$home" /usr/bin/codex login
+cat >> ~/.config/crq/env <<EOF
+CRQ_V3_CODEX_HOME=$home
+CRQ_V3_GIT_NAME=example-maintainer
+CRQ_V3_GIT_EMAIL=example-maintainer@users.noreply.github.com
+EOF
 ```
 
 Choose ChatGPT sign-in. Leave personal settings, project instructions,

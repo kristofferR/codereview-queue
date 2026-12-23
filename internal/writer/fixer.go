@@ -26,6 +26,7 @@ type fixer struct {
 	validatorID     string
 	coverage        autofix.Coverage
 	propagate       bool
+	instructions    string       // that every fix gets
 	wide            bool         // its entry is for an owner's repositories, or for all
 	allowed         *fixerStatus // what may be chosen for it, from a fleet's file
 }

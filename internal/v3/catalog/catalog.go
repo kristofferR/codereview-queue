@@ -243,8 +243,7 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		Request:  v3.Request{Target: target, Reviewer: name},
 		Observed: run.CompletedAt, Body: run.Output.Summary, URL: run.HTMLURL,
 	}
-	switch dialect.V3Check(strings.ToLower(policy.Reviewers[name].Login), run.Name, run.Output.Title,
-		run.Output.Summary, run.Status, run.Conclusion) {
+	switch checkVerdict(policy, name, run) {
 	case dialect.CheckDoneClean:
 		r.Result = "clean"
 	case dialect.CheckInProgress:
@@ -263,6 +262,18 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		r.CheckStartedAt = run.StartedAt
 	}
 	return r, !r.Observed.IsZero()
+}
+
+func checkVerdict(policy v3.Policy, name string, run gh.CheckRun) dialect.CheckVerdict {
+	return dialect.V3Check(strings.ToLower(policy.Reviewers[name].Login), run.Name, run.Output.Title,
+		run.Output.Summary, run.Status, run.Conclusion)
+}
+
+// CheckReported says that a reviewer's check ended because it has findings.
+// Check leaves those to the threads and reviews that hold them.
+func CheckReported(policy v3.Policy, run gh.CheckRun) bool {
+	name := CheckOwner(policy, run)
+	return name != "" && checkVerdict(policy, name, run) == dialect.CheckDone
 }
 
 // Submitted extracts body-only findings. Inline findings come from the

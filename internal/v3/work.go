@@ -228,6 +228,16 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 	d.Reason = d.Work.Next
 }
 
+// ReviewerRed begins the reason of a pull request that waits only because a
+// reviewer reported its findings as a failed check of its own.
+const ReviewerRed = "a reviewer's own check has not passed: "
+
+// MayBeFixed reports whether GitHub's word on merging leaves room for an
+// unattended fix. A reviewer's check goes with its findings, so it does.
+func (p Pull) MayBeFixed() bool {
+	return p.Merge == "ready" || p.Merge == "fix" || p.Merge == "wait" && strings.HasPrefix(p.Reason, ReviewerRed)
+}
+
 var commitRE = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 func (s *State) canFix(j *Job, d Decision, target Target, runner string, version uint8) error {
@@ -277,7 +287,7 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string, version
 			return errors.New("reviewed-head limit reached, inspect the PR before starting another fix")
 		}
 		if j.observedHead != target.Head || d.Pull.ObservationOnly || d.Pull.ReviewBlocked || d.Pull.SkipReason != "" ||
-			!d.Pull.ManagedHead || !commitRE.MatchString(target.Head) || (d.Pull.Merge != "ready" && d.Pull.Merge != "fix") {
+			!d.Pull.ManagedHead || !commitRE.MatchString(target.Head) || !d.Pull.MayBeFixed() {
 			return errors.New("autofix needs an administered same-repository head with a complete merge check")
 		}
 		for _, check := range d.Pull.Checks {

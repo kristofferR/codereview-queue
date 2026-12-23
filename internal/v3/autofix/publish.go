@@ -18,7 +18,7 @@ import (
 // ManagedBranch applies the additional branch constraints for automatic work.
 func ManagedBranch(p v3.Pull) bool {
 	if !p.ManagedHead || p.HeadRepo != p.Repo || p.ObservationOnly || p.Draft || p.Closed || p.Behind ||
-		p.ReviewBlocked || p.SkipReason != "" || p.Merge != "ready" && p.Merge != "fix" ||
+		p.ReviewBlocked || p.SkipReason != "" || !p.MayBeFixed() ||
 		!v3.ValidRepo(p.Repo) || !fullSHA.MatchString(p.Head) || !fullSHA.MatchString(p.BaseHead) ||
 		p.DefaultBranch == "" || p.BaseBranch == "" || p.Branch == "" || p.Branch == p.DefaultBranch || p.Branch == p.BaseBranch {
 		return false

@@ -437,6 +437,12 @@ func TestVerifiedPublicationNeedsOriginalClaim(t *testing.T) {
 			t.Fatalf("published with changed PR: %+v", changed)
 		}
 	}
+	red := p
+	red.Merge, red.Reason = "wait", ReviewerRed+"Codzee review"
+	apply(t, s, Event{Pull: &red, Snapshot: true, Reviews: []Review{r}})
+	if _, err := s.VerifyPublish(verify, s.Now); err != nil {
+		t.Fatal("a reviewer's own check is no reason to keep the fix of its findings", err)
+	}
 	apply(t, s, Event{Pull: &p, Snapshot: true, Reviews: []Review{r}})
 	grant := verify
 	grant.Action = "begin_publish"

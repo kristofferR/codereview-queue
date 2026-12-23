@@ -97,6 +97,8 @@ type RequestRow struct {
 	// Outcomes is the same activity by status, which is what tells a write that
 	// landed (200) from one that lost its compare-and-swap (422).
 	Outcomes map[string]int `json:"outcomes"`
+	// Seen is the last minute it asked anything.
+	Seen time.Time `json:"seen_at"`
 }
 
 func (r *RequestRow) add(outcome string, n int) {
@@ -229,6 +231,9 @@ func (g *GitHub) Requests(window time.Duration) RequestReport {
 			if row == nil {
 				row = &RequestRow{Caller: key.caller, Method: key.method, Route: key.route, Outcomes: map[string]int{}}
 				rows[id] = row
+			}
+			if at := time.Unix(log.stamps[slot]*60, 0).UTC(); at.After(row.Seen) {
+				row.Seen = at
 			}
 			row.Outcomes[key.outcome] += n
 			row.add(key.outcome, n)

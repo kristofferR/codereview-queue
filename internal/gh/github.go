@@ -1520,13 +1520,13 @@ func (g *GitHub) searchOwnerQualifier(ctx context.Context, login string) (string
 	return qualifier, nil
 }
 
-// viewerLogin is the login the token authenticates as, cached for the run, or
+// Login is the login the token authenticates as, cached for the run, or
 // "" when it cannot be read.
 //
 // Unreadable is a legitimate answer, not an error: a token without the scope to
 // read /user can still list public repositories, and a caller asking "is this
 // owner me" should get "not that I can tell" rather than a failed page.
-func (g *GitHub) viewerLogin(ctx context.Context) (string, error) {
+func (g *GitHub) Login(ctx context.Context) (string, error) {
 	g.viewerMu.Lock()
 	cached := g.viewer
 	g.viewerMu.Unlock()
@@ -1780,7 +1780,7 @@ func (g *GitHub) ListOwnerRepos(ctx context.Context, owner string, limit int) ([
 	if err != nil {
 		return nil, err
 	}
-	viewer, err := g.viewerLogin(ctx)
+	viewer, err := g.Login(ctx)
 	if err != nil {
 		return nil, err
 	}

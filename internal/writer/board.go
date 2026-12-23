@@ -384,14 +384,23 @@ func (b *board) next(row pullRow) *nextStep {
 	return nil
 }
 
-// reviewers lists everyone a rule asks for, or whose account is out.
-func (b *board) reviewers() []reviewerRow {
+// inUse has the reviewers that some rule asks.
+func inUse(s *v3.State, now time.Time) map[string]bool {
 	used := map[string]bool{}
-	for _, rule := range b.s.Policy.Rules {
+	for _, rule := range s.Policy.Rules {
+		if rule.Expires != nil && !now.Before(*rule.Expires) {
+			continue
+		}
 		for name, sel := range rule.Reviewers {
 			used[name] = used[name] || sel.Mode != "off"
 		}
 	}
+	return used
+}
+
+// reviewers lists everyone a rule asks for.
+func (b *board) reviewers() []reviewerRow {
+	used := inUse(b.s, b.now)
 	owners := []string{}
 	for _, r := range b.s.Repos() {
 		if owner, _, _ := strings.Cut(r.Repo, "/"); !slices.Contains(owners, owner) {
@@ -456,11 +465,18 @@ func (c *control) notices(b *board) []notice {
 			out = append(out, notice{Code: "read_failed", Level: "warn", Text: "crq could not read " + key + ": " + st.ReadFailures[key] + ".", Key: key})
 		}
 	}
+	used := inUse(s, now)
 	for _, name := range slices.Sorted(maps.Keys(s.Policy.Reviewers)) {
+		if !used[name] {
+			continue
+		}
 		for _, o := range outagesOf(s, name) {
 			out = append(out, notice{Code: "account_out", Level: "warn", Reviewer: name,
 				Text: v3.ReviewerTitle(name) + " cannot review for " + o.Owner + ": " + o.Reason + "."})
 		}
+	}
+	if f := c.fixer(s); len(f.Repositories) > 0 && !f.Running {
+		out = append(out, notice{Code: "no_fixer", Level: "warn", Text: "No fixer runs on " + c.host + ", so nothing is fixed unattended."})
 	}
 	for _, name := range slices.Sorted(maps.Keys(b.refused)) {
 		out = append(out, notice{Code: "reviewer_refused", Level: "bad", Reviewer: name, Text: "crq cannot ask " + v3.ReviewerTitle(name) + ". Run crq why on a pull request that waits for it."})

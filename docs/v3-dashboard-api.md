@@ -430,9 +430,10 @@ Everything of the row above, and:
   "now": "2026-12-23T00:04:00Z",
   "version": "3.0.0",
   "host": "omarchy",
-  "started": "2026-12-22T20:15:00Z",
+  "started": "2026-12-22T20:04:00Z",
   "checks": [
     {"id": "github_login", "label": "GitHub", "state": "ok", "detail": "signed in as alex"},
+    {"id": "github_reads", "label": "Reading pull requests", "state": "ok", "detail": "up to date"},
     {"id": "fixer", "label": "Fixer", "state": "warn", "detail": "no fixer runs on this machine",
      "fix": ["crq fixer --fleet ~/.config/crq/fixer-fleet.json"]}
   ],
@@ -440,46 +441,64 @@ Everything of the row above, and:
     "allowances": [{"name": "core", "limit": 5000, "remaining": 3871, "resets": "2026-12-23T00:41:00Z"}],
     "paused_until": "2026-12-23T00:20:00Z",
     "requests": {"window": "1h0m0s", "total": 902,
-                 "by_caller": [{"name": "crq@omarchy", "count": 611}],
-                 "by_endpoint": [{"name": "graphql", "count": 540}]},
+                 "by_caller": [{"name": "crq@omarchy", "count": 791}],
+                 "by_endpoint": [{"name": "/graphql", "count": 651}]},
     "reads": {"next_sweep": "2026-12-23T00:06:00Z", "waiting": 2,
-              "failed": [{"key": "example/site#44", "reason": "read timed out"}]}
+              "failed": [{"key": "example/site#44", "reason": "read timed out"}],
+              "unlisted": [{"repo": "example/gone", "reason": "missing or inaccessible"}]}
   },
-  "journal": {"path": "/home/me/.local/state/crq/journal", "bytes": 6487190, "revision": 41872, "limit_bytes": 8388608},
+  "journal": {"path": "/home/me/.local/state/crq/journal", "bytes": 6487190, "limit_bytes": 8388608, "revision": 41872},
   "machines": [
     {"name": "omarchy", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
-    {"name": "laptop", "roles": ["agents"], "here": false, "seen": "2026-12-22T23:58:31Z"}
+    {"name": "laptop", "roles": ["commands"], "here": false, "seen": "2026-12-22T23:55:00Z"}
   ],
   "tools": [
-    {"name": "gh", "purpose": "signs in to GitHub", "required": true, "found": true, "path": "/usr/bin/gh", "version": "2.94.0"},
-    {"name": "coderabbit", "purpose": "checks a change before a push", "required": false, "found": false,
-     "fix": ["curl -fsSL https://cli.coderabbit.ai/install.sh | sh"]}
+    {"name": "gh", "purpose": "signs crq in to GitHub", "required": true, "found": true, "path": "/usr/bin/gh", "version": "2.94.0"}
   ],
-  "fixer": {"running": false, "repositories": ["example/queue"]},
+  "fixer": {"running": false, "repositories": ["example/app"]},
   "sessions": [
-    {"key": "example/panel#115", "receipt": 402, "machine": "omarchy", "runner": "codex",
-     "phase": "running", "since": "2026-12-22T23:33:00Z", "log": true}
+    {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "omarchy", "runner": "t3",
+     "phase": "running", "since": "2026-12-22T23:33:00Z", "seen": "2026-12-23T00:03:10Z", "thread": "0d1c…"}
   ]
 }
 ```
 
-`GET /api/system/log/{receipt}` is the end of one fix session's log:
-
-```json
-{"text": "…", "bytes": 48211, "truncated": true}
-```
+- `checks[].state` is `ok`, `warn` or `bad`. `fix` has commands for a terminal. The
+  answer never waits for GitHub: right after a start `detail` does not say yet as whom
+  crq is signed in.
+- `github.requests` counts what drew on the allowance, at most ten of each kind.
+  `failed` are pull requests that could not be read, and `unlisted` repositories.
+  crq tries both again by itself.
+- The journal starts over from a snapshot at `limit_bytes`.
+- `machines` has every machine crq was used on lately. `roles` are `serve`, `fixer`,
+  `agents` (they claimed something from there) and `commands`. `seen` is from the last
+  hour of requests, and up to a week back for agents.
+- `tools` only has what the service itself runs. It cannot see anybody's PATH, so
+  the rest is in `crq doctor`.
+- `fixer.repositories` are the ones that may be fixed unattended.
+- `sessions` are the claims of crq's own fixer that are not settled.
 
 ## `GET /api/discover?owner=NAME`
 
 Repositories on GitHub that crq could review, for adding one.
 
 ```json
-{"repositories": [{"repo": "example/new", "private": false, "archived": false, "fork": false,
+{"owners": ["example"],
+ "repositories": [{"repo": "example/new", "private": false, "archived": false, "fork": false,
                    "open": 2, "pushed": "2026-12-22T18:00:00Z", "language": "Go", "state": "new"}],
  "truncated": false}
 ```
 
-`state` is `new`, `reviewed` or `removed`.
+- `state` is `new`, `reviewed` or `removed`.
+- `owners` has everyone whose repositories are reviewed. Without `owner` it lists the
+  first of them.
+- `open` counts issues and pull requests together, because GitHub does.
+- It is the only read that needs the header `X-CRQ-Dashboard: 1`, because it spends
+  GitHub's allowance and another site must not be able to ask for it.
+- crq keeps a list for ten minutes. `fresh=1` asks GitHub again, at most every half
+  minute. If that takes more than ten seconds the answer is 503, and the list is
+  there for the next try. After a failure crq waits half a minute as well.
+- `truncated` says that there are more than the thousand it lists.
 
 ## `GET /api/events`
 
@@ -492,8 +511,11 @@ data: {"revision": 41873, "settings_revision": 41020}
 ```
 
 It says that something changed and not what. Read the page's own route again,
-at most once a second. When it reconnects, compare `revision`. Some answers also
-change with the clock alone, so read again when the time in a `next` has come.
+at most once a second. When it reconnects, compare `revision`. Close it while the
+page is hidden, because a browser allows only six connections without HTTP/2. Some
+answers also change with the clock alone, so read again when the time in a `next` has
+come. What only the machine knows makes no event, such as whether a fixer runs or what
+was asked of GitHub. Read those pages again every minute as well.
 
 ## Writes
 
@@ -648,7 +670,6 @@ POST /api/dashboard/settings?revision=41020
   {"reviewers": {"repo": "*", "reviewers": {"codex": {"mode": "required"}}, "deadline": "12h0m0s"}},
   {"reviewers": {"repo": "example/site", "reviewers": {"greptile": {"mode": "off"}}, "only": false}},
   {"reviewers": {"repo": "example/panel"}},
-  {"clear_reviewers": "example/tool"},
   {"rule": {"id": "docs-only", "scope": {"label": "docs"}, "reviewers": {"coderabbit": {"mode": "off"}}}},
   {"remove_rule": "old-rule"},
   {"reviewer": {"name": "coderabbit", "slots": 2}},

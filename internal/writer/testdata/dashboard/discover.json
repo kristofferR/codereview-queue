@@ -1,5 +1,28 @@
 {
+  "owners": [
+    "example"
+  ],
   "repositories": [
+    {
+      "repo": "example/app",
+      "private": false,
+      "archived": false,
+      "fork": false,
+      "open": 2,
+      "pushed": "2026-12-22T18:00:00Z",
+      "language": "Go",
+      "state": "reviewed"
+    },
+    {
+      "repo": "example/old",
+      "private": false,
+      "archived": false,
+      "fork": false,
+      "open": 2,
+      "pushed": "2026-12-22T18:00:00Z",
+      "language": "Go",
+      "state": "removed"
+    },
     {
       "repo": "example/new",
       "private": false,

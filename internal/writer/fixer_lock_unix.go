@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"syscall"
+	"time"
 )
 
 func lockFixer(path string) (*os.File, error) {
@@ -19,8 +20,15 @@ func lockFixer(path string) (*os.File, error) {
 	}
 	if err == nil {
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		for range 10 { // somebody may only be looking whether there is one
+			if !errors.Is(err, syscall.EWOULDBLOCK) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		}
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			err = errors.New("this repository already has a fixer")
+			err = errHasFixer
 		}
 	}
 	if err != nil {

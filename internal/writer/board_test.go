@@ -2,6 +2,7 @@ package writer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
 var updateExamples = flag.Bool("update", false, "rewrite the answers in testdata/dashboard")
@@ -266,6 +270,33 @@ func TestBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 	example(t, "settings-preview.json", preview)
+
+	// The same evening, with crq's own fixer on one of them.
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: v3.Options{Autofix: new(true)}}})
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "omarchy", Runner: "t3"}})
+	c.dir = "/home/me/.local/state/crq/journal"
+	c.process.version, c.process.started, c.process.account, c.process.login = "3.0.0", q.at.Add(-4*time.Hour), evenGitHub{q.at}, new("alex")
+	c.process.tools = []toolView{{Name: "gh", Purpose: "signs crq in to GitHub", Required: true, Found: true, Path: "/usr/bin/gh", Version: "2.94.0"}}
+	if c.intake, err = intake.New(intake.Config{Repos: []string{"example/site"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	c.intake.RecordScan("example/site", github.Listing{Err: gh.ErrNotFound})
+	system := c.system(q.s, q.at, c.process.account.Requests(time.Hour))
+	system.Journal.Bytes, system.Journal.Limit = 6_487_190, 8<<20
+	example(t, "system.json", system)
+}
+
+// evenGitHub is a client that has been at it for a while.
+type evenGitHub struct{ now time.Time }
+
+func (evenGitHub) CheckWrites() error                    { return nil }
+func (evenGitHub) Login(context.Context) (string, error) { return "alex", nil }
+func (g evenGitHub) Requests(time.Duration) gh.RequestReport {
+	return gh.RequestReport{Window: "1h0m0s", Counted: 902, Quota: []gh.QuotaSeen{{Resource: "core", Limit: 5000, Remaining: 3871, Reset: g.now.Add(37 * time.Minute)},
+		{Resource: "graphql", Limit: 5000, Remaining: 4410, Reset: g.now.Add(12 * time.Minute)}},
+		Rows: []gh.RequestRow{{Caller: "crq@omarchy", Route: "/graphql", Counted: 540, Seen: g.now}, {Caller: "crq@omarchy", Route: "/repos/*/*/pulls", Counted: 251, Seen: g.now},
+			{Caller: "crq-resolve@laptop", Route: "/graphql", Counted: 111, Seen: g.now.Add(-9 * time.Minute)}, {Caller: "crq-next@laptop", Route: "/graphql", Free: 7, Seen: g.now.Add(-30 * time.Minute)}}}
 }
 
 func TestBoardRoutes(t *testing.T) {

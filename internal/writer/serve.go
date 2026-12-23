@@ -26,6 +26,7 @@ import (
 // knows. What it may do there is in the journal.
 type Options struct {
 	WebhookSecret string // empty accepts no webhooks
+	Version       string // of crq, for people
 	takeOver      bool
 	intake        intake.Config
 }
@@ -81,6 +82,7 @@ func Open(ctx context.Context, dir string, o Options, client *gh.GitHub) (_ *Wri
 	}()
 	c := newControl(store)
 	c.dir, c.merges = dir, make(chan personMerge)
+	c.process.version, c.process.account = o.Version, client
 	store.Read(func(s *v3.State) {
 		if !s.Native() && s.Imported != nil {
 			err = errors.New("this journal still follows 2.x, run crq migrate first")
@@ -245,12 +247,14 @@ func (c *control) run(parent context.Context, local, web net.Listener) error {
 	if c.owners != nil {
 		group.Go(func() { c.followRepos(ctx) })
 	}
+	group.Go(func() { c.process.follow(ctx) })
 	var err error
 	select {
 	case <-parent.Done():
 	case err = <-errs:
 	}
 	cancel()
+	close(c.stopping)
 	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	for _, server := range servers {

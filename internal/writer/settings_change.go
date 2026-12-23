@@ -21,7 +21,7 @@ import (
 type settingsChange struct {
 	Repo           *repoPatch     `json:"repo,omitempty"`
 	Reviewers      *reviewerList  `json:"reviewers,omitempty"`
-	ClearReviewers string         `json:"clear_reviewers,omitempty"` // a repository or *
+	ClearReviewers string         `json:"-"` // a repository or *, for the command. A page sends an empty list
 	Rule           *v3.Rule       `json:"rule,omitempty"`
 	RemoveRule     string         `json:"remove_rule,omitempty"`
 	Reviewer       *reviewerPatch `json:"reviewer,omitempty"`

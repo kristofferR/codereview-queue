@@ -36,17 +36,11 @@ func (f fixer) lockPath() string {
 	return filepath.Join(f.dir, fmt.Sprintf("fixer-%x.lock", sha256.Sum256([]byte(f.repo))))
 }
 
+var errHasFixer = errors.New("this repository already has a fixer")
+
 // fixerRuns reports whether a fixer has taken repo on this machine.
 func (c *control) fixerRuns(repo string) bool {
-	if c.dir == "" {
-		return false
-	}
-	lock, err := lockFixer(fixer{dir: c.dir, repo: repo}.lockPath())
-	if err != nil {
-		return true
-	}
-	lock.Close()
-	return false
+	return c.dir != "" && errors.Is(checkFixerLock(fixer{dir: c.dir, repo: repo}.lockPath()), errHasFixer)
 }
 
 func (f *fixer) validate(publish bool) error {

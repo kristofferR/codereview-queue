@@ -199,7 +199,7 @@ func TestIssueNoticeUsesEditTimeAndVerifiedLogin(t *testing.T) {
 
 func TestUnboundCommentKeepsSourceAndIdentity(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
-	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	target := v3.Target{Head: "0123456789abcdef0123456789abcdef01234567"}
 	c := gh.IssueComment{
 		ID: 91, URL: "https://example.org/comment/91", Body: string(corpus(t, "greptile/additional-comments.md")),
 		CreatedAt: time.Unix(1000, 0), UpdatedAt: time.Unix(1001, 0),
@@ -226,7 +226,7 @@ func TestUnboundCommentKeepsSourceAndIdentity(t *testing.T) {
 
 func TestSubmittedOutsideDiffAndShell(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
-	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	target := v3.Target{Head: "0123456789abcdef0123456789abcdef01234567"}
 	review := gh.Review{ID: 81, SubmittedAt: time.Unix(1000, 0), State: "COMMENTED", CommitID: target.Head}
 	review.User.Login, review.User.Type = p.Reviewers["codex"].Login, "Bot"
 	if _, ok := Submitted(p, target, review); ok {
@@ -254,7 +254,7 @@ func TestSubmittedOutsideDiffAndShell(t *testing.T) {
 
 func TestSubmittedCodeRabbitPromptKeepsOnlyOutsideDiff(t *testing.T) {
 	p := v3.Policy{Reviewers: Reviewers()}
-	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	target := v3.Target{Head: "0123456789abcdef0123456789abcdef01234567"}
 	review := gh.Review{
 		ID: 85, SubmittedAt: time.Unix(1000, 0), State: "COMMENTED", CommitID: target.Head,
 		Body: string(corpus(t, "coderabbit/findings-prompt-block.md")), HTMLURL: "https://example.org/review/85",
@@ -305,7 +305,7 @@ func TestPassiveReviewRequiresBoundBotAndHead(t *testing.T) {
 	if p.Reviewers["copilot"].Command != "" {
 		t.Fatal("passive review must not produce a trigger comment")
 	}
-	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	target := v3.Target{Head: "0123456789abcdef0123456789abcdef01234567"}
 	review := gh.Review{ID: 82, SubmittedAt: time.Unix(1001, 0), State: "COMMENTED", CommitID: target.Head}
 	review.User.Login, review.User.Type = p.Reviewers["copilot"].Login, "Bot"
 	review.Body = string(corpus(t, "v3/copilot-clean.md"))
@@ -326,7 +326,7 @@ func TestCustomCleanReviewRequiresExactSubmission(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	target := v3.Target{Head: "347388ffda8ae3eb7060a6b960ea437a78780045"}
+	target := v3.Target{Head: "0123456789abcdef0123456789abcdef01234567"}
 	review := gh.Review{ID: 83, SubmittedAt: time.Unix(1002, 0), State: "COMMENTED", CommitID: target.Head, Body: body}
 	review.User.Login, review.User.Type = "extra[bot]", "Bot"
 	if got, ok := Submitted(p, target, review); !ok || got.Reviewer != "extra" || got.Result != "clean" || got.Body != body {

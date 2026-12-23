@@ -102,7 +102,7 @@ func TestRequestLogCountsARefusalApartFromAPermissionError(t *testing.T) {
 
 func TestRequestRoute(t *testing.T) {
 	for url, want := range map[string]string{
-		"https://api.github.com/repos/kristofferR/crq-state/git/ref/heads/crq-state-v3":                "/repos/*/*/git/ref/heads/*",
+		"https://api.github.com/repos/example/crq-state/git/ref/heads/crq-state-v3":                "/repos/*/*/git/ref/heads/*",
 		"https://api.github.com/repos/o/r/git/refs/heads/feature/x":                                    "/repos/*/*/git/refs/heads/*",
 		"https://api.github.com/repos/o/r/pulls/12/reviews?per_page=100":                               "/repos/*/*/pulls/*/reviews",
 		"https://api.github.com/repos/o/r/commits/0123456789abcdef0123456789abcdef01234567/check-runs": "/repos/*/*/commits/*/check-runs",

@@ -17,9 +17,11 @@ export const EVERYWHERE = "*";
  * One thing a person changed. Unsaved work is the list of these, applied again
  * whenever the settings are read, so somebody else's change is never undone.
  */
+/** "once": one answer per pull request is enough. "if_out": wait also while its account cannot review. */
+export type Flag = "once" | "if_out";
 export type Edit = { at: Place } & (
   | { reviewer: string; mode: Mode }
-  | { reviewer: string; once: boolean }
+  | { reviewer: string; flag: Flag; on: boolean }
   | { time: { deadline: string; late?: "skip" | "halt" } | undefined }
   | { [K in OptionName]: { option: K; value: Options[K] | undefined } }[OptionName]
   | { follow: "all" | "differences" }
@@ -195,8 +197,11 @@ export function apply(draft: Draft, edit: Edit): Draft {
   }
 
   const before = selected(draft, at, edit.reviewer);
-  if ("once" in edit) {
-    const next = put(before, "once", edit.once || undefined);
+  if ("flag" in edit) {
+    const next: Selection = {
+      ...drop(before, edit.flag),
+      ...(edit.on && (edit.flag === "once" ? { once: true } : { if_out: "block" as const })),
+    };
     return set({ list: choose(draft, at, edit.reviewer, next) });
   }
   const wide = selected(draft, EVERYWHERE, edit.reviewer);
@@ -248,7 +253,7 @@ export function changes(settings: Settings, draft: Draft): Change[] {
 
 const field = (edit: Edit) =>
   "reviewer" in edit
-    ? `${edit.reviewer} ${"once" in edit ? "once" : "mode"}`
+    ? `${edit.reviewer} ${"flag" in edit ? edit.flag : "mode"}`
     : "option" in edit
       ? edit.option
       : Object.keys(edit).find((key) => key !== "at");

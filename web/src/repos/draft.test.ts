@@ -248,4 +248,16 @@ describe("unsaved settings", () => {
     ];
     expect(list(plain, ...steps)).toEqual([]);
   });
+
+  it("changes one thing about a reviewer at a time", () => {
+    const from = settings([row("o/app", {})]);
+    const draft = edit(
+      from,
+      { at: "o/app", reviewer: "codex", flag: "if_out", on: true },
+      { at: "o/app", reviewer: "codex", flag: "once", on: true },
+      { at: "o/app", reviewer: "codex", flag: "if_out", on: false },
+    );
+    expect(selected(draft, "o/app", "codex")).toEqual({ ...must, once: true });
+    expect(list(from, { at: "o/app", reviewer: "codex", flag: "once", on: false })).toEqual([]);
+  });
 });

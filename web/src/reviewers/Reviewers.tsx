@@ -311,6 +311,29 @@ const CLEANUP: [NonNullable<ReviewerSettings["cleanup"]>, string][] = [
   ["delete", "are deleted"],
 ];
 const INTERVALS = ["0s", "30s", "1m0s", "1m30s", "3m0s", "5m0s"];
+const STARTS = ["0s", "2m0s", "5m0s", "10m0s", "20m0s"];
+const LEASES = ["0s", "15m0s", "30m0s", "2h0m0s"];
+
+/** A few usual durations, and the one it has. */
+const Pick = ({
+  name,
+  value = "0s",
+  options,
+  zero,
+}: {
+  name: string;
+  value?: string;
+  options: string[];
+  zero: string;
+}) => (
+  <Select name={name} defaultValue={value}>
+    {[...new Set([...options, value])].map((d) => (
+      <option key={d} value={d}>
+        {d === "0s" ? zero : duration(d)}
+      </option>
+    ))}
+  </Select>
+);
 
 function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
   const write = useWrite("Saved.");
@@ -320,6 +343,8 @@ function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
       <summary className="text-lg font-semibold">How crq asks it</summary>
       <form
         key={JSON.stringify([
+          r.self_start,
+          r.lease,
           r.slots,
           r.interval,
           r.command,
@@ -340,6 +365,8 @@ function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
                 name: r.name,
                 slots: Number(text("slots")) || 0,
                 interval: text("interval") || undefined,
+                self_start: text("self_start") || undefined,
+                lease: text("lease") || undefined,
                 cleanup: (text("cleanup") || undefined) as ReviewerSettings["cleanup"],
                 command: text("command") || undefined,
                 model: text("model") || undefined,
@@ -362,13 +389,13 @@ function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
             <Input name="slots" type="number" min={0} defaultValue={r.slots ?? 0} />
           </Field>
           <Field label="Time between requests">
-            <Select name="interval" defaultValue={r.interval ?? "0s"}>
-              {[...new Set([...INTERVALS, r.interval ?? "0s"])].map((value) => (
-                <option key={value} value={value}>
-                  {value === "0s" ? "none" : duration(value)}
-                </option>
-              ))}
-            </Select>
+            <Pick name="interval" value={r.interval} options={INTERVALS} zero="none" />
+          </Field>
+          <Field label="Time to begin by itself" hint="Then crq asks for the review.">
+            <Pick name="self_start" value={r.self_start} options={STARTS} zero="none" />
+          </Field>
+          <Field label="Waits for an answer" hint="Then its place goes to the next one.">
+            <Pick name="lease" value={r.lease} options={LEASES} zero="1 hour" />
           </Field>
           <Field label="Its finished comments" hint="Only where folding is on.">
             <Select name="cleanup" defaultValue={r.cleanup ?? "keep"}>

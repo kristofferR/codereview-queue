@@ -267,19 +267,43 @@ function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) 
         ))}
       </Select>
       {s.mode !== "off" && (
-        <label className="col-span-2 flex cursor-pointer items-center gap-2 text-[0.94em] text-mute">
-          <input
-            type="checkbox"
-            className="accent-accent"
-            checked={!!s.once}
-            onChange={(event) => edit({ at, reviewer: r.name, once: event.target.checked })}
-          />
-          One answer per pull request is enough
-        </label>
+        <div className="col-span-2 text-[0.94em] text-mute">
+          <Tick on={!!s.once} onChange={(on) => edit({ at, reviewer: r.name, flag: "once", on })}>
+            One answer per pull request is enough
+          </Tick>
+          {s.mode === "required" && (
+            <Tick
+              on={s.if_out === "block"}
+              onChange={(on) => edit({ at, reviewer: r.name, flag: "if_out", on })}
+            >
+              Wait for it also while its account cannot review
+            </Tick>
+          )}
+        </div>
       )}
     </li>
   );
 }
+
+const Tick = ({
+  on,
+  onChange,
+  children,
+}: {
+  on: boolean;
+  onChange: (on: boolean) => void;
+  children: ReactNode;
+}) => (
+  <label className="flex cursor-pointer items-center gap-2">
+    <input
+      type="checkbox"
+      className="accent-accent"
+      checked={on}
+      onChange={(event) => onChange(event.target.checked)}
+    />
+    {children}
+  </label>
+);
 
 const Group = ({ title, children }: { title: string; children: ReactNode }) => (
   <section className="grid gap-2.5 border-t border-line pt-4">

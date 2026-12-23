@@ -156,8 +156,11 @@ export function RuleDialog({
     }
     const rounds = Number(text(form, "rounds"));
     const dollars = Number(text(form, "budget"));
-    if (onlyRepo({ id: "", scope: next }) && !(rule && onlyRepo(rule)))
-      return setProblem("Say which pull requests it is for. The table is for whole repositories.");
+    const whole = onlyRepo({ id: "", scope: next }) && !(rule && onlyRepo(rule));
+    if (whole && (Object.keys(reviewers).length || text(form, "deadline") || text(form, "late")))
+      return setProblem(
+        "Say which pull requests it is for. Reviewers and times of a whole repository are in the table.",
+      );
     if (prs.length && !next.repo) return setProblem("Numbers need a repository.");
     const made: Rule = {
       ...rule,
@@ -173,15 +176,22 @@ export function RuleDialog({
       on_timeout: text(form, "late") as Rule["on_timeout"],
       max_review_rounds: rounds || undefined,
       budget_cents: dollars ? Math.round(dollars * 100) : undefined,
+      one_pass: form.has("one_pass") || undefined,
     };
-    const effects = [made.deadline, made.on_timeout, made.max_review_rounds, made.budget_cents];
+    const effects = [
+      made.deadline,
+      made.on_timeout,
+      made.max_review_rounds,
+      made.budget_cents,
+      made.one_pass,
+    ];
     if (!Object.keys(reviewers).length && effects.every((e) => e === undefined))
       return setProblem("Say what is different for them.");
     setProblem("");
     write.mutate([{ rule: made }]);
   };
   return (
-    <Dialog title={rule ? "Change the rule" : "A rule for some pull requests"} onClose={onClose}>
+    <Dialog title={rule ? "Change the rule" : "Add a rule"} onClose={onClose}>
       <form
         className="grid gap-4"
         onSubmit={(event) => {
@@ -261,6 +271,15 @@ export function RuleDialog({
             />
           </Field>
         </div>
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            name="one_pass"
+            className="size-4 accent-accent"
+            defaultChecked={rule?.one_pass}
+          />
+          One round only. What is fixed after it is not reviewed again.
+        </label>
         {problem && (
           <p role="alert" className="text-bad">
             {problem}

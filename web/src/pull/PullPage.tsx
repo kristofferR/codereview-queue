@@ -92,9 +92,7 @@ export function PullPage() {
                   ? "It was closed without a merge."
                   : body.merge?.state === "fix" && body.merge.reason
                     ? `GitHub cannot merge it: ${body.merge.reason}.`
-                    : body.auto_merge
-                      ? `crq merges it by itself: ${body.auto_merge}.`
-                      : "A person merges it when everything above is done."}
+                    : whoMerges(pull, body.auto_merge)}
             </p>
             {body.stack && <Mute>It is part of a stack, so its layers are merged together.</Mute>}
           </Step>
@@ -125,13 +123,27 @@ export function PullPage() {
   );
 }
 
+/** Who merges it. The note says why crq has not yet, and is left out where people merge. */
+export function whoMerges({ reason_code, reason }: Pull, note?: string) {
+  if ((reason_code === "merging" || reason_code === "auto_merge") && reason) return reason;
+  if (!note) return "A person merges it when everything above is done.";
+  if (note.startsWith("not done")) return "crq merges it by itself when everything above is done.";
+  if (note.endsWith("on the next pass")) return "crq merges it by itself in a moment.";
+  return `crq has not merged it: ${note}.`;
+}
+
 function Standing({ pull, now }: { pull: Pull; now: number }) {
   return (
     <p className="text-[1.13em]">
       {pull.turn && <Dot turn={pull.turn} />}
       {pull.reason ?? (pull.merged ? "Merged." : pull.closed ? "Closed." : "")}
       {pull.agent && ` Started ${since(pull.agent.since, now)} ago.`}
-      {!pull.agent && pull.turn === "you" && pull.since && ` For ${since(pull.since, now)}.`}
+      {pull.reason_code === "round_cancelled" && pull.cancelled
+        ? ` That was ${since(pull.cancelled, now)} ago.`
+        : !pull.agent &&
+          pull.turn === "you" &&
+          pull.since &&
+          ` It has waited for ${since(pull.since, now)}.`}
       {pull.next?.at && Date.parse(pull.next.at) > now && pull.turn === "reviewer" && (
         <Mute> About {clock(pull.next.at, now)}.</Mute>
       )}

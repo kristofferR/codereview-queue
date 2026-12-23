@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { untilNext } from "./api/client";
 import type { Pull, ReviewerSettings, Settings, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
+import { whoMerges } from "./pull/PullPage";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
 import { ruled, ruleWhere } from "./repos/words";
@@ -120,6 +121,18 @@ it("writes only what was changed about a reviewer", () => {
     cents: 125,
     lease: "30m0s",
   });
+});
+
+it("says who merges, and what is under way", () => {
+  const says = (note?: string, over: Partial<Pull> = {}) => whoMerges(pull(over), note);
+  expect(says()).toContain("A person");
+  expect(says("not done: awaiting required reviews")).toBe(
+    "crq merges it by itself when everything above is done.",
+  );
+  expect(says("squash on the next pass")).toContain("in a moment");
+  expect(says("part of a stack")).toBe("crq has not merged it: part of a stack.");
+  const merging = { reason_code: "merging", reason: "GitHub is merging it." };
+  expect(says("GitHub is merging it", merging)).toBe("GitHub is merging it.");
 });
 
 describe("the queue", () => {

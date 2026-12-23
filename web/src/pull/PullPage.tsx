@@ -308,7 +308,7 @@ export function Findings({ pull, findings }: { pull: Pull; findings: Finding[] }
           pull={pull}
           head={open.head}
           finding={open.finding}
-          changed={offer(live) !== offer(open.finding)}
+          changed={open.head !== pull.head || offer(live) !== offer(open.finding)}
           onAgain={() => setOpen({ finding: live, head: pull.head })}
           onClose={() => setOpen(undefined)}
         />
@@ -408,19 +408,17 @@ function CloseFinding({
   const [how, setHow] = useState<string | undefined>(ways[0]?.[0]);
   const [reason, setReason] = useState("");
   const at = { repo: pull.repo, pr: pull.pr };
-  const also = finding.also ?? [];
+  // Reported by several, it may be a thread on GitHub and something only crq knows.
+  const ids = [finding, ...(finding.also ?? [])]
+    .filter((f) => (how === "dismiss" ? !f.id.startsWith("thread:") : f.thread))
+    .map((f) => f.id);
   const mutation = useMutation({
     mutationFn: () =>
       how === "dismiss"
-        ? write("dismiss", {
-            ...at,
-            head,
-            findings: [finding.id, ...also.map((a) => a.id)],
-            reason,
-          })
+        ? write("dismiss", { ...at, head, findings: ids, reason })
         : write("threads", {
             ...at,
-            threads: [finding.id, ...also.filter((a) => a.thread).map((a) => a.id)],
+            threads: ids,
             do: how,
             reason: how === "decline" ? reason : undefined,
           }),

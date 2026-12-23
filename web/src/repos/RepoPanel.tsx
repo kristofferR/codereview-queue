@@ -17,7 +17,7 @@ import {
 import { RuleDialog, RuleItem } from "./Extra";
 import { useEditing, useWrite } from "./edits";
 import { SaveBar } from "./SaveBar";
-import { DEADLINES, LATE, MERGES, MODES, otherRules, ruleOver, TOGGLES } from "./words";
+import { DEADLINES, LATE, MERGES, MODES, otherRules, ruled, ruleOver, TOGGLES } from "./words";
 
 /** Everything about one place, also what has no room in the table. */
 export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
@@ -238,15 +238,15 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 
 function Choice({ at, reviewer: r }: { at: Place; reviewer: ReviewerSettings }) {
   const { settings, draft, edit } = useEditing();
-  const rule = ruleOver(settings, at, ({ reviewers }) => reviewers?.[r.name]);
+  const over = ruled(settings, at, r.name);
   const s = selected(draft, at, r.name);
-  const mode = rule?.reviewers?.[r.name]?.mode;
-  if (mode)
+  if (over)
     return (
       <li className="flex items-center justify-between gap-x-3">
         {r.title}
         <Mute>
-          {MODES.find(([value]) => value === mode)?.[1]}, by the rule "{rule.id}" below
+          {MODES.find(([value]) => value === over.selection.mode)?.[1]}, by the rule "{over.rule.id}
+          " below
         </Mute>
       </li>
     );

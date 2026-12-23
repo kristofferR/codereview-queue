@@ -19,7 +19,7 @@ import { Filters, Removed, Rules } from "./Extra";
 import { EditingContext, useEditing, useSettingsDraft } from "./edits";
 import { RepoPanel } from "./RepoPanel";
 import { SaveBar } from "./SaveBar";
-import { MERGES, modeWord, ruleOver, TOGGLES } from "./words";
+import { MERGES, modeWord, ruled, TOGGLES } from "./words";
 
 const ALWAYS = TOGGLES.slice(0, 4);
 
@@ -215,17 +215,17 @@ function Row({
         // Who reviews is chosen everywhere or per repository, not per owner.
         if (owner) return <td key={reviewer} />;
         // A rule for the whole repository wins over its row here.
-        const ruled = ruleOver(settings, at, (rule) => rule.reviewers?.[reviewer]);
-        const s = ruled?.reviewers?.[reviewer] ?? selected(draft, at, reviewer);
+        const over = ruled(settings, at, reviewer);
+        const s = over?.selection ?? selected(draft, at, reviewer);
         const title = settings.reviewers.find((r) => r.name === reviewer)?.title ?? reviewer;
         return (
           <Cell
             key={reviewer}
             {...cell({ reviewer })}
-            {...(ruled && { origin: "own" as const })}
-            label={`${name}: ${title} ${modeWord(s)}${ruled ? `, by the rule "${ruled.id}"` : ""}`}
+            {...(over && { origin: "own" as const })}
+            label={`${name}: ${title} ${modeWord(s)}${over ? `, by the rule "${over.rule.id}"` : ""}`}
             onClick={() =>
-              ruled ? onOpen() : edit({ at, reviewer, mode: next(MODE_ORDER, s.mode) })
+              over ? onOpen() : edit({ at, reviewer, mode: next(MODE_ORDER, s.mode) })
             }
           >
             {s.mode === "required" ? "●" : s.mode === "optional" ? "○" : "–"}

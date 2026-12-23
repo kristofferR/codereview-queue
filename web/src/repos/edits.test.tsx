@@ -63,16 +63,18 @@ const Page = () => {
   now = useSettingsDraft();
   return <p>{now.pending.length} unsaved</p>;
 };
+const app = (
+  <QueryClientProvider client={client}>
+    <Suspense>
+      <Page />
+    </Suspense>
+    <Toasts />
+  </QueryClientProvider>
+);
 const open = async () => {
-  render(
-    <QueryClientProvider client={client}>
-      <Suspense>
-        <Page />
-      </Suspense>
-      <Toasts />
-    </QueryClientProvider>,
-  );
+  const page = render(app);
   await screen.findByText("0 unsaved");
+  return page;
 };
 const report = (value: boolean) => act(() => now.edit({ at: "*", option: "auto_report", value }));
 
@@ -88,13 +90,40 @@ it("keeps what is undone while it is being saved", async () => {
   expect(now.pending).toEqual([{ repo: { repo: "*", auto_report: false } }]);
 });
 
-it("says so when it is saved and cannot be read again", async () => {
+it("keeps an undo until the page has read what it saved", async () => {
   await open();
   report(true);
   act(() => now.save());
   await waitFor(() => expect(bodies).toHaveLength(1));
+  report(false);
   reads = false;
   await act(async () => finish());
-  await screen.findByText(/Reload it/);
+  await screen.findByText(/still has to read it/);
+  report(true);
+  report(false);
+  reads = true;
+  await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
+  await waitFor(() => expect(now.settings.revision).toBe(2));
+  expect(now.pending).toEqual([{ repo: { repo: "*", auto_report: false } }]);
+});
+
+it("does not bring a saved edit back on a page that was opened again meanwhile", async () => {
+  const { unmount } = await open();
+  report(true);
+  act(() => now.save());
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  unmount();
+  render(app);
+  await screen.findByText("1 unsaved");
+  expect(now.saving).toBe(true);
+  await act(async () => finish());
+  await screen.findByText("0 unsaved");
+  saved = {
+    ...saved,
+    revision: 3,
+    everywhere: { ...saved.everywhere, options },
+  };
+  await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
+  await waitFor(() => expect(now.settings.revision).toBe(3));
   expect(now.pending).toEqual([]);
 });

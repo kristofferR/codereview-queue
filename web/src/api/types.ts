@@ -169,6 +169,7 @@ export type Finding = {
   earlier?: boolean;
   at?: string;
   text?: string;
+  /** crq can close it on GitHub. */
   thread?: boolean;
   also?: { id: string; reviewer: string; title: string; url?: string; thread?: boolean }[];
   actions?: Action[];
@@ -327,7 +328,8 @@ export type Settings = {
   owners: { repo: string; own: { options?: Partial<Options> }; repositories: number }[];
   removed: { repo: string; reason?: string }[];
   filters: Filters;
-  rules: { rule: Rule; gives: string[]; open: number }[];
+  /** `list` is one that only holds the reviewers and the time of a place. */
+  rules: { rule: Rule; gives: string[]; open: number; list?: boolean }[];
   reviewers: ReviewerSettings[];
 };
 

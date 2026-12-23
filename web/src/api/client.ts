@@ -53,8 +53,18 @@ export async function write<T = { accepted: boolean }>(path: string, body: unkno
   return answer<T>(response);
 }
 
-const view = <T>(key: readonly unknown[], path: string) =>
-  queryOptions({ queryKey: key, queryFn: ({ signal }) => read<T>(path, signal) });
+/** Read again now and then after a failure, or when the answer itself says so. */
+const view = <T>(
+  key: readonly unknown[],
+  path: string,
+  next: (data: T) => number | false = () => false,
+) =>
+  queryOptions({
+    queryKey: key,
+    queryFn: ({ signal }) => read<T>(path, signal),
+    refetchInterval: ({ state: { data, error } }) =>
+      error ? 10_000 : data === undefined ? false : next(data as T),
+  });
 
 const LATER = 2000;
 const HOUR = 3_600_000;
@@ -72,15 +82,11 @@ export function untilNext(now: string, pulls: Pull[]) {
 
 export const queries = {
   dashboard: () =>
-    queryOptions({
-      ...view<Dashboard>(["dashboard"], "/api/dashboard"),
-      refetchInterval: ({ state: { data } }) => (data ? untilNext(data.now, data.pulls) : false),
-    }),
+    view<Dashboard>(["dashboard"], "/api/dashboard", ({ now, pulls }) => untilNext(now, pulls)),
   pull: (repo: string, pr: number) =>
-    queryOptions({
-      ...view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`),
-      refetchInterval: ({ state: { data } }) => (data ? untilNext(data.now, [data.pull]) : false),
-    }),
+    view<PullPage>(["pull", repo, pr], `/api/pr/${repo}/${pr}`, ({ now, pull }) =>
+      untilNext(now, [pull]),
+    ),
   settings: () => view<Settings>(["settings"], "/api/settings"),
   preview: (revision: number, changes: Change[]) =>
     queryOptions({
@@ -89,11 +95,7 @@ export const queries = {
       staleTime: Number.POSITIVE_INFINITY,
       retry: false,
     }),
-  timeline: () =>
-    queryOptions({
-      ...view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45"),
-      refetchInterval: 60_000,
-    }),
+  timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45", () => 60_000),
   system: () => view<System>(["system"], "/api/system"),
   log: (receipt: number) =>
     view<{ text: string; bytes: number; truncated: boolean }>(

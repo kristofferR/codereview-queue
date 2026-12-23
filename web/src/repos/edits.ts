@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useSuspenseQuery } from "@tanstack/react-query";
-import { createContext, use, useEffect, useMemo, useState } from "react";
+import { createContext, use, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { ApiError, client, queries, write } from "../api/client";
 import type { Change, Settings } from "../api/types";
 import { complain, say } from "../ui/toast";
@@ -21,17 +21,35 @@ export function useEditing() {
   return value;
 }
 
-/** Unsaved work survives a look at another page, but not a reload. */
-let unsaved: Edit[] = [];
-let saving = false;
+/**
+ * The unsaved edits. They are kept outside the page, so they survive a look at
+ * another one, but not a reload.
+ */
+type Unsaved = { edits: Edit[]; saving: boolean; saved: number };
+let unsaved: Unsaved = { edits: [], saving: false, saved: 0 };
+const listeners = new Set<() => void>();
+const keep = (next: Partial<Unsaved>) => {
+  unsaved = { ...unsaved, ...next };
+  for (const tell of listeners) tell();
+};
+const useUnsaved = () =>
+  useSyncExternalStore(
+    (tell) => {
+      listeners.add(tell);
+      return () => listeners.delete(tell);
+    },
+    () => unsaved,
+  );
+
+const compact = (settings: Settings, edits: Edit[]) =>
+  edits.reduce<Edit[]>((all, edit) => add(settings, all, edit), []);
+
+/** Until the page has read what it saved, an edit cannot be compared with that. */
+const behind = (settings: Settings) => unsaved.saving || settings.revision < unsaved.saved;
 
 export function useSettingsDraft(): Editing {
   const { data: settings } = useSuspenseQuery(queries.settings());
-  const [edits, setEdits] = useState(unsaved);
-  const replace = (next: Edit[]) => {
-    unsaved = next;
-    setEdits(next);
-  };
+  const { edits, saving, saved } = useUnsaved();
   const { kept, gone } = useMemo(() => {
     const places = base(settings).places;
     const here = (edit: Edit) => edit.at === EVERYWHERE || places.has(edit.at);
@@ -41,9 +59,12 @@ export function useSettingsDraft(): Editing {
   const pending = useMemo(() => changes(settings, draft), [settings, draft]);
 
   useEffect(() => {
+    if (saving || !saved || settings.revision < saved) return;
+    keep({ saved: 0, edits: compact(settings, unsaved.edits) });
+  }, [settings, saving, saved]);
+  useEffect(() => {
     if (!gone.length) return;
-    unsaved = unsaved.filter((edit) => !gone.includes(edit));
-    setEdits(unsaved);
+    keep({ edits: unsaved.edits.filter((edit) => !gone.includes(edit)) });
     complain(`${gone[0].at} was removed meanwhile, so your change there is gone too.`);
   }, [gone]);
   useEffect(() => {
@@ -53,50 +74,56 @@ export function useSettingsDraft(): Editing {
     return () => removeEventListener("beforeunload", warn);
   }, [pending.length]);
 
-  const save = useMutation({
-    mutationFn: async (sent: Edit[]) => {
-      saving = true;
-      return { sent, say: await saveChanges(settings.revision, pending) };
-    },
-    onSuccess: ({ sent, say }) => {
-      unsaved = unsaved.filter((edit) => !sent.includes(edit));
-      say("Saved.");
-    },
-    onError: complain,
-    onSettled: () => {
-      saving = false;
-      // What was changed meanwhile is compared with what is saved now.
-      const now = client.getQueryData(queries.settings().queryKey) ?? settings;
-      replace(unsaved.reduce<Edit[]>((all, edit) => add(now, all, edit), []));
-    },
-  });
   return {
     settings,
     draft,
     pending,
-    saving: save.isPending,
-    save: () => save.mutate(kept),
-    edit: (edit: Edit) => replace(saving ? [...unsaved, edit] : add(settings, unsaved, edit)),
-    discard: () => replace([]),
+    saving,
+    save: () => void save(settings.revision, pending, kept),
+    edit: (edit) =>
+      keep({
+        edits: behind(settings) ? [...unsaved.edits, edit] : add(settings, unsaved.edits, edit),
+      }),
+    discard: () => keep({ edits: [] }),
   };
+}
+
+async function save(revision: number, list: Change[], sent: Edit[]) {
+  keep({ saving: true });
+  try {
+    const saved = await saveChanges(revision, list);
+    // What was changed while it was being saved is still unsaved.
+    keep({
+      saving: false,
+      saved: saved.revision,
+      edits: unsaved.edits.filter((edit) => !sent.includes(edit)),
+    });
+    saved.say("Saved.");
+  } catch (error) {
+    keep({ saving: false });
+    complain(error);
+  }
 }
 
 /**
  * Written, and read again before it counts as done, so the page never shows the
  * old value in between. Gives back how to say so.
  */
-async function saveChanges(revision: number, list: Change[]) {
+async function saveChanges(from: number, list: Change[]) {
   const settings = queries.settings().queryKey;
   try {
-    const saved = await write<{ revision?: number }>(`settings?revision=${revision}`, {
+    const { revision = 0 } = await write<{ revision?: number }>(`settings?revision=${from}`, {
       changes: list,
     });
     await client.invalidateQueries({ queryKey: settings });
-    const seen = client.getQueryData(settings)?.revision ?? 0;
-    return seen >= (saved.revision ?? 0)
-      ? say
-      : (text: string) =>
-          complain(`${text} But the page still shows how it was before. Reload it.`);
+    const seen = (client.getQueryData(settings)?.revision ?? 0) >= revision;
+    return {
+      revision,
+      say: (text: string) =>
+        say(
+          seen ? text : `${text} The page still has to read it, until then it shows the old one.`,
+        ),
+    };
   } catch (error) {
     await client.invalidateQueries({ queryKey: settings });
     throw error;
@@ -108,8 +135,8 @@ export function useWrite(done: string, after?: () => void) {
   const { data: settings } = useSuspenseQuery(queries.settings());
   return useMutation({
     mutationFn: (list: Change[]) => saveChanges(settings.revision, list),
-    onSuccess: (say) => {
-      say(done);
+    onSuccess: (saved) => {
+      saved.say(done);
       after?.();
     },
     onError: complain,

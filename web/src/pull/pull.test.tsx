@@ -76,13 +76,14 @@ it("closes a finding only in a way that is offered, for the commit it was opened
   };
   HTMLDialogElement.prototype.close = () => {};
   const finding = (id: string): Finding => ({
-    id: "T1",
+    id: "thread:T1",
     reviewer: "codex",
     title: "Too long",
     thread: true,
     also: [
-      { id: "T2", reviewer: "coderabbit", title: "Long", thread: true },
-      { id: "local", reviewer: "sol", title: "Long" },
+      { id: "thread:T2", reviewer: "coderabbit", title: "Long", thread: true },
+      { id: "thread:T3", reviewer: "codex", title: "Of somebody else" },
+      { id: "body-1", reviewer: "sol", title: "Long" },
     ],
     actions: [{ id }],
   });
@@ -93,18 +94,25 @@ it("closes a finding only in a way that is offered, for the commit it was opened
   const submit = () => fireEvent.submit(document.querySelector("dialog form") as HTMLFormElement);
   submit();
   await waitFor(() => expect(sent).toHaveLength(1));
-  expect(sent[0].body).toEqual({ repo: "o/app", pr: 7, threads: ["T1", "T2"], do: "resolve" });
+  expect(sent[0].body).toEqual({
+    repo: "o/app",
+    pr: 7,
+    threads: ["thread:T1", "thread:T2"],
+    do: "resolve",
+  });
 
   rerender(page("aaa", "dismiss"));
   await waitFor(() => expect(document.querySelector("dialog")).toBeNull());
   click("Close it");
   // It must not turn into an answer on GitHub while the reason is written.
-  rerender(page("bbb", "decline"));
+  rerender(page("aaa", "decline"));
   submit();
   expect(screen.getByRole("alert").textContent).toContain("It changed");
-  expect(sent).toHaveLength(1);
   rerender(page("bbb", "dismiss"));
   submit();
+  expect(sent).toHaveLength(1);
+  click("Look again");
+  submit();
   await waitFor(() => expect(sent).toHaveLength(2));
-  expect(sent[1].body).toMatchObject({ head: "aaa", findings: ["T1", "T2", "local"] });
+  expect(sent[1].body).toMatchObject({ head: "bbb", findings: ["body-1"] });
 });

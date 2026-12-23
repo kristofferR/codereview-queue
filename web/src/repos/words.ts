@@ -79,13 +79,7 @@ export function ruleWhere({ scope }: Rule) {
 }
 
 /** The ones a person made for something else than the table shows. */
-export const otherRules = (settings: Settings) => {
-  const named = new Set(settings.repositories.flatMap((r) => r.other_rules));
-  return settings.rules.filter(
-    ({ rule }) =>
-      named.has(rule.id) || (rule.id !== "reviewers" && !(rule.scope.repo && onlyRepo(rule))),
-  );
-};
+export const otherRules = (settings: Settings) => settings.rules.filter((r) => !r.list);
 export const onlyRepo = ({ scope }: Rule) =>
   !scope.prs && !scope.label && !scope.branch && !scope.author && !scope.stack;
 
@@ -93,3 +87,10 @@ export const onlyRepo = ({ scope }: Rule) =>
 export const ruleOver = (settings: Settings, at: string, says: (rule: Rule) => unknown) =>
   otherRules(settings).find(({ rule }) => rule.scope.repo === at && onlyRepo(rule) && says(rule))
     ?.rule;
+
+/** What such a rule says about a reviewer. One that is the whole list says it about everybody. */
+export function ruled(settings: Settings, at: string, name: string) {
+  const rule = ruleOver(settings, at, (r) => r.reviewers?.[name] ?? r.only);
+  const selection: Selection = rule?.reviewers?.[name] ?? { mode: "off" };
+  return rule && { rule, selection };
+}

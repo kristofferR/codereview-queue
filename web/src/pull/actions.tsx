@@ -282,7 +282,7 @@ export function MergeButton({
   return (
     <span className="inline-flex flex-wrap items-center justify-end gap-2 font-semibold">
       <span>
-        {asked.length > 1 ? `Merge all ${asked.length}` : `Merge into ${asked[0].base}`}
+        {asked.length > 1 ? `Merge ${asked.length} pull requests` : `Merge into ${asked[0].base}`}
         {needsMethod ? "" : "?"}
       </span>
       {needsMethod && (

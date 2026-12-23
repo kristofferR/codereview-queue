@@ -7,6 +7,7 @@ import {
   changes,
   type Edit,
   EVERYWHERE,
+  inMode,
   origin,
   result,
   selected,
@@ -266,5 +267,13 @@ describe("unsaved settings", () => {
     expect(changes(from, edit(from, { at: "o/app", time: undefined }))).toEqual([
       { reviewers: { repo: "o/app" } },
     ]);
+  });
+
+  it("keeps when a reviewer runs in another mode", () => {
+    const later = { mode: "optional", stage: 2, once: true, if_out: "block" } as const;
+    expect(inMode(later, "required")).toEqual({ ...later, mode: "required", must_answer: true });
+    expect(inMode({ ...must, stage: 2 }, "optional")).toEqual({ mode: "optional", stage: 2 });
+    expect(inMode(undefined, "required")).toEqual(must);
+    expect(inMode(later, "off")).toEqual({ mode: "off" });
   });
 });

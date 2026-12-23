@@ -229,7 +229,10 @@ function Section({
 
 function Ready({ repo, pulls, now }: { repo: string; pulls: Pull[]; now: number }) {
   const [all, setAll] = useState(false);
-  const mergeable = pulls.filter((p) => find(p, "merge") && !find(p, "merge")?.unavailable);
+  // crq takes a hundred at a time.
+  const mergeable = pulls
+    .filter((p) => find(p, "merge") && !find(p, "merge")?.unavailable)
+    .slice(0, 100);
   const oldest = pulls.reduce((a, b) => ((a.since ?? "") < (b.since ?? "") ? a : b));
   const shown = all ? pulls : pulls.slice(0, 8);
   return (
@@ -248,7 +251,9 @@ function Ready({ repo, pulls, now }: { repo: string; pulls: Pull[]; now: number 
         </div>
         {mergeable.length > 1 && (
           <div className="sm:mt-2">
-            <MergeButton pulls={mergeable}>Merge all {mergeable.length}</MergeButton>
+            <MergeButton pulls={mergeable}>
+              {mergeable.length < pulls.length ? "Merge" : "Merge all"} {mergeable.length}
+            </MergeButton>
           </div>
         )}
       </div>

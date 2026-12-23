@@ -3,6 +3,7 @@ import type { Mode, Rule, Scope, Selection, Settings } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import { Button, Count, Field, Input, Mute, Panel, Select, split } from "../ui/parts";
 import { clock, duration, many } from "../ui/time";
+import { inMode } from "./draft";
 import { useEditing, useWrite } from "./edits";
 import { DEADLINES, LATE, onlyRepo, otherRules, ruleWhere } from "./words";
 
@@ -147,12 +148,7 @@ export function RuleDialog({
     const reviewers: Record<string, Selection> = {};
     for (const { name } of settings.reviewers) {
       const mode = text(form, `mode-${name}`) as Mode | undefined;
-      const before = rule?.reviewers?.[name];
-      if (!mode) continue;
-      reviewers[name] =
-        before?.mode === mode
-          ? before
-          : { mode, ...(mode === "required" && { must_answer: true }) };
+      if (mode) reviewers[name] = inMode(rule?.reviewers?.[name], mode);
     }
     // Empty says nothing. Zero does: no limit on rounds, and no money at all.
     const rounds = text(form, "rounds");
@@ -180,6 +176,8 @@ export function RuleDialog({
       budget_cents: dollars === undefined ? undefined : Math.round(Number(dollars) * 100),
       one_pass: confirm === undefined ? undefined : confirm === "no",
     };
+    if (made.on_timeout && (!made.deadline || made.deadline === "0s"))
+      return setProblem("Say how much time they get before that happens.");
     const effects = [
       made.deadline,
       made.on_timeout,

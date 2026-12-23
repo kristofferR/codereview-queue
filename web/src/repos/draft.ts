@@ -169,6 +169,15 @@ function differences(draft: Draft, at: Place): ReviewerList {
   return { ...drop(own(draft, at).list, "only"), reviewers };
 }
 
+/** Another mode, with everything else that was said about that reviewer. */
+export function inMode(before: Selection | undefined, mode: Mode, wide = OFF): Selection {
+  if (mode === before?.mode) return before;
+  if (mode === "off") return OFF;
+  const { must_answer: _, ...rest } = before ?? OFF;
+  const must = mode === "required" && (wide.mode === "required" ? wide.must_answer : true);
+  return { ...rest, mode, ...(must && { must_answer: true }) };
+}
+
 export function apply(draft: Draft, edit: Edit): Draft {
   const { at } = edit;
   const set = (change: Partial<Own>): Draft =>
@@ -205,20 +214,9 @@ export function apply(draft: Draft, edit: Edit): Draft {
     return set({ list: choose(draft, at, edit.reviewer, next) });
   }
   const wide = selected(draft, EVERYWHERE, edit.reviewer);
-  const { must_answer: _, ...rest } = before;
-  const must = wide.mode === "required" ? wide.must_answer : true;
-  const next: Selection =
-    edit.mode === "off"
-      ? OFF
-      : edit.mode === before.mode
-        ? before
-        : at !== EVERYWHERE && before.mode === "off" && edit.mode === wide.mode
-          ? wide
-          : {
-              ...rest,
-              mode: edit.mode,
-              ...(edit.mode === "required" && must && { must_answer: true }),
-            };
+  // One that was off has nothing of its own to keep.
+  const follows = at !== EVERYWHERE && before.mode === "off" && edit.mode === wide.mode;
+  const next = follows ? wide : inMode(before, edit.mode, wide);
   return set({ list: choose(draft, at, edit.reviewer, next) });
 }
 

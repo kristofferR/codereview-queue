@@ -117,7 +117,9 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
               value={deadline ?? ""}
               onChange={(event) => {
                 const deadline = event.target.value;
-                edit({ at, time: deadline ? { deadline, late: now.on_timeout } : undefined });
+                // Without a limit nothing happens after it.
+                const late = deadline === "0s" ? undefined : now.on_timeout;
+                edit({ at, time: deadline ? { deadline, late } : undefined });
               }}
             >
               <option value="">
@@ -132,34 +134,38 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
               ))}
             </Select>
           </Line>
-          <Line label="After that, crq will">
-            <Select
-              aria-label="When the time is up"
-              value={now.on_timeout ?? ""}
-              onChange={(event) =>
-                edit({
-                  at,
-                  time: {
-                    deadline: now.deadline ?? "30m0s",
-                    late: (event.target.value || undefined) as "skip" | "halt" | undefined,
-                  },
-                })
-              }
-            >
-              {LATE.map(([value, words]) => (
-                <option key={value} value={value}>
-                  {words}
-                </option>
-              ))}
-            </Select>
-          </Line>
+          {now.deadline !== "0s" && (
+            <Line label="After that, crq will">
+              <Select
+                aria-label="When the time is up"
+                value={now.on_timeout ?? ""}
+                onChange={(event) =>
+                  edit({
+                    at,
+                    time: {
+                      deadline: now.deadline ?? "30m0s",
+                      late: (event.target.value || undefined) as "skip" | "halt" | undefined,
+                    },
+                  })
+                }
+              >
+                {LATE.map(([value, words]) => (
+                  <option key={value} value={value}>
+                    {words}
+                  </option>
+                ))}
+              </Select>
+            </Line>
+          )}
           {timeRule && (
             <p>The rule "{timeRule.id}" below sets another time here, and it wins over this one.</p>
           )}
           <p className="text-[0.94em] text-mute">
-            {now.on_timeout
-              ? "The time runs from the start, and waiting in the queue counts."
-              : "The time runs from the request. Waiting for an allowance does not count."}
+            {now.deadline === "0s"
+              ? "A pull request waits as long as it takes."
+              : now.on_timeout
+                ? "The time runs from the start, and waiting in the queue counts."
+                : "The time runs from the request. Waiting for an allowance does not count."}
           </p>
         </Group>
       )}

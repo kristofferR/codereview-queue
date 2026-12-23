@@ -71,7 +71,11 @@ it("saves a rule as it was, with only the change", async () => {
   fireEvent.change(form.querySelector("[name=late]") as HTMLSelectElement, {
     target: { value: "skip" },
   });
+  fireEvent.change(form.querySelector("[name=mode-codex]") as HTMLSelectElement, {
+    target: { value: "optional" },
+  });
   fireEvent.submit(form);
   await waitFor(() => expect(sent).toHaveLength(1));
-  expect(sent[0]).toEqual({ changes: [{ rule: { ...rule, on_timeout: "skip" } }] });
+  const reviewers = { codex: { mode: "optional", stage: 1 } };
+  expect(sent[0]).toEqual({ changes: [{ rule: { ...rule, reviewers, on_timeout: "skip" } }] });
 });

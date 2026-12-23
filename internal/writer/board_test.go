@@ -18,6 +18,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
 	"github.com/kristofferR/codereview-queue/internal/v3/intake"
@@ -336,7 +337,7 @@ func TestBoard(t *testing.T) {
 	q.do(v3.Event{Work: &v3.WorkEvent{Target: last2, Action: "ack", Host: "studio", Receipt: q.s.Jobs[idle.Key()].Work.Receipt}})
 	fix(24, "gpt-6.2-sol")
 	receipt := q.s.Jobs[idle.Key()].Work.Receipt
-	if err := errors.Join(os.Mkdir(filepath.Join(c.dir, "fixes"), 0o700), os.WriteFile(fixLogPath(c.dir, receipt), []byte("00:24:00 Fixing example/app#110 at 7777777\n00:24:00 1 finding:\n  net/pool.go:40 The timer is never stopped\n00:25:40 gpt-6.2-sol, high, is at work\n"), 0o600)); err != nil {
+	if err := errors.Join(os.Mkdir(filepath.Join(c.dir, "fixes"), 0o700), os.WriteFile(autofix.LogPath(c.dir, receipt), []byte("2026-12-23 UTC\n00:24:00 Fixing example/app#110 at 7777777777 with gpt-6.2-sol, high. This is try 3 of 10.\n00:24:50 The checkout is ready. This is what it has to fix:\n  net/pool.go:40 The timer is never stopped\n00:24:50 Codex wrote:\n  The timer is never stopped, so each request leaks one.\n00:25:40 It gets net/pool.go, 212 lines from line 1.\n"), 0o600)); err != nil {
 		t.Fatal(err)
 	}
 	if page, err = c.pullPage(q.s, idle.Key(), q.at); err != nil {
@@ -403,7 +404,7 @@ func TestBoardRoutes(t *testing.T) {
 	}
 	// A log can hold private source, so a page has to ask for it itself.
 	c.dir = dir
-	if err := errors.Join((fixerStatus{Logs: true}).write(dir), os.Mkdir(filepath.Join(dir, "fixes"), 0o700), os.WriteFile(fixLogPath(dir, 7), []byte("text"), 0o600)); err != nil {
+	if err := errors.Join((fixerStatus{Logs: true}).write(dir), os.Mkdir(filepath.Join(dir, "fixes"), 0o700), os.WriteFile(autofix.LogPath(dir, 7), []byte("text"), 0o600)); err != nil {
 		t.Fatal(err)
 	}
 	get("/api/log/7", 403)

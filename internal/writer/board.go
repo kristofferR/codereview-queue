@@ -157,7 +157,8 @@ type board struct {
 }
 
 func (c *control) board(s *v3.State, now time.Time) *board {
-	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns, allowed: c.fixerStatus(), fleetRuns: c.fleetRuns()}
+	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns, allowed: c.fixerStatus()}
+	b.fleetRuns = b.allowed.runs(c.dir)
 	for _, d := range s.Decisions(now) {
 		if !d.Pull.Closed {
 			c.explainWith(s, &d, now, b.refused)

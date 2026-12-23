@@ -80,6 +80,9 @@ func fixerCommand(ctx context.Context, dir string, args []string, out io.Writer)
 	if dir == "" {
 		return errWriterDir
 	}
+	if len(args) > 0 && args[0] == "log" {
+		return fixLogCommand(ctx, dir, args[1:], out)
+	}
 	if len(args) == 0 || !v3.ValidRepo(strings.ToLower(args[0])) {
 		return errors.New("usage: crq fixer OWNER/REPO --provider ID --model NAME [--prs N,N] [--once] [--publish --validate /path/to/check|checks] | --fleet /absolute/file.json [--once | --check | --check-host]")
 	}
@@ -136,6 +139,7 @@ type fixCandidates struct {
 	resume, launch []v3.Decision
 	occupied       int
 	problems       []fixResult
+	excluded       []fixResult // by its file, which is no problem
 }
 
 func (f fixer) candidates(jobs []v3.Decision, active map[string]bool) fixCandidates {
@@ -165,7 +169,13 @@ func (f fixer) candidates(jobs []v3.Decision, active map[string]bool) fixCandida
 			}
 			continue
 		}
-		if f.prs != nil && !f.prs[p.PR] || d.AutofixHost != f.host {
+		if d.AutofixHost != f.host {
+			continue
+		}
+		if f.prs != nil && !f.prs[p.PR] {
+			if d.Action == "fix" && d.FixPlan != nil && eligibleFix(d) {
+				batch.excluded = append(batch.excluded, fixResult{Repo: f.repo, PR: p.PR, Problem: "the fixer's file leaves this pull request out"})
+			}
 			continue
 		}
 		if w != nil && !w.Acknowledged && w.Runner == "stack" {

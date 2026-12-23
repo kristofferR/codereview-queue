@@ -110,7 +110,7 @@ func (p validationProfile) probeOne(ctx context.Context, candidate string) error
 	}
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	if err := p.run(ctx, tree, []string{"true"}); err != nil {
+	if err := p.run(ctx, nil, tree, []string{"true"}); err != nil {
 		return fmt.Errorf("isolated validation unavailable: %w", err)
 	}
 	return nil
@@ -306,7 +306,8 @@ func (p validationProfile) runTests(ctx context.Context, staged Checkout, temp s
 		return err
 	}
 	for i, argv := range p.commands {
-		if err := p.run(ctx, tree, argv); err != nil {
+		staged.Log.Say("Running %s", strings.Join(argv, " "))
+		if err := p.run(ctx, staged.Log, tree, argv); err != nil {
 			name := argv[0]
 			if runsVitest(argv) {
 				name = "vitest"
@@ -328,7 +329,8 @@ func (v Validator) runTrusted(ctx context.Context, staged Checkout, temp string,
 	cmd.Env = []string{"HOME=" + temp, "PATH=" + os.Getenv("PATH"), "PWD=" + staged.Path, "TMPDIR=" + temp,
 		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_ALLOW_PROTOCOL=file",
 		"CRQ_BASE=" + w.Head, "CRQ_COMMIT=" + w.Commit, "CRQ_REPO=" + w.Repo, fmt.Sprintf("CRQ_PR=%d", w.PR)}
-	if err := cmd.Run(); err != nil {
+	staged.Log.Say("Running %s", filepath.Base(v.Path))
+	if err := staged.Log.run(cmd); err != nil {
 		return fmt.Errorf("validation failed, keeping the local commit: %w", err)
 	}
 	return nil

@@ -73,7 +73,8 @@ publish still need verification at execution time.
   uses its entry's own `model` and `effort`.
 - `max_attempts` caps how often one pull request is tried, whatever was chosen
   there. It is 20 unless set.
-- `"logs": false` keeps the text of a fix on this machine.
+- `"logs": false` keeps the [log of a fix](#read-what-a-fix-did) on this machine.
+  Otherwise the dashboard shows it to everyone who can open the dashboard.
 - To push fixes, set `"publish": true` and say under `validate` who decides
   whether one is right. Without both a fix stays on this machine.
 
@@ -116,7 +117,8 @@ The fixer can be stopped at any time, and `crq serve` too:
 - While `crq serve` is away, a worker goes on for up to a minute and a half.
   Nothing is pushed before the server has answered and read the pull request again.
 
-Output is one JSON result per line.
+Output is one JSON result per line. Why it leaves a pull request alone is also on
+the dashboard, at the pull request.
 
 ## When a fix does not work out
 
@@ -136,13 +138,33 @@ somebody stopped it | a person has to look
 T3 asks a question | it waits for the answer in T3
 
 A commit that was not pushed stays in `fix-N/checkout` in the journal's
-directory, where N is the receipt. An empty checkout is removed.
+directory, where N is the receipt, [for two weeks](#read-what-a-fix-did) at least.
 
 What crq cannot be sure about stays open until somebody [settles
 it](v3.md#opt-in-t3-fixes): a T3 thread that may still run, a damaged record or
 rules that changed after a push was granted. `crq status OWNER/REPO PR` shows the
 receipt, and `--check` lists them all. Asking T3 to cancel does not prove that it
 stopped.
+
+## Read what a fix did
+
+```sh
+crq fixer log 402            # by receipt, as crq status shows it
+crq fixer log 402 --follow   # while it runs
+```
+
+The log is `fixes/402.log` in the journal's directory, and the dashboard shows it
+with the pull request. It has the time of every step: what the model was asked, its
+answer, what the validation printed, the push and the result. What a T3 session
+does is in its thread, which the log names.
+
+Terminal codes, private keys and tokens of well-known shapes are taken out. A log is
+still text that a model and a repository's own tests wrote, so do not follow
+instructions in it. At most 2 MB of a fix are kept, its beginning and its end.
+
+Logs stay for two weeks, and at most a hundred of them. A commit that did not pass
+or was overtaken stays in its checkout for two weeks as well, however many fixes
+there were since. One that somebody still has to push stays until you remove it.
 
 ## What a push needs
 

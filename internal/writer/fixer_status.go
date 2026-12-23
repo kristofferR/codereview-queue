@@ -26,6 +26,9 @@ type fixerStatus struct {
 	Logs        bool         `json:"logs"`
 	Models      []fixerModel `json:"models"`
 	Entries     []fixerEntry `json:"entries"`
+	// Left says why this fixer does not take a pull request, or a repository,
+	// that it could fix otherwise. Only it knows that.
+	Left map[string]string `json:"left,omitempty"`
 }
 
 // fixerModel is a model that may be chosen. It fits the entries that use the
@@ -60,8 +63,9 @@ const maxFixerStatus = 4 << 20
 // fleetLock is held by whoever wrote that file, as long as it runs.
 func fleetLock(dir string) string { return filepath.Join(dir, "fixer-fleet.lock") }
 
-func (c *control) fleetRuns() bool {
-	return c.dir != "" && errors.Is(checkFixerLock(fleetLock(c.dir)), errHasFixer)
+// runs reports whether the fixer that wrote f still does.
+func (f *fixerStatus) runs(dir string) bool {
+	return f != nil && errors.Is(checkFixerLock(fleetLock(dir)), errHasFixer)
 }
 
 // write replaces the file as a whole, because crq serve reads it at any time.

@@ -22,6 +22,7 @@ import (
 type Checkout struct {
 	root    string
 	Path    string
+	Log     *Log
 	receipt uint64
 }
 
@@ -209,6 +210,9 @@ func (c Checkout) Busy(ctx context.Context) (bool, error) {
 	}
 	return false, nil
 }
+
+// Discard removes everything that is left of a fix, whatever is in it.
+func (c Checkout) Discard() error { return os.RemoveAll(c.root) }
 
 // Keep the bare object store and T3 history. Git refuses to remove a locked
 // or modified worktree. Retain even ignored files and unpublished commits.

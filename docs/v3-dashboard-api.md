@@ -283,10 +283,11 @@ Everything of the row above, and:
 ## `GET /api/log/{receipt}`
 
 ```json
-{"receipt": 402, "text": "21:20:00 Fixing example/app#1858 …", "bytes": 48211, "truncated": false, "live": true}
+{"receipt": 402, "text": "2026-12-23 UTC\n21:20:00 Fixing example/app#1858 at 91b7d1e4c0 with gpt-6.2-sol, high. This is try 1 of 5.\n…", "bytes": 48211, "truncated": false, "live": true}
 ```
 
-- What one fix did, in lines that begin with a time. It is untrusted text, and can hold
+- What one fix did. crq's own lines begin with the time on that machine, or say from
+  which day on they are. What others wrote is indented. It is untrusted text, and can hold
   source. So it needs the header `X-CRQ-Dashboard: 1`, as `/api/discover` does.
 - `live` says that it still grows. Read it again every few seconds until it is `false`.
 - A log keeps its beginning and its end. `truncated` says that the middle is missing.

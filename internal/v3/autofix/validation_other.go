@@ -11,6 +11,6 @@ func (validationProfile) checkHost() error {
 	return errors.New("isolated JSON validation requires Linux with Bubblewrap")
 }
 
-func (p validationProfile) run(context.Context, string, []string) error {
+func (p validationProfile) run(context.Context, *Log, string, []string) error {
 	return p.checkHost()
 }

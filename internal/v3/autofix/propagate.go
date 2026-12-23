@@ -59,7 +59,7 @@ func Propagate(ctx context.Context, p v3.StackPlan, validator Validator, authori
 	// Use the initiating receipt for its local checkout name.
 	w := v3.Work{Target: p.Target, Runner: "stack", Receipt: p.ParentReceipt, Commit: commit}
 	grant := v3.StackGrant{StackPlan: p, Commit: commit, Validator: strings.TrimPrefix(id, validator.Path+":")}
-	return validateAndSend(ctx, store, dest, w, validator, func(ctx context.Context) (time.Time, error) {
+	return validateAndSend(ctx, nil, store, dest, w, validator, func(ctx context.Context) (time.Time, error) {
 		return authorize(ctx, grant)
 	})
 }

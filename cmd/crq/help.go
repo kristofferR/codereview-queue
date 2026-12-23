@@ -131,7 +131,7 @@ starting 2.x again.
 		{"requests", "[--window 15m]", "what was asked of GitHub, and by whom", ""},
 	}},
 	{"FIXING AND MAINTENANCE, on the machine crq serve runs on", []entry{
-		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host]", "fix findings unattended", ""},
+		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host] | log RECEIPT [--follow]", "fix findings unattended", ""},
 		{"autofix", "REPO PR --head SHA --source PATH ... | --resume|--cancel|--ack|--cleanup|--abandon N", "one fix session", ""},
 		{"validate", "REPO SOURCE SHA PROFILE", "run a repository's checks in isolation", ""},
 		{"review", "--source PATH --base SHA --head SHA | NAME REPO PR ...", "review with your Codex subscription", `

@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -158,6 +159,9 @@ func (b *board) fixAction(d v3.Decision) action {
 	why, runs := d.AutofixBlocked, d.AutofixHost != "" && b.fixerRuns(p.Repo)
 	if entry := b.allowed.entry(p.Repo); why == "" && b.fleetRuns && entry != nil && entry.Checks && !p.Tested() {
 		why = "it " + noChecks
+	}
+	if why == "" && b.fleetRuns {
+		why = cmp.Or(b.allowed.Left[p.Key()], b.allowed.Left[p.Repo])
 	}
 	if d.FixPlan != nil && d.FixPlan.GaveUp() != "" { // which it says also while none runs
 		why, runs = d.FixPlan.GaveUp(), true

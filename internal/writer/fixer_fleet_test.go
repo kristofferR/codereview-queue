@@ -533,6 +533,54 @@ func TestWideEntryLooksAgain(t *testing.T) {
 	}
 }
 
+// A page can only say why a pull request is left alone if the fixer tells.
+func TestFixerSaysWhatItLeavesAlone(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := parseFixerFleet([]byte(`{"repos":[{"repo":"o/r","provider":"fixture","model":"test"}]}`), dir, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet.once, fleet.status.File = true, "/etc/fixer.json"
+	d := fleetJob("o/r", "host", 1)
+	d.FixPlan.Fixes.Model = "unknown"
+	serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, snapshot{Host: "host", Fixes: []string{"o/r"}, Active: []string{"o/r"}, Jobs: []v3.Decision{d}})
+	})
+	left := func() string {
+		_ = fleet.run(t.Context(), io.Discard)
+		return (&control{dir: dir}).fixerStatus().Left["o/r#1"]
+	}
+	if got := left(); !strings.Contains(got, "names no models to choose from") {
+		t.Fatal(got)
+	}
+	d.FixPlan.Fixes.Model = ""
+	fleet.repos[0].prs = map[int]bool{2: true}
+	if got := left(); got != "the fixer's file leaves this pull request out" {
+		t.Fatal(got)
+	}
+	if q := fleet.candidates(snapshot{Host: "host", Fixes: []string{"o/r"}, Active: []string{"o/r"}, Jobs: []v3.Decision{d}}, nil)[0]; len(q.problems) != 0 || len(q.excluded) != 1 {
+		t.Fatal("what the owner of the file wants is no problem", q.problems)
+	}
+	// Whatever keeps it from telling must not keep it from fixing.
+	if err := os.Mkdir(fixerStatusPath(dir)+".new", 0700); err != nil {
+		t.Fatal(err)
+	}
+	was := fleet.status.Left
+	if err := fleet.tell(snapshot{}, fixBatch{}); err == nil || len(fleet.status.Left) != len(was) {
+		t.Fatal("took a failure for told", err)
+	}
+	if err := os.Remove(fixerStatusPath(dir) + ".new"); err != nil {
+		t.Fatal(err)
+	}
+	d.Action = "wait"
+	if got := left(); got != "" {
+		t.Fatal("still says", got)
+	}
+}
+
 // A fix uses what somebody chose, if the file allows it, and nothing instead.
 func TestFixerChoosesTheModel(t *testing.T) {
 	fleet, err := parseFixerFleet([]byte(`{"models":[{"name":"luna","provider":"p","efforts":["low"]},{"name":"sol","provider":"p","efforts":["low","high"]},{"name":"opus","provider":"other"}],

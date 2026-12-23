@@ -218,7 +218,7 @@ func (p *process) look(ctx context.Context) (known bool) {
 }
 
 func (p *process) signedIn() checkup {
-	out := checkup{ID: "github_login", Label: "GitHub", State: "ok", Detail: "signed in"}
+	out := checkup{ID: "github_login", Label: "GitHub", State: "ok"}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	switch {
@@ -227,6 +227,7 @@ func (p *process) signedIn() checkup {
 	case p.silent:
 		out.State, out.Detail = "warn", "GitHub does not answer who crq is signed in as"
 	case p.login == nil: // it was only just asked
+		out.State, out.Detail = "warn", "not checked yet"
 	case *p.login == "":
 		out.State, out.Detail, out.Fix = "warn", "GitHub does not say as whom, so the token may not be valid", []string{"gh auth status"}
 	default:
@@ -253,7 +254,7 @@ func (c *control) system(s *v3.State, now time.Time, report gh.RequestReport) sy
 	for _, q := range report.Quota {
 		view.GitHub.Allowances = append(view.GitHub.Allowances, allowanceView{q.Resource, q.Limit, q.Remaining, q.Reset})
 	}
-	view.Checks = []checkup{c.process.signedIn(), c.reading(&view.GitHub), c.fixing(view.Fixer)}
+	view.Checks = []checkup{c.process.signedIn(), c.reading(s, &view.GitHub), c.fixing(view.Fixer)}
 	view.Machines = c.machines(s, now, report, view.Fixer)
 	for _, key := range s.Keys() {
 		j := s.Jobs[key]
@@ -276,7 +277,9 @@ func most(counts map[string]int, limit int) []countRow {
 	return out[:min(limit, len(out))]
 }
 
-func (c *control) reading(view *githubView) checkup {
+// reading is ok only once every repository was listed, and every open pull
+// request read again, since this process started.
+func (c *control) reading(s *v3.State, view *githubView) checkup {
 	out := checkup{ID: "github_reads", Label: "Reading pull requests", State: "ok", Detail: "up to date"}
 	if c.intake == nil {
 		out.State, out.Detail = "bad", "nothing is read here"
@@ -284,7 +287,22 @@ func (c *control) reading(view *githubView) checkup {
 	}
 	st := c.intake.Status()
 	view.PausedUntil = st.BlockedUntil
-	view.Reads.NextSweep, view.Reads.Waiting = st.NextSweep, st.WebhookPending+st.PollPending
+	unread := 0
+	for _, j := range s.Jobs {
+		if j.Unverified && !j.Pull.Closed && s.Owns(j.Pull.Repo) && j.Updated.Before(c.process.started) {
+			unread++
+		}
+	}
+	unlisted := false
+	for _, repo := range st.Repositories {
+		unlisted = unlisted || repo.ScannedAt.IsZero()
+	}
+	if pending := st.WebhookPending + st.PollPending; st.Sweeps < 2 {
+		unread = max(unread, pending) // also the ones the first listing found
+	} else {
+		view.Reads.Waiting = pending
+	}
+	view.Reads.NextSweep, view.Reads.Waiting = st.NextSweep, max(unread, view.Reads.Waiting)
 	for _, key := range slices.Sorted(maps.Keys(st.ReadFailures)) {
 		view.Reads.Failed = append(view.Reads.Failed, failedRead{Key: key, Reason: st.ReadFailures[key]})
 	}
@@ -299,6 +317,12 @@ func (c *control) reading(view *githubView) checkup {
 		out.State, out.Detail = "bad", "paused: "+cmp.Or(st.BlockedBy, "the allowance is used up")
 	case failed > 0:
 		out.State, out.Detail = "warn", fmt.Sprintf("%d could not be read, and crq tries again", failed)
+	case unread == 1:
+		out.State, out.Detail = "warn", "reading 1 pull request"
+	case unread > 1:
+		out.State, out.Detail = "warn", fmt.Sprintf("reading %d pull requests", unread)
+	case unlisted:
+		out.State, out.Detail = "warn", "not checked yet"
 	case view.Reads.Waiting > 0:
 		out.Detail = fmt.Sprintf("%d waiting", view.Reads.Waiting)
 	}

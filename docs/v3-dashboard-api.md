@@ -464,8 +464,8 @@ Everything of the row above, and:
 ```
 
 - `checks[].state` is `ok`, `warn` or `bad`. `fix` has commands for a terminal. The
-  answer never waits for GitHub: right after a start `detail` does not say yet as whom
-  crq is signed in.
+  answer never waits for GitHub: right after a start the sign-in is `warn` with "not
+  checked yet", and so is the reading until every open pull request was read once.
 - `github.requests` counts what drew on the allowance, at most ten of each kind.
   `failed` are pull requests that could not be read, and `unlisted` repositories.
   crq tries both again by itself.

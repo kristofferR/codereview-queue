@@ -4,7 +4,7 @@ import clsx from "clsx";
 import { Suspense, useEffect, useEffectEvent } from "react";
 import { ApiError } from "./api/client";
 import { connect, useLive } from "./api/live";
-import { Button, Page, Title } from "./ui/parts";
+import { Button, Mute, Page, Title } from "./ui/parts";
 import { Toasts } from "./ui/toast";
 
 const NAV = [
@@ -60,7 +60,13 @@ export function App() {
           <b>crq does not answer.</b> This is what it last said. It connects again by itself.
         </p>
       )}
-      <Suspense fallback={<Page>{null}</Page>}>
+      <Suspense
+        fallback={
+          <Page>
+            <Mute>Loading.</Mute>
+          </Page>
+        }
+      >
         <Outlet />
       </Suspense>
       <Toasts />

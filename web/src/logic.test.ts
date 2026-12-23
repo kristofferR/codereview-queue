@@ -5,7 +5,7 @@ import { mainAction } from "./pull/actions";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
 import { ruled, ruleWhere } from "./repos/words";
-import { inLine } from "./reviewers/Reviewers";
+import { inLine, outage } from "./reviewers/Reviewers";
 import { stack } from "./reviewers/Timetable";
 import { headline } from "./ui/parts";
 import { duration, minutes } from "./ui/time";
@@ -44,6 +44,11 @@ describe("words", () => {
     expect(headline("feat(app)!: add a page")).toBe("Add a page");
     expect(headline("core: replay the bed")).toBe("core: replay the bed");
     expect(headline("fix:")).toBe("fix:");
+  });
+
+  it("says why an account cannot review, once", () => {
+    expect(outage("marked out by hand: out of credits")).toBe("Out of credits");
+    expect(outage()).toBe("Cannot review");
   });
 
   it("shows a bot's text without markup, and never twice", () => {
@@ -154,6 +159,10 @@ describe("the queue", () => {
       timeline,
     );
     expect(line.map((l) => l.pull.pr)).toEqual([4, 3, 2, 1]);
+    // An optional one that never answered keeps nobody waiting.
+    expect(inLine("a", [wait(6, "asked", { overdue: true, mode: "optional" })], timeline)).toEqual(
+      [],
+    );
     expect(line[1].time).toBe("2026-12-23T00:19:00Z");
   });
 

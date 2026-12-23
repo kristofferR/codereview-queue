@@ -49,8 +49,8 @@ export function Queue() {
   const nobody = of("nobody");
   const moving = of("agent", "reviewer", "github");
   const parked = of("parked");
-  // The line of reviewers already says who cannot review.
-  const notices = data.notices.filter((n) => n.code !== "account_out");
+  // The line of reviewers says who cannot review, and the System page that no fixer runs.
+  const notices = data.notices.filter((n) => n.code !== "account_out" && n.code !== "no_fixer");
 
   if (!data.pulls.length && !data.reviewers.length) return <FirstRun />;
   return (
@@ -279,7 +279,8 @@ function Ready({ repo, pulls, now }: { repo: string; pulls: Pull[]; now: number 
 
 function Act({ pull }: { pull: Pull }) {
   const action = mainAction(pull);
-  return action ? <ActionButton pull={pull} action={action} /> : null;
+  if (action) return <ActionButton pull={pull} action={action} />;
+  return pull.reading && pull.turn === "you" ? <Mute>reading it again</Mute> : null;
 }
 
 /** When the next thing happens, for one that somebody is busy with. */
@@ -314,7 +315,11 @@ function Rows({ pulls, now, limit }: { pulls: Pull[]; now: number; limit?: numbe
               <Ref at={pull.key} />
             </Mute>
             <span className="justify-self-end text-right">
-              {mainAction(pull) ? <Act pull={pull} /> : <When pull={pull} now={now} />}
+              {pull.turn === "you" || mainAction(pull) ? (
+                <Act pull={pull} />
+              ) : (
+                <When pull={pull} now={now} />
+              )}
             </span>
           </li>
         ))}

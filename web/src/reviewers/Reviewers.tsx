@@ -92,6 +92,8 @@ export function inLine(name: string, pulls: Pull[], timeline: Timeline) {
       if (!r || !waiting.has(r.state)) return [];
       const at = order.findIndex((p) => p.key === pull.key);
       const late = r.overdue || r.state === "late" || r.state === "silent";
+      // It may never answer, and nothing waits for it.
+      if (late && r.mode === "optional") return [];
       const busy = r.state === "running" || r.state === "asked";
       return [
         {
@@ -202,6 +204,12 @@ function sentence(r: ReviewerNow, now: number) {
   return r.usual ? `Working. Usually ${line}.` : "Working.";
 }
 
+/** The reason itself, without how it got there. */
+export function outage(reason = "") {
+  const text = reason.replace(/^marked out by hand:\s*/i, "") || "cannot review";
+  return text[0].toUpperCase() + text.slice(1);
+}
+
 function Accounts({ reviewer: r, now }: { reviewer: ReviewerSettings; now: number }) {
   const write = useWrite("Saved.");
   const used = r.required_in + r.optional_in > 0;
@@ -214,7 +222,7 @@ function Accounts({ reviewer: r, now }: { reviewer: ReviewerSettings; now: numbe
           {several && <b className="font-semibold">{a.owner}</b>}
           {a.out && (
             <span>
-              {a.reason ?? "Cannot review"}
+              {outage(a.reason)}
               {a.since && ` since ${day(a.since)}`}
               {a.by_hand && ", marked by hand"}.{" "}
               {a.evidence && (

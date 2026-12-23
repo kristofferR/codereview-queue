@@ -7,6 +7,8 @@ import { split, stateWords } from "../ui/parts";
 import { clock, day, many, span, useNow } from "../ui/time";
 
 const QUARTER = 15 * 60_000;
+const ROWS = 4;
+const top = (row: number) => 7 + row * 29;
 
 type Span = { from: number; to: number };
 
@@ -84,9 +86,20 @@ export function Timetable({
           const r = reviewers.find((one) => one.name === lane.name);
           const out = r?.state === "out";
           const outage = r?.accounts_out[0];
+          // Several at a time go below each other, as far as it stays readable.
+          const requests = stack(
+            lane.requests.map((q) => {
+              const start = Date.parse(q.start);
+              const end = q.end
+                ? Date.parse(q.end)
+                : Math.max(now, Date.parse(q.expected ?? q.start));
+              return { ...q, from: start, to: end };
+            }),
+          ).map((q) => ({ ...q, row: Math.min(q.row, ROWS - 1) }));
           return (
             <Lane
               key={lane.name}
+              rows={Math.max(1, ...requests.map((q) => q.row + 1))}
               header={
                 <LaneName to={lane.name} title={lane.title} line={r ? reviewerLine(r, now) : ""} />
               }
@@ -105,22 +118,16 @@ export function Timetable({
                     {Date.parse(b.to) - Date.parse(b.from) > QUARTER && "cannot be asked"}
                   </Shut>
                 ))}
-              {lane.requests.map((q) => {
-                const start = Date.parse(q.start);
-                const end = q.end
-                  ? Date.parse(q.end)
-                  : Math.max(now, Date.parse(q.expected ?? q.start));
-                return (
-                  <Bar
-                    key={`${q.key}${q.start}`}
-                    at={q.key}
-                    style={place({ from: start, to: end })}
-                    look={q.end ? "done" : "running"}
-                    title={`${q.key} ${q.title}: ${stateWords(q.state)[1]}${q.end ? ` after ${span(end - start)}` : ""}`}
-                    wide={x(end) - x(start) > 3.6}
-                  />
-                );
-              })}
+              {requests.map((q) => (
+                <Bar
+                  key={`${q.key}${q.start}`}
+                  at={q.key}
+                  style={{ ...place(q), top: top(q.row) }}
+                  look={q.end ? "done" : "running"}
+                  title={`${q.key} ${q.title}: ${stateWords(q.state)[1]}${q.end ? ` after ${span(q.to - q.from)}` : ""}`}
+                  wide={x(q.to) - x(q.from) > 3.6}
+                />
+              ))}
               {lane.planned.map((p) => {
                 if (!p.start) return null;
                 const start = Date.parse(p.start);
@@ -155,7 +162,7 @@ export function Timetable({
             <Bar
               key={`${a.key}${a.start}`}
               at={a.key}
-              style={{ ...place(a), top: 7 + a.row * 29 }}
+              style={{ ...place(a), top: top(a.row) }}
               look={a.end ? "done" : "agent"}
               title={`${a.key} ${a.title}: ${a.name ?? "an agent"}${a.machine ? ` on ${a.machine}` : ""}, ${many(Math.max(1, Math.round((a.to - a.from) / 60_000)), "minute")}`}
               wide={x(a.to) - x(a.from) > 5}

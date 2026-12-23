@@ -4,9 +4,9 @@ import { useEditing, usePreview } from "./edits";
 
 /** Shows up with the first unsaved change, and says what saving would do. */
 export function SaveBar({ className }: { className?: string }) {
-  const { settings, pending, saving, save, discard } = useEditing();
+  const { settings, pending, saving, waiting, save, discard } = useEditing();
   const { text, refused } = usePreview(settings.revision, pending);
-  if (!pending.length) return null;
+  if (!pending.length && !waiting) return null;
   return (
     <div
       role="status"
@@ -16,13 +16,16 @@ export function SaveBar({ className }: { className?: string }) {
       )}
     >
       <p className={clsx("min-w-0 flex-1 basis-60", refused && "text-bad")}>
-        <b>Not saved.</b> {text ?? "Working out what this changes."}
+        <b>Not saved.</b>{" "}
+        {waiting
+          ? "Your last change waits until the page has read what was saved before it."
+          : (text ?? "Working out what this changes.")}
       </p>
       <div className="flex gap-2">
         <Button onClick={discard} disabled={saving}>
           Discard
         </Button>
-        <Button look="primary" onClick={save} disabled={saving || !!refused}>
+        <Button look="primary" onClick={save} disabled={saving || waiting || !!refused}>
           {saving ? "Saving" : "Save"}
         </Button>
       </div>

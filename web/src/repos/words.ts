@@ -83,10 +83,15 @@ export const otherRules = (settings: Settings) => settings.rules.filter((r) => !
 export const onlyRepo = ({ scope }: Rule) =>
   !scope.prs && !scope.label && !scope.branch && !scope.author && !scope.stack;
 
-/** The rule for a whole repository that wins over what the table sets there. */
+/** The rule for a whole repository that wins over what the table sets there. The last one does. */
 export const ruleOver = (settings: Settings, at: string, says: (rule: Rule) => unknown) =>
-  otherRules(settings).find(({ rule }) => rule.scope.repo === at && onlyRepo(rule) && says(rule))
-    ?.rule;
+  otherRules(settings).findLast(
+    ({ rule }) =>
+      rule.scope.repo === at &&
+      onlyRepo(rule) &&
+      !(rule.expires && rule.expires <= settings.now) &&
+      says(rule),
+  )?.rule;
 
 /** What such a rule says about a reviewer. One that is the whole list says it about everybody. */
 export function ruled(settings: Settings, at: string, name: string) {

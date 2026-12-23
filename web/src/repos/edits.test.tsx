@@ -101,6 +101,10 @@ it("keeps an undo until the page has read what it saved", async () => {
   await screen.findByText(/still has to read it/);
   report(true);
   report(false);
+  expect(now.waiting).toBe(true);
+  const leave = new Event("beforeunload", { cancelable: true });
+  dispatchEvent(leave);
+  expect(leave.defaultPrevented).toBe(true);
   reads = true;
   await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
   await waitFor(() => expect(now.settings.revision).toBe(2));

@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { untilNext } from "./api/client";
-import type { Pull, Timeline } from "./api/types";
+import type { Pull, Settings, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
-import { ruleWhere } from "./repos/words";
+import { ruled, ruleWhere } from "./repos/words";
 import { inLine } from "./reviewers/Reviewers";
 import { stack } from "./reviewers/Timetable";
 import { headline } from "./ui/parts";
@@ -63,6 +63,30 @@ describe("words", () => {
       'app, label "docs"',
     );
   });
+});
+
+it("lets the last rule for a whole repository win", () => {
+  const rule = (id: string, over: object) => ({
+    rule: { id, scope: { repo: "o/app" }, ...over },
+    gives: [],
+    open: 0,
+  });
+  const settings = {
+    now: "2026-12-23T00:04:00Z",
+    rules: [
+      rule("list", { only: true, reviewers: { a: { mode: "optional" } } }),
+      rule("later", { reviewers: { b: { mode: "required" } } }),
+      rule("over", { reviewers: { b: { mode: "off" } }, expires: "2026-12-22T00:00:00Z" }),
+    ],
+  } as unknown as Settings;
+  const of = (name: string) => {
+    const over = ruled(settings, "o/app", name);
+    return over && [over.rule.id, over.selection.mode];
+  };
+  expect(of("a")).toEqual(["list", "optional"]);
+  expect(of("b")).toEqual(["later", "required"]);
+  expect(of("c")).toEqual(["list", "off"]);
+  expect(ruled(settings, "o/other", "a")).toBeUndefined();
 });
 
 describe("the queue", () => {

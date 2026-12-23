@@ -1,6 +1,8 @@
+import { useQueryErrorResetBoundary } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import clsx from "clsx";
-import { Suspense, useEffect } from "react";
+import { Suspense, useEffect, useEffectEvent } from "react";
+import { ApiError } from "./api/client";
 import { connect, useLive } from "./api/live";
 import { Button, Page, Title } from "./ui/parts";
 import { Toasts } from "./ui/toast";
@@ -66,13 +68,28 @@ export function App() {
   );
 }
 
-export const Failed = ({ error, reset }: { error: Error; reset: () => void }) => (
-  <Page>
-    <Title>This page did not load</Title>
-    <p className="my-4">{error.message}</p>
-    <Button onClick={reset}>Try again</Button>
-  </Page>
-);
+export function Failed({ error, reset }: { error: Error; reset: () => void }) {
+  // crq is away, or restarting. It is worth trying again without a click.
+  const away = error instanceof ApiError && (error.status === 0 || error.status >= 500);
+  const queries = useQueryErrorResetBoundary();
+  const retry = () => {
+    queries.reset();
+    reset();
+  };
+  const again = useEffectEvent(retry);
+  useEffect(() => {
+    if (!away) return;
+    const timer = setInterval(() => again(), 10_000);
+    return () => clearInterval(timer);
+  }, [away]);
+  return (
+    <Page>
+      <Title>This page did not load</Title>
+      <p className="my-4">{error.message}</p>
+      <Button onClick={retry}>Try again</Button>
+    </Page>
+  );
+}
 
 export const NotFound = () => (
   <Page>

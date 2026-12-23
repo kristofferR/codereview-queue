@@ -39,7 +39,13 @@ async function answer<T>(response: Response): Promise<T> {
 }
 
 async function read<T>(path: string, signal: AbortSignal): Promise<T> {
-  return answer<T>(await fetch(path, { signal, headers: { Accept: "application/json" } }));
+  const response = await fetch(path, { signal, headers: { Accept: "application/json" } }).catch(
+    (error) => {
+      if (signal.aborted) throw error;
+      throw new ApiError({ error: "crq does not answer." });
+    },
+  );
+  return answer<T>(response);
 }
 
 export async function write<T = { accepted: boolean }>(path: string, body: unknown): Promise<T> {
@@ -127,7 +133,7 @@ export const client = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 2000,
-      retry: (count, error) => count < 2 && !(error instanceof ApiError),
+      retry: (count, error) => count < 2 && error instanceof ApiError && error.status === 0,
     },
   },
 });

@@ -10,6 +10,8 @@ export type Editing = {
   draft: Draft;
   pending: Change[];
   saving: boolean;
+  /** There is an edit that cannot be shown before the page has read what was saved. */
+  waiting: boolean;
   edit: (edit: Edit) => void;
   save: () => void;
   discard: () => void;
@@ -67,18 +69,20 @@ export function useSettingsDraft(): Editing {
     keep({ edits: unsaved.edits.filter((edit) => !gone.includes(edit)) });
     complain(`${gone[0].at} was removed meanwhile, so your change there is gone too.`);
   }, [gone]);
+  const unsafe = edits.length > 0;
   useEffect(() => {
-    if (!pending.length) return;
+    if (!unsafe) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
     addEventListener("beforeunload", warn);
     return () => removeEventListener("beforeunload", warn);
-  }, [pending.length]);
+  }, [unsafe]);
 
   return {
     settings,
     draft,
     pending,
     saving,
+    waiting: unsafe && settings.revision < saved,
     save: () => void save(settings.revision, pending, kept),
     edit: (edit) =>
       keep({

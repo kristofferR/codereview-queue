@@ -1,4 +1,3 @@
-import { QueryErrorResetBoundary } from "@tanstack/react-query";
 import {
   createHashHistory,
   createRootRoute,
@@ -95,19 +94,7 @@ export const router = createRouter({
   defaultPreload: "intent",
   defaultPreloadStaleTime: 0,
   scrollRestoration: true,
-  defaultErrorComponent: ({ error, reset }) => (
-    <QueryErrorResetBoundary>
-      {({ reset: again }) => (
-        <Failed
-          error={error}
-          reset={() => {
-            again();
-            reset();
-          }}
-        />
-      )}
-    </QueryErrorResetBoundary>
-  ),
+  defaultErrorComponent: Failed,
 });
 
 declare module "@tanstack/react-router" {

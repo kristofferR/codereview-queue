@@ -19,6 +19,8 @@ func TestValidationProfileRejectsInvalidInput(t *testing.T) {
 		{base + `,"timeout_seconds":0`, "timeout"},
 		{base + `,"timeout_seconds":1801`, "timeout"},
 		{base + `,"timeout_seconds":null`, "invalid field"},
+		{base + `,"memory_gib":3`, "memory_gib"},
+		{base + `,"memory_gib":65`, "memory_gib"},
 		{base + `,"allowed_paths":null`, "invalid field"},
 		{base + `,"allowed_paths":"src/"`, "invalid field"},
 		{base + `,"allowed_paths":[]`, "allowed_paths"},

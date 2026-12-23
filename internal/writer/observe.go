@@ -53,16 +53,12 @@ func (c *control) startIntake(opts intake.Config, client *gh.GitHub) error {
 				}
 			}
 		})
-		coverage, err := github.Discover(ctx, client, repos, func(repo string, pr int) {
+		coverage, err := github.Discover(ctx, client, repos, func(repo string, pr int, stamp string) {
 			key := v3.Key(repo, pr)
 			delete(outstanding, key)
 			var known bool
 			c.store.Read(func(s *v3.State) { known = s.Jobs[key] != nil })
-			// Someone may be waiting for a new pull request. Rereading the
-			// ones already known can wait its turn behind it.
-			if known || !c.intake.Discovered(repo, pr) {
-				visit(repo, pr)
-			}
+			c.intake.Listed(repo, pr, stamp, !known)
 		})
 		for _, repo := range repos {
 			scan, ok := coverage[repo]
@@ -96,6 +92,10 @@ func (c *control) startIntake(opts intake.Config, client *gh.GitHub) error {
 		return c.observe(ctx, client, repo, pr)
 	}
 	opts.Invalidate = c.invalidateHints
+	opts.NextRead = func(repo string, pr int, last time.Time) (next time.Time) {
+		c.store.Read(func(s *v3.State) { next = s.NextRead(v3.Key(repo, pr), last) })
+		return next
+	}
 	var err error
 	c.intake, err = intake.New(opts, discover, observe)
 	return err

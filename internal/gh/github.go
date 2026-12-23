@@ -1595,6 +1595,9 @@ type SearchPR struct {
 	// Labels are the pull request's label names. A GraphQL listing carries them
 	// only when asked to (see LookupRepos); the search listing always does.
 	Labels []string
+	// Stamp differs whenever GitHub dated a change of the pull request, or its
+	// base branch moved. Only discovery asks for it.
+	Stamp string
 }
 
 // Labels is the REST shape of an issue's or pull request's labels.

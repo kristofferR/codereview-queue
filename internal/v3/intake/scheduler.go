@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,10 @@ type Config struct {
 	SweepInterval  time.Duration
 	WebhookPerHour int
 	PollPerHour    int
+	// NextRead is when a pull request that was read at last is due again,
+	// unless a sweep finds that it changed. Zero means not by itself. Without
+	// NextRead every sweep reads everything again.
+	NextRead func(repo string, pr int, last time.Time) time.Time
 }
 
 type Status struct {
@@ -102,6 +107,12 @@ func (s *Scheduler) RecordScan(repo string, listing github.Listing) {
 	}
 	c.Signals = gh.RepoSignals{}
 	c.Issue = ReadProblem(listing.Err)
+	if listing.RenamedTo != "" || listing.Err == gh.ErrNotFound {
+		// There is nothing to read under this name. A listing that works again
+		// brings them back. A sweep that stopped early joins the errors of
+		// other repositories, which say nothing about this one.
+		maps.DeleteFunc(s.known, func(t target, _ *known) bool { return t.repo == repo })
+	}
 	if listing.RenamedTo != "" {
 		c.Issue = "renamed to " + listing.RenamedTo + ", check allowlist and policy"
 	} else if listing.Err == nil {
@@ -196,12 +207,33 @@ type Scheduler struct {
 	lastRead     time.Time
 	reading      *observation
 	checks       map[target]*verification
+	known        map[target]*known
+	overdue      int // at the last plan
+	plans        uint64
+	idleUntil    time.Time
 
 	// Serialize admissions while their durable writes run without mu.
 	deliveryMu sync.Mutex
 	deliveries map[string]bool
 	order      []string
 }
+
+// known is what decides when an open pull request is read again.
+type known struct {
+	read    time.Time // when the last read began, also if it failed
+	stamp   string    // of the last listing
+	changed time.Time // when a sweep first saw that, after that read
+	unseen  bool
+}
+
+const (
+	// planEvery bounds how late something that became due is noticed. That can
+	// happen without a read, for example when a review has been asked for.
+	planEvery = 5 * time.Second
+	// changedPatience is how long the last read is still good for once a sweep
+	// saw that GitHub has something newer.
+	changedPatience = 15 * time.Second
+)
 
 // watchlist is replaced as a whole when the writer's repositories change.
 type watchlist struct {
@@ -245,6 +277,7 @@ func (s *Scheduler) SetRepos(names []string) error {
 			signal(s.space) // discovery may be waiting to queue one of its pull requests
 		}
 	}
+	maps.DeleteFunc(s.known, func(t target, _ *known) bool { return !w.allowed[t.repo] })
 	for _, q := range []*queue{&s.hooks, &s.polls} {
 		for t := range q.pending {
 			if !w.allowed[t.repo] && s.checks[t] == nil {
@@ -319,6 +352,7 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 		wake: make(chan struct{}, 1), space: make(chan struct{}, 1),
 		hooks: newQueue(c.WebhookPerHour), polls: newQueue(c.PollPerHour),
 		checks:     make(map[target]*verification),
+		known:      make(map[target]*known),
 		deliveries: make(map[string]bool),
 	}
 	// After a start nothing is decided before it has been read again. Half the
@@ -339,7 +373,7 @@ func (s *Scheduler) Status() Status {
 	st := s.status
 	st.Repositories = maps.Clone(st.Repositories)
 	st.ReadFailures = maps.Clone(st.ReadFailures)
-	st.WebhookPending, st.PollPending = len(s.hooks.pending), len(s.polls.pending)
+	st.WebhookPending, st.PollPending = len(s.hooks.pending), max(len(s.polls.pending), s.overdue)
 	now := time.Now()
 	if !now.Before(st.BlockedUntil) {
 		st.BlockedUntil = time.Time{}
@@ -392,35 +426,6 @@ func (s *Scheduler) Hint(repo string, pr int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.enqueue(target{strings.ToLower(repo), pr}, true)
-}
-
-// Discovered queues a pull request nobody has read yet ahead of routine
-// rereads, within the same budget. In a full queue it replaces the last of
-// them, which the next sweep finds again.
-func (s *Scheduler) Discovered(repo string, pr int) bool {
-	if !s.Watches(repo) || pr <= 0 {
-		return false
-	}
-	t := target{strings.ToLower(repo), pr}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.polls.pending) >= maxPending && s.polls.pending[t] == nil && s.hooks.pending[t] == nil {
-		last := s.polls.items.Back()
-		for last != nil && s.checks[last.Value.(target)] != nil { // someone waits for it
-			last = last.Prev()
-		}
-		if last == nil {
-			return false
-		}
-		s.polls.remove(last.Value.(target))
-	}
-	if !s.enqueue(t, false) {
-		return false
-	}
-	if item := s.polls.pending[t]; item != nil {
-		s.polls.items.MoveToFront(item)
-	}
-	return true
 }
 
 // Refresh must see a read that began after the request. It shares the
@@ -494,11 +499,136 @@ func (s *Scheduler) enqueue(t target, hook bool) bool {
 	return true
 }
 
+// Listed takes the stamp of an open pull request in a listing. A new one means
+// that the last read is out of date. One that is unseen, which the journal does
+// not know, goes first, because somebody may be waiting for it.
+func (s *Scheduler) Listed(repo string, pr int, stamp string, unseen bool) {
+	t, now := target{strings.ToLower(repo), pr}, time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.Watches(t.repo) {
+		return
+	}
+	switch k := s.known[t]; {
+	case k == nil:
+		s.known[t] = &known{stamp: stamp, changed: now, unseen: unseen}
+	case k.stamp != stamp:
+		k.stamp = stamp
+		if k.changed.IsZero() {
+			k.changed = now
+		}
+	default:
+		return
+	}
+	s.idleUntil = time.Time{}
+	signal(s.wake)
+}
+
+// plan queues the one pull request that needs a read most, right before next
+// takes it. Until then the choice stays open, so a crowd of quiet ones is never
+// in the way of one that is about to change. It returns when to plan again if
+// next finds nothing to read, which can always happen: what it wanted may have
+// been removed.
+func (s *Scheduler) plan(now time.Time) time.Duration {
+	if s.config.NextRead == nil {
+		return -1
+	}
+	type open struct {
+		target
+		known
+	}
+	var all, closed []open
+	s.mu.Lock()
+	hookFirst := s.streak < 3 && len(s.hooks.pending) > 0 && !now.Before(s.hooks.next)
+	queued := hookFirst || len(s.polls.pending) > 0
+	wait := max(s.held(now), s.polls.next.Sub(now), s.idleUntil.Sub(now))
+	if !queued && wait <= 0 {
+		for t, k := range s.known {
+			if s.hooks.pending[t] == nil {
+				all = append(all, open{t, *k})
+			}
+		}
+	}
+	s.mu.Unlock()
+	if queued {
+		return planEvery
+	}
+	if wait > 0 {
+		return wait
+	}
+	// late is the age of the last read, measured in how long that read was good
+	// for. Under load everyone waits longer by the same factor. Every fourth
+	// read goes to the one that has been due longest.
+	oldest := s.plans%4 == 3
+	var best target
+	var bestLate float64
+	var bestDue time.Time
+	overdue := 0
+	for _, o := range all { // NextRead looks at the journal, so mu is not held
+		at, good := o.changed, changedPatience
+		if at.IsZero() {
+			if at = s.config.NextRead(o.repo, o.pr, o.read); at.IsZero() {
+				closed = append(closed, o)
+				continue
+			}
+			good = max(at.Sub(o.read), 1)
+		}
+		if at.After(now) {
+			continue
+		}
+		overdue++
+		late := 1 + float64(now.Sub(at))/float64(good)
+		if o.unseen {
+			late = math.Inf(1)
+		}
+		if best.pr == 0 || oldest && at.Before(bestDue) || !oldest && late > bestLate {
+			best, bestLate, bestDue = o.target, late, at
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, o := range closed {
+		// A listing brings it back if it is opened again, maybe just now.
+		if k := s.known[o.target]; k != nil && *k == o.known {
+			delete(s.known, o.target)
+		}
+	}
+	s.overdue = overdue
+	if best.pr == 0 {
+		s.idleUntil = now.Add(planEvery)
+	} else if s.known[best] != nil { // unless it was removed meanwhile
+		s.plans++
+		s.enqueue(best, false)
+	}
+	return planEvery
+}
+
+// held is how long GitHub's allowance stops every read. Called with mu held.
+func (s *Scheduler) held(now time.Time) time.Duration {
+	if now.Before(s.status.BlockedUntil) {
+		return s.status.BlockedUntil.Sub(now)
+	}
+	if now.Before(s.status.LowUntil) && now.Sub(s.lastRead) < time.Minute {
+		return min(s.status.LowUntil.Sub(now), s.lastRead.Add(time.Minute).Sub(now))
+	}
+	return 0
+}
+
 // Backpressure on discovery keeps the tail of a large listing reachable.
 // Dropping items after maxPending would revisit the same prefix every sweep.
 func (s *Scheduler) discovered(ctx context.Context, repo string, pr int) {
 	t := target{strings.ToLower(repo), pr}
 	if !s.Watches(t.repo) || pr <= 0 {
+		return
+	}
+	if s.config.NextRead != nil { // then plan chooses
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.known[t] == nil && s.Watches(t.repo) {
+			s.known[t] = &known{changed: time.Now().UTC()}
+			s.idleUntil = time.Time{}
+			signal(s.wake)
+		}
 		return
 	}
 	for ctx.Err() == nil {
@@ -613,11 +743,8 @@ func (s *Scheduler) sweep(ctx context.Context) {
 func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if now.Before(s.status.BlockedUntil) {
-		return target{}, false, nil, s.status.BlockedUntil.Sub(now)
-	}
-	if now.Before(s.status.LowUntil) && now.Sub(s.lastRead) < time.Minute {
-		return target{}, false, nil, min(s.status.LowUntil.Sub(now), s.lastRead.Add(time.Minute).Sub(now))
+	if wait := s.held(now); wait > 0 {
+		return target{}, false, nil, wait
 	}
 	hasHook, hasPoll := s.hooks.items.Len() > 0, s.polls.items.Len() > 0
 	if !hasHook && !hasPoll {
@@ -647,6 +774,9 @@ func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Durat
 	q.remove(t)
 	s.lastRead = now
 	q.took(now)
+	if k := s.known[t]; k != nil {
+		k.read, k.changed, k.unseen = now, time.Time{}, false
+	}
 	// An arriving request must never attach to an already dequeued read.
 	check := s.checks[t]
 	delete(s.checks, t)
@@ -659,8 +789,12 @@ func (s *Scheduler) Run(ctx context.Context) {
 	go func() { defer close(done); s.sweep(ctx) }()
 	defer func() { <-done }()
 	for ctx.Err() == nil {
+		again := s.plan(time.Now().UTC())
 		t, hook, check, delay := s.next(time.Now().UTC())
 		if t.pr == 0 {
+			if again > 0 && (delay < 0 || again < delay) {
+				delay = again
+			}
 			var ready <-chan time.Time
 			if delay > 0 {
 				ready = time.After(delay)

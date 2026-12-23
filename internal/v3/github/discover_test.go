@@ -69,7 +69,7 @@ func (c *fakeDiscovery) MoreDiscoveredPRs(_ context.Context, repo, cursor string
 func TestDiscoverChangedRepositoryOnEmptyLastPage(t *testing.T) {
 	for _, page := range []gh.RepoState{{Name: "org/current", Archived: true}, {Name: "Org/New"}, {Name: "Org/New", Err: errors.New("incomplete pull connection")}} {
 		c := &fakeDiscovery{lastPage: &page}
-		coverage, _ := Discover(t.Context(), c, []string{"org/current", "org/other", "org/old"}, func(string, int) {})
+		coverage, _ := Discover(t.Context(), c, []string{"org/current", "org/other", "org/old"}, func(string, int, string) {})
 		got := coverage["org/current"]
 		if got.Signals.Visibility != "" || got.Archived != page.Archived || page.Err != nil && !errors.Is(got.Err, page.Err) ||
 			!page.Archived && (got.RenamedTo != "org/new" || got.Err == nil) {
@@ -81,7 +81,7 @@ func TestDiscoverChangedRepositoryOnEmptyLastPage(t *testing.T) {
 func TestDiscoverBeyondSearchCap(t *testing.T) {
 	client := &fakeDiscovery{}
 	got := map[string][]int{}
-	coverage, err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int) {
+	coverage, err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int, _ string) {
 		got[repo] = append(got[repo], pr)
 	})
 	want := make([]int, 1090)
@@ -99,7 +99,7 @@ func TestDiscoverBeyondSearchCap(t *testing.T) {
 func TestDiscoverRejectsRenameAndRepeatedCursor(t *testing.T) {
 	client := &fakeDiscovery{cycle: true}
 	got := map[string][]int{}
-	coverage, err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(repo string, pr int) {
+	coverage, err := Discover(t.Context(), client, []string{"org/current", "org/other", "org/other", "org/old"}, func(repo string, pr int, _ string) {
 		got[repo] = append(got[repo], pr)
 	})
 	want := make([]int, 100)
@@ -117,7 +117,7 @@ func TestDiscoverRejectsRenameAndRepeatedCursor(t *testing.T) {
 func TestDiscoverStopsOnSharedThrottle(t *testing.T) {
 	client := &fakeDiscovery{pageErr: &gh.RateLimitError{Kind: "graphql"}}
 	got := map[string][]int{}
-	coverage, err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int) {
+	coverage, err := Discover(t.Context(), client, []string{"org/missing", "org/current", "org/other"}, func(repo string, pr int, _ string) {
 		got[repo] = append(got[repo], pr)
 	})
 	if len(coverage) != 2 || !gh.IsThrottled(coverage["org/current"].Err) {
@@ -147,7 +147,7 @@ func TestDiscoveryBoundsEachExchange(t *testing.T) {
 	for _, page := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			started := time.Now()
-			_, err := Discover(t.Context(), stalledDiscovery{page: page}, []string{"org/repo"}, func(string, int) {
+			_, err := Discover(t.Context(), stalledDiscovery{page: page}, []string{"org/repo"}, func(string, int, string) {
 				// Queue backpressure must not use up the next exchange's deadline.
 				time.Sleep(3 * time.Minute)
 			})

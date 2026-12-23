@@ -205,7 +205,7 @@ func (s *State) workTurn(w *Work, findings int, now time.Time) Turn {
 	case w.Phase == "question" && !w.expired(now) && !w.CancelRequested && !w.Pushed:
 		return Turn{Turn: TurnYou, Code: "agent_question", Reason: who + " asked a question.", Since: w.Updated}
 	case w.expired(now) && !w.publishing(now):
-		return Turn{Turn: TurnNobody, Code: "agent_lost", Reason: who + " stopped reporting before it was done.", Since: w.leaseUntil()}
+		return Turn{Turn: TurnNobody, Code: "agent_lost", Reason: who + " stopped reporting before it was done.", Since: w.LeaseEnd()}
 	case w.CancelRequested && !w.terminal():
 		return Turn{Turn: TurnYou, Code: "agent_stuck", Reason: "Somebody asked for " + who + " to stop. Check that it has.", Since: w.Updated}
 	case w.Phase == "failed", w.Phase == "canceled", w.terminal() && !now.Before(w.Updated.Add(limit)) && !w.publishing(now):

@@ -170,5 +170,49 @@
         "12 hours to answer"
       ]
     }
+  ],
+  "log": [
+    {
+      "seq": 69,
+      "at": "2026-12-22T22:04:00Z",
+      "kind": "answered",
+      "level": "warn",
+      "who": "codex",
+      "text": "Codex filed 2 findings"
+    },
+    {
+      "seq": 68,
+      "at": "2026-12-22T22:01:01Z",
+      "kind": "asked",
+      "who": "codex",
+      "text": "Asked Codex"
+    },
+    {
+      "seq": 66,
+      "at": "2026-12-22T22:01:00Z",
+      "kind": "pushed",
+      "text": "New commit 4444444"
+    },
+    {
+      "seq": 65,
+      "at": "2026-12-22T21:23:00Z",
+      "kind": "answered",
+      "level": "warn",
+      "who": "codex",
+      "text": "Codex filed 1 finding"
+    },
+    {
+      "seq": 64,
+      "at": "2026-12-22T21:20:01Z",
+      "kind": "asked",
+      "who": "codex",
+      "text": "Asked Codex"
+    },
+    {
+      "seq": 62,
+      "at": "2026-12-22T21:20:00Z",
+      "kind": "opened",
+      "text": "crq began to follow it"
+    }
   ]
 }

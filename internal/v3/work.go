@@ -68,6 +68,7 @@ type Work struct {
 	Phase           string      `json:"phase"`
 	Updated         time.Time   `json:"updated"`
 	Claimed         time.Time   `json:"claimed_at,omitzero"`
+	Ended           time.Time   `json:"ended_at,omitzero"` // finished, or given up
 	ProjectID       string      `json:"project_id,omitempty"`
 	ThreadID        string      `json:"thread_id,omitempty"`
 	Commit          string      `json:"commit,omitempty"`
@@ -107,10 +108,11 @@ func (w Work) terminal() bool {
 }
 
 func (w Work) expired(now time.Time) bool {
-	return !w.terminal() && !now.Before(w.leaseUntil())
+	return !w.terminal() && !now.Before(w.LeaseEnd())
 }
 
-func (w Work) leaseUntil() time.Time {
+// LeaseEnd is when a claim runs out unless its owner reports again.
+func (w Work) LeaseEnd() time.Time {
 	if w.lease == 0 {
 		return w.Updated.Add(WorkLease)
 	}
@@ -156,7 +158,7 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			w.BaseHead == j.Pull.BaseHead && w.Stack == j.Pull.Stack && d.Action == "fix" && d.AutofixBlocked == "" &&
 			(w.Runner != "codex" || j.ProposalCurrent())
 		if !w.terminal() {
-			st.LeaseUntil = w.leaseUntil()
+			st.LeaseUntil = w.LeaseEnd()
 			d.recheck(st.LeaseUntil, now)
 		}
 		switch {
@@ -204,7 +206,7 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			if owner.needsAttention(now) {
 				d.Action = "blocked"
 			} else {
-				d.recheck(owner.leaseUntil(), now)
+				d.recheck(owner.LeaseEnd(), now)
 			}
 		}
 		return
@@ -471,6 +473,9 @@ func (s *State) acceptWork(e WorkEvent) {
 		return
 	}
 	w := j.Work
+	if w.Ended.IsZero() && w.terminal() { // by a program that did not write that down
+		w.Ended = w.Updated
+	}
 	j.recordAssignment(e)
 	if e.Action != "cancel" {
 		w.Updated = s.Now
@@ -509,5 +514,8 @@ func (s *State) acceptWork(e WorkEvent) {
 		w.Phase, w.Dirty = "failed", true
 	case "ack":
 		w.Acknowledged = true
+	}
+	if w.Ended.IsZero() && (w.terminal() || w.Acknowledged) {
+		w.Ended = s.Now
 	}
 }

@@ -262,7 +262,7 @@ receipts:
 }
 
 func (s *State) newRound(j *Job, head string) *Round {
-	r := &Round{Sequence: s.Seq, attempts: map[string]attempt{}}
+	r := &Round{came: s.Now, Sequence: s.Seq, attempts: map[string]attempt{}}
 	if s.Imported == nil && s.Prior == nil {
 		return r
 	}

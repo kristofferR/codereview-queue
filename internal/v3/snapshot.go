@@ -50,6 +50,7 @@ type Snapshot struct {
 	Answered       map[string]time.Time      `json:"answered,omitzero"`
 	Noticed        map[string]time.Time      `json:"noticed,omitzero"`
 	Busy           map[string][]SnapshotSpan `json:"busy,omitzero"`
+	Activity       []Activity                `json:"activity,omitzero"`
 	InFlight       []SnapshotLease           `json:"in_flight,omitzero"`
 	Pending        []PendingReview           `json:"pending,omitzero"`
 	Receipts       map[string]Receipt        `json:"receipts,omitzero"`
@@ -150,6 +151,7 @@ type SnapshotModelFinding struct {
 }
 
 type SnapshotRound struct {
+	Came              time.Time                  `json:"came,omitzero"`
 	Started           time.Time                  `json:"started,omitzero"`
 	Early             *SnapshotEarly             `json:"early,omitzero"`
 	Sequence          uint64                     `json:"sequence,omitzero"`
@@ -248,7 +250,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 		CommentRetryAt: s.commentRetryAt, Outages: s.outages, Returns: s.returns, Receipts: s.receipts,
 		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy, SettingsRev: s.settingsRevision,
 		Prior: s.Prior, Renames: s.renames, Answered: s.answered, Noticed: s.noticed,
-		Busy: snapshotSpans(s.busy),
+		Busy: snapshotSpans(s.busy), Activity: s.activity,
 	}
 	for req, until := range s.inFlight {
 		n.InFlight = append(n.InFlight, SnapshotLease{req, until})
@@ -371,7 +373,7 @@ func restoreSpans(in map[string][]SnapshotSpan) map[string][]span {
 func snapshotRound(r *Round) SnapshotRound {
 	n := SnapshotRound{
 		Started: r.Started, Sequence: r.Sequence, Priority: r.Priority, ConfirmationAfter: r.ConfirmationAfter,
-		ConfirmationSeq: r.confirmationSeq, ConfirmOnly: r.confirmOnly, Again: r.again, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
+		Came: r.came, ConfirmationSeq: r.confirmationSeq, ConfirmOnly: r.confirmOnly, Again: r.again, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
 		Reviewed: r.reviewed, Attempts: convert(r.attempts, snapshotAttempt), ImportRuns: r.importRuns, Returned: r.returned, Opened: r.opened,
 	}
 	if w := r.early; w != nil {
@@ -668,7 +670,7 @@ func (n *Snapshot) state() *State {
 	if s.Native() {
 		s.repoPolicy = map[string]uint64{} // always made together
 	}
-	s.settingsRevision = n.SettingsRev
+	s.settingsRevision, s.activity = n.SettingsRev, slices.Clone(n.Activity)
 	if n.Version < 24 {
 		s.repos = convert(n.Repos, RepoRecord.spelledOut)
 	}
@@ -718,6 +720,7 @@ func (s *State) Clone() (*State, error) {
 	if err != nil {
 		return nil, err
 	}
+	n.Activity = nil // it is most of the text, and copied as it is below
 	data, err := json.Marshal(n)
 	if err != nil {
 		return nil, err
@@ -726,6 +729,7 @@ func (s *State) Clone() (*State, error) {
 	if err := json.Unmarshal(data, &copied); err != nil {
 		return nil, err
 	}
+	copied.Activity = s.activity
 	return copied.state(), nil
 }
 
@@ -797,7 +801,7 @@ func (n *SnapshotJob) job() *Job {
 func (n SnapshotRound) round() *Round {
 	r := &Round{
 		Started: n.Started, Sequence: n.Sequence, Priority: n.Priority, ConfirmationAfter: n.ConfirmationAfter,
-		confirmationSeq: n.ConfirmationSeq, confirmOnly: n.ConfirmOnly, again: n.Again, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
+		came: n.Came, confirmationSeq: n.ConfirmationSeq, confirmOnly: n.ConfirmOnly, again: n.Again, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
 		reviewed: n.Reviewed, attempts: map[string]attempt{}, importRuns: n.ImportRuns, returned: n.Returned, opened: n.Opened,
 	}
 	keep(&r.attempts, convert(n.Attempts, SnapshotAttempt.attempt))

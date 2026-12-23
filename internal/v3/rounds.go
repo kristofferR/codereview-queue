@@ -9,6 +9,7 @@ import (
 // RoundRecord is what happened on one commit, for a person to read.
 type RoundRecord struct {
 	Head    string
+	Came    time.Time // when crq first saw the commit, zero if nobody wrote that down
 	Started time.Time
 	Reviews []ReviewRecord
 }
@@ -18,7 +19,8 @@ type ReviewRecord struct {
 	Asked    time.Time // zero when it began by itself
 	Began    time.Time // zero when nobody saw it begin
 	Answered time.Time
-	Result   string // of Review, or empty while it has not said anything
+	Seen     time.Time // of the latest word from it, whatever that was
+	Result   string    // of Review, or empty while it has not said anything
 	Findings int
 	URL      string
 }
@@ -39,7 +41,7 @@ func (s *State) Rounds(key string) []RoundRecord {
 	out := make([]RoundRecord, 0, len(heads))
 	for _, head := range heads {
 		r := j.Rounds[head]
-		round := RoundRecord{Head: head, Started: r.Started}
+		round := RoundRecord{Head: head, Came: r.came, Started: r.Started}
 		target := j.Pull.Target
 		target.Head = head
 		for name, a := range r.attempts {
@@ -55,7 +57,7 @@ func (s *State) Rounds(key string) []RoundRecord {
 }
 
 func (j *Job) reviewRecord(req Request, a attempt) ReviewRecord {
-	r := ReviewRecord{Request: req, Asked: a.requested, Answered: a.current.answered, Result: a.current.result}
+	r := ReviewRecord{Request: req, Asked: a.requested, Answered: a.current.answered, Seen: a.current.observed, Result: a.current.result}
 	found := map[string]bool{}
 	for _, h := range j.History {
 		if h.Request != req || h.Unbound || h.Observed.Before(a.requested) {

@@ -9,41 +9,102 @@
       "slots": 1,
       "requests": [
         {
-          "key": "example/site#44",
-          "title": "Keep panes on reload",
-          "commit": "77aa…",
-          "start": "2026-12-22T23:25:00Z",
-          "end": "2026-12-22T23:31:00Z",
-          "state": "clean"
-        },
-        {
-          "key": "example/tool#201",
-          "title": "Probe HLS variants",
-          "commit": "0c4f…",
-          "start": "2026-12-23T00:02:00Z",
+          "key": "example/site#12",
+          "title": "New front page",
+          "commit": "0000000000000000000000000000000000017334",
+          "start": "2026-12-23T00:01:00Z",
           "state": "running",
-          "expected": "2026-12-23T00:08:00Z"
+          "expected": "2026-12-23T00:07:00Z"
         }
       ],
       "blocked": [
         {
-          "from": "2026-12-22T23:31:00Z",
-          "to": "2026-12-23T00:02:00Z"
+          "from": "2026-12-22T23:44:02Z",
+          "to": "2026-12-23T00:19:00Z"
         }
       ],
       "planned": [
         {
-          "key": "example/app#1861",
-          "title": "Support a second remote",
+          "key": "example/app#109",
+          "title": "Explain the sync settings",
           "start": "2026-12-23T00:19:00Z",
           "end": "2026-12-23T00:25:00Z"
+        },
+        {
+          "key": "example/app#106",
+          "title": "Move the store to SQLite",
+          "start": "2026-12-23T00:25:00Z",
+          "end": "2026-12-23T00:31:00Z"
+        },
+        {
+          "key": "example/app#107",
+          "title": "Split the renderer",
+          "start": "2026-12-23T00:31:00Z",
+          "end": "2026-12-23T00:37:00Z"
         }
       ]
+    },
+    {
+      "name": "codex",
+      "title": "Codex",
+      "slots": 0,
+      "requests": [
+        {
+          "key": "example/app#106",
+          "title": "Move the store to SQLite",
+          "commit": "00000000000000000000000000000000000ccef6",
+          "start": "2026-12-22T23:40:01Z",
+          "end": "2026-12-22T23:42:01Z",
+          "state": "clean"
+        },
+        {
+          "key": "example/app#107",
+          "title": "Split the renderer",
+          "commit": "00000000000000000000000000000000000cede5",
+          "start": "2026-12-22T23:42:02Z",
+          "end": "2026-12-22T23:44:02Z",
+          "state": "clean"
+        },
+        {
+          "key": "example/site#12",
+          "title": "New front page",
+          "commit": "0000000000000000000000000000000000017334",
+          "start": "2026-12-22T23:58:01Z",
+          "end": "2026-12-23T00:01:00Z",
+          "state": "clean"
+        },
+        {
+          "key": "example/app#108",
+          "title": "Faster startup",
+          "commit": "00000000000000000000000000000000000d0cd4",
+          "start": "2026-12-22T23:58:02Z",
+          "end": "2026-12-23T00:01:00Z",
+          "state": "clean"
+        },
+        {
+          "key": "example/app#109",
+          "title": "Explain the sync settings",
+          "commit": "00000000000000000000000000000000000d2bc3",
+          "start": "2026-12-23T00:02:01Z",
+          "state": "asked",
+          "expected": "2026-12-23T00:04:02Z"
+        }
+      ],
+      "blocked": [],
+      "planned": []
+    },
+    {
+      "name": "greptile",
+      "title": "Greptile",
+      "slots": 0,
+      "requests": [],
+      "blocked": [],
+      "planned": []
     }
   ],
   "agents": [
     {
-      "key": "example/app#1858",
+      "key": "example/app#105",
       "title": "Reconnect after a dropped notification",
       "name": "Claude",
       "machine": "omarchy",

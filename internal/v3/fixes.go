@@ -64,6 +64,8 @@ type Fix struct {
 	Text    string `json:"text"`
 	Commit  string `json:"commit,omitempty"`
 	Outcome string `json:"outcome,omitempty"`
+	// Threads are the review threads that it was made for, and who began each.
+	Threads map[string]string `json:"threads,omitempty"`
 }
 
 const keepFixes = MaxFixAttempts // as many as the count of tries can need
@@ -73,14 +75,23 @@ func (w Work) fix() Fix {
 	f := Fix{Receipt: w.Receipt, Head: w.Head, Runner: w.Runner, Machine: w.Host, Model: w.Model, Effort: w.Effort, Thread: w.ThreadID,
 		Started: w.Claimed, Ended: w.Ended, Commit: w.Commit, Outcome: w.Outcome}
 	n := ""
-	if w.assignment != nil && len(w.assignment.findings) > 0 {
-		n = count(len(w.assignment.findings), "finding")
+	given := w.given()
+	if len(given) > 0 {
+		n = count(len(given), "finding")
 	}
 	switch {
 	case w.Pushed:
 		f.Result, f.Text = "pushed", "Pushed a commit."
 		if n != "" {
 			f.Text = "Pushed a commit for " + n + "."
+		}
+		for finding, source := range given {
+			if strings.HasPrefix(finding.ID, "thread:") && source.Reviewer != "" {
+				if f.Threads == nil {
+					f.Threads = map[string]string{}
+				}
+				f.Threads[finding.ID] = source.Reviewer
+			}
 		}
 	case w.Outcome == OutcomeNothing || w.Outcome == "" && w.Phase == "finished" && w.Commit == "" && !w.Dirty:
 		f.Result, f.Text = "nothing", outcomes[OutcomeNothing]
@@ -107,11 +118,28 @@ func (w Work) fix() Fix {
 	return f
 }
 
+// given are the findings that the fix was asked for. The codex runner leaves out
+// those that are about an earlier commit.
+func (w Work) given() map[Finding]manualSource {
+	if w.assignment == nil {
+		return nil
+	}
+	given := maps.Clone(w.assignment.findings)
+	if w.Runner == "codex" {
+		maps.DeleteFunc(given, func(f Finding, _ manualSource) bool { return strings.HasPrefix(f.Title, EarlierHead) })
+	}
+	return given
+}
+
 // retire keeps a fix when another claim takes its place. Older journals replay
 // without it, so they come out the same as from their snapshots.
 func (s *State) retire(j *Job) {
 	if w := j.Work; w != nil && AutomatedRunner(w.Runner) && s.version >= 28 {
-		j.fixes = append(j.fixes, w.fix())
+		f := w.fix()
+		if s.version < 31 { // whose snapshots do not have them
+			f.Threads = nil
+		}
+		j.fixes = append(j.fixes, f)
 		j.fixes = slices.Clone(j.fixes[max(0, len(j.fixes)-keepFixes):])
 	}
 }

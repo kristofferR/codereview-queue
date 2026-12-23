@@ -30,6 +30,8 @@ func LogPath(dir string, receipt uint64) string {
 	return filepath.Join(dir, "fixes", fmt.Sprintf("%d.log", receipt))
 }
 
+const logDay = "2006-01-02 MST"
+
 // Log is what a person can read about one fix, also while it runs. Models and
 // repositories write in it, so secrets and terminal codes are taken out first.
 // It never gets in the way of a fix: what cannot be written is lost, and a nil
@@ -63,6 +65,9 @@ func (l *Log) open() error {
 		return errors.Join(err, file.Close())
 	}
 	l.file, l.size = file, info.Size()
+	if l.size > 0 {
+		l.day = info.ModTime().Format(logDay) // which it says already
+	}
 	return nil
 }
 
@@ -81,7 +86,7 @@ func (l *Log) Say(format string, args ...any) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if day := now.Format("2006-01-02 MST"); day != l.day {
+	if day := now.Format(logDay); day != l.day {
 		l.day = day
 		l.write(day + "\n")
 	}

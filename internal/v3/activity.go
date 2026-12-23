@@ -465,6 +465,8 @@ func (a Activity) Says() (text, level string) {
 		return by("Review round restarted"), ""
 	case "prioritized":
 		return by("Moved to the front"), ""
+	case "thread_resolved":
+		return "Resolved after its fix, " + who + " does not report it any more: " + a.Note, "ok"
 	case "dismissed":
 		if a.N == 1 && a.Note != "" {
 			return "Dismissed a finding: " + a.Note, ""

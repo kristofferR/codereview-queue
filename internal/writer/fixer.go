@@ -213,7 +213,7 @@ func (f fixer) candidates(jobs []v3.Decision, active map[string]bool) fixCandida
 			reason = err.Error()
 		} else if f.validator == autofix.OnGitHub && !p.Tested() {
 			reason = "it " + noChecks
-		} else if err := checkCoverage(f.coverage, d); err != nil {
+		} else if err := checkCoverage(f.coverage, d, f.Runner()); err != nil {
 			reason = err.Error()
 		} else if f.Runner() == "codex" {
 			reason = d.ProposalBlocked

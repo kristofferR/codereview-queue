@@ -469,7 +469,7 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 	for _, problem := range envelope.Errors {
 		partial, ok := out.(interface{ AcceptGraphQLError([]any) bool })
 		if !ok || !partial.AcceptGraphQLError(problem.Path) {
-			return errors.New(problem.Message)
+			return &graphQLError{problem.Type, problem.Path, problem.Message}
 		}
 	}
 	if out == nil {
@@ -481,6 +481,15 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 	}
 	return err
 }
+
+// graphQLError is GitHub's own answer, and says what kind it is.
+type graphQLError struct {
+	kind    string
+	path    []any
+	message string
+}
+
+func (e *graphQLError) Error() string { return e.message }
 
 type graphQLEnvelope struct {
 	Data   json.RawMessage `json:"data"`

@@ -204,6 +204,7 @@ type Event struct {
 	Reserve     *Request       `json:"reserve,omitempty"`
 	Delivery    *Delivery      `json:"delivery,omitempty"`
 	Tidy        *Tidy          `json:"tidy,omitempty"`
+	Fixed       *FixedThread   `json:"fixed,omitempty"`
 	Report      *ReportGrant   `json:"report,omitempty"`
 	Reported    *ReportOutcome `json:"reported,omitempty"`
 	Merge       *Merge         `json:"merge,omitempty"`
@@ -431,7 +432,8 @@ type Job struct {
 	childGrant    *Work           // still reserved if a new observation removes the stack
 	lastStack     *Work           // inspect the last grant even after a new fix starts
 	Work          *Work
-	fixes         []Fix // unattended ones before Work, the latest last
+	fixes         []Fix                  // unattended ones before Work, the latest last
+	fixed         map[string]FixedThread // threads that crq resolved after a fix, or tried to
 	observedHead  string
 	readStartedAt time.Time
 	readTimed     bool
@@ -803,7 +805,7 @@ func (s *State) Check(e Event) error {
 		return fmt.Errorf("events need nondecreasing timestamps")
 	}
 	n := 0
-	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
+	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Fixed != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
 		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil, e.Ask != nil, e.Cancel != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
@@ -846,6 +848,8 @@ func (s *State) Check(e Event) error {
 		return s.checkDelivery(*e.Delivery, e.At)
 	case e.Tidy != nil:
 		return s.checkTidy(*e.Tidy, e.At, e.Version)
+	case e.Fixed != nil:
+		return s.checkFixed(*e.Fixed, e.At, e.Version)
 	case e.Report != nil:
 		if e.Version < 21 && (e.Report.Auto || e.Report.View != "") {
 			return fmt.Errorf("automatic reports require journal version 21 or later")
@@ -1122,6 +1126,8 @@ func (s *State) accept(e Event) {
 		s.acceptDelivery(e.Delivery)
 	case e.Tidy != nil:
 		s.acceptTidy(*e.Tidy)
+	case e.Fixed != nil:
+		s.acceptFixed(*e.Fixed)
 	case e.Report != nil:
 		s.reserveReport(*e.Report)
 	case e.Reported != nil:
@@ -1264,7 +1270,9 @@ func (s *State) accept(e Event) {
 			}
 			if resolved {
 				if open {
-					if p.PriorResolutions[id] != "" {
+					// Neither asks for another look, but one that is owed for
+					// something else may have waited for it.
+					if p.PriorResolutions[id] != "" || j.settledByFix(id) {
 						settledPrior = true
 					} else {
 						settledThread = true
@@ -1396,6 +1404,8 @@ func (s *State) about(e Event) string {
 		return s.commands[e.Delivery.Handoff].Key()
 	case e.Tidy != nil:
 		return s.commands[e.Tidy.Handoff].Key()
+	case e.Fixed != nil:
+		return e.Fixed.Key()
 	case e.Report != nil:
 		return e.Report.Key()
 	case e.Reported != nil:

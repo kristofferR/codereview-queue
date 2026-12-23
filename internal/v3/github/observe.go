@@ -368,7 +368,7 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 				}
 			}
 			if !t.IsResolved {
-				finding.Title = "Earlier head · " + finding.Title
+				finding.Title = v3.EarlierHead + finding.Title
 				reviews = append(reviews, v3.Review{
 					Request: v3.Request{Target: p.Target, Reviewer: name}, Unbound: true,
 					Result: "findings", Observed: root.CreatedAt, Body: root.Body, URL: root.URL, Findings: []v3.Finding{finding},

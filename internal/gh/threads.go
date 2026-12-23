@@ -62,7 +62,7 @@ func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string,
 	}
 	var out []DeclinedThread
 	for _, id := range given(ids) {
-		url, err := replyOnce(ctx, g, id, reason)
+		url, err := ReplyOnce(ctx, g, id, reason)
 		if err != nil {
 			return out, err
 		}
@@ -77,6 +77,87 @@ func DeclineThreads(ctx context.Context, g graphQL, ids []string, reason string,
 		out = append(out, declined)
 	}
 	return out, nil
+}
+
+// Thread is one review thread as it is now.
+type Thread struct {
+	Repo     string
+	PR       int
+	Head     string
+	Closed   bool // the pull request
+	Resolved bool
+	Total    int
+	Comments []ThreadComment // the first hundred
+}
+
+type ThreadComment struct {
+	Login string
+	Bot   bool
+	Mine  bool // by this token's user
+	Body  string
+}
+
+// Is reports whether the thread is on this pull request.
+func (t Thread) Is(repo string, pr int) bool { return strings.EqualFold(t.Repo, repo) && t.PR == pr }
+
+// ErrNoThread says that GitHub answered, and does not have the thread.
+var ErrNoThread = errors.New("GitHub does not have this thread any more")
+
+type threadNode struct {
+	Node *struct {
+		IsResolved  bool `json:"isResolved"`
+		PullRequest struct {
+			Number     int    `json:"number"`
+			HeadRefOid string `json:"headRefOid"`
+			Closed     bool   `json:"closed"`
+		} `json:"pullRequest"`
+		Repository struct {
+			NameWithOwner string `json:"nameWithOwner"`
+		} `json:"repository"`
+		Comments struct {
+			TotalCount int `json:"totalCount"`
+			Nodes      []struct {
+				Author struct {
+					Login string `json:"login"`
+					Type  string `json:"__typename"`
+				} `json:"author"`
+				ViewerDidAuthor bool   `json:"viewerDidAuthor"`
+				Body            string `json:"body"`
+			} `json:"nodes"`
+		} `json:"comments"`
+	} `json:"node"`
+}
+
+// ReadThread reads a thread with everybody who wrote in it.
+func ReadThread(ctx context.Context, g graphQL, id string) (Thread, error) {
+	var found threadNode
+	if err := g.GraphQL(ctx, `query($id:ID!){
+  node(id:$id) { ... on PullRequestReviewThread {
+    isResolved
+    pullRequest { number headRefOid closed }
+    repository { nameWithOwner }
+    comments(first:100) { totalCount nodes { author { login __typename } viewerDidAuthor body } }
+  } }
+}`, map[string]any{"id": id}, &found); err != nil {
+		var answer *graphQLError
+		if errors.As(err, &answer) && answer.kind == "NOT_FOUND" && len(answer.path) == 1 && answer.path[0] == "node" {
+			return Thread{}, ErrNoThread
+		}
+		return Thread{}, err
+	}
+	n := found.Node
+	if n == nil {
+		return Thread{}, ErrNoThread
+	}
+	if n.PullRequest.Number == 0 {
+		return Thread{}, fmt.Errorf("GitHub's answer about the thread %s is not complete", id)
+	}
+	t := Thread{Repo: n.Repository.NameWithOwner, PR: n.PullRequest.Number, Head: n.PullRequest.HeadRefOid, Closed: n.PullRequest.Closed,
+		Resolved: n.IsResolved, Total: n.Comments.TotalCount}
+	for _, c := range n.Comments.Nodes {
+		t.Comments = append(t.Comments, ThreadComment{Login: c.Author.Login, Bot: c.Author.Type == "Bot", Mine: c.ViewerDidAuthor, Body: c.Body})
+	}
+	return t, nil
 }
 
 // given leaves out what a shell expanded to nothing.
@@ -116,9 +197,9 @@ type posting struct {
 
 const replyKept = 10 * time.Minute
 
-// replyOnce posts one reply and returns its address, or that of the same reply
+// ReplyOnce posts one reply and returns its address, or that of the same reply
 // if it was posted before.
-func replyOnce(ctx context.Context, g graphQL, id, body string) (string, error) {
+func ReplyOnce(ctx context.Context, g graphQL, id, body string) (string, error) {
 	key := replyTo{g, id, body}
 	forget := func() {
 		replies.Lock()

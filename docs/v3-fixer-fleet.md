@@ -166,6 +166,24 @@ rules that changed after a push was granted. `crq status OWNER/REPO PR` shows th
 receipt, and `--check` lists them all. Asking T3 to cancel does not prove that it
 stopped.
 
+## The review threads of a fix
+
+Many reviewers never close their threads, and a pull request with an open one is
+never done. So once the reviewer that began a thread has looked at the pushed fix
+and has nothing open there, crq answers the thread with "Fixed in abc1234." and
+resolves it. That belongs to automatic fixes and has no setting of its own.
+
+crq leaves a thread open, for you or your agent, when
+
+- its reviewer did not answer for that commit, could not review it, or still finds
+  something there
+- anybody wrote in it after its first comment, also you
+- somebody else pushed on top of the fix
+- the account of `crq serve` does not administer the repository.
+
+The activity on the dashboard and the [log of the fix](#read-what-a-fix-did) say
+which threads crq resolved. The log also says why it left one open.
+
 ## Read what a fix did
 
 ```sh

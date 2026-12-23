@@ -22,6 +22,7 @@ func (c *control) sendCommands(ctx context.Context) {
 		change := c.changed
 		c.mu.Unlock()
 		c.tidyRequests(ctx) // before a merge closes the pull request
+		c.resolveFixed(ctx)
 		c.mergeReady(ctx)
 		now := time.Now().UTC()
 		var due []v3.Command

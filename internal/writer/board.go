@@ -604,6 +604,7 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 		Body:      pullBody{Labels: append([]string{}, p.Labels...), Stack: p.Stack, Merge: mergeState{p.Merge, p.Reason}, AutoMerge: note},
 		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}, Fixes: []fixRow{}}
 	for _, f := range j.Fixes() {
+		f.Threads = nil // the findings of the page say more
 		page.Fixes = append(page.Fixes, fixRow{f, c.hasLog(f.Receipt)})
 	}
 	if a := page.Pull.Agent; a != nil {

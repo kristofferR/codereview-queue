@@ -259,7 +259,7 @@ func (f fixer) attempt(ctx context.Context, c *coordinator, d v3.Decision, r *fi
 	var err error
 	model := f.model
 	if launch {
-		if err := checkCoverage(f.coverage, d); err != nil {
+		if err := checkCoverage(f.coverage, d, f.Runner()); err != nil {
 			return err
 		}
 		if model, err = f.choose(d); err != nil {

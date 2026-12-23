@@ -28,7 +28,13 @@ func (c coordinator) logTask(d v3.Decision) {
 	log := c.checkout.Log
 	log.Say("The checkout is ready. This is what it has to fix:")
 	var list strings.Builder
-	for _, f := range d.Findings {
+	findings, reviews := d.Findings, d.FixEvidence
+	if d.Work != nil && d.Work.Runner == "codex" {
+		if f, r, err := autofix.Sources(d); err == nil {
+			findings, reviews = f, r
+		}
+	}
+	for _, f := range findings {
 		if f.Path != "" {
 			fmt.Fprintf(&list, "%s:%d ", f.Path, f.Line)
 		}
@@ -43,7 +49,7 @@ func (c coordinator) logTask(d v3.Decision) {
 		fmt.Fprintln(&list, "It conflicts with "+d.Pull.BaseBranch+".")
 	}
 	log.Show(list.String())
-	for _, r := range d.FixEvidence {
+	for _, r := range reviews {
 		log.Say("%s wrote:", v3.ReviewerTitle(r.Reviewer))
 		log.Show(r.Body)
 	}

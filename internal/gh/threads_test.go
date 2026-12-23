@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -219,6 +220,44 @@ func (host onlyHost) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("would have gone to " + r.URL.Host)
 	}
 	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestReadThread(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "gone") {
+			fmt.Fprint(w, `{"data":{"node":null},"errors":[{"type":"NOT_FOUND","path":["node"],"message":"Could not resolve to a node with the global id of 'gone'."}]}`)
+			return
+		}
+		if strings.Contains(string(body), "part") {
+			fmt.Fprint(w, `{"data":{"node":{"isResolved":false,"pullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["node","pullRequest"],"message":"Could not resolve"}]}`)
+			return
+		}
+		if strings.Contains(string(body), "trouble") {
+			fmt.Fprint(w, `{"data":{"node":null},"errors":[{"type":"INTERNAL","path":["node"],"message":"Something went wrong while executing your query."}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"data":{"node":{"isResolved":true,"pullRequest":{"number":7,"headRefOid":"abc","closed":true},"repository":{"nameWithOwner":"O/r"},
+			"comments":{"totalCount":101,"nodes":[{"author":{"login":"audit","__typename":"Bot"},"viewerDidAuthor":false,"body":"A leak"},
+			{"author":null,"viewerDidAuthor":false,"body":"who?"},{"author":{"login":"alex","__typename":"User"},"viewerDidAuthor":true,"body":"Fixed"}]}}}}`)
+	}))
+	defer server.Close()
+	client := NewTestClient(server.URL, server.Client())
+	got, err := ReadThread(t.Context(), client, "a")
+	want := Thread{Repo: "O/r", PR: 7, Head: "abc", Closed: true, Resolved: true, Total: 101,
+		Comments: []ThreadComment{{"audit", true, false, "A leak"}, {"", false, false, "who?"}, {"alex", false, true, "Fixed"}}}
+	if err != nil || !reflect.DeepEqual(got, want) || !got.Is("o/R", 7) || got.Is("o/r", 8) || got.Is("o/x", 7) {
+		t.Fatalf("%+v, %v", got, err)
+	}
+	if _, err := ReadThread(t.Context(), client, "gone"); !errors.Is(err, ErrNoThread) {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"trouble", "part"} {
+		if _, err := ReadThread(t.Context(), client, id); err == nil || errors.Is(err, ErrNoThread) {
+			t.Fatal("no answer is not an answer", id, err)
+		}
+	}
 }
 
 func TestDeclineAnswersThenCloses(t *testing.T) {

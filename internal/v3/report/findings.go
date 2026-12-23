@@ -31,8 +31,6 @@ type reported struct {
 
 const maxReports = 4 // links per entry, one problem can come back often
 
-const earlierHead = "Earlier head · "
-
 // issues merges the open findings of all reviewers. Findings that only a
 // local worker reported stay private, so return how many there were.
 func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private int) {
@@ -63,7 +61,7 @@ func issues(d v3.Decision, job *v3.Job, policy v3.Policy) (list []issue, private
 			private++
 			continue
 		}
-		title, earlier := strings.CutPrefix(f.Title, earlierHead)
+		title, earlier := strings.CutPrefix(f.Title, v3.EarlierHead)
 		next := issue{title: findingTitle(title), path: f.Path, line: f.Line, earlier: earlier, severity: o.severity,
 			reports: []reported{{reviewer: o.reviewer, url: Source(d.Pull.Target, f.URL), title: findingTitle(title), vague: vague(title), id: f.ID, text: o.text, at: o.at}}}
 		if i := slices.IndexFunc(list, next.same); i >= 0 {

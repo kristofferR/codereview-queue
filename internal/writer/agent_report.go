@@ -239,5 +239,8 @@ func (v agentView) pendingAction() (string, string) {
 			return "blocked", "required reviewer " + reviewer.Name + " is unavailable"
 		}
 	}
+	if r := v.ToStart(); r != nil && v.OnlyToStart {
+		return "blocked", "before this can be pushed, somebody has to run " + r.Start + " where crq serve runs"
+	}
 	return "hold", "wait for all required reviews"
 }

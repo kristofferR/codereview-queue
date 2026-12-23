@@ -120,7 +120,17 @@ starting 2.x again.
 		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host]", "fix findings unattended", ""},
 		{"autofix", "REPO PR --head SHA --source PATH ... | --resume|--cancel|--ack|--cleanup|--abandon N", "one fix session", ""},
 		{"validate", "REPO SOURCE SHA PROFILE", "run a repository's checks in isolation", ""},
-		{"review", "--source PATH --base SHA --head SHA | NAME REPO PR ...", "review with your Codex subscription", ""},
+		{"review", "--source PATH --base SHA --head SHA | NAME REPO PR ...", "review with your Codex subscription", `
+A model reviewer of a pull request never starts by itself. Where crq serve runs:
+
+  crq review NAME REPO PR --source PATH --head SHA --id KEY --check
+                                   what it would send, and the digest of that
+  crq review NAME REPO PR --source PATH --head SHA --id KEY --digest SHA256
+                                   run it, and hand in the result
+
+PATH is a complete clone. KEY is any name for this one review. The same key
+again returns the same review, so use a new one to review a commit once more.
+`},
 		{"report", "REPO PR [--apply DIGEST | --confirm DIGEST]", "preview or publish crq's own comment", ""},
 		{"describe", "REPO PR --source PATH --head SHA (--check | --model NAME [--effort LEVEL])", "have a model describe the change for the report", ""},
 		{"propagate", "REPO PR [--confirm DIGEST | --dispose DIGEST --reason TEXT]", "settle a stack update", ""},

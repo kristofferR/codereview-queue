@@ -264,6 +264,9 @@ func waiting(r v3.ReviewerStatus) string {
 	case "cooldown":
 		return name + " has to wait for its review allowance"
 	}
+	if r.Start != "" {
+		return name + " only reviews this commit when somebody starts it"
+	}
 	return name + " has not reviewed this commit yet"
 }
 

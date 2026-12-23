@@ -39,7 +39,7 @@ An open pull request waits for exactly one party.
 
 `turn` | `reason_code`
 --- | ---
-`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
+`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
 `nobody` | `findings`, `conflict`, `check_failed`, `behind`, `agent_lost` (its claim ran out)
 `agent` | `agent_fixing`, `agent_finishing` (pushed, not reported yet), `stack_fix` (the claim is on another layer)
 `reviewer` | `reviewer_running`, `reviewer_asked`, `reviewer_limited` (no allowance left for now), `reviewer_queued` (its turn in the queue has not come), `reviewer_awaited` (crq cannot ask it, so it has to come by itself), `reviewer_optional` (crq merges once an optional review is in)
@@ -142,7 +142,8 @@ An open pull request waits for exactly one party.
 - `problems` lists what else is wrong while it waits for something else:
   `findings`, `conflict`, `check_failed`, `behind`.
 - `waits_for` is the `key` of another pull request, with `stack_fix`,
-  `stack_parent` and `stack_claim`.
+  `stack_parent` and `stack_claim`, and with `reviewer_to_start` when that model
+  reviewer has another one to review first.
 - `priority: true` says that somebody moved it to the front. `hold` holds the
   `reason` and `since` of one that is paused.
 - `reading: true` says that crq is reading it again, as it does with everything

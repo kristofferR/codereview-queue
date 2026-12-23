@@ -76,6 +76,11 @@ the foreground.
   the decision and `crq status` all pull requests.
 - If crq does not answer, run `crq doctor` and report it. Do not work around it.
 
+A `blocked` with `crq review NAME REPO PR` in its `.reason` waits for a model
+reviewer, which only starts when somebody runs that command. It sends source
+code to a provider, so run it only if the user allowed that. `crq help review`
+has the rest.
+
 A reviewer with `"status": "waived"` has an account that is out of credits. The
 review goes on without it. Report its `account.restore` command and do not test
 the account.

@@ -459,6 +459,7 @@ func TestAgentWaitForPendingReviews(t *testing.T) {
 		{"fix", "budget", "blocked"},
 		{"fix", "unavailable", "blocked"},
 		{"fix", "cooldown", "hold"},
+		{"fix", "ready", "blocked"},
 		// The deadline can mask a running review that keeps a new
 		// assignment from being offered until the receipt settles.
 		{"wait", "timed_out", "hold"},
@@ -467,7 +468,13 @@ func TestAgentWaitForPendingReviews(t *testing.T) {
 		v.Pull.Head, v.Action = "original", tc.action
 		v.Work = &v3.WorkStatus{Work: v3.Work{Runner: "manual", Receipt: 7, Commit: "local"}, CoversFindings: tc.action == "fix"}
 		v.Reviewers = []v3.ReviewerStatus{{Name: "audit", Status: tc.status, Selection: v3.Selection{Mode: "required"}}}
+		if tc.status == "ready" { // it does not start by itself
+			v.Reviewers[0].Start, v.OnlyToStart = "crq review audit o/r 1", true
+		}
 		r := v.plan(agentCheckout{head: "local"})
+		if strings.Contains(r.Reason, "crq review audit o/r 1") != (tc.status == "ready") {
+			t.Errorf("%+v says %q", tc, r.Reason)
+		}
 		if r.Action != tc.want || (r.RecheckAfter == nil) != (tc.want == "blocked") || r.Push != nil || r.Converged {
 			t.Errorf("%+v produced %s with wake %v", tc, r.Action, r.RecheckAfter)
 		}

@@ -29,6 +29,12 @@ type ReviewerStatus struct {
 	AnsweredHead  string        `json:"answered_head,omitempty"`
 	Handoff       uint64        `json:"handoff,omitempty"`
 	InFlight      bool          `json:"in_flight,omitempty"`
+	// Start is the command that somebody has to run before this review can
+	// happen. Only a model reviewer has one, because crq has neither its source
+	// nor the permission to send that anywhere. After is the pull request it
+	// reviews with that command, if another one is first.
+	Start string `json:"start,omitempty"`
+	After string `json:"after,omitempty"`
 	// Account is set while this reviewer's account is out (Outage).
 	Account *AccountStatus `json:"account,omitempty"`
 }
@@ -79,6 +85,7 @@ type Decision struct {
 	Disabled          map[string]string `json:"disabled,omitempty"`
 	Budgets           []Budget          `json:"budgets,omitempty"`
 	Reviewers         []ReviewerStatus  `json:"reviewers"`
+	OnlyToStart       bool              `json:"only_to_start,omitempty"` // no required answer comes before somebody runs a Start
 	Findings          []Finding         `json:"findings"`
 	FixEvidence       []Review          `json:"fix_evidence,omitempty"` // only on a private launch
 	Suggestions       []string          `json:"suggestions,omitempty"`
@@ -188,7 +195,7 @@ func (s *State) Next(name string, now time.Time) *Offer {
 		if s.Native() {
 			// As for a command, a reviewer still owed an answer can work
 			// while another one's findings wait for a fix.
-			if !s.mayAsk(j) {
+			if !s.mayAsk(j) || cfg.local() && j.Pull.HeadRepo != j.Pull.Repo { // the writer refuses a fork
 				continue
 			}
 			named := round.confirmOnly == name
@@ -243,7 +250,72 @@ func (s *State) evaluate(j *Job, now time.Time, used map[string]occupancy) Decis
 			break
 		}
 	}
+	s.explainModels(j, &d, now)
 	return d
+}
+
+// explainModels says who has to act when a model reviewer is due, which crq
+// cannot start. Dispatch never sees this and goes on asking the others.
+func (s *State) explainModels(j *Job, d *Decision, now time.Time) {
+	p := j.Pull
+	if !s.Native() || !s.mayAsk(j) || d.Action != "review" && d.Action != "fix" {
+		return
+	}
+	moving, refused := false, "" // moving means without anybody starting anything
+	for i := range d.Reviewers {
+		r := &d.Reviewers[i]
+		local := s.Policy.Reviewers[r.Name].local()
+		switch {
+		case local && r.Status == "ready" && p.HeadRepo != p.Repo:
+			r.Status, r.Reason = "unavailable", "a model only reviews branches of the repository itself"
+			if r.Mode == "required" {
+				refused = r.Name
+			}
+		case local && r.Status == "ready":
+			first := p.Target
+			// There is none right after a restart, until all are read again.
+			if next := s.Next(r.Name, now); next != nil && next.Target != first {
+				first, r.After = next.Target, next.Key()
+			}
+			r.Start = fmt.Sprintf("crq review %s %s %d", r.Name, first.Repo, first.PR)
+		case r.Mode == "required":
+			moving = moving || r.Status == "running" || r.Status == "requested" ||
+				!local && slices.Contains([]string{"ready", "capacity", "cooldown", "observing"}, r.Status)
+		}
+	}
+	var who, why string
+	if start := d.ToStart(); start != nil {
+		who, why = start.Name, start.Name+" is a model reviewer, "+start.byHand()
+		d.OnlyToStart = !moving
+	} else if refused != "" {
+		who, why = refused, refused+" cannot review a pull request from a fork"
+	}
+	if who == "" || d.Action != "review" {
+		return
+	}
+	d.Reason = why
+	if !moving {
+		d.Action, d.Blame = "blocked", Blame{Reviewer: who}
+	}
+}
+
+// ToStart is the required reviewer that somebody has to start, this pull
+// request's own review before that of another one.
+func (d Decision) ToStart() (start *ReviewerStatus) {
+	for i := range d.Reviewers {
+		if r := &d.Reviewers[i]; r.Mode == "required" && r.Start != "" && (start == nil || start.After != "" && r.After == "") {
+			start = r
+		}
+	}
+	return start
+}
+
+func (r ReviewerStatus) byHand() string {
+	text := "somebody has to run " + r.Start + " where crq serve runs"
+	if r.After != "" {
+		text = "it reviews " + r.After + " first, and " + text
+	}
+	return text
 }
 
 func (s *State) reviewDecision(j *Job, now time.Time, used map[string]occupancy) Decision {

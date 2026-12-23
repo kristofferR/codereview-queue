@@ -76,3 +76,11 @@ func TestExplainCannotCarryAnothersWords(t *testing.T) {
 		t.Errorf("published the operator's hold reason: %q", got)
 	}
 }
+
+func TestExplainDoesNotNameAnotherRepository(t *testing.T) {
+	d := v3.Decision{Action: "blocked", Reason: "audit is a model reviewer, it reviews o/private#2 first, and somebody has to run crq review audit o/private 2 where crq serve runs",
+		Reviewers: []v3.ReviewerStatus{{Name: "audit", Selection: v3.Selection{Mode: "required"}, Status: "ready", Start: "crq review audit o/private 2", After: "o/private#2"}}}
+	if got := Explain(d); strings.Contains(got, "private") || !strings.Contains(got, "audit is a model reviewer that somebody has to start") {
+		t.Fatal(got)
+	}
+}

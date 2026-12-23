@@ -4,8 +4,8 @@ import { useEditing, usePreview } from "./edits";
 
 /** Shows up with the first unsaved change, and says what saving would do. */
 export function SaveBar({ className }: { className?: string }) {
-  const { settings, pending, saving, save, discard } = useEditing();
-  const { text, refused } = usePreview(settings.revision, pending);
+  const { revision, pending, saving, save, discard } = useEditing();
+  const { text, refused } = usePreview(revision, pending);
   if (!pending.length && !saving) return null;
   return (
     <div

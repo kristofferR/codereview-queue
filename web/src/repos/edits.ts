@@ -18,6 +18,8 @@ import {
 
 export type Editing = {
   settings: Settings;
+  /** The newest one that is known, also when it is not read again yet. */
+  revision: number;
   /** What is saved, also what the page has not read again yet. */
   saved: Draft;
   draft: Draft;
@@ -98,13 +100,15 @@ export function useSettingsDraft(): Editing {
     return () => removeEventListener("beforeunload", warn);
   }, [unsafe]);
 
+  const newest = Math.max(settings.revision, revision);
   return {
     settings,
+    revision: newest,
     saved,
     draft,
     pending,
     saving: !!sending,
-    save: () => void save(Math.max(settings.revision, revision), pending),
+    save: () => void save(newest, pending),
     edit: (edit) => keep({ unsaved: compact(saved, add(store.unsaved, edit)) }),
     discard: () => keep({ unsaved: {} }),
   };
@@ -119,7 +123,12 @@ async function save(from: number, list: Change[]) {
     say("Saved.");
   } catch (error) {
     // Not written, so it is unsaved again, under what was picked meanwhile.
-    keep({ sending: undefined, unsaved: onto(sending, store.unsaved) });
+    const read = client.getQueryData(queries.settings().queryKey);
+    const unsaved = onto(sending, store.unsaved);
+    keep({
+      sending: undefined,
+      unsaved: read ? compact(draftOf(base(read), store.written), unsaved) : unsaved,
+    });
     complain(error);
   }
 }
@@ -150,9 +159,10 @@ async function saveChanges(from: number, list: Change[]) {
 export function useWrite(done: string, after?: () => void) {
   const { data: settings } = useSuspenseQuery(queries.settings());
   return useMutation({
-    mutationFn: (list: Change[]) => saveChanges(settings.revision, list),
-    onSuccess: (saved) => {
-      saved.say(done);
+    mutationFn: (list: Change[]) => saveChanges(Math.max(settings.revision, store.revision), list),
+    onSuccess: ({ revision, say }) => {
+      keep({ revision: Math.max(revision, store.revision) });
+      say(done);
       after?.();
     },
     onError: complain,

@@ -1,12 +1,12 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { Suspense } from "react";
+import { type ReactNode, Suspense } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { client } from "../api/client";
-import type { Options, Settings } from "../api/types";
+import type { Change, Options, Settings } from "../api/types";
 import { Toasts } from "../ui/toast";
 import { DEFAULTS, pickOption } from "./draft";
-import { type Editing, useSettingsDraft } from "./edits";
+import { type Editing, useSettingsDraft, useWrite } from "./edits";
 
 const options: Options = DEFAULTS;
 let saved: Settings;
@@ -60,16 +60,17 @@ const Page = () => {
   now = useSettingsDraft();
   return <p>{now.pending.length} unsaved</p>;
 };
-const app = (
+const app = (beside?: ReactNode) => (
   <QueryClientProvider client={client}>
     <Suspense>
       <Page />
+      {beside}
     </Suspense>
     <Toasts />
   </QueryClientProvider>
 );
-const open = async () => {
-  const page = render(app);
+const open = async (beside?: ReactNode) => {
+  const page = render(app(beside));
   await screen.findByText("0 unsaved");
   return page;
 };
@@ -160,7 +161,7 @@ it("does not bring a saved edit back on a page that was opened again meanwhile",
   act(() => now.save());
   await waitFor(() => expect(bodies).toHaveLength(1));
   unmount();
-  render(app);
+  render(app());
   await waitFor(() => expect(now.saving).toBe(true));
   expect(now.draft.everywhere.options.auto_report).toBe(true);
   await act(async () => finish());
@@ -173,4 +174,49 @@ it("does not bring a saved edit back on a page that was opened again meanwhile",
   await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
   await waitFor(() => expect(now.settings.revision).toBe(3));
   expect(now.pending).toEqual([]);
+});
+
+it("forgets an undo that was made while a save failed", async () => {
+  await open();
+  report(true);
+  refuse = true;
+  act(() => now.save());
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  report(false);
+  await act(async () => finish());
+  await waitFor(() => expect(now.saving).toBe(false));
+  expect(now.pending).toEqual([]);
+  // Somebody else turns it on, and it stays on.
+  saved = { ...saved, revision: 2 };
+  saved.everywhere = { ...saved.everywhere, options: { ...options, auto_report: true } };
+  await act(() => client.invalidateQueries({ queryKey: ["settings"] }));
+  await waitFor(() => expect(now.settings.revision).toBe(2));
+  expect(now.pending).toEqual([]);
+});
+
+it("writes on the newest revision it knows, also right after a failed read", async () => {
+  const paths: string[] = [];
+  const answer = fetch;
+  vi.stubGlobal("fetch", (path: string, init?: RequestInit) => {
+    if (init?.method === "POST") paths.push(path);
+    return answer(path, init);
+  });
+  let remove: (changes: Change[]) => void = () => {};
+  const Remove = () => {
+    remove = useWrite("Gone.").mutate;
+    return null;
+  };
+  await open(<Remove />);
+  report(true);
+  act(() => now.save());
+  await waitFor(() => expect(bodies).toHaveLength(1));
+  reads = false;
+  await act(async () => finish());
+  await waitFor(() => expect(now.saving).toBe(false));
+  expect([now.settings.revision, now.revision]).toEqual([1, 2]);
+  act(() => remove([{ repo: { repo: "o/app", removed: true, reason: "old" } }]));
+  await waitFor(() => expect(paths).toHaveLength(2));
+  expect(paths[1]).toContain("revision=2");
+  reads = true;
+  await act(async () => finish());
 });

@@ -3,7 +3,7 @@ import { useNavigate, useSearch } from "@tanstack/react-router";
 import clsx from "clsx";
 import { type ReactNode, useState } from "react";
 import { queries } from "../api/client";
-import type { Pull, ReviewerNow, ReviewerSettings, Settings, Timeline } from "../api/types";
+import type { Change, Pull, ReviewerNow, ReviewerSettings, Settings, Timeline } from "../api/types";
 import { ActionButton, find } from "../pull/actions";
 import { reviewerLine } from "../queue/Queue";
 import { useWrite } from "../repos/edits";
@@ -22,6 +22,7 @@ import {
   Select,
 } from "../ui/parts";
 import { clock, day, duration, seconds, since, useNow } from "../ui/time";
+import { say } from "../ui/toast";
 import { Timetable } from "./Timetable";
 
 const WORD: Record<string, string> = {
@@ -335,6 +336,40 @@ const Pick = ({
   </Select>
 );
 
+type ReviewerPatch = Omit<Extract<Change, { reviewer: unknown }>["reviewer"], "name">;
+
+/** The fields that a person changed, and nothing else. */
+export function reviewerChange(r: ReviewerSettings, form: FormData): ReviewerPatch | undefined {
+  const text = (name: string) => String(form.get(name) ?? "").trim();
+  const price = text("price");
+  const next: ReviewerPatch = {
+    slots: Number(text("slots")),
+    cents: price ? Math.round(Number(price) * 100) : undefined,
+    interval: text("interval"),
+    self_start: text("self_start"),
+    lease: text("lease"),
+    cleanup: text("cleanup") as ReviewerSettings["cleanup"],
+    command: text("command"),
+    model: text("model"),
+    effort: text("effort"),
+  };
+  const now: ReviewerPatch = {
+    ...r,
+    slots: r.slots ?? 0,
+    cents: r.estimate_cents,
+    interval: r.interval ?? "0s",
+    self_start: r.self_start ?? "0s",
+    lease: r.lease ?? "0s",
+    cleanup: r.cleanup ?? "keep",
+  };
+  const names = Object.keys(next) as (keyof ReviewerPatch)[];
+  // An empty field is one this form does not show, or nothing to say.
+  const changed = names.filter(
+    (name) => next[name] !== undefined && next[name] !== "" && next[name] !== now[name],
+  );
+  return changed.length ? Object.fromEntries(changed.map((name) => [name, next[name]])) : undefined;
+}
+
 function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
   const write = useWrite("Saved.");
   const [open, setOpen] = useState(false);
@@ -356,25 +391,9 @@ function HowAsked({ reviewer: r }: { reviewer: ReviewerSettings }) {
         className="mt-3 grid max-w-[720px] gap-4"
         onSubmit={(event) => {
           event.preventDefault();
-          const form = new FormData(event.currentTarget);
-          const text = (name: string) => String(form.get(name) ?? "").trim();
-          const cents = text("price") === "" ? undefined : Math.round(Number(text("price")) * 100);
-          write.mutate([
-            {
-              reviewer: {
-                name: r.name,
-                slots: Number(text("slots")) || 0,
-                interval: text("interval") || undefined,
-                self_start: text("self_start") || undefined,
-                lease: text("lease") || undefined,
-                cleanup: (text("cleanup") || undefined) as ReviewerSettings["cleanup"],
-                command: text("command") || undefined,
-                model: text("model") || undefined,
-                effort: text("effort") || undefined,
-                estimate_cents: cents,
-              },
-            },
-          ]);
+          const change = reviewerChange(r, new FormData(event.currentTarget));
+          if (change) write.mutate([{ reviewer: { name: r.name, ...change } }]);
+          else say("Nothing has changed.");
         }}
       >
         {r.asked_by === "itself" && <p>It starts by itself, so crq only waits for it.</p>}

@@ -154,8 +154,10 @@ export function RuleDialog({
           ? before
           : { mode, ...(mode === "required" && { must_answer: true }) };
     }
-    const rounds = Number(text(form, "rounds"));
-    const dollars = Number(text(form, "budget"));
+    // Empty says nothing. Zero does: no limit on rounds, and no money at all.
+    const rounds = text(form, "rounds");
+    const dollars = text(form, "budget");
+    const confirm = text(form, "confirm");
     const whole = onlyRepo({ id: "", scope: next }) && !(rule && onlyRepo(rule));
     if (whole && (Object.keys(reviewers).length || text(form, "deadline") || text(form, "late")))
       return setProblem(
@@ -174,9 +176,9 @@ export function RuleDialog({
       reviewers,
       deadline: text(form, "deadline"),
       on_timeout: text(form, "late") as Rule["on_timeout"],
-      max_review_rounds: rounds || undefined,
-      budget_cents: dollars ? Math.round(dollars * 100) : undefined,
-      one_pass: form.has("one_pass") || undefined,
+      max_review_rounds: rounds === undefined ? undefined : Number(rounds),
+      budget_cents: dollars === undefined ? undefined : Math.round(Number(dollars) * 100),
+      one_pass: confirm === undefined ? undefined : confirm === "no",
     };
     const effects = [
       made.deadline,
@@ -202,9 +204,14 @@ export function RuleDialog({
         <Field label="Repository">
           <Select name="repo" defaultValue={scope.repo ?? ""}>
             <option value="">Every repository</option>
-            {settings.repositories.map((r) => (
-              <option key={r.repo} value={r.repo}>
-                {r.repo}
+            {[
+              ...new Set([
+                ...(scope.repo ? [scope.repo] : []),
+                ...settings.repositories.map((r) => r.repo),
+              ]),
+            ].map((repo) => (
+              <option key={repo} value={repo}>
+                {repo}
               </option>
             ))}
           </Select>
@@ -258,10 +265,10 @@ export function RuleDialog({
               ))}
             </Select>
           </Field>
-          <Field label="Most rounds" hint="Then a person decides.">
-            <Input name="rounds" type="number" min={1} defaultValue={rule?.max_review_rounds} />
+          <Field label="Most rounds" hint="Then a person decides. 0 is no limit.">
+            <Input name="rounds" type="number" min={0} defaultValue={rule?.max_review_rounds} />
           </Field>
-          <Field label="Most dollars" hint="Needs a price on the reviewer.">
+          <Field label="Most dollars" hint="Needs a price on the reviewer. 0 stops paid ones.">
             <Input
               name="budget"
               type="number"
@@ -271,15 +278,19 @@ export function RuleDialog({
             />
           </Field>
         </div>
-        <label className="flex cursor-pointer items-center gap-2">
-          <input
-            type="checkbox"
-            name="one_pass"
-            className="size-4 accent-accent"
-            defaultChecked={rule?.one_pass}
-          />
-          One round only. What is fixed after it is not reviewed again.
-        </label>
+        <Field
+          label="Confirmation"
+          hint="When every problem is closed without a new commit, crq asks the reviewers once more."
+        >
+          <Select
+            name="confirm"
+            defaultValue={rule?.one_pass === undefined ? "" : rule.one_pass ? "no" : "yes"}
+          >
+            <option value="">no change</option>
+            <option value="yes">ask once more</option>
+            <option value="no">do not ask again</option>
+          </Select>
+        </Field>
         {problem && (
           <p role="alert" className="text-bad">
             {problem}

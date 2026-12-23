@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { untilNext } from "./api/client";
-import type { Pull, Settings, Timeline } from "./api/types";
+import type { Pull, ReviewerSettings, Settings, Timeline } from "./api/types";
 import { mainAction } from "./pull/actions";
 import { details, plain } from "./pull/prose";
 import { ruleName } from "./repos/Extra";
 import { ruled, ruleWhere } from "./repos/words";
-import { inLine, outage } from "./reviewers/Reviewers";
+import { inLine, outage, reviewerChange } from "./reviewers/Reviewers";
 import { stack } from "./reviewers/Timetable";
 import { headline } from "./ui/parts";
 import { duration, minutes } from "./ui/time";
@@ -92,6 +92,34 @@ it("lets the last rule for a whole repository win", () => {
   expect(of("b")).toEqual(["later", "required"]);
   expect(of("c")).toEqual(["list", "off"]);
   expect(ruled(settings, "o/other", "a")).toBeUndefined();
+});
+
+it("writes only what was changed about a reviewer", () => {
+  const reviewer = {
+    name: "a",
+    slots: 1,
+    interval: "1m30s",
+    estimate_cents: 50,
+  } as ReviewerSettings;
+  const form = (fields: Record<string, string>) => {
+    const data = new FormData();
+    const shown = {
+      slots: "1",
+      interval: "1m30s",
+      self_start: "0s",
+      lease: "0s",
+      cleanup: "keep",
+      price: "0.5",
+    };
+    for (const [name, value] of Object.entries({ ...shown, ...fields })) data.set(name, value);
+    return data;
+  };
+  expect(reviewerChange(reviewer, form({}))).toBeUndefined();
+  expect(reviewerChange(reviewer, form({ slots: "0", price: "1.25", lease: "30m0s" }))).toEqual({
+    slots: 0,
+    cents: 125,
+    lease: "30m0s",
+  });
 });
 
 describe("the queue", () => {

@@ -353,7 +353,7 @@ export type Change =
           ReviewerSettings,
           "slots" | "interval" | "lease" | "self_start" | "cleanup" | "command" | "model" | "effort"
         >
-      > & { estimate_cents?: number };
+      > & { cents?: number };
     }
   | { filters: Filters }
   | { account: { reviewer: string; owner?: string; out: boolean; reason?: string } };

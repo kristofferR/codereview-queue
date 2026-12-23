@@ -72,6 +72,7 @@ const routes = [
 
 // Where the pages of 2.x were.
 const moved = [
+  ["/rules", "/repos"],
   ["/bots", "/reviewers"],
   ["/setup", "/system"],
   ["/settings", "/repos"],

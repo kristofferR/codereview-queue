@@ -383,14 +383,10 @@ func (g *threadWriter) GraphQL(ctx context.Context, q string, vars map[string]an
 	case strings.Contains(q, "resolveReviewThread"):
 		g.did = append(g.did, fmt.Sprint("resolve ", vars["id"]))
 		return json.Unmarshal(fmt.Appendf(nil, `{"resolveReviewThread":{"thread":{"id":%q,"isResolved":true}}}`, vars["id"]), out)
-	case strings.Contains(q, "PullRequestReviewThread { repository"):
+	case strings.Contains(q, "... on PullRequestReviewThread"):
 		return json.Unmarshal([]byte(`{"node":{"repository":{"nameWithOwner":"o/r","viewerCanAdminister":true}}}`), out)
 	}
 	return g.mergeWriter.GraphQL(ctx, q, vars, out)
-}
-
-func (g *threadWriter) GraphQLOnce(ctx context.Context, q string, vars map[string]any, out any) error {
-	return g.GraphQL(ctx, q, vars, out)
 }
 
 func TestThreadsOfThisPullRequestOnly(t *testing.T) {
@@ -426,7 +422,7 @@ func TestThreadsOfThisPullRequestOnly(t *testing.T) {
 		{replied, false, errors.New("no"), "The reply is at u2, but GitHub did not close that thread. Resolve it, and do not decline it again. 1 of 3 threads have no reply yet."},
 		{replied[:1], false, errors.New("no"), "2 of 3 threads have no reply yet."},
 		{replied, true, errors.New("no"), "1 of 3 threads have no reply yet."},
-		{replied[:1], false, gh.ErrReplyUnconfirmed, "GitHub's answer about the thread after u1 was lost, so look there before you decline it again. 1 of 3 threads have no reply yet."},
+		{replied[:1], false, gh.ErrUnconfirmed, "GitHub's answer about the thread after u1 was lost. Decline it again with the same reason, and crq looks for that reply first. 1 of 3 threads have no reply yet."},
 	} {
 		if got := whatIsLeft(tc.done, 3, tc.keepOpen, tc.err); got != tc.want {
 			t.Errorf("got  %s\nwant %s", got, tc.want)

@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // threadGitHub remembers what was sent to it, and one thread is somebody else's.
@@ -31,26 +34,156 @@ func (g *threadGitHub) GraphQL(_ context.Context, query string, vars map[string]
 	return json.Unmarshal([]byte(reply), out)
 }
 
-func (g *threadGitHub) GraphQLOnce(ctx context.Context, query string, vars map[string]any, out any) error {
-	return g.GraphQL(ctx, query, vars, out)
+// oneThread is GitHub with one review thread, which can lose an answer.
+type oneThread struct {
+	mu       sync.Mutex
+	comments []string
+	lose     string // how the answer to the next reply is lost
+	hidden   int    // looks that do not show the newest comment yet
+	posts    int
 }
 
-// GitHub may have saved a reply whose answer never came.
-func TestAReplyIsSentOnce(t *testing.T) {
-	var replies atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		if strings.Contains(string(body), "addPullRequestReviewThreadReply") {
-			replies.Add(1)
-			panic(http.ErrAbortHandler)
+func (g *oneThread) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var in struct {
+		Query     string
+		Variables map[string]string
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	w.Header().Set("Content-Type", "application/json")
+	if strings.Contains(in.Query, "addPullRequestReviewThreadReply") {
+		g.posts++
+		how := g.lose
+		if g.lose = ""; how != "unsaved" && how != "refused" {
+			g.comments = append(g.comments, strings.ReplaceAll(strings.ReplaceAll(in.Variables["body"], "\r\n", "\n"), "\n", "\r\n"))
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"data":{"node":{"repository":{"nameWithOwner":"o/r","viewerCanAdminister":true}}}}`))
-	}))
+		switch how {
+		case "saved", "unsaved":
+			panic(http.ErrAbortHandler)
+		case "502":
+			w.WriteHeader(http.StatusBadGateway)
+		case "redirect":
+			w.Header().Set("Location", r.URL.Path)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		case "edge":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, "<html>Unicorn</html>")
+			return
+		case "part":
+			fmt.Fprint(w, `{"data":{"addPull`)
+			return
+		case "nameless":
+			fmt.Fprint(w, `{"data":{"addPullRequestReviewThreadReply":{"comment":null}}}`)
+			return
+		case "nonsense":
+			fmt.Fprint(w, `{"message":"Bad Gateway"}`)
+			return
+		case "edge limit":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, "<html>Unicorn</html>")
+			return
+		case "limit after all":
+			fmt.Fprintf(w, `{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"u%d"}}},"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`, len(g.comments))
+			g.hidden = 9 // so only this answer can tell
+			return
+		case "limit":
+			fmt.Fprint(w, `{"data":{"addPullRequestReviewThreadReply":{"comment":null}},"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}`)
+			return
+		case "trouble":
+			fmt.Fprint(w, `{"data":null,"errors":[{"message":"Something went wrong while executing your query."}]}`)
+			return
+		case "refused":
+			fmt.Fprint(w, `{"data":null,"errors":[{"type":"FORBIDDEN","message":"Resource not accessible"}]}`)
+			return
+		}
+		fmt.Fprintf(w, `{"data":{"addPullRequestReviewThreadReply":{"comment":{"url":"u%d"}}}}`, len(g.comments))
+		return
+	}
+	reply := map[string]string{"id": "c0"}
+	nodes := []map[string]any{{"author": map[string]string{"login": "alex"}, "body": "intended\ntwice", "url": "root", "replyTo": nil},
+		{"author": map[string]string{"login": "bot"}, "body": "intended\ntwice", "url": "bot", "replyTo": reply}}
+	for i, c := range g.comments {
+		if i == len(g.comments)-1 && g.hidden > 0 {
+			g.hidden--
+			break
+		}
+		nodes = append(nodes, map[string]any{"author": map[string]string{"login": "Alex"}, "body": c, "url": fmt.Sprint("u", i+1), "replyTo": reply})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"viewer": map[string]string{"login": "alex"},
+		"node": map[string]any{"repository": map[string]any{"nameWithOwner": "o/r", "viewerCanAdminister": true}, "comments": map[string]any{"nodes": nodes}}}})
+}
+
+// GitHub may have saved a reply whose answer never came. It is looked for, and
+// never sent again before that.
+func TestAReplyIsPostedOnce(t *testing.T) {
+	defer func(d time.Duration) { replyLook = d }(replyLook)
+	replyLook = time.Millisecond
+	for name, tc := range map[string]struct {
+		github *oneThread
+		fails  bool // the first time
+		sure   bool // that it was not posted
+	}{
+		"nothing lost":                        {github: new(oneThread)},
+		"saved, answer lost":                  {github: &oneThread{lose: "saved"}},
+		"saved, shown later":                  {github: &oneThread{lose: "saved", hidden: 2}},
+		"saved, a proxy gave up":              {github: &oneThread{lose: "502"}},
+		"saved, sent elsewhere":               {github: &oneThread{lose: "redirect"}},
+		"saved, an error page":                {github: &oneThread{lose: "edge"}},
+		"saved, answer in part":               {github: &oneThread{lose: "part"}},
+		"saved, nonsense":                     {github: &oneThread{lose: "nonsense"}},
+		"saved, an error page about a limit":  {github: &oneThread{lose: "edge limit"}},
+		"saved, limit reached, address known": {github: &oneThread{lose: "limit after all"}},
+		"saved, no address":                   {github: &oneThread{lose: "nameless"}},
+		"saved, limit reached":                {github: &oneThread{lose: "limit"}},
+		"saved, GitHub in trouble":            {github: &oneThread{lose: "trouble"}},
+		"refused":                             {github: &oneThread{lose: "refused"}, fails: true, sure: true},
+		"never got there":                     {github: &oneThread{lose: "unsaved"}, fails: true},
+		"saved, shown much later":             {github: &oneThread{lose: "saved", hidden: 3}, fails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			upstream := httptest.NewServer(tc.github)
+			defer upstream.Close()
+			client := NewTestClient(upstream.URL, upstream.Client())
+			decline := func() ([]DeclinedThread, error) {
+				return DeclineThreads(t.Context(), client, []string{"a"}, "intended\r\ntwice", false)
+			}
+			done, err := decline()
+			if tc.fails != (err != nil) || tc.fails && tc.sure == errors.Is(err, ErrUnconfirmed) || !tc.fails && (len(done) != 1 || done[0].URL != "u1") {
+				t.Fatal(done, err)
+			}
+			if tc.github.posts != 1 {
+				t.Fatal("posted", tc.github.posts, "times")
+			}
+			// The same command again finds out, or does it after all.
+			if done, err = decline(); err != nil || len(done) != 1 || done[0].URL != "u1" || len(tc.github.comments) != 1 {
+				t.Fatal(done, err, tc.github.comments)
+			}
+		})
+	}
+}
+
+// A double click is two requests at the same time, and GitHub does not show the
+// first one's reply yet.
+func TestTwoDeclinesAtOnce(t *testing.T) {
+	github := &oneThread{hidden: 9}
+	upstream := httptest.NewServer(github)
 	defer upstream.Close()
-	done, err := DeclineThreads(t.Context(), NewTestClient(upstream.URL, upstream.Client()), []string{"a"}, "intended", true)
-	if !errors.Is(err, ErrReplyUnconfirmed) || len(done) != 0 || replies.Load() != 1 {
-		t.Fatalf("%v after %d replies", err, replies.Load())
+	client := NewTestClient(upstream.URL, upstream.Client())
+	var both sync.WaitGroup
+	for range 2 {
+		both.Go(func() {
+			if done, err := DeclineThreads(t.Context(), client, []string{"a"}, "intended", false); err != nil || done[0].URL != "u1" {
+				t.Error(done, err)
+			}
+		})
+	}
+	both.Wait()
+	if github.posts != 1 {
+		t.Fatal("posted", github.posts, "times")
 	}
 }
 

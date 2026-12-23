@@ -12,6 +12,9 @@ import (
 type githubGateway struct{ client *gh.GitHub }
 
 func called(ctx context.Context) context.Context {
+	if gateway.OnceOf(ctx) {
+		ctx = gh.Once(ctx)
+	}
 	return gh.WithCaller(ctx, gateway.CallerOf(ctx))
 }
 

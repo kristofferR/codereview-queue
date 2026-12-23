@@ -412,9 +412,9 @@ func whatIsLeft(done []gh.DeclinedThread, all int, keepOpen bool, err error) str
 		say = append(say, "The reply is at "+last.URL+", but GitHub did not close that thread. Resolve it, and do not decline it again.")
 	}
 	left := all - len(done)
-	if errors.Is(err, gh.ErrReplyUnconfirmed) {
+	if errors.Is(err, gh.ErrUnconfirmed) {
 		left--
-		say = append(say, "GitHub's answer about the thread after "+done[len(done)-1].URL+" was lost, so look there before you decline it again.")
+		say = append(say, "GitHub's answer about the thread after "+done[len(done)-1].URL+" was lost. Decline it again with the same reason, and crq looks for that reply first.")
 	}
 	if left > 0 {
 		say = append(say, fmt.Sprintf("%d of %d threads have no reply yet.", left, all))
@@ -424,7 +424,6 @@ func whatIsLeft(done []gh.DeclinedThread, all int, keepOpen bool, err error) str
 
 type threadClient interface {
 	GraphQL(ctx context.Context, query string, vars map[string]any, out any) error
-	GraphQLOnce(ctx context.Context, query string, vars map[string]any, out any) error
 }
 
 // release gives up a claim whose agent is gone. What it left in its checkout

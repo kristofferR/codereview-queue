@@ -599,7 +599,9 @@ POST /api/dashboard/threads
 
 Both take the IDs of findings, also those in `also`. `dismiss` only tells crq,
 and is for a finding that is not a review thread. `threads` is for the others. It
-writes on GitHub, and `decline` posts the reason there.
+writes on GitHub, and `decline` posts the reason there. A thread that has that very
+reply from you already does not get it again, so it is safe to repeat a `decline`
+whose answer was lost.
 
 ### Merge
 

@@ -3,6 +3,7 @@ package autofix
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -232,14 +233,15 @@ func runProposal(ctx context.Context, cmd *exec.Cmd, leaseUntil time.Time) ([]by
 }
 
 // CLI diagnostics and tool replies are never logged, and the model's text only
-// in the log of its fix. Reject tool activity even if a later message looks like
+// in the log of its fix. What ends a turn, such as a model that the account does not
+// have, is all that Codex says itself. Reject tool activity even if a later message looks like
 // a well-formed edit.
 func proposalResponse(r io.Reader) ([]byte, error) {
 	const limit = 2 << 20
 	input := &io.LimitedReader{R: r, N: limit}
 	scan := bufio.NewScanner(input)
 	scan.Buffer(make([]byte, 4096), limit)
-	var text string
+	var text, warned string
 	var started, done bool
 	invalid := errors.New("expected one complete, tool-free proposal turn")
 	for scan.Scan() {
@@ -250,6 +252,10 @@ func proposalResponse(r io.Reader) ([]byte, error) {
 				Text    string `json:"text"`
 				Message string `json:"message"`
 			} `json:"item"`
+			Message string `json:"message"`
+			Error   struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		if json.Unmarshal(scan.Bytes(), &e) != nil || done {
 			return nil, invalid
@@ -270,7 +276,10 @@ func proposalResponse(r io.Reader) ([]byte, error) {
 			}
 			done = true
 		case "item.started", "item.completed":
-			if !started && e.Item.Type == "error" && strings.HasPrefix(e.Item.Message, "Code Mode is unavailable because code-mode host is disabled.") {
+			if !started && e.Item.Type == "error" {
+				if !strings.HasPrefix(e.Item.Message, "Code Mode is unavailable because code-mode host is disabled.") {
+					warned = e.Item.Message // the turn may still say more
+				}
 				continue
 			}
 			if !started || e.Item.Type != "reasoning" && e.Item.Type != "agent_message" {
@@ -282,12 +291,25 @@ func proposalResponse(r io.Reader) ([]byte, error) {
 				}
 				text = e.Item.Text
 			}
+		case "error", "turn.failed":
+			return nil, codexSays(cmp.Or(e.Message, e.Error.Message, warned), invalid)
 		default:
 			return nil, invalid
 		}
 	}
-	if !done || input.N == 0 || scan.Err() != nil {
-		return nil, invalid
+	if !done || warned != "" || input.N == 0 || scan.Err() != nil {
+		return nil, codexSays(warned, invalid)
 	}
 	return []byte(text), nil
+}
+
+func codexSays(text string, invalid error) error {
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return invalid
+	}
+	if len(text) > 300 {
+		text = strings.ToValidUTF8(text[:300], "") + "…"
+	}
+	return errors.New("Codex says: " + text)
 }

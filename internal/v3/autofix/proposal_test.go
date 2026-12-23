@@ -203,6 +203,18 @@ func TestCodexAcceptsOneCompleteProposalOnly(t *testing.T) {
 			t.Fatalf("accepted %s", s)
 		}
 	}
+	for _, tc := range []struct{ sent, want string }{
+		{start + `{"type":"error","message":"The 'x'\nmodel is not supported"}`, "Codex says: The 'x' model is not supported"},
+		{start + `{"type":"turn.failed","error":{"message":"You are out of quota"}}`, "Codex says: You are out of quota"},
+		{start + `{"type":"turn.failed"}`, "expected one complete, tool-free proposal turn"},
+		{`{"type":"item.completed","item":{"type":"error","message":"No metadata for x"}}` + "\n" + start + msg + end, "Codex says: No metadata for x"},
+		{`{"type":"item.completed","item":{"type":"error","message":"No metadata for x"}}` + "\n" + start + `{"type":"error","message":"No such model"}`, "Codex says: No such model"},
+		{start + `{"type":"error","message":"` + strings.Repeat("é", 400) + `"}`, "Codex says: " + strings.Repeat("é", 150) + "…"},
+	} {
+		if _, err := proposalResponse(strings.NewReader(tc.sent)); err == nil || err.Error() != tc.want {
+			t.Fatalf("%v, not %s", err, tc.want)
+		}
+	}
 	args := codexArgs(Model{Name: "sample", Effort: "high"})
 	for _, option := range []string{"--ignore-user-config", "--ignore-rules", "--ephemeral", "--strict-config", codexPolicy, `approval_policy="never"`, `forced_login_method="chatgpt"`, `model_reasoning_effort="high"`} {
 		if !slices.Contains(args, option) {

@@ -151,7 +151,7 @@ type process struct {
 	found  map[string]*foundRepos
 }
 
-const runFixer = "crq fixer --fleet ~/.config/crq/fixer-fleet.json"
+const runFixer = "crq fixer install --fleet ~/.config/crq/fixer-fleet.json"
 
 func (c *control) systemRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {

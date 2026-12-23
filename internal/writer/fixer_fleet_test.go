@@ -97,12 +97,12 @@ func TestFixerFleetRunnerFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	fleet, err := parseFixerFleet(data, dir, "host")
-	if err != nil || len(fleet.repos) != 2 || fleet.repos[0].Runner() != "t3" || fleet.repos[1].Runner() != "codex" {
+	if err != nil || len(fleet.repos) != 2 || fleet.repos[0].Runner() != "codex" || fleet.repos[1].Runner() != "t3" {
 		t.Fatal("invalid mixed runner example", err)
 	}
-	first, second := fleet.repos[0], fleet.repos[1]
+	first, second := fleet.repos[1], fleet.repos[0]
 	view := snapshot{PolicyRevision: 1, Host: "host", Fixes: []string{first.repo}, Active: []string{first.repo, second.repo},
-		Jobs: []v3.Decision{fleetJob(first.repo, "host", 12), fleetJob(second.repo, "host", 7)}}
+		Jobs: []v3.Decision{fleetJob(first.repo, "host", 7), fleetJob(second.repo, "host", 12)}}
 	view.Jobs[1].Findings = []v3.Finding{{ID: "thread:1", Path: "main.go", Title: "fix"}}
 	if b := fleet.selectJobs(view, nil); len(b.jobs) != 1 || b.jobs[0].Pull.Repo != first.repo || len(b.problems) != 1 || !strings.Contains(b.problems[0].Problem, "crq repos add "+second.repo+" --autofix") {
 		t.Fatal("fixed a repository where it is off", b)

@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/xml"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,8 @@ func TestLinuxService(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := plan("linux", home, "me", []string{"/opt/my crq", "serve", "--allow-host", "a$b,50%"})
-	p.Config, p.path = `/home/me/"x"\env`, "/usr/bin:/bin"
+	p.Config = `/home/me/"x"\env`
+	p.setEnv("/usr/bin:/bin", nil)
 	unit := p.definition()
 	for _, want := range []string{
 		`ExecStart="/opt/my crq" "serve" "--allow-host" "a$$b,50%%"` + "\n",
@@ -38,6 +40,7 @@ func TestLinuxService(t *testing.T) {
 func TestMacService(t *testing.T) {
 	p := plan("darwin", "/Users/me & co", "me", []string{"/opt/crq", "serve", "--addr", "<all>"})
 	p.Config = "/Users/me & co/env"
+	p.setEnv("/usr/bin", nil)
 	var doc struct {
 		Dict struct {
 			Array struct {
@@ -80,7 +83,7 @@ func TestServicePath(t *testing.T) {
 	}
 	for path, want := range want {
 		t.Setenv("PATH", path)
-		p, err := Install(t.Context(), Options{DryRun: true})
+		p, err := Install(t.Context(), Options{Name: "serve", DryRun: true})
 		if err != nil || !strings.Contains(p.definition(), "PATH="+want+`"`) && !strings.Contains(p.definition(), "<string>"+want+"</string>") {
 			t.Errorf("from %q: %v\n%s", path, err, p.definition())
 		}
@@ -98,29 +101,112 @@ func TestInstallKeepsSecretsOut(t *testing.T) {
 	t.Setenv("CRQ_SERVER_TOKEN", "hunter2")
 	t.Setenv("GH_TOKEN", "hunter2")
 	t.Setenv("PATH", t.TempDir()) // no gh
-	p, err := Install(t.Context(), Options{DryRun: true})
+	p, err := Install(t.Context(), Options{Name: "serve", DryRun: true})
 	if err != nil || strings.Contains(p.definition(), "hunter2") || len(p.NotCarried) == 0 || p.NotCarried[len(p.NotCarried)-1] != "CRQ_SERVER_TOKEN" {
 		t.Fatalf("%+v, %v", p, err)
 	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	gh := filepath.Join(t.TempDir(), "gh")
-	if err := os.WriteFile(gh, []byte("#!/bin/sh\ntest \"$(pwd -P)\" = \"$(cd \"$HOME\" && pwd -P)\" && test -z \"$GH_TOKEN\" && echo token\n"), 0o755); err != nil {
+	if err := os.WriteFile(gh, []byte("#!/bin/sh\ntest \"$(pwd -P)\" = \"$(cd \"$HOME\" && pwd -P)\" && test -z \"$GH_TOKEN$GH_CONFIG_DIR\" && echo token\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	asks := func() error {
+		p, err := Install(t.Context(), Options{Name: "serve", DryRun: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.authenticates(t.Context())
+	}
+	t.Setenv("GH_CONFIG_DIR", home+"/elsewhere")
 	none := os.Getenv("PATH")
 	t.Setenv("PATH", filepath.Dir(gh))
-	if err := authenticates(t.Context()); err != nil {
+	if err := asks(); err != nil {
 		t.Fatalf("gh was not asked the way the service does: %v", err)
 	}
+	if err := os.WriteFile(filepath.Join(none, "gh"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { // one that is signed out
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", none)
-	if err := authenticates(t.Context()); err == nil || !strings.Contains(err.Error(), "no GitHub credential") {
+	if err := asks(); err == nil || !strings.Contains(err.Error(), "no GitHub credential") {
 		t.Fatalf("this shell's token counted: %v", err)
 	}
 	if err := os.WriteFile(path, []byte("GH_TOKEN=x\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := authenticates(t.Context()); err != nil {
+	if err := asks(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The fixer is a service of its own. Starting one of the two again never touches
+// the other, or a fix would end with every new version of crq serve.
+func TestFixerService(t *testing.T) {
+	home := t.TempDir()
+	units := filepath.Join(home, ".config", "systemd", "user")
+	if err := errors.Join(os.MkdirAll(units, 0o755), os.WriteFile(filepath.Join(units, "crq-autofix.service"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range []string{"linux", "darwin"} {
+		p := plan(platform, home, "me", []string{"/opt/crq", "fixer", "--fleet", "/etc/fixer.json"})
+		p.setEnv("/usr/bin", map[string]string{"CRQ_DIR": "/var/journal"})
+		all := p.Unit + p.definition() + strings.Join(p.Steps, "\n")
+		if strings.Contains(all, "serve") || strings.Contains(all, "autofix") {
+			t.Errorf("%s touches another service:\n%s", platform, all)
+		}
+		for _, want := range []string{"/var/journal", "/etc/fixer.json", "crq-fixer", "crq/fixer.log"} {
+			if !strings.Contains(all, want) {
+				t.Errorf("%s: missing %s in\n%s", platform, want, all)
+			}
+		}
+		// It is asked there, not here, whether it can work.
+		t.Setenv("CRQ_SERVER_TOKEN", "hunter2")
+		if err := p.works(t.Context(), []string{"/bin/sh", "-c", `test -z "$CRQ_SERVER_TOKEN" && test "$CRQ_DIR" = /var/journal && test "$PATH" = /usr/bin`}); err != nil {
+			t.Error(err)
+		}
+		if err := p.works(t.Context(), []string{"/bin/sh", "-c", "echo git is missing; exit 1"}); err == nil || !strings.Contains(err.Error(), "nothing was changed") || !strings.Contains(err.Error(), "git is missing") {
+			t.Error(err)
+		}
+	}
+}
+
+// A script needs its interpreter as well, and that is often in another folder.
+func TestServicePathForScripts(t *testing.T) {
+	scripts, node := t.TempDir(), t.TempDir()
+	for path, text := range map[string]string{filepath.Join(scripts, "t3"): "#!/usr/bin/env -S node --quiet\n", filepath.Join(node, "node"): "#!/bin/sh\n"} {
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", t.TempDir()+":"+scripts+":"+node)
+	if got := servicePath("t3", "missing"); !strings.HasPrefix(got, scripts+":"+node+":/usr/local/bin:") {
+		t.Fatal(got)
+	}
+	// The folder of gh also has a git, but this shell finds another one first.
+	mine, both := t.TempDir(), t.TempDir()
+	for _, path := range []string{filepath.Join(mine, "git"), filepath.Join(both, "git"), filepath.Join(both, "gh")} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", mine+":"+both)
+	if got := servicePath("git"); !strings.HasPrefix(got, mine+":"+both+":/usr/local/bin:") {
+		t.Fatal(got)
+	}
+}
+
+// A program can be where the service looks and this shell does not.
+func TestFindLooksWhereTheServiceDoes(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	dir := t.TempDir()
+	gh := filepath.Join(dir, "gh")
+	if err := os.WriteFile(gh, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := find("gh", t.TempDir()+":"+dir); got != gh {
+		t.Fatal(got)
+	}
+	if got := find("gh", t.TempDir()); got != "gh" {
+		t.Fatal(got)
 	}
 }

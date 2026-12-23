@@ -67,22 +67,11 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 	if !*hostOnly && dir == "" {
 		return errWriterDir
 	}
-	info, err := os.Stat(path)
+	fleet, err := readFixerFleet(path, dir, host)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
-		return errors.New("fixer fleet configuration must be a regular file not writable by group or others")
-	}
-	data, err := readInput(path, nil)
-	if err != nil {
-		return err
-	}
-	fleet, err := parseFixerFleet(data, dir, host)
-	if err != nil {
-		return fmt.Errorf("fixer fleet %s: %w", path, err)
-	}
-	fleet.once, fleet.status.File = *once, path
+	fleet.once = *once
 	if *hostOnly {
 		return fleet.checkHost(ctx, out)
 	}
@@ -90,6 +79,39 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 		return fleet.check(ctx, out)
 	}
 	return fleet.run(ctx, out)
+}
+
+func readFixerFleet(path, dir, host string) (*fixerFleet, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
+		return nil, errors.New("fixer fleet configuration must be a regular file not writable by group or others")
+	}
+	data, err := readInput(path, nil)
+	if err != nil {
+		return nil, err
+	}
+	fleet, err := parseFixerFleet(data, dir, host)
+	if err != nil {
+		return nil, fmt.Errorf("fixer fleet %s: %w", path, err)
+	}
+	fleet.status.File = path
+	return fleet, nil
+}
+
+// FixerPrograms are the programs that a fixer with this file runs, by name.
+func FixerPrograms(path, dir string) ([]string, error) {
+	fleet, err := readFixerFleet(path, dir, "")
+	if err != nil {
+		return nil, err
+	}
+	programs := []string{"git"}
+	if slices.ContainsFunc(fleet.entries(), func(f fixer) bool { return f.Runner() == "t3" }) {
+		programs = append(programs, "t3")
+	}
+	return programs, nil
 }
 
 // encoding/json normally merges duplicate keys and treats null like an

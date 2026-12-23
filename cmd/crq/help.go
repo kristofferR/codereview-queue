@@ -131,7 +131,20 @@ starting 2.x again.
 		{"requests", "[--window 15m]", "what was asked of GitHub, and by whom", ""},
 	}},
 	{"FIXING AND MAINTENANCE, on the machine crq serve runs on", []entry{
-		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host] | log RECEIPT [--follow]", "fix findings unattended", ""},
+		{"fixer", "[install] --fleet FILE | REPO ... | log RECEIPT [--follow]", "fix findings unattended", `
+  crq fixer --fleet FILE                   fix where that is on, until it is stopped
+  crq fixer --fleet FILE --once            one round
+  crq fixer --fleet FILE --check           what it would do now
+  crq fixer --fleet FILE --check-host      whether this machine has what it needs
+  crq fixer install --fleet FILE [--dry-run] [--skip-auth-check]
+                                           keep it running as a service of its own,
+                                           on Linux and macOS
+  crq fixer log RECEIPT [--follow]         what one fix did
+  crq fixer REPO --provider P --model M    fix in one repository, without a file
+
+The file says what a fix may do on this machine: docs/v3-fixer-fleet.md. Where
+fixes are on, and with which model, is crq repos add REPO --autofix.
+`},
 		{"autofix", "REPO PR --head SHA --source PATH ... | --resume|--cancel|--ack|--cleanup|--abandon N", "one fix session", ""},
 		{"validate", "REPO SOURCE SHA PROFILE", "run a repository's checks in isolation", ""},
 		{"review", "--source PATH --base SHA --head SHA | NAME REPO PR ...", "review with your Codex subscription", `

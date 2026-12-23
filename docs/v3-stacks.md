@@ -13,8 +13,8 @@ commits or approval before a deployment. Review the PR list before enabling
 pushes.
 
 1. Allow fixes in the repository, with `crq repos add example/app --autofix`.
-2. Set `CRQ_V3_GIT_NAME` and `CRQ_V3_GIT_EMAIL` on the fixer host. Use the
-   operator's GitHub username and GitHub noreply address. The same host
+2. Set `CRQ_V3_GIT_NAME` and `CRQ_V3_GIT_EMAIL` in the settings file of the
+   fixer host, `~/.config/crq/env`. Use the operator's GitHub username and GitHub noreply address. The same host
    and runner that published the parent must handle the child.
 3. In the [fleet configuration](v3-fixer-fleet.md), list the parent and
    child PRs explicitly. Use an isolated [validation profile](v3-validation.md)

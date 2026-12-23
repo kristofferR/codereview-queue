@@ -159,10 +159,12 @@ Two queues would ask for everything twice.
 
 ```sh
 # Linux
-systemctl --user disable --now crq-serve
+systemctl --user disable --now crq-serve crq-fixer
 # macOS
-launchctl bootout "gui/$(id -u)/no.kristofferr.crq-serve"
+for s in serve fixer; do launchctl bootout "gui/$(id -u)/no.kristofferr.crq-$s"; done
 ```
+
+One of them is not there if you never installed it.
 
 Then on every machine. `pkill` ends the commands that still wait for 3.0. Leave
 out of the list each service that did not run on that machine.
@@ -199,7 +201,7 @@ early or not at all.
 | --- | --- |
 | `crq loop` | `crq next`, and `crq wait` when it says `wait` |
 | `crq autoreview`, `crq init` | `crq serve install`, then `crq repos add` |
-| `crq watch`, `crq autofix install` | `crq fixer --fleet FILE` |
+| `crq watch`, `crq autofix install` | [`crq fixer install --fleet FILE`](v3-fixer-fleet.md) |
 | `crq autofix on\|off REPO` | `crq repos add REPO --autofix`, or `--autofix=false` |
 | `crq-v3 serve --allow-…` | the options of `crq repos add`, and the fixer's configuration file |
 | `crq fleet`, `CRQ_REQUIRED_BOTS`, `CRQ_COBOTS` | `crq reviewers set '*'` |

@@ -1,5 +1,6 @@
-// Package service keeps crq serve running across a logout and a reboot, as a
-// systemd user service on Linux and a launchd agent on macOS.
+// Package service keeps crq serve, and its fixer, running across a logout and a
+// reboot, as systemd user services on Linux and launchd agents on macOS. The two
+// know nothing of each other, so a restart of one leaves the other alone.
 package service
 
 import (
@@ -7,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/user"
@@ -21,8 +24,16 @@ import (
 )
 
 type Options struct {
-	// Args follow "crq serve".
-	Args   []string
+	Name string   // serve or fixer
+	Args []string // after "crq serve" or "crq fixer"
+	// Programs are what it runs, besides gh. Its PATH gets their folders.
+	Programs []string
+	// Env is what it needs to know from here. It is written down, so it never
+	// holds a secret.
+	Env map[string]string
+	// Check are arguments with which it says whether it can work here. They run
+	// the way the service will, before anything is changed.
+	Check  []string
 	DryRun bool
 	// SkipAuthCheck is a person's word that the service will find a GitHub
 	// credential. gh keeps its token in the login keychain on macOS, which a
@@ -43,8 +54,16 @@ type Plan struct {
 	DryRun     bool     `json:"dry_run,omitempty"`
 	Started    bool     `json:"started"`
 
-	home, path string
+	name, home string
+	env        [][2]string
 	steps      [][]string
+}
+
+func (p *Plan) setEnv(path string, more map[string]string) {
+	p.env = [][2]string{{"CRQ_CONFIG", p.Config}, {"HOME", p.home}, {"PATH", path}}
+	for _, key := range slices.Sorted(maps.Keys(more)) {
+		p.env = append(p.env, [2]string{key, more[key]})
+	}
 }
 
 const label = "no.kristofferr.crq-"
@@ -70,11 +89,12 @@ func Install(ctx context.Context, o Options) (Plan, error) {
 	if u, err := user.Current(); err == nil {
 		account = u.Username
 	}
-	p := plan(runtime.GOOS, home, account, append([]string{self, "serve"}, o.Args...))
-	p.Config, p.DryRun, p.path = config.Path(), o.DryRun, servicePath()
+	p := plan(runtime.GOOS, home, account, append([]string{self, o.Name}, o.Args...))
+	p.Config, p.DryRun = config.Path(), o.DryRun
+	p.setEnv(servicePath(o.Programs...), o.Env)
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(key, "CRQ_") && key != "CRQ_CONFIG" {
+		if _, carried := o.Env[key]; strings.HasPrefix(key, "CRQ_") && key != "CRQ_CONFIG" && !carried {
 			p.NotCarried = append(p.NotCarried, key)
 		}
 	}
@@ -83,7 +103,12 @@ func Install(ctx context.Context, o Options) (Plan, error) {
 		return p, nil
 	}
 	if !o.SkipAuthCheck {
-		if err := authenticates(ctx); err != nil {
+		if err := p.authenticates(ctx); err != nil {
+			return p, err
+		}
+	}
+	if len(o.Check) > 0 {
+		if err := p.works(ctx, append([]string{self}, o.Check...)); err != nil {
 			return p, err
 		}
 	}
@@ -112,33 +137,101 @@ func Install(ctx context.Context, o Options) (Plan, error) {
 	return p, nil
 }
 
-// servicePath is where the service finds gh, the only program it runs. The PATH
-// of this shell can have folders that belong to one session or to an agent.
-func servicePath() string {
-	dirs := []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"}
-	if gh, err := exec.LookPath("gh"); err == nil {
-		if dir := filepath.Dir(gh); filepath.IsAbs(dir) { // first, so it is the same gh
-			dirs = append([]string{dir}, slices.DeleteFunc(dirs, func(d string) bool { return d == dir })...)
+// works runs a check the way the service will run.
+func (p Plan) works(ctx context.Context, check []string) error {
+	cmd := exec.CommandContext(ctx, check[0], check[1:]...)
+	cmd.Dir, cmd.Env = p.home, []string{} // not nil, which would be this shell's
+	for _, e := range p.env {
+		cmd.Env = append(cmd.Env, e[0]+"="+e[1])
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("it would not work as a service, so nothing was changed. What it says there: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// servicePath is where the service finds gh and the other programs it runs. The
+// PATH of this shell can have folders that belong to one session or to an agent.
+func servicePath(programs ...string) string {
+	needed := map[string]bool{}
+	add := func(name string) string {
+		path, err := exec.LookPath(name)
+		if dir := filepath.Dir(path); err == nil && filepath.IsAbs(dir) {
+			needed[dir] = true
+		}
+		return path
+	}
+	for _, name := range append([]string{"gh"}, programs...) {
+		if path := add(name); path != "" {
+			if runs := interpreter(path); runs != "" {
+				add(runs)
+			}
+		}
+	}
+	// In the order of this shell, so that each is the same program as here.
+	var dirs []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir = filepath.Clean(dir); needed[dir] && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	for _, dir := range []string{"/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		if !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
 		}
 	}
 	return strings.Join(dirs, ":")
 }
 
+// find is the program that a service with this PATH runs, or name itself.
+func find(name, path string) string {
+	for _, dir := range filepath.SplitList(path) {
+		if found, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+			return found
+		}
+	}
+	return name
+}
+
+// interpreter is what a script looks for on the PATH to run it, such as node.
+func interpreter(path string) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	line := make([]byte, 256)
+	n, _ := io.ReadFull(file, line)
+	first, _, _ := strings.Cut(string(line[:n]), "\n")
+	words := strings.Fields(first)
+	if len(words) < 2 || words[0] != "#!/usr/bin/env" {
+		return ""
+	}
+	if words = words[1:]; words[0] == "-S" && len(words) > 1 {
+		words = words[1:]
+	}
+	return words[0]
+}
+
 func plan(platform, home, account string, command []string) Plan {
-	p := Plan{Platform: platform, Command: command, home: home, LogDir: filepath.Join(home, ".local", "state", "crq")}
+	name, retired := command[1], retired
+	if name != "serve" {
+		retired = nil
+	}
+	p := Plan{Platform: platform, Command: command, name: name, home: home, LogDir: filepath.Join(home, ".local", "state", "crq")}
 	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
 	if platform == "darwin" {
 		agents, domain := filepath.Join(home, "Library", "LaunchAgents"), "gui/"+strconv.Itoa(os.Getuid())
-		p.Unit = filepath.Join(agents, label+"serve.plist")
+		p.Unit = filepath.Join(agents, label+name+".plist")
 		for _, old := range retired {
 			if exists(filepath.Join(agents, label+old+".plist")) {
 				p.steps = append(p.steps, []string{"launchctl", "disable", domain + "/" + label + old}, []string{"launchctl", "bootout", domain + "/" + label + old})
 			}
 		}
-		p.steps = append(p.steps, []string{"launchctl", "bootout", domain + "/" + label + "serve"}, []string{"launchctl", "bootstrap", domain, p.Unit})
+		p.steps = append(p.steps, []string{"launchctl", "bootout", domain + "/" + label + name}, []string{"launchctl", "bootstrap", domain, p.Unit})
 	} else {
 		units := filepath.Join(home, ".config", "systemd", "user")
-		p.Unit = filepath.Join(units, "crq-serve.service")
+		p.Unit = filepath.Join(units, "crq-"+name+".service")
 		for _, old := range retired {
 			if exists(filepath.Join(units, "crq-"+old+".service")) {
 				p.steps = append(p.steps, []string{"systemctl", "--user", "disable", "--now", "crq-" + old})
@@ -148,7 +241,7 @@ func plan(platform, home, account string, command []string) Plan {
 			p.steps = append(p.steps, []string{"loginctl", "enable-linger", account})
 		}
 		// "enable --now" would leave one that already runs as it was.
-		p.steps = append(p.steps, []string{"systemctl", "--user", "daemon-reload"}, []string{"systemctl", "--user", "enable", "crq-serve"}, []string{"systemctl", "--user", "restart", "crq-serve"})
+		p.steps = append(p.steps, []string{"systemctl", "--user", "daemon-reload"}, []string{"systemctl", "--user", "enable", "crq-" + name}, []string{"systemctl", "--user", "restart", "crq-" + name})
 	}
 	for _, step := range p.steps {
 		words := make([]string, len(step))
@@ -172,20 +265,19 @@ func absent(step []string, output string) bool {
 // definition is the service file. It holds no secret: those stay in the
 // settings file, which only its owner can read.
 func (p Plan) definition() string {
-	env := [][2]string{{"CRQ_CONFIG", p.Config}, {"HOME", p.home}, {"PATH", p.path}}
-	log := filepath.Join(p.LogDir, "serve")
+	log := filepath.Join(p.LogDir, p.name)
 	if p.Platform == "darwin" {
 		var argv, vars strings.Builder
 		for _, a := range p.Command {
 			fmt.Fprintf(&argv, "<string>%s</string>", html.EscapeString(a))
 		}
-		for _, e := range env {
+		for _, e := range p.env {
 			fmt.Fprintf(&vars, "\t\t<key>%s</key><string>%s</string>\n", e[0], html.EscapeString(e[1]))
 		}
 		return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-	<key>Label</key><string>%sserve</string>
+	<key>Label</key><string>%s</string>
 	<key>ProgramArguments</key><array>%s</array>
 	<key>EnvironmentVariables</key><dict>
 %s	</dict>
@@ -195,10 +287,10 @@ func (p Plan) definition() string {
 	<key>StandardOutPath</key><string>%s.log</string>
 	<key>StandardErrorPath</key><string>%[5]s.err</string>
 </dict></plist>
-`, label, argv.String(), vars.String(), html.EscapeString(p.home), html.EscapeString(log))
+`, label+p.name, argv.String(), vars.String(), html.EscapeString(p.home), html.EscapeString(log))
 	}
 	var vars strings.Builder
-	for _, e := range env {
+	for _, e := range p.env {
 		fmt.Fprintf(&vars, "Environment=%s\n", quoted(strings.ReplaceAll(e[0]+"="+e[1], "%", "%%")))
 	}
 	words := make([]string, len(p.Command))
@@ -206,7 +298,7 @@ func (p Plan) definition() string {
 		words[i] = quoted(strings.NewReplacer("$", "$$", "%", "%%").Replace(a))
 	}
 	return fmt.Sprintf(`[Unit]
-Description=crq, the code review queue
+Description=crq %s, the code review queue
 After=network-online.target
 
 [Service]
@@ -214,11 +306,11 @@ After=network-online.target
 Restart=always
 RestartSec=5
 StandardOutput=append:%s.log
-StandardError=append:%[3]s.err
+StandardError=append:%[4]s.err
 
 [Install]
 WantedBy=default.target
-`, vars.String(), strings.Join(words, " "), log)
+`, p.name, vars.String(), strings.Join(words, " "), log)
 }
 
 // quoted writes one systemd word. Go's own quoting uses escapes that older
@@ -246,7 +338,7 @@ func quoted(value string) string {
 // authenticates asks whether the service will find a GitHub credential, which
 // is another question than whether this shell has one: a token exported here
 // is gone when the service starts.
-func authenticates(ctx context.Context) error {
+func (p Plan) authenticates(ctx context.Context) error {
 	c, err := config.Load()
 	if err != nil {
 		return err
@@ -254,9 +346,24 @@ func authenticates(ctx context.Context) error {
 	if c.FileToken() {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, "gh", "auth", "token")
-	cmd.Env = append(os.Environ(), "GITHUB_TOKEN=", "GH_TOKEN=", "PATH="+servicePath())
-	cmd.Dir, _ = os.UserHomeDir() // a checkout can have a gh of its own
+	path := ""
+	for _, e := range p.env {
+		if e[0] == "PATH" {
+			path = e[1]
+		}
+	}
+	cmd := exec.CommandContext(ctx, find("gh", path), "auth", "token")
+	// What the session has, such as its keyring, the service will have too, but
+	// not where this shell says that gh keeps its settings.
+	for _, entry := range os.Environ() {
+		if key, _, _ := strings.Cut(entry, "="); !strings.HasPrefix(key, "GH_") && !strings.HasPrefix(key, "GITHUB_") && key != "XDG_CONFIG_HOME" {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	for _, e := range p.env {
+		cmd.Env = append(cmd.Env, e[0]+"="+e[1])
+	}
+	cmd.Dir = p.home // a checkout can have a gh of its own
 	if out, err := cmd.Output(); err == nil && strings.TrimSpace(string(out)) != "" {
 		return nil
 	}

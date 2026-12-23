@@ -26,7 +26,8 @@ Go enforces the direction: `dialect` and `gh` know nothing of each other,
   checks an event and applies it, `State.Why` decides, and nothing here reads a
   clock, a file or the network. `events.go` has the events and what they change,
   `decision.go` the decision, `policy.go` and `settings.go` rules and settings,
-  `command.go` which review to ask for next, `work.go` fix claims.
+  `command.go` which review to ask for next, `work.go` fix claims, `activity.go`
+  what happened, in words.
 - `internal/v3/journal`: the events on disk, one writer at a time. It trims
   itself by starting over from a `Snapshot`, so every field added to `State`
   also belongs in `internal/v3/snapshot.go`. A test fails until it is there.

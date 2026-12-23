@@ -254,6 +254,8 @@ func TestBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 	example(t, "pr.json", page)
+	example(t, "timeline.json", c.board(q.s, q.at).timeline(time.Hour, 45*time.Minute))
+	example(t, "activity.json", activityOf(q.s, func(v3.Activity) bool { return true }, 0, 25))
 
 	example(t, "settings.json", c.settingsView(q.s, q.at))
 	preview, err := c.preview(q.s, q.at, new(q.s.SettingsRevision()), []settingsChange{

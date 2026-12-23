@@ -123,6 +123,21 @@ func TestObserveFileCoverage(t *testing.T) {
 	}
 }
 
+// A page can say how old and how large it is, unless GitHub cannot count.
+func TestObserveAgeAndSize(t *testing.T) {
+	opened := at.Add(-48 * time.Hour)
+	p := pullPage()
+	p["createdAt"], p["changedFiles"], p["additions"], p["deletions"] = opened, 3, 120, 7
+	got, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}}, v3.Policy{}, "org/app", 7, at)
+	if err != nil || !got.Opened.Equal(opened) || got.Size == nil || *got.Size != (v3.Size{Additions: 120, Deletions: 7, Files: 3}) {
+		t.Fatal(got.Opened, got.Size, err)
+	}
+	delete(p, "additions")
+	if got, _, err = Observe(t.Context(), &fakeObserver{pages: []fields{p}}, v3.Policy{}, "org/app", 7, at); err != nil || got.Size != nil {
+		t.Fatal("invented a size", got.Size, err)
+	}
+}
+
 func TestObserveOptionalFileErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -132,6 +147,7 @@ func TestObserveOptionalFileErrors(t *testing.T) {
 	}{
 		{"files", []string{"files"}, false, false},
 		{"missing PR", []string{"changedFiles"}, true, false},
+		{"diff too large to count", []string{"additions"}, true, false},
 		{"required field", []string{"files", "reviews"}, false, true},
 		{"no error path", []string{""}, false, true},
 	} {
@@ -145,16 +161,19 @@ func TestObserveOptionalFileErrors(t *testing.T) {
 				page := pullPage()
 				var problems []fields
 				if strings.Contains(request.Query, "files(first:100)") {
+					page["changedFiles"] = 1
+					page["files"] = connectionOf(fields{"changeType": "ADDED", "path": "other"})
 					for _, key := range tc.fields {
+						if key == "additions" && !strings.Contains(request.Query, key) {
+							continue
+						}
 						problem := fields{"message": "partial response"}
 						if key != "" {
 							problem["path"] = []string{"repository", "pullRequest", key}
 						}
 						problems = append(problems, problem)
 					}
-					page["changedFiles"] = 1
-					page["files"] = connectionOf(fields{"changeType": "ADDED", "path": "other"})
-					if tc.missing {
+					if tc.missing && len(problems) > 0 {
 						page = nil
 					}
 				}
@@ -172,6 +191,12 @@ func TestObserveOptionalFileErrors(t *testing.T) {
 				CheckRef: v3.CheckRef{AppSlug: "github-actions", Name: "UI"}, Paths: []string{"web/"},
 			}}}}}
 			p, _, err := Observe(t.Context(), client, policy, "org/app", 7, at)
+			if tc.fields[0] == "additions" { // the files are still there
+				if err != nil || p.Size != nil || !slices.Equal(p.ChangedPaths, []string{"other"}) {
+					t.Fatal(p, err)
+				}
+				return
+			}
 			if (err != nil) != tc.wantErr || !tc.wantErr && (p.Head != head || p.ChangedPaths != nil || p.Merge != "ready") {
 				t.Fatal(p, err)
 			}

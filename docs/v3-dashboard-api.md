@@ -3,6 +3,11 @@
 This is the contract for the 3.0 dashboard. Its routes are being built, so one
 that answers 404 does not exist yet.
 
+`internal/writer/testdata/dashboard` has one whole answer per route.
+`dashboard.json` and `pr.json` are what the code really answers for one made-up
+evening, and a test keeps them so. The others are examples until their routes
+exist.
+
 What the pages of `crq serve` read and what they may do. Every answer comes
 from the journal under one lock, so one answer is one moment.
 

@@ -440,7 +440,7 @@ func answered(d v3.Decision, job *v3.Job) map[answerKey]answer {
 			a.findings[f.ID] = true
 		}
 		// Prefer the first answer over a status comment the bot keeps editing.
-		link := source(r.Target, r.URL)
+		link := Source(r.Target, r.URL)
 		if a.at.IsZero() || a.url == "" && link != "" || r.Observed.Before(a.at) && (link != "" || a.url == "") {
 			a.at, a.url = r.Observed, link
 		}
@@ -565,17 +565,7 @@ func archiveSection(published []summary.Block, fold map[int64]v3.CleanupCandidat
 
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") }
 
-// Policy names are lowercase identifiers. Everything else about a reviewer
-// comes from its evidence.
-func title(name string) string {
-	if name == "coderabbit" {
-		return "CodeRabbit"
-	}
-	if name == "" {
-		return "Reviewer"
-	}
-	return inline(strings.ToUpper(name[:1]) + name[1:])
-}
+func title(name string) string { return inline(v3.ReviewerTitle(name)) }
 
 func commit(t v3.Target) string {
 	return fmt.Sprintf("[`%s`](https://github.com/%s/commit/%s)", t.Head[:min(12, len(t.Head))], t.Repo, t.Head)
@@ -587,9 +577,10 @@ var (
 	plainPath = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_./+:\- ]*$`)
 )
 
-// Only link fragments on this exact PR. A finding from a worker may contain
-// an arbitrary URL, including Markdown delimiters or a different repository.
-func source(t v3.Target, raw string) string {
+// Source is raw if it links a comment on this exact pull request, or empty. A
+// finding from a worker may contain an arbitrary URL, including Markdown
+// delimiters or a different repository.
+func Source(t v3.Target, raw string) string {
 	base := fmt.Sprintf("https://github.com/%s/pull/%d", t.Repo, t.PR)
 	u, fragment, found := strings.Cut(raw, "#")
 	if found && strings.EqualFold(u, base) && anchor.MatchString(fragment) {
@@ -598,15 +589,24 @@ func source(t v3.Target, raw string) string {
 	return ""
 }
 
-// A status can point anywhere. Only link a run in this repository.
 func checkLink(repo string, c v3.Check) string {
-	name, base := inline(clip(c.Name, 120)), "https://github.com/"+repo+"/"
-	if len(c.URL) > len(base) && strings.EqualFold(c.URL[:len(base)], base) {
-		if run, _, _ := strings.Cut(c.URL[len(base):], "?"); runPath.MatchString(run) {
-			return "[" + name + "](" + base + run + ")"
-		}
+	name := inline(clip(c.Name, 120))
+	if url := CheckURL(repo, c); url != "" {
+		return "[" + name + "](" + url + ")"
 	}
 	return name
+}
+
+// CheckURL is where to read about a check. A status can point anywhere, so
+// it is empty for anything but a run in this repository.
+func CheckURL(repo string, c v3.Check) string {
+	base := "https://github.com/" + repo + "/"
+	if len(c.URL) > len(base) && strings.EqualFold(c.URL[:len(base)], base) {
+		if run, _, _ := strings.Cut(c.URL[len(base):], "?"); runPath.MatchString(run) {
+			return base + run
+		}
+	}
+	return ""
 }
 
 // code formats a file or branch name, or escapes one that could end the span.
@@ -646,5 +646,5 @@ func inline(s string) string {
 // Worker reports and local rulings may contain private diagnostics. Only
 // carry forward evidence already published on this pull request.
 func published(r *v3.Review) bool {
-	return r.Handoff == 0 && (r.CommentID > 0 || r.CheckID != "" || source(r.Target, r.URL) != "")
+	return r.Handoff == 0 && (r.CommentID > 0 || r.CheckID != "" || Source(r.Target, r.URL) != "")
 }

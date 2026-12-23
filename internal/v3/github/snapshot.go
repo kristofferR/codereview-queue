@@ -31,6 +31,11 @@ const queryStart = `query Observe($owner:String!, $name:String!, $number:Int!,
     databaseId nameWithOwner visibility stargazerCount isArchived viewerPermission defaultBranchRef { name } licenseInfo { spdxId }
     pullRequest(number:$number) {`
 
+// GitHub cannot always count a huge diff. Both of these are only read on the
+// first page, and each is left out once it failed to.
+const sizeFields = `
+      changedFiles additions deletions`
+
 const diffFields = `
       changedFiles
       files(first:100) {
@@ -39,7 +44,7 @@ const diffFields = `
       }`
 
 const queryBody = `
-      number headRefOid headRefName baseRefOid baseRefName state title body isDraft updatedAt
+      number headRefOid headRefName baseRefOid baseRefName state title body isDraft createdAt updatedAt
       baseRef { target { oid } }
       headRepository { nameWithOwner }
       commits(last:1) { nodes { commit { oid committedDate } } }
@@ -165,7 +170,7 @@ type pullInfo struct {
 	State, Title                                     string
 	draft                                            bool
 	body                                             string
-	UpdatedAt                                        time.Time
+	CreatedAt, UpdatedAt                             time.Time
 	Mergeable, MergeStateStatus, reviewDecision      string
 	Author                                           actor
 	HeadRepository                                   struct{ NameWithOwner string }
@@ -212,9 +217,12 @@ func changedPaths(total *int, files connection[changedFile]) []string {
 }
 
 type response struct {
-	requestedFiles, fileError bool
-	Viewer                    struct{ Login string }
-	Repository                struct {
+	// The size and files of the diff are extra. An error in them is no reason
+	// to distrust the rest.
+	requestedFiles, requestedSize, filesError, sizeError bool
+
+	Viewer     struct{ Login string }
+	Repository struct {
 		repository
 		IsArchived  *bool
 		PullRequest struct {
@@ -226,6 +234,7 @@ type response struct {
 			BaseRef              struct{ Target oid }
 			Labels               connection[label]
 			ChangedFiles         *int
+			Additions, Deletions *int
 			Files                connection[changedFile]
 			Reviews, Comments    connection[message]
 			ReviewThreads        connection[thread]
@@ -235,11 +244,21 @@ type response struct {
 }
 
 func (r *response) AcceptGraphQLError(path []any) bool {
-	if !r.requestedFiles || len(path) < 3 || path[0] != "repository" || path[1] != "pullRequest" || path[2] != "files" && path[2] != "changedFiles" {
+	if len(path) < 3 || path[0] != "repository" || path[1] != "pullRequest" {
 		return false
 	}
-	r.fileError = true
-	return true
+	switch path[2] {
+	case "files":
+		r.filesError = r.requestedFiles
+		return r.filesError
+	case "additions", "deletions":
+		r.sizeError = r.requestedSize
+		return r.sizeError
+	case "changedFiles": // both use it
+		r.filesError, r.sizeError = r.requestedFiles, r.requestedSize
+		return r.filesError || r.sizeError
+	}
+	return false
 }
 
 type snapshot struct {
@@ -253,6 +272,7 @@ type snapshot struct {
 	threads           connection[thread]
 	checks            connection[check]
 	paths             []string
+	size              *v3.Size
 }
 
 func collect[T any](vars map[string]any, key string, dst *connection[T], page connection[T]) error {
@@ -286,13 +306,19 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack,
 	owner, name, _ := strings.Cut(repo, "/")
 	vars := map[string]any{"owner": owner, "name": name, "number": pr}
 	var s snapshot
+	withSize := true
 	for {
 		var result response
-		q := queryStart + queryBody
+		q := queryStart
+		if withSize && s.Number == 0 {
+			result.requestedSize = true
+			q += sizeFields
+		}
 		if withFiles && s.Number == 0 {
 			result.requestedFiles = true
-			q = queryStart + diffFields + queryBody
+			q += diffFields
 		}
+		q += queryBody
 		// A missing field must not pass the merge or policy gates. Explicit
 		// null is valid for no statuses, no required review and no stack.
 		result.Repository.PullRequest.StatusCheckRollup = &rollup{}
@@ -313,10 +339,10 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack,
 		}
 		r := result.Repository
 		p := r.PullRequest
-		if result.fileError && p.Number == 0 {
-			// A failed non-null field can null the entire PR. Retry once
-			// without the advisory selection, never trusting a missing gate.
-			withFiles = false
+		if (result.filesError || result.sizeError) && p.Number == 0 {
+			// A failed non-null field can null the entire PR. Retry without the
+			// advisory selection that failed, never trusting a missing gate.
+			withFiles, withSize = withFiles && !result.filesError, withSize && !result.sizeError
 			continue
 		}
 		if r.IsArchived == nil || p.Body == nil || p.IsDraft == nil ||
@@ -349,8 +375,11 @@ func read(ctx context.Context, client Observer, repo string, pr int, needsStack,
 			s.viewer != result.Viewer.Login || !slices.Equal(s.Commits.Nodes, p.Commits.Nodes)) {
 			return snapshot{}, fmt.Errorf("pull request changed during observation")
 		}
-		if result.requestedFiles && !result.fileError {
+		if result.requestedFiles && !result.filesError {
 			s.paths = changedPaths(p.ChangedFiles, p.Files)
+		}
+		if p.Additions != nil && p.Deletions != nil && p.ChangedFiles != nil {
+			s.size = &v3.Size{Additions: *p.Additions, Deletions: *p.Deletions, Files: *p.ChangedFiles}
 		}
 		s.repository, s.pullInfo = r.repository, p.pullInfo
 		s.viewer, s.Commits = result.Viewer.Login, p.Commits

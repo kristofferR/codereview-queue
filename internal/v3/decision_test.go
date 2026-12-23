@@ -543,6 +543,13 @@ func TestInvalidationRequiresCompleteObservation(t *testing.T) {
 	if _, changed := s.Observation(p, reviews); changed {
 		t.Fatal("identical verified observation was not skipped")
 	}
+	p.Size = &Size{Additions: 3} // tells nobody to do anything else
+	if _, changed := s.Observation(p, reviews); changed {
+		t.Fatal("recorded a pull request that only grew")
+	}
+	if s.Check(Event{At: s.Now, Version: 22, Pull: &p, Snapshot: true, Reviews: reviews}) == nil {
+		t.Fatal("an older record has a size")
+	}
 }
 
 func TestSlotExpiresAfterDeadlineExemption(t *testing.T) {

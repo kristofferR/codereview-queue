@@ -26,7 +26,9 @@ const (
 // noteMerge shows the automatic merge on a decision.
 func (c *control) noteMerge(s *v3.State, d *v3.Decision, now time.Time) {
 	var until time.Time
-	d.AutoMerge, until = s.MergeNote(d.Pull.Key(), now)
+	if d.AutoMerge, until = s.MergeNote(d.Pull.Key(), now); !until.IsZero() {
+		d.AutoMerge += ", until " + until.UTC().Format(time.RFC3339)
+	}
 	if !until.IsZero() && (d.RecheckAt == nil || until.Before(*d.RecheckAt)) {
 		d.RecheckAt = &until
 	}

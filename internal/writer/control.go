@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strconv"
@@ -72,6 +73,13 @@ func (c *control) noteDispatch(name string, err error, now time.Time) {
 	c.refused[name] = r
 }
 
+// refusals is what stops crq from asking, at one moment.
+func (c *control) refusals() map[string]refusal {
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	return maps.Clone(c.refused)
+}
+
 func newControl(store *journal.Store) *control {
 	host, _ := localHost() // without a name it just cannot fix anything
 	return &control{store: store, host: host, branches: map[string]*branchLookup{}, changed: make(chan struct{}), adopt: make(chan struct{}, 1), reportPace: defaultReportPace, commands: prCommands{wake: make(chan struct{}, 1)}}
@@ -108,7 +116,11 @@ func localHost() (string, error) {
 
 // explain adds everything a person wants to know about a decision.
 func (c *control) explain(s *v3.State, d *v3.Decision, now time.Time) {
-	c.dispatchStatus(s, d)
+	c.explainWith(s, d, now, c.refusals())
+}
+
+func (c *control) explainWith(s *v3.State, d *v3.Decision, now time.Time, refused map[string]refusal) {
+	c.statusWith(s, d, refused)
 	c.noteMerge(s, d, now)
 	if d.Pull.PR != 0 && !d.Pull.Closed {
 		turn := s.Turn(*d, now)
@@ -118,8 +130,10 @@ func (c *control) explain(s *v3.State, d *v3.Decision, now time.Time) {
 
 // dispatchStatus adds what the journal does not know. Fixes are claimed over
 // the private socket, so they always run on this machine.
-func (c *control) dispatchStatus(s *v3.State, d *v3.Decision) {
-	c.showRefusals(d)
+func (c *control) dispatchStatus(s *v3.State, d *v3.Decision) { c.statusWith(s, d, c.refusals()) }
+
+func (c *control) statusWith(s *v3.State, d *v3.Decision, refused map[string]refusal) {
+	showRefusals(d, refused)
 	if s.FixesUnattended(d.Pull.Repo) {
 		d.AutofixHost = c.host
 	} else if d.Action == "fix" && d.AutofixBlocked == "" {
@@ -132,12 +146,10 @@ func (c *control) dispatchStatus(s *v3.State, d *v3.Decision) {
 
 // showRefusals marks reviewers this writer could not ask, and blocks a
 // round whose required reviewer has been refused for refusalPatience.
-func (c *control) showRefusals(d *v3.Decision) {
-	c.refusedMu.Lock()
-	defer c.refusedMu.Unlock()
+func showRefusals(d *v3.Decision, all map[string]refusal) {
 	for i := range d.Reviewers {
 		r := &d.Reviewers[i]
-		refused, ok := c.refused[r.Name]
+		refused, ok := all[r.Name]
 		if !ok || r.Status != "ready" {
 			continue
 		}
@@ -280,6 +292,7 @@ func (c *control) policy(p v3.Policy) error {
 // Public read endpoints are explicitly registered. Only the local socket
 // exposes handoffs, rule edits, raw event input or long-lived waits.
 func (c *control) reads(mux *http.ServeMux) {
+	c.boardRoutes(mux)
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			view := overview(s, now)
@@ -515,18 +528,33 @@ func (c *control) readJSON(w http.ResponseWriter, fn func(*v3.State, time.Time) 
 		}
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		fail(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(append(raw, '\n'))
 }
 
+// codeHeader tells a page what it can do about a refusal. A person at the
+// command line reads the sentence.
+const codeHeader = "X-CRQ-Code"
+
+var errUnknown = errors.New("crq does not know this pull request")
+
+func fail(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, errUnknown) {
+		status = http.StatusNotFound
+		w.Header().Set(codeHeader, "unknown")
+	}
+	http.Error(w, err.Error(), status)
+}
+
 func ack(w http.ResponseWriter, err error) { respond(w, map[string]bool{"accepted": err == nil}, err) }
 
 func respond(w http.ResponseWriter, value any, err error) {
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		fail(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -572,3 +572,11 @@ func TestPublishedReportOmitsLocalCommentsAndRulings(t *testing.T) {
 		t.Fatalf("published a local diagnostic or lost open work: %v %s", err, p.Body)
 	}
 }
+
+func TestFindingsShowNoLocalPath(t *testing.T) {
+	for path, want := range map[string]string{"web/app.ts": "web/app.ts", "/home/me/secret/app.ts": "", `C:\work\app.ts`: "", "C:/work/app.ts": "", "../other/app.ts": "", "": ""} {
+		if got := inRepository(path); got != want {
+			t.Errorf("%q became %q", path, got)
+		}
+	}
+}

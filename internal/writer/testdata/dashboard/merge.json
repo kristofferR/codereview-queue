@@ -1,0 +1,19 @@
+{
+  "results": [
+    {
+      "key": "example/app#103",
+      "result": "merged",
+      "text": "Merged with squash."
+    },
+    {
+      "key": "example/app#108",
+      "result": "refused",
+      "text": "Waits for build on GitHub."
+    },
+    {
+      "key": "example/site#12",
+      "result": "accepted",
+      "text": "GitHub is merging it."
+    }
+  ]
+}

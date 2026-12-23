@@ -54,6 +54,10 @@ type Pull struct {
 	Merge           string   `json:"merge,omitempty"` // ready, wait, fix or blocked
 	Reason          string   `json:"reason,omitempty"`
 	Checks          []Check  `json:"checks,omitempty"`
+	// Opened and Size only describe it. No decision depends on them, and a
+	// change in them alone is not recorded.
+	Opened time.Time `json:"opened,omitzero"`
+	Size   *Size     `json:"size,omitempty"` // nil when GitHub did not say
 	// Nil means unavailable. A complete, empty diff survives replay as [].
 	ChangedPaths []string `json:"changed_paths,omitzero"`
 	// Explicit thread states only. A missing thread never proves resolution.
@@ -70,6 +74,12 @@ type Pull struct {
 	// Summary comments that were read in full on this head. A finding that
 	// one of them no longer lists was closed by the bot or got a thread.
 	Summaries []int64 `json:"summaries,omitempty"`
+}
+
+type Size struct {
+	Additions int `json:"additions"`
+	Deletions int `json:"deletions"`
+	Files     int `json:"files"`
 }
 
 type Witness struct {
@@ -430,6 +440,9 @@ type Job struct {
 	modelFindings map[findingKey]uint64
 }
 
+// HeldAt is when the current hold was set.
+func (j *Job) HeldAt() time.Time { return j.heldAt }
+
 // HasSnapshot distinguishes previously watched jobs from manual inputs.
 func (j *Job) HasSnapshot() bool { return j.observedHead != "" }
 
@@ -471,9 +484,13 @@ func (j *Job) recorded(r Review) bool {
 func (s *State) Observation(p Pull, reviews []Review) (Event, bool) {
 	j := s.Jobs[p.Key()]
 	e := Event{Pull: &p, Version: JournalVersion}
+	same := p
+	if j != nil {
+		same.Opened, same.Size = j.Pull.Opened, j.Pull.Size
+	}
 	sameEvidence := j != nil && !j.Unverified && p.Head == j.Pull.Head && reflect.DeepEqual(p.Threads, j.Pull.Threads) &&
 		reflect.DeepEqual(p.Prior, j.Pull.Prior) && reflect.DeepEqual(reviews, j.observed)
-	if sameEvidence && reflect.DeepEqual(p, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
+	if sameEvidence && reflect.DeepEqual(same, j.Pull) && !j.Rounds[p.Head].carriedOnly(p) {
 		return Event{}, false
 	}
 	if !sameEvidence || len(p.PriorResolutions) > 0 || len(p.PriorSummaries) > 0 || len(p.Summaries) > 0 || s.live() {
@@ -882,6 +899,9 @@ func (s *State) Check(e Event) error {
 		}
 		if p.ChangedPaths != nil && (e.Version < 14 || !ValidChangedPaths(p.ChangedPaths)) {
 			return fmt.Errorf("expected a complete changed file list at journal version 14 or later")
+		}
+		if (!p.Opened.IsZero() || p.Size != nil) && e.Version < 23 {
+			return fmt.Errorf("an opening time and a size need journal version 23 or later")
 		}
 		if p.Merged && (e.Version < 21 || !p.Closed) {
 			return fmt.Errorf("a merged pull request is closed and needs journal version 21 or later")

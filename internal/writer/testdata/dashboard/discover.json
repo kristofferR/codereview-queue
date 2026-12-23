@@ -1,0 +1,15 @@
+{
+  "repositories": [
+    {
+      "repo": "example/new",
+      "private": false,
+      "archived": false,
+      "fork": false,
+      "open": 2,
+      "pushed": "2026-12-22T18:00:00Z",
+      "language": "Go",
+      "state": "new"
+    }
+  ],
+  "truncated": false
+}

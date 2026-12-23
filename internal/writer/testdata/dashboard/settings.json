@@ -1,0 +1,163 @@
+{
+  "now": "2026-12-23T00:04:00Z",
+  "revision": 41020,
+  "everywhere": {
+    "reviewers": {
+      "codex": {
+        "mode": "required"
+      },
+      "coderabbit": {
+        "mode": "optional"
+      }
+    },
+    "deadline": "12h0m0s",
+    "options": {
+      "autofix": false,
+      "merge": "",
+      "keep_requests": false,
+      "commands": true,
+      "auto_report": false,
+      "auto_cleanup": false
+    }
+  },
+  "repositories": [
+    {
+      "repo": "example/app",
+      "open": 9,
+      "waiting": 3,
+      "own": {
+        "reviewers": {
+          "coderabbit": {
+            "mode": "required"
+          },
+          "greptile": {
+            "mode": "required"
+          }
+        },
+        "only": false,
+        "deadline": "3h0m0s",
+        "on_timeout": "skip",
+        "options": {
+          "merge": "squash"
+        }
+      },
+      "result": {
+        "reviewers": [
+          {
+            "name": "codex",
+            "title": "Codex",
+            "mode": "required",
+            "rule": "reviewers"
+          },
+          {
+            "name": "coderabbit",
+            "title": "CodeRabbit",
+            "mode": "required",
+            "rule": "reviewers-example-app"
+          }
+        ],
+        "deadline": "3h0m0s",
+        "on_timeout": "skip",
+        "options": {
+          "autofix": false,
+          "merge": "squash",
+          "keep_requests": false,
+          "commands": true,
+          "auto_report": false,
+          "auto_cleanup": false
+        }
+      },
+      "other_rules": [
+        "docs-only"
+      ],
+      "read": {
+        "at": "2026-12-23T00:01:07Z",
+        "archived": false
+      },
+      "suggestions": [
+        "codzee"
+      ]
+    }
+  ],
+  "owners": [
+    {
+      "repo": "example/*",
+      "own": {
+        "options": {}
+      },
+      "repositories": 34
+    }
+  ],
+  "removed": [
+    {
+      "repo": "example/old",
+      "reason": "archived"
+    }
+  ],
+  "filters": {
+    "skip_authors": [
+      "dependabot[bot]"
+    ],
+    "skip_labels": [],
+    "skip_marker": "<!-- crq:skip-autoreview -->"
+  },
+  "rules": [
+    {
+      "rule": {
+        "id": "docs-only",
+        "scope": {
+          "repo": "example/app",
+          "label": "docs"
+        },
+        "reviewers": {
+          "coderabbit": {
+            "mode": "off"
+          }
+        }
+      },
+      "open": 1
+    }
+  ],
+  "reviewers": [
+    {
+      "name": "coderabbit",
+      "title": "CodeRabbit",
+      "login": "coderabbitai[bot]",
+      "asked_by": "comment",
+      "command": "@coderabbitai review",
+      "slots": 1,
+      "interval": "1m30s",
+      "cleanup": "keep",
+      "state": "limited",
+      "until": "2026-12-23T00:19:00Z",
+      "usual": {
+        "median_seconds": 360,
+        "slow_seconds": 720,
+        "samples": 41
+      },
+      "required_in": 6,
+      "optional_in": 24,
+      "last_answer": {
+        "at": "2026-12-22T23:31:00Z",
+        "key": "example/site#44"
+      },
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ],
+      "about": {
+        "pitch": "…",
+        "cost": "Free for public repositories …",
+        "suited_to": "…",
+        "checked": "2026-12-01",
+        "site": "https://coderabbit.ai",
+        "docs": "https://docs.coderabbit.ai",
+        "setup": [
+          "Install the GitHub app …"
+        ]
+      }
+    }
+  ]
+}

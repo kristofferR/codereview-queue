@@ -3,9 +3,10 @@
 <p align="center"><b>Gets every pull request reviewed by your review bots, and tells your agents what to do next.</b></p>
 
 <p align="center">
-  <a href="docs/screenshots/dashboard/overview-busy.png">
-    <img src="docs/screenshots/dashboard/overview-busy.png" alt="The crq dashboard with every open pull request" width="1100">
-  </a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/queue-dark.png">
+    <img src="docs/screenshots/queue.png" alt="The crq dashboard, sorted by who has to act next on each pull request" width="1100">
+  </picture>
 </p>
 
 crq asks CodeRabbit, Codex, Cursor Bugbot, Macroscope, Greptile and other bots for reviews, one
@@ -88,6 +89,20 @@ crq prioritize you/project 15                              # or put it first
 
 Changes take effect at once. [Settings](docs/v3-settings.md) explains rules, deadlines, prices,
 filters and accounts that run out of credits.
+
+## The dashboard
+
+`crq serve` shows it at <http://127.0.0.1:7777>. It starts with what needs a person: pull requests
+to merge, problems that no agent is working on, and questions only you can answer. From there you
+merge, pause, ask a reviewer again or go on without one.
+
+<p align="center">
+  <img src="docs/screenshots/repositories.png" alt="Every repository in one table, with the reviewers and options that are different there" width="49%">
+  <img src="docs/screenshots/reviewers.png" alt="A timetable with the last hour of every reviewer and what comes next" width="49%">
+</p>
+
+Settings are one table. The first row is for every repository, and a filled cell is an exception.
+Before you save, it says how many pull requests a change will affect.
 
 ## More machines
 

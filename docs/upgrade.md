@@ -9,6 +9,9 @@ The move takes over your repositories and who reviews them, holds, review
 history, unanswered requests, cooldowns, reviewer accounts that are out and
 open claims. It never changes the 2.x state, so you can go back.
 
+The dashboard is new and sorts by who has to act next. Saved links to
+`#/bots`, `#/setup` and `#/settings` lead to the new pages.
+
 ## Before you start
 
 You need 2.2.0, because the migration only reads the state that version writes.

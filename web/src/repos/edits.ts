@@ -160,8 +160,10 @@ export function useWrite(done: string, after?: () => void) {
   const { data: settings } = useSuspenseQuery(queries.settings());
   return useMutation({
     mutationFn: (list: Change[]) => saveChanges(Math.max(settings.revision, store.revision), list),
-    onSuccess: ({ revision, say }) => {
-      keep({ revision: Math.max(revision, store.revision) });
+    // What this changed is only on the page once it is read. Until then the
+    // server refuses what is written on the older revision, as it should: a
+    // setting of a repository that was just removed would add it again.
+    onSuccess: ({ say }) => {
       say(done);
       after?.();
     },

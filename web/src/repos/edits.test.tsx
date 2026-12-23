@@ -217,6 +217,14 @@ it("writes on the newest revision it knows, also right after a failed read", asy
   act(() => remove([{ repo: { repo: "o/app", removed: true, reason: "old" } }]));
   await waitFor(() => expect(paths).toHaveLength(2));
   expect(paths[1]).toContain("revision=2");
+  // The page still shows the repository, so nothing may be saved on top of that.
+  await act(async () => finish());
+  await screen.findByText(/^Gone\. The page could not/);
+  expect(now.revision).toBe(2);
+  report(false);
+  act(() => now.save());
+  await waitFor(() => expect(paths).toHaveLength(3));
+  expect(paths[2]).toContain("revision=2");
   reads = true;
   await act(async () => finish());
 });

@@ -37,7 +37,7 @@ func TestFixerFleetAllowlist(t *testing.T) {
 		t.Fatal("scope, model or publication default changed", fleet)
 	}
 	st := fleet.status
-	if len(st.Models) != 2 || st.Models[0].Title != "GPT-6.2-Sol" || len(st.Models[0].Efforts) != 2 || st.MaxAttempts != 3 || !st.Logs || st.Entries[0] != (fixerEntry{Repo: "o/r", Provider: "fixture", Model: "test"}) ||
+	if len(st.Models) != 2 || st.Models[0].Title != "GPT-6.2-Sol" || len(st.Models[0].Efforts) != 2 || st.MaxAttempts != 3 || !st.Logs || st.Entries[0] != (fixerEntry{Repo: "o/r", Provider: "fixture", Model: "test", Effort: "high"}) ||
 		st.allows("o/r", v3.Fixes{Model: "gpt-6.2-sol", Effort: "high"}) != nil || st.allows("o/r", v3.Fixes{Effort: "low"}) == nil {
 		t.Fatalf("what may be chosen changed: %+v", st)
 	}

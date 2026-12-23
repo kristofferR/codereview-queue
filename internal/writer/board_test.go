@@ -268,6 +268,15 @@ func TestBoard(t *testing.T) {
 	example(t, "timeline.json", c.board(q.s, q.at).timeline(time.Hour, 45*time.Minute))
 	example(t, "activity.json", activityOf(q.s, func(v3.Activity) bool { return true }, 0, 25))
 
+	// And what its fixer allows, though none runs yet.
+	c.dir = t.TempDir()
+	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10, Logs: true,
+		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
+			{Name: "gpt-6.2-luna", Title: "GPT-6.2 Luna", Provider: "codex", Efforts: []string{"low", "medium"}}},
+		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna", Effort: "medium", Publish: true}}}
+	if err := allowed.write(c.dir); err != nil {
+		t.Fatal(err)
+	}
 	example(t, "settings.json", c.settingsView(q.s, q.at))
 	preview, err := c.preview(q.s, q.at, new(q.s.SettingsRevision()), []settingsChange{
 		{Reviewers: &reviewerList{Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}, "coderabbit": {Mode: "off"}, "cubic": {Mode: "required"}}}},
@@ -282,14 +291,6 @@ func TestBoard(t *testing.T) {
 	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: v3.Options{Autofix: new(true), FixAttempts: new(12)}}})
 	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/site", Options: v3.Options{Autofix: new(true), Merge: new("squash")}}})
 	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "studio", Runner: "t3"}})
-	c.dir = t.TempDir()
-	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10, Logs: true,
-		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
-			{Name: "gpt-6.2-luna", Title: "GPT-6.2 Luna", Provider: "codex", Efforts: []string{"low", "medium"}}},
-		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna", Publish: true}}}
-	if err := allowed.write(c.dir); err != nil {
-		t.Fatal(err)
-	}
 	lock, err := lockFixer(fleetLock(c.dir))
 	if err != nil {
 		t.Fatal(err)

@@ -2,6 +2,7 @@ package writer
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -460,21 +461,62 @@ func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
 	for _, in := range []repoPatch{
 		{Repo: "example/app", Options: v3.Options{FixModel: new("sol"), FixEffort: new("high"), FixAttempts: new(9), FixFrom: new("major")}},
 		{Repo: "example/site", Options: v3.Options{FixEffort: new("high")}},
-		{Repo: "*", Options: v3.Options{FixModel: new("both"), FixEffort: new("high")}},
-		{Repo: "*", Options: v3.Options{FixModel: new("sol")}},
 	} {
 		if err := try(in); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// A wider choice must not break a place that has fixes on and fits now.
+	refused(repoPatch{Repo: "*", Options: v3.Options{FixModel: new("both"), FixEffort: new("high")}}, "example/tool would use the model both with the effort high: the fixer on studio does not allow the effort high with this model. It allows low")
+	refused(repoPatch{Repo: "*", Options: v3.Options{FixModel: new("sol")}}, "example/site would use the model sol with the effort high: the fixer on studio does not allow the model sol here. It allows opus, both")
+	refused(repoPatch{Repo: "other/app", Options: v3.Options{FixModel: new("sol")}}, "no entry in /etc/fixer.json covers other/app")
+	for _, in := range []repoPatch{{Repo: "example/site", Options: v3.Options{FixModel: new("opus")}}, {Repo: "*", Options: v3.Options{FixModel: new("sol")}}} {
+		if err := try(in); err != nil {
+			t.Fatal(err)
+		}
+	}
 	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("luna")}}, "the effort high") // which it still has
+	// In one save with giving that up it fits, in any order, and the preview agrees.
+	luna, noEffort := settingsChange{Repo: &repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("luna")}}}, settingsChange{Repo: &repoPatch{Repo: "example/app", Inherit: []string{"fix_effort"}}}
+	high, sol := settingsChange{Repo: &repoPatch{Repo: "example/app", Options: v3.Options{FixEffort: new("high")}}}, settingsChange{Repo: &repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("sol")}}}
+	for _, tc := range []struct {
+		list []settingsChange
+		fits bool
+	}{{[]settingsChange{luna, noEffort}, true}, {[]settingsChange{noEffort, luna}, true}, {[]settingsChange{luna, noEffort, high}, false}, {[]settingsChange{luna, noEffort, high, sol}, true}} {
+		if e, err := c.changes(q.s, q.at, nil, tc.list); (err == nil) != tc.fits {
+			t.Fatalf("%d changes, %v, %v", len(tc.list), e.Batch, err)
+		}
+		if _, err := c.preview(q.s, q.at, nil, tc.list); (err == nil) != tc.fits {
+			t.Fatalf("preview of %d changes: %v", len(tc.list), err)
+		}
+	}
+	// But not where a wider effort comes back that this model does not have.
+	wide := settingsChange{Repo: &repoPatch{Repo: "example/*", Options: v3.Options{FixEffort: new("high")}}}
+	for _, list := range [][]settingsChange{{wide, luna, noEffort}, {luna, noEffort, wide}} {
+		if _, err := c.preview(q.s, q.at, nil, list); err == nil || !strings.HasPrefix(err.Error(), "example/app would use the model luna with the effort high: ") {
+			t.Fatal(err)
+		}
+	}
+	// Nor can a removed owner leave behind what it could not have.
+	if _, err := c.changes(q.s, q.at, nil, []settingsChange{{Repo: &repoPatch{Repo: "example/*", Options: v3.Options{FixAttempts: new(10)}}}, {Repo: &repoPatch{Repo: "example/*", Removed: true, Reason: "gone"}}}); err == nil ||
+		!strings.Contains(err.Error(), " would get 10 tries: the fixer on studio allows at most 9 tries") {
+		t.Fatal(err)
+	}
 	if r, _ := q.s.RepoSettings("example/app"); r.Fixes != (v3.Fixes{Model: "sol", Effort: "high", Attempts: 9, From: "major"}) {
 		t.Fatalf("%+v", r.Fixes)
 	}
 	if err := try(repoPatch{Repo: "other/app", Options: v3.Options{Autofix: new(true)}}); err != nil {
 		t.Fatal(err)
 	}
+	rows := map[string]*fixerChoice{}
+	for _, r := range c.settingsView(q.s, q.at).Repositories {
+		rows[r.Repo] = r.Fixer
+	}
+	if app, site := rows["example/app"], rows["example/site"]; !slices.Equal(app.Models, []string{"sol", "luna", "both"}) || app.Model != "luna" || !slices.Equal(site.Models, []string{"opus", "both"}) || rows["other/app"] != nil {
+		t.Fatal(app, site, rows["other/app"])
+	}
 	// Its owner allows less from now on.
+	allowed.Models = slices.DeleteFunc(allowed.Models, func(m fixerModel) bool { return m.Name == "opus" })
 	if allowed.MaxAttempts = 6; allowed.write(c.dir) != nil {
 		t.Fatal("not written")
 	}
@@ -482,10 +524,63 @@ func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
 	for _, p := range c.fixerStatus().problems(q.s) {
 		got = append(got, p.Repo+": "+p.Text)
 	}
+	for owner, want := range map[string]*fixerChoice{"example/*": {[]string{"sol", "luna", "both"}, "luna", ""}, "other/*": nil} {
+		if got := allowed.choice(owner); !sameJSON(got, want) {
+			t.Fatal(owner, got)
+		}
+	}
+	// The file changed, and what it does not allow any more came before that. None
+	// of these makes it worse.
+	list := func(in ...repoPatch) (out []settingsChange) {
+		for _, p := range in {
+			out = append(out, settingsChange{Repo: &p})
+		}
+		return out
+	}
+	app9 := repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("sol"), FixAttempts: new(9)}}
+	for _, tc := range []struct {
+		name  string
+		setup []repoPatch // before the file changed
+		list  []settingsChange
+		err   string
+	}{
+		{"an owner goes, and leaves what applied", []repoPatch{{Repo: "example/*", Options: v3.Options{FixAttempts: new(9)}}, {Repo: "example/tool", Inherit: []string{"fix_attempts"}}}, list(repoPatch{Repo: "example/*", Removed: true, Reason: "gone"}), ""},
+		{"an effort goes back to the default", []repoPatch{{Repo: "example/site", Options: v3.Options{FixModel: new("opus"), FixEffort: new("high")}}}, list(repoPatch{Repo: "example/site", Options: v3.Options{FixEffort: new("")}}), ""},
+		{"tries that fit are given up for ones that do not", []repoPatch{{Repo: "*", Options: v3.Options{FixAttempts: new(9)}}, {Repo: "example/tool", Options: v3.Options{Autofix: new(false), FixAttempts: new(4)}}}, list(repoPatch{Repo: "example/tool", Inherit: []string{"fix_attempts"}}), "example/tool would get 9 tries"},
+		{"a repository comes back with what it had", []repoPatch{app9, {Repo: "example/app", Removed: true, Reason: "gone"}}, list(app9), "example/app would get 9 tries"},
+	} {
+		s, wide := q.s, allowed
+		wide.MaxAttempts, wide.Models = 9, append(slices.Clone(wide.Models), fixerModel{Name: "opus", Provider: "claude", Efforts: []string{"high"}})
+		for _, in := range tc.setup {
+			if wide.write(c.dir) != nil {
+				t.Fatal("not written")
+			}
+			e, err := c.changes(s, q.at, nil, list(in))
+			if errors.Is(err, errUnchanged) {
+				continue
+			}
+			if e.At = q.at; err == nil {
+				s, err = s.Try(e)
+			}
+			if err != nil {
+				t.Fatal(tc.name, err)
+			}
+		}
+		if allowed.write(c.dir) != nil {
+			t.Fatal("not written")
+		}
+		if _, err := c.changes(s, q.at, nil, tc.list); (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	// What was chosen before is in the way of nothing else.
+	if err := try(repoPatch{Repo: "example/site", Options: v3.Options{FixAttempts: new(4)}}); err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"example/app: It is set to 9 tries, and /etc/fixer.json allows 6.",
 		"example/site: A fix stays on this machine, because its entry in /etc/fixer.json does not publish. Somebody has to push it.",
-		"example/site: Nothing is fixed here: the fixer on studio does not allow the model sol here. It allows opus, both.",
+		"example/site: Nothing is fixed here: the fixer on studio does not allow the model opus here. It allows both.",
 		"other/app: Automatic fixes are on, but no entry in /etc/fixer.json covers it. Add one there for other/app, or for *.",
 	}
 	if !slices.Equal(got, want) {

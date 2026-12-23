@@ -31,6 +31,11 @@ install_binary() {
 # a journal, so an installation that has one moves it over once.
 finish() {
   install_skill
+  # Whoever chose the directory knows where it is.
+  case "${CRQ_BIN_DIR:+:$BIN_DIR}:$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) say "NOTE: $BIN_DIR is not on your PATH; add: export PATH=\"$BIN_DIR:\$PATH\"" ;;
+  esac
   # Before 3.0.0 is out, the newest release is still 2.x.
   case "$("$BIN_DIR/$NAME" version 2>/dev/null)" in
     "crq 2."*)
@@ -184,8 +189,3 @@ say "building crq"
 install_binary "$tmp/crq" "$BIN_DIR/$NAME"
 say "installed to $BIN_DIR/$NAME"
 finish
-
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *) say "NOTE: $BIN_DIR is not on your PATH; add: export PATH=\"$BIN_DIR:\$PATH\"" ;;
-esac

@@ -33,11 +33,14 @@ On a machine that is always on, Linux or macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kristofferR/codereview-queue/main/install.sh | bash
-gh auth login                       # or put GH_TOKEN in ~/.config/crq/env
-crq serve install                   # runs it as a service, http://127.0.0.1:7777
-crq repos add you/project           # or 'you/*' for all of them
+gh auth login
+crq serve install
+crq repos add you/project
 crq reviewers set '*' --must-answer codex --optional coderabbit
 ```
+
+`crq serve install` runs it as a service, with the dashboard on http://127.0.0.1:7777. `'you/*'` adds
+all your repositories, and `GH_TOKEN` in `~/.config/crq/env` works instead of `gh auth login`.
 
 Then, in the checkout of a pull request:
 

@@ -3,39 +3,40 @@ package dashboard
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 )
 
-func TestDashboardServesOnlyReadOnlyAssets(t *testing.T) {
-	handler := Handler()
-	for _, tc := range []struct {
-		method, path string
-		status       int
-		mediaType    string
-	}{
-		{"GET", "/", http.StatusOK, "text/html"},
-		{"GET", "/style.css", http.StatusOK, "text/css"},
-		{"GET", "/app.js", http.StatusOK, "javascript"},
-		{"GET", "/api/overview", http.StatusNotFound, ""},
-		{"GET", "/dashboard.go", http.StatusNotFound, ""},
-		{"POST", "/", http.StatusMethodNotAllowed, ""},
-	} {
-		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
-			if w.Code != tc.status {
-				t.Fatalf("status %d, want %d", w.Code, tc.status)
-			}
-			if tc.status != http.StatusOK {
-				return
-			}
-			if media := w.Header().Get("Content-Type"); !strings.Contains(media, tc.mediaType) || w.Body.Len() == 0 {
-				t.Fatalf("expected %s asset, got %q with %d bytes", tc.mediaType, media, w.Body.Len())
-			}
-			if policy := w.Header().Get("Content-Security-Policy"); !strings.Contains(policy, "default-src 'self'") {
-				t.Errorf("missing same-origin policy: %q", policy)
-			}
-		})
+// The page has to find every file it names, also in a clean checkout.
+func TestServesTheBuiltPages(t *testing.T) {
+	get := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		Handler().ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+	page := get("GET", "/")
+	if page.Code != http.StatusOK || page.Header().Get("Cache-Control") != "no-cache" ||
+		!strings.Contains(page.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("%d %v", page.Code, page.Header())
+	}
+	files := regexp.MustCompile(`(?:src|href)="(/[^"]+)"`).FindAllStringSubmatch(page.Body.String(), -1)
+	if len(files) < 3 {
+		t.Fatalf("names only %v", files)
+	}
+	for _, file := range files {
+		w := get("GET", file[1])
+		kept := strings.Contains(w.Header().Get("Cache-Control"), "immutable")
+		if w.Code != http.StatusOK || kept != strings.HasPrefix(file[1], "/assets/") {
+			t.Errorf("%s: %d, %q", file[1], w.Code, w.Header().Get("Cache-Control"))
+		}
+	}
+	for path, want := range map[string]int{"/api/overview": 404, "/dashboard.go": 404, "/assets/gone.js": 404} {
+		if w := get("GET", path); w.Code != want || strings.Contains(w.Header().Get("Cache-Control"), "immutable") {
+			t.Errorf("%s: %d", path, w.Code)
+		}
+	}
+	if w := get("POST", "/"); w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST: %d", w.Code)
 	}
 }

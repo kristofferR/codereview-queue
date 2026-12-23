@@ -1,11 +1,12 @@
-# The dashboard's built SPA is the ONE dist that is committed: internal/serve
+# The dashboard's built SPA is the ONE dist that is committed:
+# internal/v3/dashboard
 # embeds it with go:embed, so a clean checkout cannot compile without it. Every
 # other dist is build output.
 /dist/
 web/dist/
 # Explicit, because a global gitignore's blanket "dist/" also matches this one
 # and git will not descend into an excluded directory to re-include its files.
-!internal/serve/dist/
+!internal/v3/dashboard/dist/
 web/node_modules/
 *.log
 .DS_Store

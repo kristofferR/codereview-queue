@@ -7,7 +7,7 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!../internal/serve/dist"]
+    "includes": ["**", "!../internal/v3/dashboard/dist"]
   },
   "formatter": {
     "enabled": true,
@@ -20,6 +20,14 @@
       "preset": "recommended",
       "complexity": {
         "noImportantStyles": "off"
+      },
+      "a11y": {
+        "noLabelWithoutControl": {
+          "level": "error",
+          "options": {
+            "inputComponents": ["Input", "Select", "Area"]
+          }
+        }
       }
     }
   },

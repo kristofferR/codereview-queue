@@ -46,10 +46,11 @@ Go enforces the direction: `dialect` and `gh` know nothing of each other,
   retries and rate limits.
 - `internal/gateway`: lets others use this process's GitHub access and, with the
   token, its writer.
-- `web` and `internal/serve`: the dashboard, a React app that is built into
-  `internal/serve/dist` and committed there (`cd web && bun run build`), and
-  what its pages need from the server. `internal/state` holds the 2.x types it
-  still reads. All three move to the journal before 3.0.
+- `web`: the dashboard, a React app. It is built into
+  `internal/v3/dashboard/dist` and committed there (`cd web && bun run build`),
+  and `internal/writer/board.go` answers what its pages ask, as written in
+  `docs/v3-dashboard-api.md`. `CRQ_EXAMPLES=../internal/writer/testdata/dashboard
+  bun run dev` shows the pages without a crq.
 - `internal/config`, `preflight`, `service`: this machine's settings, the
   CodeRabbit CLI, and running as a service.
 
@@ -92,4 +93,4 @@ A new command: `cmd/crq/help.go` lists it, `writer.Command` runs it.
 ## Checks
 
 `go test ./...`, `go vet ./...` and `tests/test_cli.sh`. The writer's tests are
-the slow ones.
+the slow ones. In `web`: `bun run ci`, which also builds the pages again.

@@ -1,154 +1,109 @@
+import { useQueryErrorResetBoundary } from "@tanstack/react-query";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
-import { Activity, Bot, Boxes, Gauge, Settings, Wrench } from "lucide-react";
-import { DashboardProvider } from "./DashboardProvider";
-import { useDashboard } from "./DashboardState";
-import { ago, useNow } from "./time";
+import clsx from "clsx";
+import { Suspense, useEffect, useEffectEvent } from "react";
+import { ApiError } from "./api/client";
+import { connect, useLive } from "./api/live";
+import { Button, Mute, Page, Title } from "./ui/parts";
+import { Toasts } from "./ui/toast";
 
 const NAV = [
-  { label: "Overview", to: "/", icon: Gauge },
-  { label: "Repos", to: "/repos", icon: Boxes },
-  { label: "Bots", to: "/bots", icon: Bot },
-  { label: "Setup", to: "/setup", icon: Wrench },
-  { label: "Settings", to: "/settings", icon: Settings },
+  ["/", "Queue"],
+  ["/repos", "Repositories"],
+  ["/reviewers", "Reviewers"],
+  ["/activity", "Activity"],
+  ["/system", "System"],
 ] as const;
 
 export function App() {
+  useEffect(connect, []);
+  const live = useLive();
+  const path = useRouterState({ select: (state) => state.location.pathname });
+  const current = path.startsWith("/pr/") ? "/" : path;
   return (
-    <DashboardProvider>
-      <DashboardShell />
-    </DashboardProvider>
-  );
-}
-
-function DashboardShell() {
-  const { snapshot, live } = useDashboard();
-  const now = useNow(5000);
-  const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const activePath = pathname.startsWith("/pr/") ? "/" : pathname;
-
-  return (
-    <div className="min-h-screen">
-      <header className="sticky top-0 z-40 border-b border-white/10 bg-ink text-white shadow-[0_8px_24px_rgb(14_24_36/0.16)]">
-        <div className="mx-auto flex max-w-[1600px] flex-wrap items-center gap-x-5 gap-y-2 px-4 py-2.5 sm:px-6">
-          <Link
-            to="/"
-            className="group flex items-center gap-3"
-            aria-label="Code Review Queue overview"
-          >
-            <span className="rounded-[5px] bg-[#B9F4D2] px-1.5 py-0.5 font-mono text-[13px] font-semibold tracking-[-0.03em] text-[#10251A] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.3)]">
-              crq
-            </span>
-            <span className="flex flex-col leading-none">
-              <span className="text-[14.5px] font-[650] tracking-[-0.015em]">
-                Code Review Queue
-              </span>
-              <span className="mt-1 font-mono text-[9px] tracking-[0.14em] text-white/45 uppercase">
-                fleet control
-              </span>
-            </span>
-          </Link>
-
-          <nav
-            aria-label="Dashboard"
-            className="order-3 flex w-full gap-1 overflow-x-auto sm:order-none sm:w-auto"
-          >
-            {NAV.map(({ icon: Icon, label, to }) => {
-              const active = activePath === to;
-              return (
-                <Link
-                  key={to}
-                  to={to}
-                  aria-current={active ? "page" : undefined}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium ${
-                    active
-                      ? "bg-white text-ink shadow-sm"
-                      : "text-white/65 hover:bg-white/8 hover:text-white"
-                  }`}
-                >
-                  <Icon aria-hidden className="size-3.5" strokeWidth={1.8} />
-                  {label}
-                </Link>
-              );
-            })}
-          </nav>
-
-          <span
-            title={
-              live.status === "live"
-                ? `Live, revision ${snapshot?.overview.rev ?? "unknown"}`
-                : live.status === "connecting"
-                  ? "Connecting to the dashboard server"
-                  : `${live.error ?? "Reconnecting"}; last state ${ago(snapshot?.overview.wrote_at, now)}`
-            }
-            className={`ml-auto flex items-center gap-2 rounded-full border px-2.5 py-1 font-mono text-[10.5px] ${
-              live.status === "live"
-                ? "border-[#68D99B]/30 bg-[#68D99B]/10 text-[#A7EDC5]"
-                : "border-white/15 bg-white/5 text-white/60"
-            }`}
-          >
-            <span
-              className={`size-2 rounded-full ${
-                live.status === "live"
-                  ? "bg-[#68D99B] shadow-[0_0_0_3px_rgb(104_217_155/0.12)]"
-                  : live.status === "connecting"
-                    ? "animate-pulse bg-white/35"
-                    : "bg-[#F3B66A]"
-              }`}
-            />
-            {live.status === "live" ? (
-              <>LIVE · REV {snapshot?.overview.rev ?? "—"}</>
-            ) : live.status === "connecting" ? (
-              "CONNECTING…"
-            ) : (
-              <>STALE · {ago(snapshot?.overview.wrote_at, now)}</>
-            )}
-          </span>
-        </div>
-      </header>
-
-      {live.status === "reconnecting" && snapshot && (
-        <div
-          role="status"
-          className="border-b border-warn-edge bg-warn-bg px-4 py-2 text-[12.5px] text-warn sm:px-6"
+    <>
+      <header className="sticky top-0 z-40 flex min-h-[54px] items-center gap-2.5 border-b border-line bg-panel px-3.5 sm:gap-4.5 sm:px-6">
+        <Link to="/" className="text-lg font-extrabold tracking-[-0.02em]">
+          crq
+        </Link>
+        <nav
+          aria-label="Main"
+          className="flex flex-1 gap-0.5 overflow-x-auto [scrollbar-width:none]"
         >
-          {live.error
-            ? `${live.error}.`
-            : snapshot.stale
-              ? `The shared state ref is unavailable: ${snapshot.stale.error}.`
-              : "Lost the connection to crq serve."}{" "}
-          This is the last state loaded; actions are disabled until it becomes current again.
-        </div>
+          {NAV.map(([to, label]) => (
+            <Link
+              key={to}
+              to={to}
+              aria-current={current === to ? "page" : undefined}
+              className={clsx(
+                "rounded px-3 py-2 whitespace-nowrap",
+                current === to ? "bg-sunk font-semibold" : "text-mute hover:text-ink",
+              )}
+            >
+              {label}
+            </Link>
+          ))}
+        </nav>
+        <span className="flex items-center gap-1.5 text-sm text-mute max-sm:hidden" role="status">
+          <i
+            aria-hidden
+            className={clsx(
+              "size-2 rounded-full",
+              live === "live" ? "bg-ok" : live === "lost" ? "bg-bad" : "bg-parked",
+            )}
+          />
+          {live === "live" ? "Live" : live === "lost" ? "Not connected" : "Connecting"}
+        </span>
+      </header>
+      {live === "lost" && (
+        <p role="alert" className="border-b border-line bg-sunk px-3.5 py-2.5 sm:px-6">
+          <b>crq does not answer.</b> This is what it last said. It connects again by itself.
+        </p>
       )}
-
-      <div inert={live.status === "live" ? undefined : true}>
+      <Suspense
+        fallback={
+          <Page>
+            <Mute>Loading.</Mute>
+          </Page>
+        }
+      >
         <Outlet />
-      </div>
-    </div>
+      </Suspense>
+      <Toasts />
+    </>
   );
 }
 
-export function RouteError({ error }: { error: Error }) {
+export function Failed({ error, reset }: { error: Error; reset: () => void }) {
+  // crq is away, or restarting. It is worth trying again without a click.
+  const away = error instanceof ApiError && (error.status === 0 || error.status >= 500);
+  const queries = useQueryErrorResetBoundary();
+  const retry = () => {
+    queries.reset();
+    reset();
+  };
+  const again = useEffectEvent(retry);
+  useEffect(() => {
+    if (!away) return;
+    const timer = setInterval(() => again(), 10_000);
+    return () => clearInterval(timer);
+  }, [away]);
   return (
-    <main className="mx-auto max-w-[900px] px-6 py-16">
-      <div className="rounded-xl border border-bad-edge bg-bad-bg p-5 text-bad">
-        <Activity aria-hidden className="mb-3 size-5" />
-        <h1 className="font-[650]">This dashboard view could not render</h1>
-        <p className="mt-1 text-sm">{error.message}</p>
-      </div>
-    </main>
+    <Page>
+      <Title>This page did not load</Title>
+      <p className="my-4">{error.message}</p>
+      <Button onClick={retry}>Try again</Button>
+    </Page>
   );
 }
 
-export function NotFound() {
-  return (
-    <main className="mx-auto max-w-[900px] px-6 py-16 text-mut">
-      <p className="font-mono text-xs tracking-wider text-faint uppercase">
-        404 · unknown control surface
-      </p>
-      <h1 className="mt-2 text-xl font-[650] text-ink">That dashboard route does not exist.</h1>
-      <Link to="/" className="mt-4 inline-block font-semibold text-acc hover:underline">
-        Return to Overview
+export const NotFound = () => (
+  <Page>
+    <Title>There is no such page</Title>
+    <p className="mt-4">
+      <Link to="/" className="underline">
+        Go to the queue
       </Link>
-    </main>
-  );
-}
+    </p>
+  </Page>
+);

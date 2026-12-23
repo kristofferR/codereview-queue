@@ -157,6 +157,7 @@ type SnapshotRound struct {
 	ConfirmationAfter time.Time                  `json:"confirmation_after,omitzero"`
 	ConfirmationSeq   uint64                     `json:"confirmation_seq,omitzero"`
 	ConfirmOnly       string                     `json:"confirm_only,omitzero"`
+	Again             map[string]Asked           `json:"again,omitzero"`
 	LegacyPass        *SnapshotPass              `json:"legacy_pass,omitzero"`
 	ConfirmPending    bool                       `json:"confirm_pending,omitzero"`
 	RepeatedDismissal bool                       `json:"repeated_dismissal,omitzero"`
@@ -370,7 +371,7 @@ func restoreSpans(in map[string][]SnapshotSpan) map[string][]span {
 func snapshotRound(r *Round) SnapshotRound {
 	n := SnapshotRound{
 		Started: r.Started, Sequence: r.Sequence, Priority: r.Priority, ConfirmationAfter: r.ConfirmationAfter,
-		ConfirmationSeq: r.confirmationSeq, ConfirmOnly: r.confirmOnly, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
+		ConfirmationSeq: r.confirmationSeq, ConfirmOnly: r.confirmOnly, Again: r.again, ConfirmPending: r.confirmPending, RepeatedDismissal: r.repeatedDismissal,
 		Reviewed: r.reviewed, Attempts: convert(r.attempts, snapshotAttempt), ImportRuns: r.importRuns, Returned: r.returned, Opened: r.opened,
 	}
 	if w := r.early; w != nil {
@@ -796,7 +797,7 @@ func (n *SnapshotJob) job() *Job {
 func (n SnapshotRound) round() *Round {
 	r := &Round{
 		Started: n.Started, Sequence: n.Sequence, Priority: n.Priority, ConfirmationAfter: n.ConfirmationAfter,
-		confirmationSeq: n.ConfirmationSeq, confirmOnly: n.ConfirmOnly, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
+		confirmationSeq: n.ConfirmationSeq, confirmOnly: n.ConfirmOnly, again: n.Again, confirmPending: n.ConfirmPending, repeatedDismissal: n.RepeatedDismissal,
 		reviewed: n.Reviewed, attempts: map[string]attempt{}, importRuns: n.ImportRuns, returned: n.Returned, opened: n.Opened,
 	}
 	keep(&r.attempts, convert(n.Attempts, SnapshotAttempt.attempt))

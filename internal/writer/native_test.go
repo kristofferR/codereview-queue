@@ -61,6 +61,9 @@ func (g *nativeGateway) PostIssueCommentOnce(_ context.Context, _ string, _ int,
 	g.replies = append(g.replies, map[string]any{"body": body, "fullDatabaseId": fmt.Sprint(c.ID),
 		"createdAt": c.CreatedAt, "updatedAt": c.CreatedAt, "viewerDidAuthor": true,
 		"author": map[string]string{"__typename": "User", "login": c.User.Login}})
+	if g.lose {
+		return gh.IssueComment{}, errors.New("connection lost") // the comment is there
+	}
 	return c, nil
 }
 

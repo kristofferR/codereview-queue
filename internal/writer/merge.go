@@ -18,9 +18,11 @@ type mergeClient interface {
 }
 
 const (
-	mergeRetry  = 10 * time.Minute
-	mergePoll   = 10 * time.Second
-	mergeBudget = 4 * time.Minute
+	mergeRetry = 10 * time.Minute
+	mergePoll  = 10 * time.Second
+	// Somebody waits for the outcome of a merge they just asked for.
+	mergePollSoon = 2 * time.Second
+	mergeBudget   = 4 * time.Minute
 )
 
 // noteMerge shows the automatic merge on a decision.
@@ -54,7 +56,11 @@ func (c *control) mergeReady(ctx context.Context) {
 	c.store.Read(func(s *v3.State) { pending = s.PendingMerges() })
 	for _, m := range pending {
 		if now := time.Now(); m.Status != v3.MergeAccepted || !now.Before(c.mergeNext[m.Key()]) {
-			c.mergeNext[m.Key()] = now.Add(mergePoll)
+			next := mergePoll
+			if awaited(m, now) {
+				next = mergePollSoon
+			}
+			c.mergeNext[m.Key()] = now.Add(next)
 			report(m.Merge, c.settleMerge(ctx, client, m.Merge))
 		}
 	}
@@ -119,7 +125,9 @@ func (c *control) mergeOne(parent context.Context, client mergeClient, m v3.Merg
 		receipt, err = client.MergeOnce(ctx, gh.MergeOperation{Repo: m.Repo, PR: m.PR, Head: m.Head, Base: m.Base, Method: m.Method})
 		if err == nil {
 			m.Status, m.Request = v3.MergeAccepted, receipt.Request
-			c.mergeNext[m.Key()] = time.Now().Add(mergePoll)
+			if c.mergeNext[m.Key()] = time.Now().Add(mergePoll); m.Person {
+				c.mergeNext[m.Key()] = time.Now().Add(mergePollSoon)
+			}
 			return c.recordMerge(m)
 		}
 		if !errors.As(err, &refusal) {
@@ -129,6 +137,11 @@ func (c *control) mergeOne(parent context.Context, client mergeClient, m v3.Merg
 	}
 	m.Status, m.Reason, m.RetryAt = v3.MergeBlocked, refusal.Reason, refusal.RetryAt
 	return errors.Join(c.recordMerge(m), refusal)
+}
+
+// awaited reports a merge that a person may still be waiting for.
+func awaited(m v3.MergeRecord, now time.Time) bool {
+	return m.Person && now.Before(m.ReservedAt.Add(mergeWait))
 }
 
 func (c *control) recordMerge(m v3.Merge) error {

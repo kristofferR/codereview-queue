@@ -146,8 +146,8 @@ func (s *State) checkSilence(j *Job, d *Decision, r *ReviewerStatus, e effective
 		}
 		return
 	}
-	if !r.InFlight || d.Pull.Behind {
-		return
+	if !r.InFlight || d.Pull.Behind || !j.Rounds[d.Pull.Head].again[r.Name].At.IsZero() {
+		return // a person asked for this one, and can do so again
 	}
 	// The original request keeps its slot. A second send must still
 	// pass the normal budget, pacing, ownership and capacity checks.
@@ -233,20 +233,17 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 			continue
 		}
 		d := s.reviewDecision(j, now, used)
-		named := j.Rounds[p.Head].confirmOnly == name
+		named := j.Rounds[p.Head].named(name)
 		if d.Unverified || !named && d.Action != "review" && d.Action != "fix" && !(allowRetry && d.Action == "wait") {
 			continue
 		}
-		var need, once, eligible bool
+		var once, eligible bool
 		var retryOf uint64
 		start, deadline := d.StartedAt, d.Deadline
 		if early := j.Rounds[p.Head].early; early != nil && s.metered(name) {
 			start = early.primary
 		}
 		for _, r := range d.Reviewers {
-			if r.Mode == "required" && r.AnsweredHead == "" {
-				need = true
-			}
 			if r.Name != name {
 				continue
 			}
@@ -258,7 +255,7 @@ func (s *State) nextCommand(name string, now time.Time, except uint64, allowRetr
 				deadline = r.Due(d.Deadline)
 			}
 		}
-		if !eligible || !need && !named {
+		if !eligible || !named && !j.Rounds[p.Head].owed(d.Reviewers) {
 			continue
 		}
 		a := j.Rounds[p.Head].attempts[name]

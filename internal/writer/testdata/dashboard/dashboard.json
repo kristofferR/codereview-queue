@@ -55,6 +55,14 @@
           "deadline": "2026-12-23T09:00:00Z",
           "findings": 0
         }
+      ],
+      "actions": [
+        {
+          "id": "resume"
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -94,6 +102,26 @@
           "state": "clean",
           "since": "2026-12-22T21:12:00Z",
           "findings": 0
+        }
+      ],
+      "actions": [
+        {
+          "id": "merge"
+        },
+        {
+          "id": "pause"
+        },
+        {
+          "id": "ask",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
         }
       ]
     },
@@ -136,6 +164,29 @@
           "state": "findings",
           "since": "2026-12-22T22:04:00Z",
           "findings": 2
+        }
+      ],
+      "actions": [
+        {
+          "id": "fix",
+          "unavailable": "No fixer runs on omarchy, so an agent has to do it.",
+          "command": "crq next example/app 104",
+          "prompt": "Take over https://github.com/example/app/pull/104. Check out its branch topic-104, run `crq next example/app 104` there and do what it says, until it reports that the pull request is done."
+        },
+        {
+          "id": "pause"
+        },
+        {
+          "id": "ask",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
         }
       ]
     },
@@ -194,6 +245,23 @@
           "since": "2026-12-22T22:33:00Z",
           "findings": 1
         }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "ask",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -243,6 +311,17 @@
           "expected": "2026-12-23T00:04:02Z",
           "deadline": "2026-12-23T12:02:01Z",
           "findings": 0
+        }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "prioritize"
+        },
+        {
+          "id": "refresh"
         }
       ]
     },
@@ -295,6 +374,26 @@
           "since": "2026-12-22T23:42:01Z",
           "findings": 0
         }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "prioritize"
+        },
+        {
+          "id": "without",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -343,6 +442,26 @@
           "state": "clean",
           "since": "2026-12-22T23:44:02Z",
           "findings": 0
+        }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "prioritize"
+        },
+        {
+          "id": "without",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
         }
       ]
     },
@@ -399,6 +518,26 @@
           "since": "2026-12-22T08:00:00Z",
           "findings": 0
         }
+      ],
+      "actions": [
+        {
+          "id": "merge",
+          "method": "squash",
+          "still_running": [
+            "coderabbit"
+          ]
+        },
+        {
+          "id": "pause"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -439,6 +578,23 @@
           "since": "2026-12-23T00:01:00Z",
           "findings": 0
         }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "ask",
+          "reviewer": "coderabbit"
+        },
+        {
+          "id": "ask",
+          "reviewer": "codex",
+          "again": true
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -478,6 +634,14 @@
           "state": "idle",
           "findings": 0
         }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "refresh"
+        }
       ]
     },
     {
@@ -516,6 +680,14 @@
           "mode": "required",
           "state": "idle",
           "findings": 0
+        }
+      ],
+      "actions": [
+        {
+          "id": "pause"
+        },
+        {
+          "id": "refresh"
         }
       ]
     }

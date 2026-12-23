@@ -44,31 +44,62 @@ func (c *control) steer(w http.ResponseWriter, r *http.Request, change func(*v3.
 	if !decodeRequest(w, r, &in) {
 		return
 	}
-	ack(w, func(ctx context.Context) error {
-		if !v3.ValidRepo(in.Repo) || in.PR <= 0 {
-			return errors.New("expected owner/repo and a positive PR number")
+	ack(w, c.steerTo(r.Context(), &in.Target, func(s *v3.State) (v3.Event, error) { return change(s, in) }))
+}
+
+// steerTo records a person's change to one pull request, and fills in its
+// current name and commit. With a commit, it is refused if there is a newer one.
+func (c *control) steerTo(ctx context.Context, in *v3.Target, change func(*v3.State) (v3.Event, error)) error {
+	if err := c.readFor(ctx, in); err != nil {
+		return err
+	}
+	return c.write(func(s *v3.State, now time.Time) (v3.Event, error) {
+		if _, err := seen(s, in); err != nil {
+			return v3.Event{}, err
 		}
-		c.store.Read(func(s *v3.State) { in.Repo = s.CurrentRepo(in.Repo) })
-		if in.Head != "" && c.agentEnabled(in.Repo) {
-			// Somebody looked at this commit. GitHub may already have the next.
-			if err := c.intake.RefreshOnce(ctx, in.Repo, in.PR); err != nil {
-				return fmt.Errorf("could not check that it is still at %s: %w", in.Head, err)
-			}
-		} else if _, err := c.meet(ctx, in.Repo, in.PR, ""); err != nil { // opened a moment ago
-			return err
+		e, err := change(s)
+		if err != nil {
+			return e, notNow(err)
 		}
-		return c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			j := s.Jobs[in.Key()]
-			if j == nil {
-				return v3.Event{}, errors.New("crq does not review " + in.Key())
-			}
-			if in.Head != "" && in.Head != j.Pull.Head {
-				return v3.Event{}, errors.New(in.Key() + " is now at " + j.Pull.Head)
-			}
-			in.Head = j.Pull.Head
-			return change(s, in)
-		})
-	}(r.Context()))
+		e.At, e.Version = now, v3.JournalVersion
+		if err := s.Check(e); err != nil && !errors.Is(err, v3.ErrSending) {
+			return e, notNow(err)
+		}
+		e.At, e.Version = time.Time{}, 0
+		return e, nil
+	})
+}
+
+// readFor looks at GitHub for a person who is about to change something.
+func (c *control) readFor(ctx context.Context, in *v3.Target) error {
+	if !v3.ValidRepo(in.Repo) || in.PR <= 0 {
+		return errors.New("expected owner/repo and a positive PR number")
+	}
+	c.store.Read(func(s *v3.State) { in.Repo = s.CurrentRepo(in.Repo) })
+	if in.Head != "" && c.agentEnabled(in.Repo) {
+		// Somebody looked at this commit. GitHub may already have the next.
+		if err := c.intake.RefreshOnce(ctx, in.Repo, in.PR); err != nil {
+			return unread(fmt.Errorf("could not check that it is still at %s: %w", in.Head, err))
+		}
+	} else if _, err := c.meet(ctx, in.Repo, in.PR, ""); err != nil { // opened a moment ago
+		return err
+	}
+	return nil
+}
+
+// seen finds the pull request a person looked at, and refuses if it has another
+// commit by now.
+func seen(s *v3.State, in *v3.Target) (*v3.Job, error) {
+	in.Repo = s.CurrentRepo(in.Repo)
+	j := s.Jobs[in.Key()]
+	if j == nil {
+		return nil, &refusedAction{http.StatusNotFound, "unknown", errors.New("crq does not review " + in.Key())}
+	}
+	if in.Head != "" && in.Head != j.Pull.Head {
+		return nil, &refusedAction{http.StatusConflict, "moved", errors.New(in.Key() + " is now at " + j.Pull.Head)}
+	}
+	in.Head = j.Pull.Head
+	return j, nil
 }
 
 // steeringCommand reads hold, unhold and prioritize.

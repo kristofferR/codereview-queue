@@ -86,8 +86,8 @@ func testReconcile(t *testing.T, legacy bool) {
 		!slices.Equal(view.IDs, []int64{41, 52}) || view.Refresh != legacy || !legacy && len(view.Pending) != 1 || strings.Contains(raw, "private administrative") {
 		t.Fatalf("bad receipt inspection: %s %v", raw, err)
 	}
-	call(http.StatusBadRequest, "hold", p.Repo, "7", p.Head, "--reason", "replacement")
-	call(http.StatusBadRequest, "unhold", p.Repo, "7", p.Head)
+	call(http.StatusConflict, "hold", p.Repo, "7", p.Head, "--reason", "replacement")
+	call(http.StatusConflict, "unhold", p.Repo, "7", p.Head)
 	const reason = "sensitive evidence: checked both original replies"
 	reconcile := func(want int, head, ids string) {
 		t.Helper()
@@ -99,7 +99,7 @@ func testReconcile(t *testing.T, legacy bool) {
 	if err := json.Unmarshal([]byte(raw), &view); err != nil || !view.Verified || view.Refresh || len(view.Pending) != 1 {
 		t.Fatalf("outstanding review was still masked: %s %v", raw, err)
 	}
-	call(http.StatusBadRequest, "unhold", p.Repo, "7", p.Head)
+	call(http.StatusConflict, "unhold", p.Repo, "7", p.Head)
 	running.Store(false)
 	reconcile(http.StatusBadRequest, strings.Repeat("b", 40), "41,52")
 	reconcile(http.StatusBadRequest, p.Head, "41")

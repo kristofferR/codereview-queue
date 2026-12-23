@@ -187,13 +187,7 @@ func (c *control) changes(s *v3.State, now time.Time, revision *uint64, changes 
 	if err != nil {
 		return v3.Event{}, err
 	}
-	switch len(events) {
-	case 0:
-		return v3.Event{}, errUnchanged
-	case 1:
-		return events[0], nil
-	}
-	return v3.Event{Batch: events}, nil
+	return together(events)
 }
 
 // save records changes together, or none of them, and applies them to

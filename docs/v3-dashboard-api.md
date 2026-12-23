@@ -185,12 +185,12 @@ An open pull request waits for exactly one party.
 `ask` | `reviewer`, `again: true` when it has answered this commit | [ask](#ask-one-reviewer)
 `without` | `reviewer` | [without](#go-on-without-a-reviewer)
 `with` | `reviewer`, takes `without` back | [without](#go-on-without-a-reviewer)
-`dismiss` | on the page of one pull request, on each finding | [dismiss](#dismiss-findings)
+`dismiss`, `resolve`, `decline` | on each finding of the page of one pull request | [dismiss](#dismiss-findings)
 `fix` | `runner`, or `unavailable`, `command` and `prompt` | [fix](#start-a-fix)
 `release` | `receipt`, for a claim that ran out | [release](#give-up-a-claim)
 `refresh` | | [refresh](#read-it-again)
 
-An action with `unavailable` cannot be done from here. That is one sentence for
+A closed pull request has none. An action with `unavailable` cannot be done from here. That is one sentence for
 a person, and `command` is what to run instead, if there is something. `merge`
 is there in one of these forms whenever the turn is `ready_to_merge`:
 
@@ -217,14 +217,14 @@ Everything of the row above, and:
   "body": {"labels": ["bug"], "stack": "", "merge": {"state": "ready"}, "auto_merge": "squash on the next pass"},
   "summary": {"before": "…", "after": "…", "points": ["…"], "by": "GPT-6.2 Luna"},
   "findings": [
-    {"id": "PRRT_kwDOA1", "reviewer": "codex", "title": "Retry forever when the adapter is gone",
+    {"id": "thread:PRRT_kwDOA1", "reviewer": "codex", "title": "Retry forever when the adapter is gone",
      "severity": "major", "path": "app/reconnect.go", "line": 214,
      "url": "https://github.com/example/app/pull/1858#discussion_r100", "earlier": false,
      "at": "2026-12-22T23:42:19Z", "text": "The loop has no upper bound …", "thread": true,
-     "also": [{"id": "PRRT_kwDOA2", "reviewer": "coderabbit", "title": "Unbounded retry", "url": "https://github.com/…#discussion_r101"}],
+     "also": [{"id": "thread:PRRT_kwDOA2", "reviewer": "coderabbit", "title": "Unbounded retry", "url": "https://github.com/…#discussion_r101"}],
      "actions": [{"id": "dismiss"}, {"id": "resolve"}, {"id": "decline"}]}
   ],
-  "dismissed": [{"id": "PRRT_kwDOA0", "commit": "77aa…", "reason": "covered by a test"}],
+  "dismissed": [{"id": "body-1", "commit": "77aa…", "reason": "covered by a test"}],
   "checks": [{"name": "build", "app": "github-actions", "state": "pass", "url": "https://github.com/…/runs/9"}],
   "rounds": [
     {"commit": "91b7d1e4…", "current": true, "number": 2, "started": "2026-12-22T23:40:02Z",
@@ -530,36 +530,44 @@ POST /api/dashboard/ask
 200 {"accepted": true}
 ```
 
-It is asked when its turn comes, not at once.
+It is asked when its turn comes, usually within seconds. With `again`, what it
+said about this commit so far no longer counts, and a request it left unanswered
+is given up. The other reviewers' answers stay, and nobody else is asked because
+of it. That is offered for one that has answered, missed its limit or was
+skipped, and for one that was asked more than 15 minutes ago and has not answered.
+If it answers the old request before its turn comes, that counts and it is not
+asked again.
 
 ### Go on without a reviewer
 
 ```http
 POST /api/dashboard/without
-{"repo": "example/site", "pr": 44, "reviewer": "coderabbit"}
-{"repo": "example/site", "pr": 44, "reviewer": "coderabbit", "undo": true}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "reviewer": "coderabbit"}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "reviewer": "coderabbit", "undo": true}
 
 200 {"accepted": true, "rule": "without-example-site-44"}
 ```
 
 This is a rule for this one pull request. It also applies to its later commits.
-The last required reviewer cannot be left out this way.
+The last required reviewer cannot be left out this way. `with` in the actions
+stands for `undo`.
 
 ### Dismiss findings
 
 ```http
 POST /api/dashboard/dismiss
-{"repo": "example/site", "pr": 44, "head": "77aa…", "findings": ["PRRT_kwDOA1"], "reason": "covered by a test"}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "findings": ["body-1"], "reason": "covered by a test"}
 
 POST /api/dashboard/threads
-{"repo": "example/site", "pr": 44, "threads": ["PRRT_kwDOA1"], "do": "resolve"}
-{"repo": "example/site", "pr": 44, "threads": ["PRRT_kwDOA1"], "do": "decline", "reason": "…", "keep_open": false}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "threads": ["thread:PRRT_kwDOA1"], "do": "resolve"}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "threads": ["thread:PRRT_kwDOA1"], "do": "decline", "reason": "…", "keep_open": false}
 
 200 {"accepted": true}
 ```
 
-`dismiss` only tells crq. `threads` writes on GitHub, and `decline` posts the
-reason there.
+Both take the IDs of findings, also those in `also`. `dismiss` only tells crq,
+and is for a finding that is not a review thread. `threads` is for the others. It
+writes on GitHub, and `decline` posts the reason there.
 
 ### Merge
 
@@ -570,9 +578,12 @@ POST /api/dashboard/merge
 200 {"results": [{"key": "example/site#44", "result": "merged", "text": "Merged with squash."}]}
 ```
 
-They are merged one after the other. Each is read from GitHub and checked again
-first, and a refusal does not stop the next one. Without `method` each repository's
-own is used, and one that has none is refused. `result` is `merged`, `accepted`
+They are merged one after the other. Each needs the `head` that was on the
+screen, is read from GitHub and checked again first, and a refusal does not stop
+the next one. Without `method` each repository's
+own is used, and one that has none is refused. If GitHub is still working out
+whether the next one can be merged, crq waits for that a few seconds, so the
+answer for several can take a while. `result` is `merged`, `accepted`
 (GitHub is merging it), `refused`, or `unknown` (sent, but no answer came. crq
 finds out and does not send it again).
 
@@ -583,9 +594,13 @@ POST /api/dashboard/fix
 {"repo": "example/site", "pr": 44, "head": "77aa…"}
 
 200 {"accepted": true, "receipt": 412}
-409 {"error": "No fixer runs on omarchy.", "code": "no_runner",
-     "command": "crq next example/site 44", "prompt": "Fix the findings on …"}
+409 {"error": "No fixer runs on omarchy, so an agent has to do it.", "code": "no_runner",
+     "command": "crq next example/site 44", "prompt": "Take over https://github.com/example/site/pull/44. …"}
 ```
+
+Nothing can start one from here yet, so the action always has `unavailable`. When
+a fixer runs and may fix that pull request, the sentence says that it will take it
+by itself, and there is no `command`.
 
 ### Give up a claim
 
@@ -596,7 +611,9 @@ POST /api/dashboard/release
 200 {"accepted": true}
 ```
 
-Only for a claim that ran out.
+Only for a claim that ran out. What the agent left in its checkout stays there.
+For an unattended fix the action has `unavailable` and the `command` for the
+machine it ran on, because only that one can tell whether it has stopped.
 
 ### Read it again
 
@@ -687,4 +704,5 @@ Status | `code` | What to do
 409 | `sending` | A request is on its way right now. Try again in a moment.
 409 | `not_now` | The action is no longer possible. The sentence says why.
 409 | `no_runner` | See [Start a fix](#start-a-fix).
-503 | `github` | GitHub could not be read, so nothing was done.
+503 | `github` | GitHub did not answer. Nothing was done, unless the sentence says otherwise.
+503 | `partly` | Some of it was done, and the sentence says what is left. Read the pull request again.

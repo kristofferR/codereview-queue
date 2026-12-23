@@ -146,6 +146,35 @@ func (g *GitHub) writeOnce(ctx context.Context, method, url string, payload []by
 	return r, nil
 }
 
+// ErrReplyUnconfirmed says that a write may have happened.
+var ErrReplyUnconfirmed = errors.New("GitHub's answer was lost, so look at the pull request before you try again")
+
+// GraphQLOnce sends a mutation that must not happen twice, and never repeats it.
+// A client of a gateway has no credential of its own, so there it is an ordinary
+// request to that gateway.
+func (g *GitHub) GraphQLOnce(ctx context.Context, query string, variables map[string]any, out any) error {
+	if g.CheckWrites() != nil {
+		return g.GraphQL(ctx, query, variables, out)
+	}
+	body, err := marshalBody(map[string]any{"query": query, "variables": variables})
+	if err != nil {
+		return err
+	}
+	r, err := g.writeOnce(ctx, http.MethodPost, g.graphBase, body, "")
+	var refused *CommentRefusal
+	if errors.As(err, &refused) {
+		return refused
+	}
+	var envelope graphQLEnvelope
+	if err != nil || r.Status != http.StatusOK || json.Unmarshal(r.Body, &envelope) != nil {
+		return ErrReplyUnconfirmed
+	}
+	if len(envelope.Errors) > 0 {
+		return errors.New(envelope.Errors[0].Message)
+	}
+	return json.Unmarshal(envelope.Data, out)
+}
+
 func (g *GitHub) once(ctx context.Context, method, address string, payload []byte, credential string) (ForwardResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, address, bytes.NewReader(payload))
 	if err != nil {

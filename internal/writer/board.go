@@ -52,6 +52,7 @@ type pullRow struct {
 	Problems  []string        `json:"problems"`
 	Agent     *agentClaim     `json:"agent,omitempty"`
 	Reviewers []reviewerState `json:"reviewers"`
+	Actions   []action        `json:"actions"`
 }
 
 type nextStep struct {
@@ -146,10 +147,13 @@ type board struct {
 	asks  map[v3.Request]v3.Planned
 
 	refused map[string]refusal
+
+	host      string
+	fixerRuns func(repo string) bool
 }
 
 func (c *control) board(s *v3.State, now time.Time) *board {
-	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals()}
+	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns}
 	for _, d := range s.Decisions(now) {
 		if !d.Pull.Closed {
 			c.explainWith(s, &d, now, b.refused)
@@ -247,7 +251,7 @@ func (b *board) row(d v3.Decision) pullRow {
 		state.Mode, state.Findings = cmp.Or(modes[r.Name], r.Mode), len(filed[r.Name])
 		row.Reviewers = append(row.Reviewers, state)
 	}
-	row.Next = b.next(row)
+	row.Next, row.Actions = b.next(row), b.actions(d, row)
 	return row
 }
 
@@ -465,17 +469,22 @@ func (c *control) notices(b *board) []notice {
 }
 
 type pullPage struct {
-	Now         time.Time        `json:"now"`
-	Revision    uint64           `json:"revision"`
-	Pull        pullRow          `json:"pull"`
-	Body        pullBody         `json:"body"`
-	Summary     *changeSummary   `json:"summary,omitempty"`
-	Findings    []report.Finding `json:"findings"`
-	Dismissed   []dismissal      `json:"dismissed"`
-	Checks      []checkRow       `json:"checks"`
-	Rounds      []roundRow       `json:"rounds"`
-	RoundsLimit int              `json:"rounds_limit,omitempty"`
-	Rules       []ruleRow        `json:"rules"`
+	Now         time.Time      `json:"now"`
+	Revision    uint64         `json:"revision"`
+	Pull        pullRow        `json:"pull"`
+	Body        pullBody       `json:"body"`
+	Summary     *changeSummary `json:"summary,omitempty"`
+	Findings    []findingRow   `json:"findings"`
+	Dismissed   []dismissal    `json:"dismissed"`
+	Checks      []checkRow     `json:"checks"`
+	Rounds      []roundRow     `json:"rounds"`
+	RoundsLimit int            `json:"rounds_limit,omitempty"`
+	Rules       []ruleRow      `json:"rules"`
+}
+
+type findingRow struct {
+	report.Finding
+	Actions []action `json:"actions"`
 }
 
 type pullBody struct {
@@ -555,9 +564,12 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 	}
 	p := d.Pull
 	note, _ := s.MergeNote(key, now)
-	page := &pullPage{Now: now, Revision: s.Seq, Pull: b.row(d), Findings: report.Findings(d, j, s.Policy), RoundsLimit: d.MaxReviewRounds,
+	page := &pullPage{Now: now, Revision: s.Seq, Pull: b.row(d), Findings: []findingRow{}, RoundsLimit: d.MaxReviewRounds,
 		Body:      pullBody{Labels: append([]string{}, p.Labels...), Stack: p.Stack, Merge: mergeState{p.Merge, p.Reason}, AutoMerge: note},
 		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}}
+	for _, f := range report.Findings(d, j, s.Policy) {
+		page.Findings = append(page.Findings, findingRow{f, findingActions(d, f)})
+	}
 	if t := j.Described(); t != nil {
 		page.Summary = &changeSummary{Before: t.Before, After: t.After, Points: t.Points, By: t.Model}
 	}

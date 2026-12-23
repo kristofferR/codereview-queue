@@ -42,7 +42,7 @@ func TestMergeNeedsMoreThanDone(t *testing.T) {
 		"draft":            {pull: func(p *Pull) { p.Draft = true }, want: "draft"},
 		"closed":           {pull: func(p *Pull) { p.Closed = true }, want: "closed"},
 		"excluded":         {pull: func(p *Pull) { p.SkipReason = "has a skip label" }, want: "skip label"},
-		"fork":             {pull: func(p *Pull) { p.HeadRepo, p.ManagedHead = "other/r", false }, want: "branches in the repository"},
+		"fork":             {pull: func(p *Pull) { p.HeadRepo, p.ManagedHead = "other/r", false }, want: "from a fork"},
 		"native stack":     {pull: func(p *Pull) { p.Stack, p.StackBase = "4", "main" }, want: "stack"},
 		"parent not in":    {pull: func(p *Pull) { p.BaseBranch = "parent" }, want: "default branch"},
 		"merge gate waits": {pull: func(p *Pull) { p.Merge, p.Reason = "wait", "CI pending" }, want: "CI pending"},

@@ -5,6 +5,7 @@ import {
   apply,
   base,
   changes,
+  DEFAULTS,
   type Edit,
   EVERYWHERE,
   inMode,
@@ -13,14 +14,7 @@ import {
   selected,
 } from "./draft";
 
-const options: Options = {
-  autofix: false,
-  merge: "",
-  keep_requests: false,
-  commands: true,
-  auto_report: false,
-  auto_cleanup: false,
-};
+const options: Options = { ...DEFAULTS, commands: true };
 const row = (repo: string, own: RepoRow["own"]): RepoRow => ({
   repo,
   open: 0,

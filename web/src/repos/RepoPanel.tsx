@@ -1,10 +1,13 @@
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { type ReactNode, useState } from "react";
-import type { Mode, OptionName, ReviewerSettings } from "../api/types";
+import { type ChangeEvent, type ReactNode, useState } from "react";
+import { queries } from "../api/client";
+import type { Mode, OptionName, Options, ReviewerSettings } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import { Button, Input, Mute, Select, Switch, split } from "../ui/parts";
 import { clock, duration, many } from "../ui/time";
 import {
+  type Edit,
   EVERYWHERE,
   hasOwn,
   isComplete,
@@ -40,11 +43,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
   const chosen = settings.reviewers.filter((r) => used.includes(r.name));
   const others = settings.reviewers.filter((r) => !used.includes(r.name));
   const title = (name: string) => settings.reviewers.find((r) => r.name === name)?.title ?? name;
-  const undo = (option: OptionName) =>
-    !wide &&
-    origin(draft, at, { option }) !== "same" && (
-      <Undo onClick={() => edit({ at, option, value: undefined } as Parameters<typeof edit>[0])} />
-    );
+  const undo = (option: OptionName) => <Reset at={at} option={option} />;
   const deadline = wide ? now.deadline : ownDeadline(draft, at);
 
   if (!wide && !row && !settings.owners.some((o) => o.repo === at)) return null;
@@ -194,7 +193,7 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
 
       <Group title="Extras">
         <ul className="grid gap-3">
-          {TOGGLES.map((t) => {
+          {TOGGLES.filter((t) => t.name !== "autofix").map((t) => {
             const on = now.options[t.name] !== !!t.inverted;
             return (
               <li key={t.name} className="flex gap-3">
@@ -212,6 +211,8 @@ export function RepoPanel({ at, onClose }: { at: Place; onClose: () => void }) {
           })}
         </ul>
       </Group>
+
+      <Fixes at={at} />
 
       {!wide && !owner && (
         <Group title="Rules for some pull requests here">
@@ -334,6 +335,136 @@ const Line = ({
     {children}
   </div>
 );
+
+/** For a value that was set here, to follow again. */
+function Reset({ at, option }: { at: Place; option: OptionName }) {
+  const { draft, edit } = useEditing();
+  if (origin(draft, at, { option }) === "same") return null;
+  return <Undo onClick={() => edit({ at, option, value: undefined } as Edit)} />;
+}
+
+const FROM: [Options["fix_from"], string][] = [
+  ["minor", "every problem"],
+  ["potential", "medium and worse"],
+  ["major", "serious and worse"],
+  ["critical", "critical only"],
+];
+const TRIES = [1, 2, 3, 5, 10, 20];
+
+/**
+ * How a fixer works. A page may choose among the models that the owner of the
+ * machine allows. What an agent may do there is only in the fixer's own file.
+ */
+function Fixes({ at }: { at: Place }) {
+  const { draft, edit } = useEditing();
+  const { data: system } = useQuery(queries.system());
+  const { options } = result(draft, at);
+  const fixer = system?.fixer;
+  const models = fixer?.models ?? [];
+  const model = models.find((m) => m.name === options.fix_model);
+  const efforts = model?.efforts ?? [...new Set(models.flatMap((m) => m.efforts ?? []))];
+  const known = (list: string[], value: string) =>
+    value && !list.includes(value) ? [...list, value] : list;
+  const set = (option: "fix_model" | "fix_effort") => (event: ChangeEvent<HTMLSelectElement>) =>
+    edit({ at, option, value: event.target.value });
+  const problems = (fixer?.problems ?? []).filter((p) => !p.repo || p.repo === at);
+  return (
+    <Group title="Automatic fixes">
+      <div className="flex gap-3">
+        <Switch
+          on={options.autofix}
+          aria-label="Automatic fixes"
+          onChange={(value) => edit({ at, option: "autofix", value })}
+        />
+        <div>
+          <b className="font-semibold">A fixer may start by itself</b>{" "}
+          <Reset at={at} option="autofix" />
+          <p className="text-[0.94em] text-mute">
+            {fixer && !fixer.running
+              ? "No fixer runs right now, so nothing starts yet."
+              : "It works in a checkout of its own, runs the checks, and pushes."}
+          </p>
+        </div>
+      </div>
+      {problems.map((p) => (
+        <p key={p.text} className="text-bad">
+          {p.text}
+        </p>
+      ))}
+      {options.autofix && (
+        <>
+          <Line label="Model" extra={<Reset at={at} option="fix_model" />}>
+            <Select aria-label="Model" value={options.fix_model} onChange={set("fix_model")}>
+              <option value="">the fixer's own choice</option>
+              {known(
+                models.map((m) => m.name),
+                options.fix_model,
+              ).map((name) => (
+                <option key={name} value={name}>
+                  {models.find((m) => m.name === name)?.title ?? name}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <Line label="Effort" extra={<Reset at={at} option="fix_effort" />}>
+            <Select aria-label="Effort" value={options.fix_effort} onChange={set("fix_effort")}>
+              <option value="">the fixer's own choice</option>
+              {known(efforts, options.fix_effort).map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <Line label="Tries for a pull request" extra={<Reset at={at} option="fix_attempts" />}>
+            <Select
+              aria-label="Tries for a pull request"
+              value={options.fix_attempts}
+              onChange={(event) =>
+                edit({ at, option: "fix_attempts", value: Number(event.target.value) })
+              }
+            >
+              {[
+                ...new Set([
+                  ...TRIES.filter((n) => n <= (fixer?.max_attempts ?? 20)),
+                  options.fix_attempts,
+                ]),
+              ]
+                .sort((a, b) => a - b)
+                .map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+            </Select>
+          </Line>
+          <Line label="It starts for" extra={<Reset at={at} option="fix_from" />}>
+            <Select
+              aria-label="It starts for"
+              value={options.fix_from}
+              onChange={(event) =>
+                edit({
+                  at,
+                  option: "fix_from",
+                  value: event.target.value as Options["fix_from"],
+                })
+              }
+            >
+              {FROM.map(([value, words]) => (
+                <option key={value} value={value}>
+                  {words}
+                </option>
+              ))}
+            </Select>
+          </Line>
+          <p className="text-[0.94em] text-mute">
+            After the last try, a person has to look. A running fix keeps what it began with.
+          </p>
+        </>
+      )}
+    </Group>
+  );
+}
 
 const Undo = ({ onClick }: { onClick: () => void }) => (
   <button

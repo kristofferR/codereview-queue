@@ -33,13 +33,18 @@ export type Draft = {
   places: ReadonlyMap<Place, Own>;
 };
 
-const DEFAULTS: Options = {
+/** What applies when nobody has said anything. */
+export const DEFAULTS: Options = {
   autofix: false,
   merge: "",
   keep_requests: false,
   commands: false,
   auto_report: false,
   auto_cleanup: false,
+  fix_model: "",
+  fix_effort: "",
+  fix_attempts: 5,
+  fix_from: "minor",
 };
 
 const drop = <T extends object>(from: T, key: PropertyKey) =>

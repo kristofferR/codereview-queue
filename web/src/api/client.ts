@@ -4,6 +4,7 @@ import type {
   Change,
   Dashboard,
   Discovered,
+  FixLog,
   Preview,
   Pull,
   PullPage,
@@ -105,6 +106,8 @@ export const queries = {
   timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45", () => MINUTE),
   // A fixer that starts makes no event.
   system: () => view<System>(["system"], "/api/system", () => MINUTE),
+  log: (receipt: number) =>
+    view<FixLog>(["log", receipt], `/api/log/${receipt}`, ({ live }) => (live ? 2000 : false)),
   discover: (owner: string) =>
     view<Discovered>(["discover", owner], `/api/discover?owner=${encodeURIComponent(owner)}`),
 };

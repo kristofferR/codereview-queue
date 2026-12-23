@@ -23,6 +23,8 @@ const LABEL: Partial<Record<ActionId, string>> = {
   prioritize: "Move to front",
   fix: "Start a fix",
   release: "Free it for another agent",
+  cancel: "Cancel this round",
+  restart: "Start the round again",
   refresh: "Read again",
 };
 
@@ -45,6 +47,7 @@ export function mainAction(pull: Pull): Action | undefined {
     case "you":
       // Everybody it needs has answered, so nothing else is of use.
       if (pull.reason_code === "ready_to_merge") return find(pull, "merge");
+      if (pull.reason_code === "round_cancelled") return find(pull, "restart");
       return (
         find(pull, "merge") ??
         find(pull, "resume") ??
@@ -94,6 +97,12 @@ async function run(pull: Pull, action: Action, reason?: string): Promise<string>
         reason: "its agent is gone",
       });
       return `#${pull.pr} is free for another agent.`;
+    case "cancel":
+      await write("cancel", at);
+      return `Nobody reviews this commit of #${pull.pr}. A push starts a new round.`;
+    case "restart":
+      await write("cancel", { ...at, undo: true });
+      return `#${pull.pr} is being reviewed again.`;
     case "refresh":
       await write(`refresh?repo=${encodeURIComponent(pull.repo)}&pr=${pull.pr}`, {});
       return `Read #${pull.pr} again.`;

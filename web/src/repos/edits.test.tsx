@@ -5,16 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { client } from "../api/client";
 import type { Options, Settings } from "../api/types";
 import { Toasts } from "../ui/toast";
+import { DEFAULTS } from "./draft";
 import { type Editing, useSettingsDraft } from "./edits";
 
-const options: Options = {
-  autofix: false,
-  merge: "",
-  keep_requests: false,
-  commands: false,
-  auto_report: false,
-  auto_cleanup: false,
-};
+const options: Options = DEFAULTS;
 let saved: Settings;
 let finish: () => void;
 let reads = true;

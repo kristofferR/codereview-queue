@@ -3,7 +3,7 @@ import { Link, useParams } from "@tanstack/react-router";
 import clsx from "clsx";
 import { type ReactNode, useState } from "react";
 import { queries, write } from "../api/client";
-import type { Finding, LogItem, PullPage as Page_, Pull, Reviewer } from "../api/types";
+import type { Finding, Fix, LogItem, PullPage as Page_, Pull, Reviewer } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import {
   Area,
@@ -21,6 +21,7 @@ import {
 import { clock, many, since, span, useNow } from "../ui/time";
 import { complain, say } from "../ui/toast";
 import { ActionButton, find, mainAction, reread } from "./actions";
+import { FixLogDialog } from "./FixLog";
 import { details, Prose } from "./prose";
 
 export function PullPage() {
@@ -99,6 +100,7 @@ export function PullPage() {
         </ol>
 
         <div className="mt-2 grid gap-4">
+          <Fixes fixes={data.fixes ?? []} now={now} />
           <Rounds data={data} now={now} />
           <Rules rules={data.rules} />
           <Dismissed items={data.dismissed} />
@@ -142,6 +144,9 @@ function Standing({ pull, now }: { pull: Pull; now: number }) {
           .
         </>
       )}
+      {pull.cancelled && pull.reason_code !== "round_cancelled" && (
+        <Mute> The review round of this commit was cancelled.</Mute>
+      )}
       {pull.reading && <Mute> crq is reading it again, this is what it last saw.</Mute>}
     </p>
   );
@@ -151,7 +156,12 @@ function Actions({ pull }: { pull: Pull }) {
   const main = mainAction(pull);
   const rest = (pull.actions ?? []).filter(
     (a) =>
-      a !== main && ["pause", "resume", "prioritize", "fix", "release", "merge"].includes(a.id),
+      a !== main &&
+      ["pause", "resume", "cancel", "restart", "prioritize", "fix", "release", "merge"].includes(
+        a.id,
+      ) &&
+      // A merge that cannot be done, and nothing to do instead, is only in the way.
+      !(a.id === "merge" && a.unavailable && !a.command),
   );
   const people = (pull.actions ?? []).filter(
     (a) => a !== main && ["ask", "without", "with"].includes(a.id),
@@ -528,19 +538,65 @@ function Checks({
 const More = ({
   title,
   count,
+  open,
   children,
 }: {
   title: string;
   count?: number;
+  open?: boolean;
   children: ReactNode;
 }) => (
-  <details>
+  <details open={open || undefined}>
     <summary className="font-semibold">
       {title} {count !== undefined && <Count>{count}</Count>}
     </summary>
     <div className="mt-2 pl-4">{children}</div>
   </details>
 );
+
+const RESULT: Record<string, [tone: string, words: string]> = {
+  running: ["text-reviewer", "is at it"],
+  pushed: ["text-ok", "pushed a fix"],
+  nothing: ["text-mute", "changed nothing"],
+  failed: ["text-bad", "failed"],
+  asked: ["text-nobody", "had a question"],
+  interrupted: ["text-bad", "was interrupted"],
+};
+
+/** What the fixer did here. An agent that a person started is in the log below. */
+function Fixes({ fixes, now }: { fixes: Fix[]; now: number }) {
+  const [reading, setReading] = useState<Fix>();
+  if (!fixes.length) return null;
+  return (
+    <More title="Automatic fixes" count={fixes.length} open={fixes[0].result === "running"}>
+      <ul className="grid gap-2.5">
+        {fixes.map((fix) => {
+          const [tone, words] = RESULT[fix.result] ?? ["text-mute", fix.result];
+          return (
+            <li key={fix.receipt} className="flex flex-wrap items-baseline justify-between gap-x-3">
+              <div>
+                <span>{fix.model || fix.runner}</span> <span className={tone}>{words}</span>{" "}
+                <Mute>
+                  {since(fix.started, now)} ago
+                  {fix.ended && `, after ${span(Date.parse(fix.ended) - Date.parse(fix.started))}`}
+                  {fix.effort && `, ${fix.effort} effort`}
+                  {fix.thread && ", in a T3 thread"}
+                </Mute>
+                {fix.text && <p>{fix.text}</p>}
+              </div>
+              {fix.log && (
+                <Button look="quiet" onClick={() => setReading(fix)}>
+                  {fix.result === "running" ? "Follow it" : "Read its log"}
+                </Button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {reading && <FixLogDialog receipt={reading.receipt} onClose={() => setReading(undefined)} />}
+    </More>
+  );
+}
 
 function Rounds({ data, now }: { data: Page_; now: number }) {
   if (!data.rounds.length) return null;
@@ -560,7 +616,9 @@ function Rounds({ data, now }: { data: Page_; now: number }) {
               </a>{" "}
               <Mute>
                 {round.current ? "the current commit" : ""}
-                {round.started && `${round.current ? ", " : ""}${since(round.started, now)} ago`}
+                {round.cancelled && `${round.current ? ", " : ""}cancelled`}
+                {round.started &&
+                  `${round.current || round.cancelled ? ", " : ""}${since(round.started, now)} ago`}
               </Mute>
             </p>
             <ul>

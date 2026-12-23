@@ -31,6 +31,8 @@ export function actionLabel(pull: Pull, action: Action) {
   if (action.id === "ask") return action.again ? `Ask ${who} again` : `Ask ${who} now`;
   if (action.id === "without") return `Go on without ${who}`;
   if (action.id === "with") return `Wait for ${who} after all`;
+  // It opens what to do, and starts nothing.
+  if (action.id === "fix" && action.unavailable) return "How to fix it";
   return LABEL[action.id as ActionId] ?? action.id;
 }
 

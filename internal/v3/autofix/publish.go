@@ -223,7 +223,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	if err := c.VerifyResult(ctx, w); err != nil {
 		return err
 	}
-	return validateAndSend(ctx, filepath.Join(c.root, "objects.git"), remoteBranch{p.Repo, p.Branch, p.Head}, w, validator, func(ctx context.Context) (time.Time, error) {
+	return validateAndSend(ctx, c.Log, filepath.Join(c.root, "objects.git"), remoteBranch{p.Repo, p.Branch, p.Head}, w, validator, func(ctx context.Context) (time.Time, error) {
 		if err := c.VerifyResult(ctx, w); err != nil {
 			return time.Time{}, err
 		}
@@ -231,7 +231,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	})
 }
 
-func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
+func validateAndSend(ctx context.Context, log *Log, source string, dest remoteBranch, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
 	temp, err := os.MkdirTemp("", "crq-verify-")
 	if err != nil {
 		return err
@@ -241,6 +241,7 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	if err != nil {
 		return err
 	}
+	staged.Log = log
 	if err := staged.Prepare(ctx, source, w.Commit); err != nil {
 		return err
 	}
@@ -258,6 +259,7 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	defer stop()
 	switch {
 	case validator.Path == OnGitHub:
+		log.Say("The checks on GitHub decide whether it is right.")
 		// Nothing runs here. A link or a submodule could still bring in what
 		// the paths above do not show.
 		if err = checkRange(validation, staged, w, func(string) bool { return true }); err != nil {
@@ -273,6 +275,9 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	}
 	if err := staged.Ready(ctx, w.Commit); err != nil {
 		return fmt.Errorf("validation modified the candidate: %w", err)
+	}
+	if validator.Path != OnGitHub {
+		log.Say("It passed.")
 	}
 	// Validation itself can edit configuration. Copy objects without credentials
 	// once more, into a store used only to send this exact refspec.
@@ -314,5 +319,6 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	if push.Err() != nil {
 		return errors.New("publication grant missing or expired, retaining the receipt")
 	}
+	log.Say("Pushing it to %s.", dest.branch)
 	return dest.transfer(push, send, "", w.Commit)
 }

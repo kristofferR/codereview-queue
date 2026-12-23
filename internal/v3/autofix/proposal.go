@@ -217,14 +217,41 @@ func (c Checkout) Propose(ctx context.Context, d v3.Decision, m Model, notes str
 	if _, _, err := CommitAuthor(); err != nil {
 		return Proposal{}, err
 	}
+	for _, f := range p.files {
+		c.Log.Say("It gets %s, %d lines from line %d.", f.Path, strings.Count(f.Text, "\n"), f.StartLine)
+	}
 	data, err := codexResponse(ctx, m, prompt, editSchema, d.Work.LeaseUntil)
 	if err != nil {
 		return Proposal{}, err
 	}
 	if err := p.decode(data); err != nil {
+		c.Log.Say("It answered:")
+		c.Log.Show(string(data))
 		return Proposal{}, errors.Join(ErrUnusable, err)
 	}
+	c.Log.Say("It proposes:")
+	c.Log.Show(p.String())
 	return p, nil
+}
+
+// String is the proposal for a person.
+func (p Proposal) String() string {
+	var out strings.Builder
+	for _, e := range p.edits {
+		name := e.File
+		for _, f := range p.files {
+			if f.ID == e.File {
+				name = f.Path
+			}
+		}
+		fmt.Fprintln(&out, name)
+		for _, part := range []struct{ sign, text string }{{"- ", e.Before}, {"+ ", e.After}} {
+			for line := range strings.Lines(part.text) {
+				fmt.Fprintln(&out, part.sign+strings.TrimSuffix(line, "\n"))
+			}
+		}
+	}
+	return out.String()
 }
 
 func (p *Proposal) decode(data []byte) error {

@@ -217,10 +217,11 @@ esac
 	script("validate", fmt.Sprintf(`test -z "$GH_TOKEN$GITHUB_TOKEN"
 echo validate >> %q
 test "$(cat change)" = fix
+echo looks good
 test %t = false
 `, filepath.Join(dir, "actions"), mode == "invalid"))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, Branch: "patch", BaseBranch: "main", DefaultBranch: "main", BaseHead: strings.Repeat("b", 40), ManagedHead: true, HeadRepo: "o/r", Merge: "fix", Reason: "fixture CI failure"}
+	p := v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: head}, Branch: "patch", BaseBranch: "main", DefaultBranch: "main", BaseHead: strings.Repeat("b", 40), ManagedHead: true, HeadRepo: "o/r", Merge: "fix", Reason: "fixture CI failure", Checks: []v3.Check{{Name: "CI", State: "fail"}}}
 	before := v3.Event{Pull: &p, Snapshot: true, Reviews: []v3.Review{{Request: v3.Request{Target: p.Target, Reviewer: "codex"}, Result: "clean", Observed: time.Now().UTC()}}}
 	observe := func(c *control) error {
 		current, err := os.ReadFile(filepath.Join(dir, "remote.git", "refs", "heads", "patch"))
@@ -347,6 +348,21 @@ test %t = false
 	if gaveUp := "The fixer tried 2 times. Its commit did not pass the checks."; mode == "invalid" && d.AutofixBlocked != gaveUp {
 		t.Fatal(d.AutofixBlocked)
 	}
+	log, err := os.ReadFile(autofix.LogPath(dir, r.Receipt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(log)
+	for _, line := range map[string][]string{
+		"sent":    {"This is try 1 of 2.", "The check CI fails.", "T3 thread thread.", "asks something in T3", "It made the commit", "Running validate", "  looks good", "It passed.", "Pushing it to patch.", "Nobody confirmed the push", "GitHub has it."},
+		"unsent":  {"This is try 1 of 2.", "Nobody confirmed the push"},
+		"invalid": {"This is try 2 of 2.", "Its commit did not pass the checks.", "  validation failed"},
+	}[mode] {
+		if !strings.Contains(text, line) {
+			t.Errorf("%q is not in the log:\n%s", line, text)
+		}
+		_, text, _ = strings.Cut(text, line)
+	}
 	if d.Work.Model != "test" {
 		t.Fatal("the journal does not know the model", d.Work.Model)
 	}
@@ -428,13 +444,86 @@ func TestLocalWorkerOutlivesTheServer(t *testing.T) {
 		t.Fatal(d.Work, err)
 	}
 	var r fixResult
-	if err := f.settle(t.Context(), co, outcomeOf(err), &r); err != nil || r.Phase != "" {
+	if err := f.settle(t.Context(), co, outcomeOf(err), nil, &r); err != nil || r.Phase != "" {
 		t.Fatal("settled a claim without knowing how it ended", r, err)
 	}
-	if err := f.settle(t.Context(), co, v3.OutcomeNothing, &r); err != nil || r.Phase != v3.OutcomeNothing {
+	if err := f.settle(t.Context(), co, v3.OutcomeNothing, nil, &r); err != nil || r.Phase != v3.OutcomeNothing {
 		t.Fatal(r, err)
 	}
 	if d, err = c.current("o/r", 1); err != nil || !d.Work.Acknowledged || d.Work.Outcome != v3.OutcomeNothing || d.Work.Effort != "high" {
 		t.Fatal(d.Work, err)
+	}
+}
+
+func TestFixLogsAreTidied(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, now := fixer{dir: dir, repo: "o/r", host: "studio"}, time.Now()
+	jobs := []v3.Decision{{Work: &v3.WorkStatus{Work: v3.Work{Receipt: 60}}}}
+	left := func(receipt uint64) bool {
+		_, err := os.Stat(filepath.Join(dir, fmt.Sprintf("fix-%d", receipt)))
+		return err == nil
+	}
+	if err := tidyFixes(t.Context(), dir, jobs, now); err != nil {
+		t.Fatal("there are none yet", err)
+	}
+	old := now.Add(-keepLogsFor - time.Hour)
+	ends := map[uint64]fixEnd{3: {v3.OutcomeKept, true}, 4: {v3.OutcomeChecks, true}, 5: {v3.OutcomeChecks, true}, 50: {v3.OutcomeKept, true}}
+	for receipt := uint64(1); receipt <= keepLogs+6; receipt++ {
+		f.log(receipt).Say("Fixing")
+		record := f.markerPath(receipt)
+		err := errors.Join(os.MkdirAll(filepath.Join(dir, fmt.Sprintf("fix-%d", receipt), "checkout"), 0700), os.WriteFile(record, []byte("{}"), 0600))
+		if receipt != 2 && receipt != 60 { // which are still open, or were settled by a person
+			end, set := ends[receipt]
+			if !set {
+				end = fixEnd{Outcome: published}
+			}
+			data, _ := json.Marshal(end)
+			err = errors.Join(err, os.WriteFile(record+".done", data, 0600))
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{autofix.LogPath(dir, 50), autofix.LogPath(dir, 60), f.markerPath(5) + ".done", f.markerPath(50) + ".done"} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tidyFixes(t.Context(), dir, jobs, now); err != nil {
+		t.Fatal(err)
+	}
+	for receipt, want := range map[uint64]struct{ log, checkout, record bool }{
+		1:            {},                  // more than a hundred since
+		2:            {true, true, true},  // nobody said how it ended
+		3:            {false, true, true}, // a person has to push it
+		4:            {false, true, true}, // it did not pass, and that was today
+		5:            {},                  // or two weeks ago
+		5 + 1:        {true, false, true}, // the hundredth, and GitHub has all of it
+		50:           {false, true, true},
+		60:           {true, true, true}, // a thread that has been quiet for long
+		keepLogs + 6: {true, false, true},
+	} {
+		_, logErr := os.Stat(autofix.LogPath(dir, receipt))
+		_, recordErr := os.Stat(f.markerPath(receipt))
+		if logErr == nil != want.log || left(receipt) != want.checkout || recordErr == nil != want.record {
+			t.Errorf("fix %d: log %v, checkout %v, record %v", receipt, logErr == nil, left(receipt), recordErr == nil)
+		}
+	}
+	var out bytes.Buffer
+	if err := fixerCommand(t.Context(), dir, []string{"log", "50"}, &out); err == nil || !strings.Contains(err.Error(), "no log of the fix 50") {
+		t.Fatal(err)
+	}
+	go func() {
+		log := f.log(2)
+		defer log.Close()
+		time.Sleep(50 * time.Millisecond)
+		log.Say("Still at it")
+		f.logDone(2, fixEnd{Outcome: v3.OutcomeNothing})
+	}()
+	if err := fixerCommand(t.Context(), dir, []string{"log", "2", "--follow"}, &out); err != nil || !strings.Contains(out.String(), "Fixing\n") || !strings.Contains(out.String(), "Still at it\n") {
+		t.Fatal(out.String(), err)
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,7 +28,8 @@ type fixerFleet struct {
 	once          bool
 	cursor        int
 	inputMismatch map[string]fixResult
-	status        fixerStatus // what its file allows, with File only for a fleet
+	unclaimed     map[string]string // why a fix ended before it was claimed
+	status        fixerStatus       // what its file allows, with File only for a fleet
 }
 
 func (fleet *fixerFleet) overview(ctx context.Context) (snapshot, error) {
@@ -121,9 +124,39 @@ func (fleet *fixerFleet) candidates(view snapshot, active map[string]bool) []fix
 	return queues
 }
 
+// tell writes down why pull requests are left alone, if that changed.
+func (fleet *fixerFleet) tell(view snapshot, batch fixBatch) error {
+	if fleet.status.File == "" {
+		return nil
+	}
+	left := map[string]string{}
+	for _, d := range view.Jobs {
+		if why := fleet.unclaimed[d.Pull.Key()]; why != "" && d.Action == "fix" {
+			left[d.Pull.Key()] = why
+		}
+	}
+	for _, r := range slices.Concat(batch.excluded, batch.problems) {
+		key := r.Repo
+		if r.PR != 0 {
+			key = v3.Key(r.Repo, r.PR)
+		}
+		left[key] = r.Problem
+	}
+	if maps.Equal(left, fleet.status.Left) {
+		return nil
+	}
+	next := fleet.status
+	next.Left = left
+	if err := next.write(fleet.dir); err != nil {
+		return err
+	}
+	fleet.status.Left = left
+	return nil
+}
+
 type fixBatch struct {
-	jobs     []v3.Decision
-	problems []fixResult
+	jobs               []v3.Decision
+	problems, excluded []fixResult
 }
 
 // Advance after each pick, including across scans. Resuming a receipt
@@ -136,6 +169,7 @@ func (fleet *fixerFleet) selectJobs(view snapshot, active map[string]bool) fixBa
 	for _, q := range queues {
 		spare -= q.occupied
 		batch.problems = append(batch.problems, q.problems...)
+		batch.excluded = append(batch.excluded, q.excluded...)
 	}
 	for len(batch.jobs) < slots {
 		picked := false
@@ -190,6 +224,7 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 			return err
 		}
 	}
+	untidy := true // at the start, and after every fix
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -197,7 +232,7 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 	active := map[string]bool{}
 	results := make(chan fixResult, fleet.concurrency)
 	last := map[string]fixResult{}
-	fleet.inputMismatch = make(map[string]fixResult)
+	fleet.inputMismatch, fleet.unclaimed = make(map[string]fixResult), map[string]string{}
 	var failed error
 	report := func(r fixResult) error {
 		key := v3.Key(r.Repo, r.PR)
@@ -252,6 +287,15 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 			}
 			batch := fleet.selectJobs(view, active)
 			batch.problems = append(batch.problems, taken...)
+			if err := fleet.tell(view, batch); err != nil {
+				fmt.Fprintln(os.Stderr, "crq: tell the dashboard what is left alone:", err)
+			}
+			if untidy {
+				if err := tidyFixes(ctx, fleet.dir, view.Jobs, time.Now()); err != nil {
+					fmt.Fprintln(os.Stderr, "crq: tidy old fixes:", err)
+				}
+				untidy = false
+			}
 			for _, f := range fleet.entries() {
 				if !slices.ContainsFunc(batch.problems, func(r fixResult) bool { return r.Repo == f.repo && r.PR == 0 }) {
 					delete(last, v3.Key(f.repo, 0))
@@ -288,6 +332,10 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 			}
 		case r := <-results:
 			delete(active, v3.Key(r.Repo, r.PR))
+			if delete(fleet.unclaimed, v3.Key(r.Repo, r.PR)); r.Receipt == 0 && r.Problem != "" {
+				fleet.unclaimed[v3.Key(r.Repo, r.PR)] = r.Problem
+			}
+			untidy = true
 			if r.skippedHead != "" {
 				// Subsequent diagnostics may replace the displayed message.
 				// They do not change the inputs already checked for this PR.

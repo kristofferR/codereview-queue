@@ -321,6 +321,7 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	if c.automatic && !sameFix(d, c.owner) {
 		return v3.Decision{}, errors.New("automatic launch no longer authorized")
 	}
+	c.logTask(d)
 	if c.owner.Runner == "codex" {
 		return c.runCodex(ctx, d, m, prompt)
 	}

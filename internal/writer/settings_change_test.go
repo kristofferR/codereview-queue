@@ -607,6 +607,18 @@ func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
 	}) {
 		t.Fatalf("%+v %v", page.Pull.Actions, err)
 	}
+	// Or the fixer itself knows why.
+	bare.Checks = []v3.Check{{Name: "build", State: "pass"}}
+	q.see(bare, q.review(bare, "codex", "findings", v3.Finding{ID: "bug", Title: "Bug", Head: bare.Head}))
+	for left, want := range map[string]string{"": "The fixer on studio takes it by itself.", "the finding has no place": "The finding has no place. An agent has to do it."} {
+		if allowed.Left = map[string]string{bare.Key(): left}; allowed.write(c.dir) != nil {
+			t.Fatal("not written")
+		}
+		if page, err := c.pullPage(q.s, bare.Key(), q.at); err != nil || !slices.ContainsFunc(page.Pull.Actions, func(a action) bool { return a.ID == "fix" && a.Unavailable == want }) {
+			t.Fatalf("%q: %+v %v", want, page.Pull.Actions, err)
+		}
+	}
+
 	// A fix that runs keeps what it began with, so it is in nobody's way.
 	p := q.pull("example/app", 7, "Broken")
 	q.see(p, q.review(p, "codex", "findings", v3.Finding{ID: "one", Title: "Bug", Head: p.Head}))

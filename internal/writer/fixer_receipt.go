@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -118,10 +119,13 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 			return err
 		}
 	}
-	if !over {
+	if over {
+		c.checkout.Log = f.log(c.owner.Receipt)
+	} else {
 		err = f.attempt(ctx, &c, d, r)
 	}
-	if c.owner.Receipt == 0 || r.Phase == "published" {
+	defer func() { c.checkout.Log.Close() }()
+	if c.owner.Receipt == 0 || r.Phase == published {
 		return err
 	}
 	// Also when the fixer is asked to stop. Its own worker has ended by then.
@@ -131,7 +135,16 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	if ctx.Err() != nil && outcome != "" && outcome != v3.OutcomeKept && outcome != v3.OutcomeNothing {
 		outcome = v3.OutcomeRestarted // it failed because it was stopped
 	}
-	return errors.Join(err, f.settle(last, c, outcome, r))
+	return errors.Join(err, f.settle(last, c, outcome, err, r))
+}
+
+// log is nil if it cannot be written. A fix does not depend on it.
+func (f fixer) log(receipt uint64) *autofix.Log {
+	log, err := autofix.OpenLog(f.dir, receipt)
+	if err != nil {
+		return nil
+	}
+	return log
 }
 
 // over reports a claim that came to its end without a push, though nobody has
@@ -191,7 +204,7 @@ func (f fixer) due(d v3.Decision) (bool, error) {
 // settle ends a claim that is over. It never does while a worker may still run
 // or a push may still arrive, and the writer checks that too. Without an outcome
 // it was stopped by a person, or its push was seen but is not the latest any more.
-func (f fixer) settle(ctx context.Context, c coordinator, outcome string, r *fixResult) error {
+func (f fixer) settle(ctx context.Context, c coordinator, outcome string, cause error, r *fixResult) error {
 	d, err := c.read(ctx, "why", c.owner.Repo, strconv.Itoa(c.owner.PR))
 	if err != nil || d.Work == nil || d.Work.Receipt != c.owner.Receipt || d.Work.Acknowledged || time.Now().Before(d.Work.PublishUntil) {
 		return err
@@ -224,9 +237,16 @@ func (f fixer) settle(ctx context.Context, c coordinator, outcome string, r *fix
 	if d, err = c.send(ctx, v3.WorkEvent{Action: "ack", Outcome: outcome, Reason: "settled by the fixer"}); err != nil {
 		return err
 	}
-	if r.Receipt, r.Phase, r.Next = c.owner.Receipt, cmp.Or(outcome, "canceled"), ""; d.Work.Pushed {
-		r.Phase = "published"
+	r.Receipt, r.Phase, r.Next = c.owner.Receipt, cmp.Or(outcome, "canceled"), ""
+	text := cmp.Or(v3.OutcomeText(outcome), "Somebody stopped it.")
+	if d.Work.Pushed {
+		r.Phase, text = published, "GitHub has it."
 	}
+	c.checkout.Log.Say("%s", text)
+	if cause != nil {
+		c.checkout.Log.Show(cause.Error())
+	}
+	f.logDone(c.owner.Receipt, fixEnd{r.Phase, !d.Work.Pushed && (d.Work.Commit != "" || d.Work.Dirty)})
 	if w := d.Work.Work; w.Commit == "" && !w.Dirty {
 		_ = c.checkout.Cleanup(ctx, w) // it keeps whatever is left in there
 	}
@@ -272,13 +292,16 @@ func (f fixer) attempt(ctx context.Context, c *coordinator, d v3.Decision, r *fi
 			d.PolicyRevision != revision || !sameFix(d, c.owner) {
 			return ended{v3.OutcomeOutdated, errors.New("the pull request or its settings changed with the claim")}
 		}
+		c.checkout.Log = f.log(c.owner.Receipt)
+		c.checkout.Log.Say("Fixing %s at %.10s with %s. This is try %d of %d.", c.owner.Key(), c.owner.Head,
+			strings.TrimSuffix(model.Name+", "+model.Effort, ", "), d.FixPlan.Tries, d.FixPlan.Attempts)
 		p := d.Pull
 		var instructions string
 		if c.owner.Runner == "t3" {
 			instructions = "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread."
 		}
 		d, err = c.launch(ctx, func(ctx context.Context) error { return source.Prepare(ctx, c.checkout, p) }, model, instructions)
-	} else if r.Receipt, r.Phase = c.owner.Receipt, c.owner.Phase; c.owner.Phase == "starting" {
+	} else if r.Receipt, r.Phase, c.checkout.Log = c.owner.Receipt, c.owner.Phase, f.log(c.owner.Receipt); c.owner.Phase == "starting" {
 		id, recoverErr := c.checkout.Recover(ctx, c.owner)
 		if errors.Is(recoverErr, autofix.ErrNoThread) && d.Work.Expired {
 			return ended{v3.OutcomeSetup, recoverErr}
@@ -294,10 +317,24 @@ func (f fixer) attempt(ctx context.Context, c *coordinator, d v3.Decision, r *fi
 	}
 	switch d.Work.Phase {
 	case "running", "question", "draining", "recovery":
-		r.Phase = d.Work.Phase
+		if c.owner.ThreadID == "" {
+			c.checkout.Log.Say("It works in the T3 thread %s.", d.Work.ThreadID)
+		}
+		was := d.Work.Phase
+		r.Phase = was
 		d, err = c.follow(ctx, d)
 		if err != nil {
 			return err
+		}
+		if d.Work.Phase != was {
+			switch d.Work.Phase {
+			case "question":
+				c.checkout.Log.Say("It asks something in T3, and waits for the answer.")
+			case "recovery":
+				c.checkout.Log.Say("Its run failed, but T3 may go on with it.")
+			case "draining":
+				c.checkout.Log.Say("It is done, but something still runs in its checkout.")
+			}
 		}
 	}
 	c.owner = d.Work.Work
@@ -340,6 +377,7 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 		if err := reserveFix(path+".publish", w.Commit); err != nil {
 			return fmt.Errorf("cannot reserve publication, check for an earlier attempt: %w", err)
 		}
+		c.checkout.Log.Say("It made the commit %.10s.", w.Commit)
 		asked, granted := false, false
 		err = c.checkout.Publish(ctx, d.Pull, w, autofix.Validator{Path: f.validator, ID: m.Validator}, func(ctx context.Context) (time.Time, error) {
 			id, err := autofix.ValidatorID(f.validator)
@@ -371,6 +409,7 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 		case err != nil && asked && !granted && !serverAway(err):
 			return ended{v3.OutcomeOutdated, err}
 		case err != nil: // also a push whose answer was lost
+			c.checkout.Log.Say("Nobody confirmed the push. crq asks GitHub, and never pushes it again.")
 			return err
 		}
 	} else if !w.Pushed || w.CancelRequested {
@@ -416,7 +455,9 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 		return err
 	}
 	c.owner = ack.Work.Work
-	r.Phase, r.Next = "published", ""
+	r.Phase, r.Next = published, ""
+	c.checkout.Log.Say("GitHub has it.")
+	f.logDone(c.owner.Receipt, fixEnd{Outcome: published})
 	return c.cleanup(ctx)
 }
 

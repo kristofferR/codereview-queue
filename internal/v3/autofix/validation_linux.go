@@ -111,7 +111,7 @@ func addressSpace(tool string) string {
 	return "4294967296"
 }
 
-func (p validationProfile) run(ctx context.Context, tree string, argv []string) error {
+func (p validationProfile) run(ctx context.Context, log *Log, tree string, argv []string) error {
 	file, mount, err := p.tool(argv[0])
 	if err != nil {
 		return err
@@ -207,8 +207,7 @@ runpy.run_module(runner, run_name="__main__", alter_sys=True)`
 	if file != nil {
 		cmd.ExtraFiles = []*os.File{file}
 	}
-	// Keep candidate-controlled output out of the coordinator log.
-	if err := cmd.Run(); err != nil {
+	if err := log.run(cmd); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

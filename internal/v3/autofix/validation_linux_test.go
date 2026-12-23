@@ -159,7 +159,7 @@ func TestBunAddressSpace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.run(t.Context(), t.TempDir(), p.commands[0]); err != nil {
+	if err := p.run(t.Context(), nil, t.TempDir(), p.commands[0]); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -190,7 +190,7 @@ if test -f results.xml; then cat results.xml; fi
 	p.tools = map[string]string{"qmltestrunner": root}
 	t.Setenv("DISPLAY", "host")
 	t.Setenv("WAYLAND_DISPLAY", "host")
-	if p.run(t.Context(), tree, argv) == nil {
+	if p.run(t.Context(), nil, tree, argv) == nil {
 		t.Fatal("accepted an empty directory of test cases")
 	}
 	for _, tc := range []struct {
@@ -210,7 +210,7 @@ if test -f results.xml; then cat results.xml; fi
 		if err := os.WriteFile(filepath.Join(tree, "results.xml"), []byte(result), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := p.run(t.Context(), tree, argv); (err == nil) != tc.ok {
+		if err := p.run(t.Context(), nil, tree, argv); (err == nil) != tc.ok {
 			t.Fatalf("test %q: %v", tc.test, err)
 		}
 	}
@@ -239,7 +239,7 @@ func TestExplicitToolchainAndTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.run(t.Context(), tree, p.commands[0]); err != nil {
+	if err := p.run(t.Context(), nil, tree, p.commands[0]); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(tool, []byte("#!/bin/sh\nexec /usr/bin/sleep 15\n"), 0700); err != nil {
@@ -247,7 +247,7 @@ func TestExplicitToolchainAndTimeout(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if err := p.run(ctx, tree, p.commands[0]); !errors.Is(err, context.DeadlineExceeded) {
+	if err := p.run(ctx, nil, tree, p.commands[0]); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("timeout", err)
 	}
 	if err := os.Chmod(tool, 0777); err != nil {

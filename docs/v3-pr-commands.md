@@ -28,7 +28,7 @@ crq repos add 'example/*' --commands
 say otherwise.
 
 Commands come out of the read crq already does of every pull request.
-They run right after a webhook delivery, or at the next `--sweep` without one.
+They run right after a webhook delivery, or after the next `--sweep` without one.
 
 ## Who and what counts
 

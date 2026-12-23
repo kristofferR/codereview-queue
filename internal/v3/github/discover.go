@@ -29,7 +29,7 @@ type Listing struct {
 
 // Discover reports coverage separately for every requested repository. A
 // partial listing still contributes work. A shared throttle stops the sweep.
-func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit func(repo string, pr int)) (map[string]Listing, error) {
+func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit func(repo string, pr int, stamp string)) (map[string]Listing, error) {
 	seen := map[string]bool{}
 	targets := make([]string, 0, len(repos))
 	for _, repo := range repos {
@@ -70,7 +70,7 @@ func Discover(ctx context.Context, client DiscoveryClient, repos []string, visit
 	return coverage, errors.Join(errs...)
 }
 
-func visitPages(ctx context.Context, client DiscoveryClient, repo string, page gh.RepoState, visit func(string, int)) Listing {
+func visitPages(ctx context.Context, client DiscoveryClient, repo string, page gh.RepoState, visit func(string, int, string)) Listing {
 	cursors := map[string]bool{}
 	visited := map[int]bool{}
 	signals := page.Signals
@@ -108,7 +108,7 @@ func visitPages(ctx context.Context, client DiscoveryClient, repo string, page g
 				continue
 			}
 			if !visited[pr.Number] {
-				visit(repo, pr.Number)
+				visit(repo, pr.Number, pr.Stamp)
 				visited[pr.Number] = true
 				result.Open++
 			}

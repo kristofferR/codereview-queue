@@ -90,7 +90,13 @@ type repoNode struct {
 			Title   string `json:"title"`
 			Body    string `json:"body"`
 			IsDraft bool   `json:"isDraft"`
-			Author  *struct {
+			Updated string `json:"updatedAt"`
+			BaseRef struct {
+				Target struct {
+					OID string `json:"oid"`
+				} `json:"target"`
+			} `json:"baseRef"`
+			Author *struct {
 				Login string `json:"login"`
 			} `json:"author"`
 			Labels *struct {
@@ -125,7 +131,7 @@ func (g *GitHub) LookupRepos(ctx context.Context, withPRs, namesOnly []string, w
 
 // DiscoverRepos collects repository signals and open PR numbers together.
 // Each selected PR gets its own authoritative read, so listing bodies here
-// would transfer them twice.
+// would transfer them twice. Its Stamp says whether that read is due.
 func (g *GitHub) DiscoverRepos(ctx context.Context, repos []string) (map[string]RepoState, error) {
 	lookups := make([]repoLookup, 0, len(repos))
 	for _, repo := range repos {
@@ -219,7 +225,8 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 			fmt.Fprintf(&declared, "$c%d:String,", i)
 			count, details := "", " title body isDraft author{login}"
 			if lookup.discovery {
-				count, details = "totalCount ", ""
+				// Neither adds to the price of the query.
+				count, details = "totalCount ", " updatedAt baseRef{target{oid}}"
 				if lookup.signals {
 					fields = " visibility stargazerCount pushedAt licenseInfo{spdxId}"
 				}
@@ -342,7 +349,7 @@ func (g *GitHub) lookupRepoChunk(ctx context.Context, lookups []repoLookup, out 
 					}
 				}
 				state.PRs = append(state.PRs, SearchPR{Repo: node.NameWithOwner, Number: pr.Number, Author: author,
-					Title: pr.Title, Body: pr.Body, Draft: pr.IsDraft, Labels: labels})
+					Title: pr.Title, Body: pr.Body, Draft: pr.IsDraft, Labels: labels, Stamp: strings.TrimSpace(pr.Updated + " " + pr.BaseRef.Target.OID)})
 			}
 			if *node.PullRequests.PageInfo.HasNextPage {
 				state.Next = node.PullRequests.PageInfo.EndCursor

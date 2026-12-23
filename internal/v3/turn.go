@@ -116,6 +116,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	case "advance", "blocked":
 		return s.personTurn(j, d)
 	}
+	if r := d.ToStart(); r != nil { // the others may still be at it
+		return s.culpritTurn(j, d, *r)
+	}
 	if t := s.reviewerTurn(j, d); t.Code != "" {
 		// Until it knows, crq does not ask the same reviewer again, or anybody
 		// when it cannot even say that the request was refused.
@@ -349,6 +352,10 @@ func (s *State) culpritTurn(j *Job, d Decision, r ReviewerStatus) Turn {
 	}
 	name := ReviewerTitle(r.Name)
 	switch r.Status {
+	case "ready":
+		t := you("reviewer_to_start", name+" is a model reviewer, "+r.byHand()+".", j.awaitedSince(r.Name))
+		t.WaitsFor = r.After
+		return t
 	case "stalled":
 		return you("reviewer_silent", name+" has not reacted to two requests.", r.RequestedAt)
 	case "not_asked":
@@ -387,8 +394,7 @@ func (s *State) reviewerTurn(j *Job, d Decision) Turn {
 	if last.Name == "" {
 		return Turn{}
 	}
-	round := j.Rounds[d.Pull.Head]
-	t := Turn{Turn: TurnReviewer, Reviewer: last.Name, Since: latest(round.Started, round.opened[last.Name], round.returned[last.Name])}
+	t := Turn{Turn: TurnReviewer, Reviewer: last.Name, Since: j.awaitedSince(last.Name)}
 	name := ReviewerTitle(last.Name)
 	switch last.Status {
 	case "running":
@@ -407,6 +413,12 @@ func (s *State) reviewerTurn(j *Job, d Decision) Turn {
 		t.Code, t.Reason = "reviewer_queued", name+" is asked when its turn comes."
 	}
 	return t
+}
+
+// awaitedSince is since when a reviewer owes an answer to this commit.
+func (j *Job) awaitedSince(reviewer string) time.Time {
+	round := j.Rounds[j.Pull.Head]
+	return latest(round.Started, round.opened[reviewer], round.returned[reviewer])
 }
 
 // Limited reports a reviewer that said it has no allowance left, rather than

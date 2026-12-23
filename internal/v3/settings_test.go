@@ -942,6 +942,65 @@ func TestLocalModelWorksWhileAFixIsDue(t *testing.T) {
 	}
 }
 
+// A model review starts by hand, one pull request at a time.
+func TestAModelReviewWaitsForSomebody(t *testing.T) {
+	const start = "crq review local o/r 1"
+	j, p := nativeJournal(t)
+	j.record(set(Rule{ID: "model", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"local": gate}}))
+	see := func(p Pull, codex string) {
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "codex"}, Result: codex, Observed: j.s.Now}}})
+	}
+	see(p, "running")
+	if d := why(t, j.s, p.Target, j.s.Now, "review"); !strings.Contains(d.Reason, start) {
+		t.Fatal("nobody hears what to run:", d.Reason)
+	}
+	see(p, "clean")
+	d := why(t, j.s, p.Target, j.s.Now, "blocked")
+	if !strings.Contains(d.Reason, start) || reviewer(d, "local").Start != start || d.DecisionPacket == nil || d.DecisionPacket.Kind != "review_to_start" {
+		t.Fatalf("nothing else can happen, and nobody hears why: %s %+v", d.Reason, d.DecisionPacket)
+	}
+	if next := j.s.Next("local", j.s.Now); next == nil || next.Target != p.Target {
+		t.Fatal("the command would be refused", next)
+	}
+
+	first := p
+	first.PR, first.Head, first.Branch = 2, strings.Repeat("c", 40), "first"
+	see(first, "clean")
+	j.record(Event{Prioritize: &first.Target})
+	why(t, j.s, first.Target, j.s.Now, "blocked")
+	d = why(t, j.s, p.Target, j.s.Now, "blocked")
+	if turn := j.s.Turn(d, j.s.Now); reviewer(d, "local").Start != "crq review local o/r 2" || turn.Code != "reviewer_to_start" || turn.WaitsFor != "o/r#2" ||
+		turn.Reason != "Local is a model reviewer, it reviews o/r#2 first, and somebody has to run crq review local o/r 2 where crq serve runs." {
+		t.Fatal("its own command is refused while another one is first:", d.Reason, turn)
+	}
+
+	// A second model reviewer is still busy with the first one. That does not
+	// move by itself either.
+	j.s.Policy.Reviewers["second"] = Reviewer{Model: "gpt"}
+	j.record(set(Rule{ID: "second", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"second": gate}}))
+	req := Request{first.Target, "local"}
+	j.record(Event{Request: &req, RequestID: "first", ReviewBase: first.BaseHead})
+	j.record(Event{Review: &Review{Request: req, Handoff: j.s.Seq, Result: "clean", Observed: j.s.Now}})
+	if d := why(t, j.s, p.Target, j.s.Now, "blocked"); !strings.Contains(d.Reason, start) || reviewer(d, "second").After != "o/r#2" {
+		t.Fatal("waits for a review that nobody starts:", d.Reason)
+	}
+
+	// A pull request from a fork gets no command, and is in nobody's way.
+	first.HeadRepo, first.Head = "fork/r", strings.Repeat("d", 40)
+	j.record(Event{Pull: &first, Snapshot: true}, Event{Prioritize: &first.Target})
+	if next := j.s.NextCommand("codex", j.s.Now); next == nil || next.Target != first.Target {
+		t.Fatal("codex is no longer asked about a fork", next)
+	}
+	see(first, "clean")
+	if d := why(t, j.s, first.Target, j.s.Now, "blocked"); reviewer(d, "local").Start != "" || !strings.Contains(d.Reason, "from a fork") ||
+		j.s.Turn(d, j.s.Now).Code != "reviewer_unavailable" {
+		t.Fatal("offered a review that is refused for a fork:", d.Reason)
+	}
+	if d := why(t, j.s, p.Target, j.s.Now, "blocked"); !strings.Contains(d.Reason, start) {
+		t.Fatal("a fork keeps the others waiting:", d.Reason)
+	}
+}
+
 func TestEarlierInstallationsAreRemembered(t *testing.T) {
 	j, p := nativeJournal(t)
 	old := p

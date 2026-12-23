@@ -88,6 +88,11 @@ The named form answers for a pull request in the queue, on the machine `crq
 serve` runs on. Only a reviewer configured with a Codex subscription model and
 no bot login or trigger can run this way.
 
+Nothing starts it by itself, so `crq why` gives the command as the reason, or
+the command for the pull request that is before this one in the queue. Once no
+other required reviewer can answer first, `crq next` and `crq wait` say
+`blocked` with that same reason.
+
 This adds one with a single slot, and a budget of one launch for one
 repository. The seven cents are an example estimate.
 

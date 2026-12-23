@@ -83,6 +83,8 @@ func Explain(d v3.Decision) string {
 	reason := d.Reason
 	if d.Hold != "" {
 		reason = "on hold" // an operator's reason is not for the pull request
+	} else if r := d.ToStart(); r != nil && strings.Contains(reason, r.Start) {
+		reason = r.Name + " is a model reviewer that somebody has to start" // it may name another repository
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "**%s** at %s: %s", d.Action, inert(d.Pull.Head[:min(12, len(d.Pull.Head))]), inert(reason))

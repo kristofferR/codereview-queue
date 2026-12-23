@@ -108,6 +108,10 @@ func (s *State) ruling(j *Job, d Decision) *DecisionPacket {
 		packet = ask("review_unavailable", "How should the unmet review requirement be handled?",
 			"Inspect reviewer availability and budget", "Keep the change blocked")
 		packet.Reviewers = denied
+	case d.OnlyToStart:
+		packet = ask("review_to_start", "Who starts the review by this model reviewer?",
+			"Run the command in its start field", "Keep the change blocked")
+		packet.Reviewers = []string{d.Blame.Reviewer}
 	default:
 		return ask("merge_gate", "What does the merge gate require?",
 			"Inspect required approvals and branch rules", "Keep the change blocked")

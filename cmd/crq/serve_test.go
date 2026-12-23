@@ -51,7 +51,7 @@ func TestServeIsOneProcess(t *testing.T) {
 	}
 	for _, e := range []v3.Event{
 		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "default", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}},
-		{Repo: &v3.RepoSettings{Repo: "o/r"}},
+		{Repo: &v3.RepoRecord{Repo: "o/r"}},
 	} {
 		if err := store.Apply(e); err != nil {
 			t.Fatal(err)

@@ -68,7 +68,7 @@ func (g *mergeWriter) open(t *testing.T, dir, method string) *control {
 		g.pull = v3.Pull{Target: v3.Target{Repo: "o/r", PR: 1, Head: reportHead}, Branch: "feature", ManagedHead: true, HeadRepo: "o/r",
 			BaseHead: strings.Repeat("a", 40), BaseBranch: "main", DefaultBranch: "main", Merge: "ready"}
 		g.found = []v3.Review{{Request: v3.Request{Target: g.pull.Target, Reviewer: "audit"}, Result: "clean", Observed: start}}
-		for _, e := range []v3.Event{{At: start, Policy: &policy}, {At: start, Repo: &v3.RepoSettings{Repo: "o/r", Merge: method}},
+		for _, e := range []v3.Event{{At: start, Policy: &policy}, {At: start, Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Merge: new(method)}}},
 			{At: start, Pull: &g.pull, Snapshot: true, Reviews: g.found}} {
 			if err := store.Apply(e); err != nil {
 				t.Fatal(err)

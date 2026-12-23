@@ -45,7 +45,7 @@ func (c *control) followRepos(ctx context.Context) {
 // administer. One that was removed by hand stays removed, also under a new
 // name.
 func (c *control) adoptRepos(ctx context.Context) error {
-	var owners []v3.RepoSettings
+	var owners []v3.RepoRecord
 	c.store.Read(func(s *v3.State) { owners = s.Owners() })
 	var errs []error
 	changed := false
@@ -62,10 +62,10 @@ func (c *control) adoptRepos(ctx context.Context) error {
 				continue
 			}
 			err := c.whenSent(func(s *v3.State, _ time.Time) (v3.Event, error) {
-				if !slices.Contains(s.Owners(), owner) {
+				if !slices.ContainsFunc(s.Owners(), func(r v3.RepoRecord) bool { return r.Repo == owner.Repo }) {
 					return v3.Event{}, errUnchanged
 				}
-				return adoption(s, owner, full, repo)
+				return adoption(s, full, repo)
 			})
 			if changed = changed || err == nil; err != nil && !errors.Is(err, errUnchanged) {
 				errs = append(errs, fmt.Errorf("add %s: %w", full, err))
@@ -79,8 +79,8 @@ func (c *control) adoptRepos(ctx context.Context) error {
 }
 
 // adoption is the next step for one of an owner's repositories, if any.
-func adoption(s *v3.State, owner v3.RepoSettings, name string, repo gh.Repo) (v3.Event, error) {
-	cur, known := s.RepoSettings(name)
+func adoption(s *v3.State, name string, repo gh.Repo) (v3.Event, error) {
+	cur, known := s.RepoRecord(name)
 	switch old := s.RepoWithID(repo.ID); {
 	case old != "" && old != name:
 		return v3.Event{Rename: &v3.Rename{From: old, To: name}}, nil
@@ -92,8 +92,7 @@ func adoption(s *v3.State, owner v3.RepoSettings, name string, repo gh.Repo) (v3
 	case repo.Archived || !repo.Permissions.Admin:
 		return v3.Event{}, errUnchanged
 	}
-	owner.Repo, owner.ID = name, repo.ID // every other setting applies to it
-	return v3.Event{Repo: &owner}, nil
+	return v3.Event{Repo: &v3.RepoRecord{Repo: name, ID: repo.ID}}, nil // its options come from the owner's record
 }
 
 // followRenames uses what scans of the watched names showed. They also give
@@ -125,15 +124,16 @@ func (c *control) dropReplaced(listed bool) error {
 	var errs []error
 	for repo, scan := range c.intake.Status().Repositories {
 		err := c.setting(func(s *v3.State, _ time.Time) (v3.Event, error) {
-			cur, _ := s.RepoSettings(repo)
+			cur, _ := s.RepoRecord(repo)
 			owner, _, _ := strings.Cut(repo, "/")
-			if !listed && slices.ContainsFunc(s.Owners(), func(r v3.RepoSettings) bool { return r.Repo == owner+"/*" }) {
+			if !listed && slices.ContainsFunc(s.Owners(), func(r v3.RepoRecord) bool { return r.Repo == owner+"/*" }) {
 				return v3.Event{}, errUnchanged
 			}
 			if !s.Owns(repo) || scan.ID == 0 || cur.ID == 0 || cur.ID == scan.ID || scan.RenamedTo != "" {
 				return v3.Event{}, errUnchanged
 			}
-			return v3.Event{Repo: &v3.RepoSettings{Repo: repo, ID: cur.ID, Removed: true, Reason: "another repository has this name now"}}, nil
+			cur.Removed, cur.Reason = true, "another repository has this name now"
+			return v3.Event{Repo: &cur}, nil
 		})
 		if err != nil {
 			errs = append(errs, fmt.Errorf("stop reviewing %s: %w", repo, err))
@@ -161,7 +161,7 @@ func (c *control) checkID(repo string, id int64) error {
 
 func (c *control) learnID(repo string, id int64) error {
 	err := c.write(func(s *v3.State, _ time.Time) (v3.Event, error) {
-		cur, known := s.RepoSettings(repo)
+		cur, known := s.RepoRecord(repo)
 		if id == 0 || !known || cur.ID != 0 || s.RepoWithID(id) != "" {
 			return v3.Event{}, errUnchanged
 		}

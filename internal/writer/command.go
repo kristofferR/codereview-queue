@@ -472,7 +472,7 @@ func exchange(ctx context.Context, tr http.RoundTripper, method, path string, bo
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if resp.StatusCode == http.StatusBadRequest {
+		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusConflict {
 			return errors.New(strings.TrimSpace(string(b))) // the writer's own words
 		}
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))

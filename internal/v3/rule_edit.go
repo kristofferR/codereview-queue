@@ -3,6 +3,7 @@ package v3
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 )
@@ -44,15 +45,14 @@ func (s *State) checkRuleEdit(edit RuleEdit, at time.Time, version uint8) error 
 		return errors.New("rule already expired")
 	}
 	if s.Native() {
-		if err := s.Policy.place(edit).Validate(); err != nil {
+		if err := s.Policy.place(edit, version).Validate(); err != nil {
 			return err
 		}
-		for repo := range s.ruleRepos(edit) {
-			if err := s.checkSettled(repo); err != nil {
-				return err
-			}
+		repos := s.ruleRepos(edit)
+		if repos[""] {
+			return s.checkSettledAnywhere()
 		}
-		return nil
+		return s.checkSettled(slices.Collect(maps.Keys(repos))...)
 	}
 	if err := s.Policy.edited(edit).Validate(); err != nil {
 		return err

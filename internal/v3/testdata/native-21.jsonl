@@ -1,0 +1,19 @@
+{"at":"2026-12-11T00:00:01Z","policy":{"reviewers":{"codex":{"login":"codex[bot]","command":"@codex review"},"cubic":{"login":"cubic[bot]","command":"@cubic review"},"local":{"model":"gpt"},"rabbit":{"login":"rabbit[bot]","command":"@rabbit review","slots":1,"interval":"1m0s","lease":"15m0s"}},"rules":[{"id":"all","scope":{},"reviewers":{"codex":{"mode":"required","must_answer":true}},"deadline":"30m0s"}]},"version":21}
+{"at":"2026-12-11T00:00:02Z","repo":{"repo":"o/r"},"version":21}
+{"at":"2026-12-11T00:00:03Z","repo":{"repo":"o/two"},"version":21}
+{"at":"2026-12-11T00:00:04Z","pull":{"repo":"o/r","pr":1,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"topic","head_repo":"o/r","base_branch":"main","default_branch":"main","base_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","managed_head":true,"merge":"ready"},"snapshot":true,"version":21}
+{"at":"2026-12-11T00:00:05Z","repo":{"repo":"o/*","autofix":true,"commands":true},"version":21}
+{"at":"2026-12-11T00:00:06Z","repo":{"repo":"o/adopted","id":5,"autofix":true,"commands":true},"version":21}
+{"at":"2026-12-11T00:00:07Z","repo":{"repo":"o/two","merge":"squash"},"version":21}
+{"at":"2026-12-11T00:00:08Z","repo":{"repo":"o/two","id":7,"merge":"squash"},"version":21}
+{"at":"2026-12-11T00:00:09Z","repo":{"repo":"o/gone","keep_requests":true},"version":21}
+{"at":"2026-12-11T00:00:10Z","repo":{"repo":"o/gone","removed":true,"reason":"archived"},"version":21}
+{"at":"2026-12-11T00:00:11Z","repo":{"repo":"p/reports","auto_report":true,"auto_cleanup":true},"version":21}
+{"at":"2026-12-11T00:00:12Z","repo":{"repo":"p/old","keep_requests":true},"version":21}
+{"at":"2026-12-11T00:00:13Z","rename":{"from":"p/old","to":"p/new"},"version":21}
+{"at":"2026-12-11T00:00:14Z","rule_edit":{"id":"reviewers-o.r","set":{"id":"reviewers-o.r","scope":{"repo":"o/r"},"reviewers":{"codex":{"mode":"required","must_answer":true},"rabbit":{"mode":"optional"}},"only":true,"deadline":"1h0m0s"}},"version":21}
+{"at":"2026-12-11T00:00:15Z","pull":{"repo":"o/r","pr":1,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"topic","head_repo":"o/r","base_branch":"main","default_branch":"main","base_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","managed_head":true,"merge":"ready"},"reviews":[{"repo":"o/r","pr":1,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reviewer":"codex","result":"findings","observed":"2026-12-11T00:00:05Z","findings":[{"id":"one","title":"bug","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}],"snapshot":true,"version":21}
+{"at":"2026-12-11T00:00:16Z","work":{"repo":"o/r","pr":1,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","action":"claim","host":"agent-1","runner":"manual","fix_base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","lease":"2h0m0s"},"version":21}
+{"at":"2026-12-11T00:00:17Z","pull":{"repo":"o/two","pr":2,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","branch":"topic","head_repo":"o/two","base_branch":"main","default_branch":"main","base_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","managed_head":true,"merge":"ready"},"reviews":[{"repo":"o/two","pr":2,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reviewer":"codex","result":"clean","observed":"2026-12-11T00:00:16Z"}],"snapshot":true,"version":21}
+{"at":"2026-12-11T00:00:18Z","pull":{"repo":"o/adopted","pr":3,"head":"cccccccccccccccccccccccccccccccccccccccc","branch":"topic","head_repo":"o/adopted","base_branch":"main","default_branch":"main","base_head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","managed_head":true,"merge":"ready"},"snapshot":true,"version":21}
+{"at":"2026-12-11T00:00:19Z","hold":{"repo":"o/adopted","pr":3,"head":"cccccccccccccccccccccccccccccccccccccccc","reason":"waiting"},"version":21}

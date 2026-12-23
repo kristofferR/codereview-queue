@@ -31,6 +31,9 @@ type Settings struct {
 	WriterAutofix []string
 	// KeepRequests is set unless 2.x deleted its own answered requests.
 	KeepRequests bool
+	// OwnAutofix is what the repositories with their own switch for unattended
+	// fixing set it to. The others followed AutofixDefault.
+	OwnAutofix map[string]bool
 	// Transferred maps a repository to the journal that took it over from 2.x.
 	Transferred map[string]string
 	// Owners are accounts whose repositories are all reviewed without being
@@ -228,7 +231,7 @@ func readSettings(host map[string]string, st *v2State) (*Settings, error) {
 			e[key] = value
 		}
 	}
-	out := &Settings{Reviewers: catalog.Reviewers(), AutofixDefault: st.autofix(""), KeepRequests: e.or("CRQ_TIDY", "0") != "1"}
+	out := &Settings{Reviewers: catalog.Reviewers(), AutofixDefault: st.autofix(""), KeepRequests: e.or("CRQ_TIDY", "0") != "1", OwnAutofix: map[string]bool{}}
 	note := func(format string, args ...any) { out.Notes = append(out.Notes, fmt.Sprintf(format, args...)) }
 
 	base, err := hostChoice(e)
@@ -493,10 +496,10 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 		listed[repo] = enrolled.Enabled || transferred
 	}
 	if len(s.Owners) > 0 {
-		// Exceptions among repositories nobody listed.
-		for repo, own := range st.RepoAutofix {
+		// Repositories nobody listed, but that have a switch of their own.
+		for repo := range st.RepoAutofix {
 			owner, _, _ := strings.Cut(repo, "/")
-			if _, decided := listed[repo]; !decided && contains(s.Owners, owner) && own.Enabled != s.AutofixDefault {
+			if _, decided := listed[repo]; !decided && contains(s.Owners, owner) {
 				listed[repo] = true
 			}
 		}
@@ -534,6 +537,9 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 		case !listed[repo]:
 			s.Excluded[repo] = cmp.Or(strings.TrimSpace(st.Enrolled[repo].Reason), "switched off in 2.x")
 		}
+		if own, has := st.RepoAutofix[repo]; has {
+			s.OwnAutofix[repo] = own.Enabled
+		}
 		if s.Excluded[repo] != "" {
 			continue
 		}
@@ -543,7 +549,7 @@ func (s *Settings) repositories(e env, st *v2State, note func(string, ...any)) e
 		if !v3.ValidRepo(repo) {
 			return fmt.Errorf("%q is not a repository name", repo)
 		}
-		s.Repos = append(s.Repos, v3.RepoSettings{Repo: repo, Autofix: st.autofix(repo)})
+		s.Repos = append(s.Repos, v3.RepoSettings{Repo: repo, Switches: v3.Switches{Autofix: st.autofix(repo)}})
 	}
 	return nil
 }

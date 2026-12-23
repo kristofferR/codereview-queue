@@ -83,11 +83,13 @@ func (g ReportGrant) cleanup() bool { return g.Kind == "minimize" || g.Kind == "
 
 // AutoReports is the repository's standing permission to keep its reports up
 // to date.
-func (s *State) AutoReports(repo string) bool { return s.Owns(repo) && s.repos[repo].AutoReport }
+func (s *State) AutoReports(repo string) bool {
+	return s.Owns(repo) && appliesTo(s.repos, repo).AutoReport
+}
 
 // AutoCleanup also lets the writer fold away archived bot comments.
 func (s *State) AutoCleanup(repo string) bool {
-	return s.AutoReports(repo) && s.repos[repo].AutoCleanup
+	return s.AutoReports(repo) && appliesTo(s.repos, repo).AutoCleanup
 }
 
 func (r ReportRecord) Pending() bool { return r.Outcome == nil || r.Outcome.Status == "uncertain" }

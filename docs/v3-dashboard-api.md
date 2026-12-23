@@ -4,8 +4,8 @@ This is the contract for the 3.0 dashboard. Its routes are being built, so one
 that answers 404 does not exist yet.
 
 `internal/writer/testdata/dashboard` has one whole answer per route.
-`dashboard.json` and `pr.json` are what the code really answers for one made-up
-evening, and a test keeps them so. The others are examples until their routes
+`dashboard.json`, `pr.json`, `settings.json` and `settings-preview.json` are what
+the code really answers for one made-up evening, and a test keeps them so. The others are examples until their routes
 exist.
 
 What the pages of `crq serve` read and what they may do. Every answer comes
@@ -328,17 +328,23 @@ Everything of the row above, and:
 }
 ```
 
-- `own` holds only what was set for that repository itself. What it does not
-  name comes from everywhere. `only: true` makes its list of reviewers the
-  whole list, instead of changes to the one for everywhere.
+- `own` holds only what was set for that place itself. `own.options` has the
+  options it sets, and the others come from the owner, then from everywhere.
+- `own.reviewers` changes the list for everywhere, reviewer by reviewer. With
+  `only: true` it is the whole list instead.
 - `result` is what applies now to a pull request that no narrower rule covers.
-  `other_rules` names those narrower ones.
-- `deadline` is how long a reviewer has. `"0s"` is no limit. Left out it is
-  30 minutes in `result`, and "as everywhere" in `own`.
+  `other_rules` names the rules in this repository that say anything else.
+- `deadline` is how long a reviewer has, and `"0s"` is no limit. In `result` it is
+  always there, 30 minutes if nobody set one.
+- `waiting` counts pull requests that wait for a reviewer.
 - `merge` is `""` (people merge), `merge`, `squash` or `rebase`.
 - `asked_by` is `comment`, `itself` (it cannot be asked), or `worker` (a local
   model through `crq review`).
 - `required_in` and `optional_in` count repositories, `open` pull requests.
+- A reviewer's `state` is as on the dashboard, or `unused`. `about` is there for
+  the ones crq knows something about, and `checked` is when its prices were read.
+- `rules` has every rule, with what it `gives` in words. `list: true` marks one that
+  only holds what `own` already shows for its place.
 - `estimate_cents` is there when somebody set a price for it.
 
 ## `GET /api/timeline?minutes=60&ahead=45`
@@ -609,10 +615,12 @@ A page saves a list of changes. They are recorded together or not at all.
 POST /api/dashboard/settings?revision=41020
 {"changes": [
   {"repo": {"repo": "*", "auto_report": true}},
-  {"repo": {"repo": "example/site", "merge": "squash", "inherit": ["autofix"]}},
+  {"repo": {"repo": "example/site", "merge": "squash"}},
+  {"repo": {"repo": "example/site", "inherit": ["autofix"]}},
   {"repo": {"repo": "example/old", "removed": true, "reason": "archived"}},
-  {"reviewers": {"reviewers": {"codex": {"mode": "required"}}, "deadline": "12h0m0s"}},
+  {"reviewers": {"repo": "*", "reviewers": {"codex": {"mode": "required"}}, "deadline": "12h0m0s"}},
   {"reviewers": {"repo": "example/site", "reviewers": {"greptile": {"mode": "off"}}, "only": false}},
+  {"reviewers": {"repo": "example/panel"}},
   {"clear_reviewers": "example/tool"},
   {"rule": {"id": "docs-only", "scope": {"label": "docs"}, "reviewers": {"coderabbit": {"mode": "off"}}}},
   {"remove_rule": "old-rule"},
@@ -625,12 +633,24 @@ POST /api/dashboard/settings?revision=41020
 ```
 
 - `revision` is the one from `GET /api/settings`. If settings changed since, the
-  answer is 409 with the code `changed`, and nothing is recorded.
+  answer is 409 with the code `changed`, and nothing is recorded. Every write to
+  settings takes it, also the ones of the commands. Without it nothing is
+  compared. The answer has the revision this change led to.
 - In `repo`, `*` is everywhere, `owner/*` covers every repository of an owner,
   and a name that is not known yet adds that repository. Only the options that
-  are named change. `inherit` removes the repository's own value of an option.
-- `reviewers` replaces the list of that place, its `deadline` and its
-  `on_timeout`.
+  are named change. One that was removed comes back with what was held back for it,
+  and without what made crq act.
+- `inherit` gives up a place's own value of these options, and cannot be mixed with
+  options. `["same"]` stands for all that say the same as the wider value. With
+  `*` every repository and owner gives up its own.
+- `reviewers` replaces everything `own` says about reviewers and the deadline of
+  that place, so send all of it. Without a `deadline` it comes from the wider
+  rules, and with nothing at all the place has no own list any more. The list is
+  the whole one unless `only` is `false`. A `deadline` without `on_timeout` stops
+  the pull request when it passes.
+- `rule` replaces the rule with that ID as a whole.
+- `reviewer` changes only the fields it names. `"slots": 0` is no limit.
+- One item of the list has exactly one key.
 
 ### What a change would do
 
@@ -644,12 +664,16 @@ POST /api/dashboard/settings/preview?revision=41020
   "asked": [{"reviewer": "greptile", "title": "Greptile", "pulls": 4}],
   "stop_waiting": 2,
   "start_waiting": 0,
+  "deadlines": 0,
   "text": "1 repository changes. Greptile will be asked about 4 open pull requests. 2 pull requests stop waiting for a reviewer."
 }
 ```
 
-It records nothing. A change that would be refused is refused here with the same
-sentence.
+It records nothing. A change that makes no sense is refused here with the same
+sentence. `asked` counts pull requests that reviewer would newly be asked about,
+as soon as its turn comes, and `deadlines` those where a reviewer that is still
+waited for gets more or less time. A new `skip_marker` cannot be tried, because crq does
+not keep the text it would have to be in.
 
 ## Errors
 

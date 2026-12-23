@@ -66,7 +66,7 @@ func (s *State) canTidy(c Command, now time.Time) error {
 // against it. A retry and its original settle together.
 func (s *State) spent(c Command) error {
 	j := s.Jobs[c.Key()]
-	if !s.Owns(c.Repo) || s.repos[c.Repo].KeepRequests || c.Unconfirmed() || c.Outcome.CommentID <= 0 {
+	if !s.Owns(c.Repo) || appliesTo(s.repos, c.Repo).KeepRequests || c.Unconfirmed() || c.Outcome.CommentID <= 0 {
 		return errors.New("no request comment to delete here")
 	}
 	if j == nil || !j.VerifiedHead() || j.Pull.Closed || j.Hold != "" {

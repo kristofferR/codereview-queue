@@ -1,0 +1,414 @@
+package writer
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
+)
+
+func TestSettingsLandTogetherOrNotAtAll(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "w")
+	c, stop := startNative(t, dir, new(nativeGateway))
+	defer stop()
+	send := func(method, path, body string, status int, code string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c.local().ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if w.Code != status || w.Header().Get(codeHeader) != code {
+			t.Fatalf("%s %s: %d %q %s", method, path, w.Code, w.Header().Get(codeHeader), w.Body)
+		}
+		return w.Body.String()
+	}
+	settings := func() (v settingsView) {
+		t.Helper()
+		if err := json.Unmarshal([]byte(send(http.MethodGet, "/api/settings", "", 200, "")), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	seq := func() (n uint64) {
+		c.store.Read(func(s *v3.State) { n = s.Seq })
+		return n
+	}
+	const both = `{"changes":[
+		{"reviewer":{"name":"sol","model":"gpt"}},
+		{"reviewers":{"repo":"*","reviewers":{"codex":{"mode":"required"},"sol":{"mode":"optional"}},"deadline":"3h","on_timeout":"skip"}},
+		{"repo":{"repo":"*","merge":"squash"}},
+		{"repo":{"repo":"o/r","commands":true}},
+		{"reviewers":{"repo":"o/r","only":false,"reviewers":{"sol":{"mode":"off"}}}}%s]}`
+
+	// Something wrong at the end leaves nothing of the rest behind.
+	before := seq()
+	send(http.MethodPost, "/api/settings", strings.Replace(both, "%s", `,{"remove_rule":"nothing"}`, 1), 400, "")
+	if seq() != before {
+		t.Fatal("recorded a part of it")
+	}
+	all := strings.Replace(both, "%s", "", 1)
+	send(http.MethodPost, "/api/settings/preview", all, 200, "")
+	if seq() != before {
+		t.Fatal("a preview was recorded")
+	}
+	saved := send(http.MethodPost, "/api/settings", all, 200, "")
+	v := settings()
+	if !strings.Contains(saved, fmt.Sprintf(`"revision":%d}`, v.Revision)) {
+		t.Fatal("answered with another revision", saved, v.Revision)
+	}
+	if seq() < before+1 || len(v.Repositories) != 1 {
+		t.Fatalf("not saved: %+v", v.Repositories)
+	}
+	r := v.Repositories[0]
+	if len(r.Result.Reviewers) != 1 || r.Result.Reviewers[0].Name != "codex" || r.Result.Options.Merge != "squash" || !r.Result.Options.Commands ||
+		r.Own.Options.Merge != nil || r.Own.Only || len(r.Own.Reviewers) != 1 || r.Own.Deadline != nil || r.Result.OnTimeout != v3.TimeoutSkip ||
+		*v.Everywhere.Deadline != r.Result.Deadline {
+		t.Fatalf("%+v", r)
+	}
+
+	// Two people had the same page open. The second one looks again.
+	at := func(path string, revision uint64) string {
+		return fmt.Sprintf("%s?revision=%d", path, revision)
+	}
+	send(http.MethodPut, at("/api/repos", v.Revision), `{"repo":"o/r","merge":""}`, 200, "")
+	for _, write := range [][3]string{
+		{http.MethodPut, "/api/repos", `{"repo":"o/r","autofix":true}`},
+		{http.MethodPut, "/api/filters", `{"skip_labels":["wip"]}`},
+		{http.MethodPut, "/api/rule", `{"id":"x","scope":{},"one_pass":true}`},
+		{http.MethodPost, "/api/settings", `{"changes":[{"repo":{"repo":"*","auto_report":true}}]}`},
+		{http.MethodPost, "/api/settings/preview", `{"changes":[{"repo":{"repo":"*","auto_report":true}}]}`},
+	} {
+		send(write[0], at(write[1], v.Revision), write[2], 409, "changed")
+	}
+	send(http.MethodPut, at("/api/filters", 0), `{"skip_labels":["wip"]}`, 409, "changed")
+	send(http.MethodPost, "/api/settings", `{"changes":[{"repo":{"repo":"*","merge":"squash"},"remove_rule":"nothing"}]}`, 400, "")
+	send(http.MethodPost, "/api/settings", `{"changes":[{"repo":{"repo":"o/first","merge":"squash"},"repo":{"repo":"o/second"}}]}`, 400, "")
+	if now := settings(); now.Repositories[0].Result.Options != (v3.Switches{Commands: true}) || len(now.Filters.SkipLabels) != 0 {
+		t.Fatal("an old page changed something", now.Repositories[0])
+	}
+	send(http.MethodPost, at("/api/settings", settings().Revision), `{"changes":[{"reviewers":{"repo":"*","reviewers":{"codex":{"mode":"required"},"sol":{"mode":"optional"}}}}]}`, 200, "")
+	if now := settings(); now.Everywhere.Deadline != nil || len(now.Everywhere.Reviewers) != 2 {
+		t.Fatal("the deadline stayed, or the list went with it", now.Everywhere)
+	}
+}
+
+func TestPreviewCountsWhatFollows(t *testing.T) {
+	q := newEvening(t)
+	q.clock(23, 0)
+	for pr, label := range map[int]string{201: "large", 202: "large", 203: "wip"} {
+		p := q.pull("example/app", pr, "Something")
+		p.Labels = []string{label}
+		q.see(p, q.review(p, "codex", "clean"))
+	}
+	c := &control{host: "omarchy"}
+	// The optional CodeRabbit comes along whenever something required is asked.
+	for name, tc := range map[string]struct {
+		changes []settingsChange
+		want    string
+	}{
+		"a new requirement": {[]settingsChange{{Reviewers: &reviewerList{Repo: "example/app", Only: new(false), Reviewers: map[string]v3.Selection{"cubic": {Mode: "required"}}}}},
+			"1 repository changes. CodeRabbit will be asked about 1 open pull request. Cubic will be asked about 3 open pull requests. 1 pull request starts waiting for a reviewer."},
+		"one less": {[]settingsChange{{RemoveRule: "large"}}, "1 repository changes. 2 pull requests stop waiting for a reviewer."},
+		"a filter": {[]settingsChange{{Filters: &v3.Filters{SkipLabels: []string{"large"}}}}, "1 repository changes. 2 pull requests stop waiting for a reviewer."},
+		"an option": {[]settingsChange{{Repo: &repoPatch{Repo: "example/site", Options: v3.Options{KeepRequests: new(true)}}}},
+			"1 repository changes. Nothing changes for the open pull requests."},
+		"more time": {[]settingsChange{{Rule: &v3.Rule{ID: "large", Scope: v3.Scope{Repo: "example/app", Label: "large"}, Reviewers: map[string]v3.Selection{"coderabbit": {Mode: "required"}},
+			Deadline: new(v3.Duration(2 * time.Hour)), DeadlineFor: "coderabbit", OnTimeout: v3.TimeoutSkip}}},
+			"1 repository changes. The deadline changes for 2 open pull requests."},
+		"together": {[]settingsChange{{RemoveRule: "large"}, {Reviewers: &reviewerList{Repo: "example/app", Only: new(false), Reviewers: map[string]v3.Selection{"cubic": {Mode: "required"}}}}},
+			"1 repository changes. CodeRabbit will be asked about 1 open pull request. Cubic will be asked about 3 open pull requests. 1 pull request starts waiting for a reviewer."},
+	} {
+		before := q.s.Seq
+		view, err := c.preview(q.s, q.at, nil, tc.changes)
+		if err != nil || view.Text != tc.want || q.s.Seq != before {
+			t.Errorf("%s: %q, want %q (%v)", name, view.Text, tc.want, err)
+		}
+	}
+	if q.s.Policy.Rules[len(q.s.Policy.Rules)-1].ID != "large" || len(q.s.Filters().SkipLabels) != 0 {
+		t.Fatal("a preview changed the journal")
+	}
+}
+
+// crq migrate writes the reviewers and the limits of a place as two rules. A
+// deadline that is set later has to end up where it counts.
+func TestADeadlineIsSetWhereItCounts(t *testing.T) {
+	hour, day, rounds := v3.Duration(time.Hour), v3.Duration(24*time.Hour), 5
+	q := &evening{t: t, s: v3.New()}
+	q.clock(18, 0)
+	q.do(v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}})
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app"}})
+	required := map[string]v3.Selection{"codex": {Mode: "required"}}
+	for _, r := range []v3.Rule{
+		{ID: v3.ReviewersRuleID(""), Reviewers: required, Only: true},
+		{ID: "limits", Deadline: &day, MaxReviewRounds: &rounds},
+		{ID: v3.ReviewersRuleID("example/app"), Scope: v3.Scope{Repo: "example/app"}, Reviewers: required, Only: true},
+		{ID: "limits-example.app", Scope: v3.Scope{Repo: "example/app"}, Deadline: &day, OnTimeout: v3.TimeoutHalt},
+	} {
+		q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: r.ID, Set: &r}})
+	}
+	c := &control{}
+	change := func(in reviewerList) {
+		t.Helper()
+		events, err := c.changeEvents(q.s, q.at, settingsChange{Reviewers: &in})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range events {
+			q.do(e)
+		}
+	}
+	check := func(everywhere, repo v3.Duration, late v3.TimeoutAction, rules int) {
+		t.Helper()
+		v := c.settingsView(q.s, q.at)
+		r := v.Repositories[0]
+		if *v.Everywhere.Deadline != everywhere || r.Result.Deadline != repo || r.Result.OnTimeout != late || len(v.Rules) != rules {
+			t.Fatalf("everywhere %v, here %+v, %d rules", time.Duration(*v.Everywhere.Deadline), r.Result, len(v.Rules))
+		}
+	}
+	check(day, day, v3.TimeoutHalt, 4)
+	if got := c.settingsView(q.s, q.at).Repositories[0].OtherRules; !slices.Equal(got, []string{"limits"}) {
+		t.Fatal("only the one with a round limit says more than own does:", got)
+	}
+	change(reviewerList{Repo: "example/app", Reviewers: required, Deadline: &hour, OnTimeout: v3.TimeoutSkip})
+	check(day, hour, v3.TimeoutSkip, 4)
+	change(reviewerList{Reviewers: required, Deadline: &hour})
+	check(hour, hour, v3.TimeoutSkip, 4)
+	// Without its own list and deadline nothing of the repository's is left.
+	change(reviewerList{Repo: "example/app"})
+	check(hour, hour, "", 2)
+	// Two rules with a deadline, and a list with one reviewer's own.
+	scope := v3.Scope{Repo: "example/app"}
+	for _, r := range []v3.Rule{{ID: "one", Scope: scope, Deadline: &day}, {ID: "two", Scope: scope, Deadline: &day},
+		{ID: v3.ReviewersRuleID("example/app"), Scope: scope, Reviewers: required, Only: true, Deadline: &day, DeadlineFor: "codex", OnTimeout: v3.TimeoutSkip}} {
+		q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: r.ID, Set: &r}})
+	}
+	change(reviewerList{Repo: "example/app", Reviewers: required})
+	check(hour, hour, "", 3)
+	change(reviewerList{Repo: "example/app", Reviewers: required, Deadline: &day})
+	check(hour, day, "", 4)
+	if !slices.ContainsFunc(q.s.Policy.Rules, func(r v3.Rule) bool { return r.ID == "limits-example.app" }) {
+		t.Fatal(q.s.Policy.Rules)
+	}
+	if _, err := c.changeEvents(q.s, q.at, settingsChange{Reviewers: &reviewerList{OnTimeout: v3.TimeoutSkip}}); err == nil {
+		t.Fatal("says what happens at a deadline that is not there")
+	}
+}
+
+// An option is only ever on where somebody asked for it.
+func TestNobodyTurnsAnOptionOnByAccident(t *testing.T) {
+	q := &evening{t: t, s: v3.New()}
+	q.clock(18, 0)
+	c := &control{}
+	change := func(in repoPatch) {
+		t.Helper()
+		e, err := c.changes(q.s, q.at, nil, []settingsChange{{Repo: &in}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		q.do(e)
+	}
+	check := func(repo string, want v3.Switches) {
+		t.Helper()
+		if r, _ := q.s.RepoSettings(repo); r.Switches != want {
+			t.Fatalf("%s: got %+v, want %+v", repo, r.Switches, want)
+		}
+	}
+	squash := v3.Switches{Merge: "squash"}
+	change(repoPatch{Repo: "*", Options: v3.Options{Merge: new("squash")}})
+	change(repoPatch{Repo: "example/*", Options: v3.Options{Merge: new("")}})
+	change(repoPatch{Repo: "example/app"})
+	change(repoPatch{Repo: "example/tool", Options: v3.Options{Merge: new("rebase")}})
+	check("example/app", v3.Switches{})
+
+	// It moves to an owner nobody said anything about.
+	q.do(v3.Event{Rename: &v3.Rename{From: "example/app", To: "other/app"}})
+	check("other/app", v3.Switches{})
+	q.do(v3.Event{Rename: &v3.Rename{From: "example/tool", To: "example/tools"}})
+	if r, _ := q.s.RepoRecord("example/tools"); r.Merge == nil || len(r.Set()) != 1 {
+		t.Fatal("a move within the owner wrote more into it", r)
+	}
+
+	// It is taken out for a while. What was on may be on for whatever has the
+	// name by then, so only what was held back is still so.
+	change(repoPatch{Repo: "other/app", Options: v3.Options{Autofix: new(true), KeepRequests: new(true)}})
+	change(repoPatch{Repo: "other/app", Removed: true, Reason: "too noisy"})
+	q.do(v3.Event{Rename: &v3.Rename{From: "other/app", To: "third/app"}})
+	change(repoPatch{Repo: "third/app"})
+	check("third/app", v3.Switches{KeepRequests: true})
+
+	// It moves to a name that crq has added by itself already.
+	change(repoPatch{Repo: "fourth/*"})
+	change(repoPatch{Repo: "fourth/app"})
+	check("fourth/app", squash)
+	q.do(v3.Event{Rename: &v3.Rename{From: "third/app", To: "fourth/app"}})
+	check("fourth/app", v3.Switches{KeepRequests: true})
+	change(repoPatch{Repo: "other/new"}) // one nobody ever said anything about follows the rest
+	check("other/new", squash)
+
+	// Its owner is no longer followed. That also works where it said something
+	// that did nothing.
+	change(repoPatch{Repo: "example/*", Options: v3.Options{AutoReport: new(true), AutoCleanup: new(true)}})
+	change(repoPatch{Repo: "example/tools", Options: v3.Options{AutoReport: new(false)}})
+	change(repoPatch{Repo: "example/site"})
+	change(repoPatch{Repo: "example/*", Removed: true, Reason: "enough"})
+	check("example/site", v3.Switches{AutoReport: true, AutoCleanup: true})
+	change(repoPatch{Repo: "example/late"})
+	before, _ := q.s.RepoSettings("example/late")
+	change(repoPatch{Repo: "example/*", Removed: true, Reason: "more than enough"})
+	check("example/late", before.Switches)
+
+	// Nor does it matter if a cleanup without its report is in the way.
+	change(repoPatch{Repo: "*", Options: v3.Options{AutoReport: new(true)}})
+	change(repoPatch{Repo: "fifth/app", Options: v3.Options{AutoCleanup: new(true)}})
+	change(repoPatch{Repo: "fifth/*", Options: v3.Options{Commands: new(true)}})
+	change(repoPatch{Repo: "*", Options: v3.Options{AutoReport: new(false)}})
+	change(repoPatch{Repo: "fifth/*", Removed: true, Reason: "enough"})
+	if r, _ := q.s.RepoSettings("fifth/app"); !r.Commands || r.Merge != "squash" {
+		t.Fatalf("%+v", r)
+	}
+	check("example/tools", v3.Switches{Merge: "rebase", AutoCleanup: true})
+	change(repoPatch{Repo: "example/tools", Options: v3.Options{AutoReport: new(true)}})
+	check("example/tools", v3.Switches{Merge: "rebase", AutoReport: true, AutoCleanup: true})
+
+	// It says that it is not fixed unattended, on its way to a name that is not
+	// either, but only because nobody said so.
+	change(repoPatch{Repo: "example/tools", Options: v3.Options{Autofix: new(false)}})
+	change(repoPatch{Repo: "sixth/app"})
+	q.do(v3.Event{Rename: &v3.Rename{From: "example/tools", To: "sixth/app"}})
+	change(repoPatch{Repo: "sixth/*", Options: v3.Options{Autofix: new(true)}})
+	if r, _ := q.s.RepoSettings("sixth/app"); r.Autofix {
+		t.Fatal("somebody had switched it off")
+	}
+}
+
+// Null is not a way to leave something out.
+func TestAChangeHoldsNoNull(t *testing.T) {
+	for _, data := range []string{`{"repo":{"repo":"example/old","inherit":null}}`, `{"repo":{"repo":"example/old","merge":null}}`, `{"repo":null}`} {
+		var c settingsChange
+		if err := json.Unmarshal([]byte(data), &c); err == nil {
+			t.Error("accepted", data)
+		}
+	}
+	var in repoPatch // as the command's own route takes it
+	if err := v3.Decode([]byte(`{"repo":"example/new","inherit":null}`), &in); err == nil {
+		t.Error("adds a repository that was to inherit something")
+	}
+}
+
+// A page can send a shorter list than the rules it replaces.
+func TestANewListReplacesEverybody(t *testing.T) {
+	hour, day := v3.Duration(time.Hour), v3.Duration(24*time.Hour)
+	scope := v3.Scope{Repo: "example/app"}
+	q := &evening{t: t, s: v3.New()}
+	q.clock(18, 0)
+	q.do(v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}})
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app"}})
+	q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: "patient", Set: &v3.Rule{ID: "patient", Scope: scope, Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}, Deadline: &hour, DeadlineFor: "codex"}}})
+	events, err := (&control{}).changeEvents(q.s, q.at, settingsChange{Reviewers: &reviewerList{Repo: "example/app",
+		Reviewers: map[string]v3.Selection{"greptile": {Mode: "required"}}, Deadline: &day}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		q.do(e)
+	}
+	p := q.pull("example/app", 1, "Something")
+	if all := q.s.Policy.Choices(p, q.at); len(all) != 1 || all[0].Name != "greptile" {
+		t.Fatalf("%+v", all)
+	}
+	if long, _ := q.s.Policy.WindowFor(p, "greptile", q.at); long != day {
+		t.Fatal(time.Duration(long))
+	}
+}
+
+func TestPreviewCountsADeadlineBeforeItRuns(t *testing.T) {
+	q := newEvening(t)
+	q.clock(23, 0)
+	rule := v3.Rule{ID: "later", Scope: v3.Scope{Repo: "example/app"}, Reviewers: map[string]v3.Selection{"cubic": {Mode: "required", Stage: 1}},
+		Deadline: new(v3.Duration(30 * time.Minute)), DeadlineFor: "cubic"}
+	q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: rule.ID, Set: &rule}})
+	q.see(q.pull("example/app", 300, "Something"))
+	longer := rule
+	longer.Deadline = new(v3.Duration(2 * time.Hour))
+	view, err := (&control{}).preview(q.s, q.at, nil, []settingsChange{{Rule: &longer}})
+	if err != nil || view.Deadlines != 1 {
+		t.Fatal(view, err)
+	}
+}
+
+// One reviewer's own time survives a new one for everybody.
+func TestADeadlineLeavesSingleReviewersTheirs(t *testing.T) {
+	hour, day := v3.Duration(time.Hour), v3.Duration(24*time.Hour)
+	scope := v3.Scope{Repo: "example/app"}
+	required := map[string]v3.Selection{"codex": {Mode: "required"}, "greptile": {Mode: "required"}}
+	for name, rules := range map[string][]v3.Rule{
+		"in the list": {{ID: v3.ReviewersRuleID("example/app"), Scope: scope, Reviewers: required, Only: true, Deadline: &hour, DeadlineFor: "codex", OnTimeout: v3.TimeoutHalt}},
+		"before it": {{ID: "patient", Scope: scope, Deadline: &hour, DeadlineFor: "codex", OnTimeout: v3.TimeoutHalt},
+			{ID: v3.ReviewersRuleID("example/app"), Scope: scope, Reviewers: required, Only: true}},
+		"with another's rules": {{ID: "limits-example.app-2", Scope: v3.Scope{Repo: "example/tool"}, MaxReviewRounds: new(3)},
+			{ID: "limits-example.app", Scope: v3.Scope{Repo: "example/tool"}, MaxReviewRounds: new(4)},
+			{ID: "patient", Scope: scope, Deadline: &hour, DeadlineFor: "codex", OnTimeout: v3.TimeoutHalt},
+			{ID: v3.ReviewersRuleID("example/app"), Scope: scope, Reviewers: required, Only: true}},
+	} {
+		q := &evening{t: t, s: v3.New()}
+		q.clock(18, 0)
+		q.do(v3.Event{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{}}})
+		q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app"}})
+		for _, r := range rules {
+			q.do(v3.Event{RuleEdit: &v3.RuleEdit{ID: r.ID, Set: &r}})
+		}
+		events, err := (&control{}).changeEvents(q.s, q.at, settingsChange{Reviewers: &reviewerList{
+			Repo: "example/app", Reviewers: required, Deadline: &day, OnTimeout: v3.TimeoutSkip}})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		for _, e := range events {
+			q.do(e)
+		}
+		if n := len(q.s.Policy.Rules); n != len(rules)+1 {
+			t.Errorf("%s: %d rules", name, n)
+		}
+		q.see(q.pull("example/app", 1, "Something"))
+		d, err := q.s.Why("example/app", 1, q.at)
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		for _, r := range d.Reviewers {
+			want := map[string]v3.TimeoutAction{"codex": v3.TimeoutHalt, "greptile": v3.TimeoutSkip}[r.Name]
+			if r.OnTimeout != want {
+				t.Errorf("%s: %s has %q, want %q", name, r.Name, r.OnTimeout, want)
+			}
+		}
+	}
+}
+
+func TestPreviewKeepsWhatIsNoFilter(t *testing.T) {
+	q := newEvening(t)
+	q.clock(23, 0)
+	p := q.pull("example/app", 300, "By nobody we know")
+	p.SkipReason = "GitHub could not identify the pull request author"
+	q.see(p)
+	view, err := (&control{}).preview(q.s, q.at, nil, []settingsChange{{Filters: &v3.Filters{SkipLabels: []string{"wip"}}}})
+	if err != nil || view.Pulls != 0 || len(view.Asked) != 0 {
+		t.Fatalf("%+v %v", view, err)
+	}
+	// One that has to be read again is not asked about on what was seen before.
+	p.PR, p.SkipReason = 301, ""
+	q.see(p)
+	q.do(v3.Event{Invalidate: []v3.Target{p.Target}})
+	if view, err = (&control{}).preview(q.s, q.at, nil, []settingsChange{{Filters: &v3.Filters{SkipLabels: []string{"wip"}}}}); err != nil || len(view.Asked) != 0 {
+		t.Fatalf("%+v %v", view, err)
+	}
+	// An account that is back is back now, not at the last record.
+	q.at = q.at.Add(time.Hour)
+	back := settingsChange{Account: &accountChange{Reviewer: "greptile", Owner: "example"}}
+	if _, err = (&control{}).preview(q.s, q.at, nil, []settingsChange{back, {RemoveRule: "large"}}); err != nil {
+		t.Fatal(err)
+	}
+}

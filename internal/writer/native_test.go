@@ -150,27 +150,31 @@ func TestNativeSettings(t *testing.T) {
 		t.Fatal("a label rule was stored as the repository's reviewers")
 	}
 
-	// One command for an option everywhere, which adds and removes nothing.
+	// * is a value for everywhere. What a repository or its owner says wins.
 	cli(t, dir, "repos", "add", "me/*", "--autofix")
-	cli(t, dir, "repos", "add", "*", "--keep-requests")
-	c.store.Read(func(s *v3.State) {
-		if r, o := s.Repos(), s.Owners(); len(r) != 1 || !r[0].KeepRequests || r[0].Autofix || len(o) != 1 || !o[0].KeepRequests || !o[0].Autofix {
-			t.Errorf("repositories %+v, owners %+v", r, o)
+	cli(t, dir, "repos", "add", "o/r", "--merge", "rebase", "--keep-requests")
+	cli(t, dir, "repos", "add", "*", "--keep-requests", "--merge", "squash")
+	list := func() string {
+		var v repoList
+		if err := json.Unmarshal([]byte(cli(t, dir, "repos")), &v); err != nil {
+			t.Fatal(err)
 		}
-	})
-	// One that was removed while the others change stays removed.
-	cli(t, dir, "repos", "add", "o/gone")
-	cli(t, dir, "repos", "remove", "o/gone", "--reason", "done")
-	on := true
-	if err := c.setRepo(repoPatch{Repo: "o/gone", Commands: &on}, true); err != nil {
-		t.Fatal(err)
+		r := v.Repos[0]
+		return fmt.Sprintf("%d %s merge=%s keep=%t own=%v everywhere=%s owners=%d", len(v.Repos), r.Repo, r.Merge, r.KeepRequests, r.Own, *v.Everywhere.Merge, len(v.Owners))
 	}
-	c.store.Read(func(s *v3.State) {
-		if s.Owns("o/gone") {
-			t.Error("a removed repository came back")
-		}
-	})
-	for _, args := range [][]string{{"repos", "add", "*"}, {"repos", "remove", "*", "--reason", "all"}} {
+	if got := list(); got != "1 o/r merge=rebase keep=true own=[merge keep_requests] everywhere=squash owners=1" {
+		t.Fatal(got)
+	}
+	// Letting go of a value that repeats changes nothing, and is not a guess.
+	cli(t, dir, "repos", "inherit", "*")
+	if got := list(); got != "1 o/r merge=rebase keep=true own=[merge] everywhere=squash owners=1" {
+		t.Fatal(got)
+	}
+	cli(t, dir, "repos", "inherit", "o/r", "merge")
+	if got := list(); got != "1 o/r merge=squash keep=true own=[] everywhere=squash owners=1" {
+		t.Fatal(got)
+	}
+	for _, args := range [][]string{{"repos", "add", "*"}, {"repos", "remove", "*", "--reason", "all"}, {"repos", "inherit", "o/r", "speed"}, {"repos", "inherit", "o/new", ","}, {"repos", "inherit", "o/unknown"}} {
 		if err := run(t.Context(), append([]string{"--dir", dir}, args...), nil, io.Discard); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -316,15 +320,17 @@ func TestOwnerRepositoriesAreAdded(t *testing.T) {
 	cli(t, dir, "repos", "remove", "me/two", "--reason", "noisy")
 	cli(t, dir, "repos", "add", "me/kept")
 	cli(t, dir, "repos", "add", "me/*", "--autofix")
-	adopts("[me/kept false/true me/one true/true me/two removed]",
+	// The owner's options also hold for one that was there before.
+	adopts("[me/kept true/true me/one true/true me/two removed]",
 		repo(1, "Me/One", true, false), repo(2, "me/two", true, false), repo(3, "me/old", true, true),
 		repo(4, "me/theirs", false, false), repo(5, "you/other", true, false), repo(6, "me/kept", true, false))
 	// Removed stays removed and settings stay put under a new name. The old
 	// name is free for another repository.
-	adopts("[me/first true/true me/keeper false/true me/one true/true me/zwei removed]",
+	adopts("[me/first true/true me/keeper true/true me/one true/true me/zwei removed]",
 		repo(1, "me/first", true, false), repo(2, "me/zwei", true, false), repo(6, "me/keeper", true, true), repo(7, "me/one", true, false))
+	// No longer following the owner changes nothing for the ones it added.
 	cli(t, dir, "repos", "remove", "me/*", "--reason", "enough")
-	adopts("[me/first true/true me/keeper false/true me/one true/true me/* removed me/zwei removed]", repo(8, "me/three", true, false))
+	adopts("[me/first true/true me/keeper true/true me/one true/true me/* removed me/zwei removed]", repo(8, "me/three", true, false))
 }
 
 func TestRenamedRepositoryKeepsItsRules(t *testing.T) {
@@ -397,7 +403,8 @@ func TestAnotherRepositoryTakesTheName(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cli(t, dir, "repos", "add", "me/app")
+	cli(t, dir, "repos", "add", "*", "--merge", "squash")
+	cli(t, dir, "repos", "add", "me/app", "--merge", "off")
 	if scan(7); !owned() {
 		t.Fatal("dropped a repository that is still there")
 	}
@@ -408,6 +415,11 @@ func TestAnotherRepositoryTakesTheName(t *testing.T) {
 	if scan(8); !owned() {
 		t.Fatal("dropped a repository that was added on purpose")
 	}
+	c.store.Read(func(s *v3.State) {
+		if r, _ := s.RepoSettings("me/app"); r.Merge != "" {
+			t.Fatal("merges where somebody had switched it off", r)
+		}
+	})
 }
 
 func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
@@ -428,7 +440,7 @@ func TestOneSettingLeavesTheOthersAlone(t *testing.T) {
 		{"add o/r --keep-requests=false --commands=false", "rebase"},
 		{"add o/r --keep-requests --commands --auto-report --auto-cleanup", "rebase keep commands report fold"},
 		{"remove o/r --reason later", ""},
-		{"add o/r", ""}, // starts over after a removal
+		{"add o/r", "keep"}, // what makes crq act has to be asked for again
 	} {
 		cli(t, dir, append([]string{"repos"}, strings.Fields(step.args)...)...)
 		c.store.Read(func(s *v3.State) {

@@ -128,6 +128,7 @@ func TestSnapshotCoversTheProjection(t *testing.T) {
 	s, n := &State{}, 0
 	fill(t, reflect.ValueOf(s).Elem(), &n)
 	s.legacy = false // only replay's historical scheduler, never written
+	s.batching = nil // only while one record is applied
 	// Restoring derives these. Give them the values they are derived from.
 	var j *Job
 	for _, j = range s.Jobs {

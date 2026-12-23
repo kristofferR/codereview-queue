@@ -22,8 +22,10 @@ const (
 // reports it published by itself, closes a finding once the bot removes it
 // from its summary comment and admits commands from pull request comments.
 // Version 22 names the machine and agent behind a manual claim. Version 23
-// records when a pull request was opened and how large it is.
-const JournalVersion = 23
+// records when a pull request was opened and how large it is. Version 24 keeps
+// what was set for a repository apart from what applies everywhere, and saves
+// settings together. Before it, an option a record left out was off.
+const JournalVersion = 24
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

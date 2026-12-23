@@ -1,42 +1,67 @@
 {
   "now": "2026-12-23T00:04:00Z",
-  "revision": 41020,
+  "revision": 11,
   "everywhere": {
     "reviewers": {
+      "coderabbit": {
+        "mode": "optional"
+      },
       "codex": {
         "mode": "required"
       },
-      "coderabbit": {
-        "mode": "optional"
+      "greptile": {
+        "mode": "off"
       }
     },
+    "only": true,
     "deadline": "12h0m0s",
     "options": {
-      "autofix": false,
-      "merge": "",
-      "keep_requests": false,
-      "commands": true,
-      "auto_report": false,
-      "auto_cleanup": false
+      "commands": true
     }
   },
   "repositories": [
     {
       "repo": "example/app",
-      "open": 9,
+      "open": 10,
       "waiting": 3,
       "own": {
-        "reviewers": {
-          "coderabbit": {
-            "mode": "required"
+        "options": {}
+      },
+      "result": {
+        "reviewers": [
+          {
+            "name": "coderabbit",
+            "title": "CodeRabbit",
+            "mode": "optional",
+            "rule": "reviewers"
           },
-          "greptile": {
-            "mode": "required"
+          {
+            "name": "codex",
+            "title": "Codex",
+            "mode": "required",
+            "rule": "reviewers"
           }
-        },
-        "only": false,
-        "deadline": "3h0m0s",
-        "on_timeout": "skip",
+        ],
+        "deadline": "12h0m0s",
+        "options": {
+          "autofix": false,
+          "merge": "",
+          "keep_requests": false,
+          "commands": true,
+          "auto_report": false,
+          "auto_cleanup": false
+        }
+      },
+      "other_rules": [
+        "large"
+      ],
+      "suggestions": []
+    },
+    {
+      "repo": "example/site",
+      "open": 1,
+      "waiting": 1,
+      "own": {
         "options": {
           "merge": "squash"
         }
@@ -44,20 +69,25 @@
       "result": {
         "reviewers": [
           {
+            "name": "coderabbit",
+            "title": "CodeRabbit",
+            "mode": "optional",
+            "rule": "reviewers"
+          },
+          {
             "name": "codex",
             "title": "Codex",
             "mode": "required",
             "rule": "reviewers"
           },
           {
-            "name": "coderabbit",
-            "title": "CodeRabbit",
-            "mode": "required",
-            "rule": "reviewers-example-app"
+            "name": "greptile",
+            "title": "Greptile",
+            "mode": "optional",
+            "rule": "site"
           }
         ],
-        "deadline": "3h0m0s",
-        "on_timeout": "skip",
+        "deadline": "12h0m0s",
         "options": {
           "autofix": false,
           "merge": "squash",
@@ -68,15 +98,9 @@
         }
       },
       "other_rules": [
-        "docs-only"
+        "site"
       ],
-      "read": {
-        "at": "2026-12-23T00:01:07Z",
-        "archived": false
-      },
-      "suggestions": [
-        "codzee"
-      ]
+      "suggestions": []
     }
   ],
   "owners": [
@@ -85,7 +109,7 @@
       "own": {
         "options": {}
       },
-      "repositories": 34
+      "repositories": 2
     }
   ],
   "removed": [
@@ -95,30 +119,113 @@
     }
   ],
   "filters": {
-    "skip_authors": [
-      "dependabot[bot]"
-    ],
+    "skip_authors": [],
     "skip_labels": [],
-    "skip_marker": "<!-- crq:skip-autoreview -->"
+    "skip_marker": ""
   },
   "rules": [
     {
       "rule": {
-        "id": "docs-only",
-        "scope": {
-          "repo": "example/app",
-          "label": "docs"
-        },
+        "id": "reviewers",
+        "scope": {},
         "reviewers": {
           "coderabbit": {
+            "mode": "optional"
+          },
+          "codex": {
+            "mode": "required"
+          },
+          "greptile": {
             "mode": "off"
+          }
+        },
+        "only": true,
+        "deadline": "12h0m0s"
+      },
+      "gives": [
+        "CodeRabbit is optional",
+        "Codex is required",
+        "Greptile is not asked",
+        "nobody else is asked",
+        "12 hours to answer"
+      ],
+      "open": 11,
+      "list": true
+    },
+    {
+      "rule": {
+        "id": "site",
+        "scope": {
+          "repo": "example/site"
+        },
+        "reviewers": {
+          "greptile": {
+            "mode": "optional"
           }
         }
       },
+      "gives": [
+        "Greptile is optional"
+      ],
       "open": 1
+    },
+    {
+      "rule": {
+        "id": "large",
+        "scope": {
+          "repo": "example/app",
+          "label": "large"
+        },
+        "reviewers": {
+          "coderabbit": {
+            "mode": "required"
+          }
+        },
+        "deadline": "1h0m0s",
+        "deadline_for": "coderabbit",
+        "on_timeout": "skip"
+      },
+      "gives": [
+        "CodeRabbit is required",
+        "1 hour to answer for CodeRabbit, then crq goes on without it"
+      ],
+      "open": 2
     }
   ],
   "reviewers": [
+    {
+      "name": "bugbot",
+      "title": "Bugbot",
+      "login": "cursor[bot]",
+      "asked_by": "comment",
+      "command": "bugbot run",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ],
+      "about": {
+        "pitch": "Cursor's reviewer. Narrower than a full review by design: it looks for bugs rather than commenting on style, and posts a check run even when it finds nothing.",
+        "cost": "Part of a Cursor subscription; no per-review charge.",
+        "suited_to": "teams already using Cursor",
+        "checked": "2026-07-27",
+        "site": "https://cursor.com/bugbot",
+        "docs": "https://docs.cursor.com/bugbot",
+        "setup": [
+          "Install the Cursor GitHub app on the repositories you want it on.",
+          "Enable Bugbot for them in Cursor's dashboard."
+        ]
+      }
+    },
     {
       "name": "coderabbit",
       "title": "CodeRabbit",
@@ -127,19 +234,21 @@
       "command": "@coderabbitai review",
       "slots": 1,
       "interval": "1m30s",
+      "lease": "0s",
+      "self_start": "0s",
       "cleanup": "keep",
       "state": "limited",
       "until": "2026-12-23T00:19:00Z",
       "usual": {
         "median_seconds": 360,
-        "slow_seconds": 720,
-        "samples": 41
+        "slow_seconds": 360,
+        "samples": 6
       },
-      "required_in": 6,
-      "optional_in": 24,
+      "required_in": 0,
+      "optional_in": 2,
       "last_answer": {
-        "at": "2026-12-22T23:31:00Z",
-        "key": "example/site#44"
+        "at": "2026-12-22T19:46:02Z",
+        "key": "example/app#85"
       },
       "accounts": [
         {
@@ -148,16 +257,296 @@
         }
       ],
       "about": {
-        "pitch": "…",
-        "cost": "Free for public repositories …",
-        "suited_to": "…",
-        "checked": "2026-12-01",
+        "pitch": "Reviews the whole pull request and leaves line comments, then keeps answering as you push. It is the reviewer crq queues around: its allowance is per-account and shared, which is why one review at a time fires fleet-wide.",
+        "cost": "Free for public repositories. Paid per developer for private ones, with usage-based overage past the plan's allowance.",
+        "suited_to": "open-source repositories, where it is free and covers the whole diff",
+        "checked": "2026-07-27",
         "site": "https://coderabbit.ai",
         "docs": "https://docs.coderabbit.ai",
         "setup": [
-          "Install the GitHub app …"
+          "Sign in at coderabbit.ai with GitHub and authorise the app.",
+          "Add the repositories you want reviewed.",
+          "Optionally commit a .coderabbit.yaml — note an org-level config overrides it."
         ]
       }
+    },
+    {
+      "name": "codex",
+      "title": "Codex",
+      "login": "chatgpt-codex-connector[bot]",
+      "asked_by": "comment",
+      "command": "@codex review for consequential defects introduced by this PR; do not expand its original scope with unrelated refactors, features, or speculative hardening",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "ready",
+      "usual": {
+        "median_seconds": 121,
+        "slow_seconds": 179,
+        "samples": 14
+      },
+      "required_in": 2,
+      "optional_in": 0,
+      "last_answer": {
+        "at": "2026-12-23T00:01:00Z",
+        "key": "example/app#108"
+      },
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ],
+      "about": {
+        "pitch": "OpenAI's reviewer, driven from a ChatGPT plan rather than a per-repository subscription. It reads the diff in the context of the whole repository and tends to find the defects that need that context.",
+        "cost": "Included with a ChatGPT Plus/Pro/Business plan — no per-review charge, so crq never queues it behind the shared allowance.",
+        "suited_to": "anyone already paying for ChatGPT — it costs nothing further",
+        "checked": "2026-07-27",
+        "site": "https://chatgpt.com/codex",
+        "docs": "https://developers.openai.com/codex/cloud/code-review",
+        "setup": [
+          "Connect your GitHub account in ChatGPT's Codex settings.",
+          "Enable code review for the repositories you want it on."
+        ]
+      }
+    },
+    {
+      "name": "codzee",
+      "title": "Codzee",
+      "login": "codzee-app[bot]",
+      "asked_by": "comment",
+      "command": "@codzee review",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "copilot",
+      "title": "Copilot",
+      "login": "copilot-pull-request-reviewer[bot]",
+      "asked_by": "itself",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "cubic",
+      "title": "Cubic",
+      "login": "cubic-dev-ai[bot]",
+      "asked_by": "comment",
+      "command": "@cubic-dev-ai review this PR",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "gitar",
+      "title": "Gitar",
+      "login": "gitar-bot[bot]",
+      "asked_by": "itself",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "greptile",
+      "title": "Greptile",
+      "login": "greptile-apps[bot]",
+      "asked_by": "comment",
+      "command": "@greptile",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "out",
+      "required_in": 0,
+      "optional_in": 1,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": true,
+          "since": "2026-12-22T08:00:00Z",
+          "reason": "out of credits",
+          "evidence": "example/site#9"
+        }
+      ],
+      "about": {
+        "pitch": "Indexes the whole repository and reviews a pull request against it, leaving prioritised line comments and a summary with a confidence score. It reviews once when a pull request opens unless told to review every push.",
+        "cost": "Prepaid credits at $1 each: a Base review is 1, Plus 3, Apex 10. Starter includes 50 a month and open-source projects can use it free.",
+        "suited_to": "large codebases where a finding depends on code outside the diff",
+        "checked": "2026-07-27",
+        "site": "https://www.greptile.com",
+        "docs": "https://www.greptile.com/docs",
+        "setup": [
+          "Sign in at greptile.com with GitHub and install its app.",
+          "Enable the repositories you want reviewed and let it index them.",
+          "Optionally commit a greptile.json — set triggerOnUpdates to review every push."
+        ]
+      }
+    },
+    {
+      "name": "macroscope",
+      "title": "Macroscope",
+      "login": "macroscopeapp[bot]",
+      "asked_by": "comment",
+      "command": "@macroscope-app review",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ],
+      "about": {
+        "pitch": "Reviews against rules you write into the repository — .macroscope/ holds correctness checks and per-check agents — so it enforces this project's conventions rather than generic ones.",
+        "cost": "Pay per kilobyte of diff reviewed, with a per-review minimum and cap. It is the one co-reviewer that spends money per review; crq estimates it.",
+        "suited_to": "repositories with conventions worth enforcing in writing",
+        "checked": "2026-07-27",
+        "site": "https://macroscope.com",
+        "docs": "https://docs.macroscope.com",
+        "setup": [
+          "Sign up at macroscope.com and install its GitHub app.",
+          "Add .macroscope/ rules to the repository's default branch.",
+          "Top up the balance — work is SKIPPED, not queued, when it runs out."
+        ]
+      }
+    },
+    {
+      "name": "panto",
+      "title": "Panto",
+      "login": "pantoaibot[bot]",
+      "asked_by": "itself",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "qodo",
+      "title": "Qodo",
+      "login": "qodo-code-review[bot]",
+      "asked_by": "comment",
+      "command": "/qodo-review",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "qodo-oss",
+      "title": "Qodo-oss",
+      "login": "qodo-free-for-open-source-projects[bot]",
+      "asked_by": "comment",
+      "command": "/qodo-review",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
+    },
+    {
+      "name": "sourcery",
+      "title": "Sourcery",
+      "login": "sourcery-ai[bot]",
+      "asked_by": "comment",
+      "command": "@sourcery-ai review",
+      "slots": 0,
+      "interval": "0s",
+      "lease": "0s",
+      "self_start": "0s",
+      "cleanup": "keep",
+      "state": "unused",
+      "required_in": 0,
+      "optional_in": 0,
+      "accounts": [
+        {
+          "owner": "example",
+          "out": false
+        }
+      ]
     }
   ]
 }

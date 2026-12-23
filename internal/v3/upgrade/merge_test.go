@@ -89,7 +89,7 @@ func settings(journals ...*transferred) *Settings {
 	set.Reviewers["coderabbit"] = rabbit
 	for _, j := range journals {
 		set.Transferred[j.repo] = j.state.Imported.FenceID
-		set.Repos = append(set.Repos, v3.RepoSettings{Repo: j.repo, Autofix: true})
+		set.Repos = append(set.Repos, v3.RepoSettings{Repo: j.repo, Switches: v3.Switches{Autofix: true}})
 	}
 	return set
 }
@@ -495,7 +495,7 @@ func TestMergeDoesNotLoseWhatComparingCannotShow(t *testing.T) {
 			t.Fatal(err)
 		}
 		found := &transferred{t: t, repo: "o/new", state: after, now: at(30)}
-		found.apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/new"}})
+		found.apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/new"}})
 		if _, d := first(t, after, "o/new", 1, 1); d.Deadline != nil {
 			t.Fatalf("2.x waits for as long as it takes, now until %v", d.Deadline)
 		}
@@ -646,7 +646,7 @@ func TestMergeCarriesFixingWhereItWasAllowed(t *testing.T) {
 	journals[2].state.Imported.AutofixDisabled = []string{"o/handed-over-off"}
 	merge := func(change func(*Settings)) (*v3.Snapshot, error) {
 		set, sources := settings(journals...), []Source{}
-		set.Repos = append(set.Repos, v3.RepoSettings{Repo: "o/plain", Autofix: true}) // 2.x still has it
+		set.Repos = append(set.Repos, v3.RepoSettings{Repo: "o/plain", Switches: v3.Switches{Autofix: true}}) // 2.x still has it
 		change(set)
 		for _, j := range journals {
 			sources = append(sources, j.source())
@@ -657,10 +657,36 @@ func TestMergeCarriesFixingWhereItWasAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for repo, r := range snap.Repos {
-		if want := repo == "o/fixed" || repo == "o/plain"; r.Autofix != want {
-			t.Errorf("%s: fixing is %t", repo, r.Autofix)
+	own := func(snap *v3.Snapshot) string {
+		t.Helper()
+		after, err := snap.Restore()
+		if err != nil {
+			t.Fatal(err)
 		}
+		var set []string
+		for _, r := range after.Repos() {
+			if want := r.Repo == "o/fixed" || r.Repo == "o/plain"; r.Autofix != want {
+				t.Errorf("%s: fixing is %t", r.Repo, r.Autofix)
+			}
+			if record, _ := after.RepoRecord(r.Repo); len(record.Set()) > 0 {
+				set = append(set, r.Repo)
+			}
+		}
+		return strings.Join(set, " ")
+	}
+	if got := own(snap); got != "o/fixed o/plain" {
+		t.Error("only these differ from what applies everywhere:", got)
+	}
+	// Under an owner whose repositories are fixed, the others are the exception.
+	// 2.x had a switch of its own for o/plain, so that stays one.
+	snap, err = merge(func(s *Settings) {
+		s.WriterAutofix, s.Owners, s.AutofixDefault, s.OwnAutofix = []string{"o/fixed"}, []string{"o"}, true, map[string]bool{"o/plain": true}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := own(snap); got != "o/handed-over-off o/never-allowed o/plain" {
+		t.Error("wrong exceptions:", got)
 	}
 	for _, repo := range []string{"o/handed-over-off", "o/plain", "o/unknown"} {
 		if _, err := merge(func(s *Settings) { s.WriterAutofix = []string{repo} }); err == nil || !strings.Contains(err.Error(), "--allow-autofix names "+repo) {
@@ -672,7 +698,8 @@ func TestMergeCarriesFixingWhereItWasAllowed(t *testing.T) {
 func TestMergeCarriesWholeOwners(t *testing.T) {
 	set := settings()
 	set.Owners, set.AutofixDefault, set.KeepRequests = []string{"o"}, true, true
-	set.Excluded = map[string]string{"o/old": "archived", "p/else": "not ours"}
+	set.Excluded = map[string]string{"o/old": "archived", "p/else": "not ours", "o/paused": "archived", "p/paused": "archived"}
+	set.OwnAutofix = map[string]bool{"o/old": true, "o/paused": false, "p/paused": false}
 	snap, err := Merge(nil, set, none(), at(30))
 	if err != nil {
 		t.Fatal(err)
@@ -681,10 +708,19 @@ func TestMergeCarriesWholeOwners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o := after.Owners(); len(o) != 1 || o[0].Repo != "o/*" || !o[0].Autofix || !o[0].KeepRequests || len(after.Repos()) != 0 {
+	if o := after.Owners(); len(o) != 1 || o[0].Repo != "o/*" || !*o[0].Autofix || len(after.Repos()) != 0 {
 		t.Fatalf("owners %+v, repositories %+v", o, after.Repos())
 	}
-	if gone := after.RemovedRepos(); len(gone) != 1 || gone[0].Repo != "o/old" || gone[0].Reason != "archived" {
+	if all, _ := after.RepoRecord(v3.Everywhere); all.KeepRequests == nil || !*all.KeepRequests {
+		t.Fatal("2.x left its requests everywhere", all)
+	}
+	gone := after.RemovedRepos()
+	if len(gone) != 3 || gone[0].Repo != "o/old" || gone[0].Reason != "archived" || gone[0].Autofix != nil {
 		t.Fatalf("exclusions: %+v", gone)
+	}
+	for _, r := range gone[1:] {
+		if r.Autofix == nil || *r.Autofix {
+			t.Fatal("it would be fixed unattended if somebody added it", r)
+		}
 	}
 }

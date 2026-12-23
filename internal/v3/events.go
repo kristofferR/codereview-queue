@@ -177,11 +177,14 @@ type Event struct {
 	RuleEdit *RuleEdit `json:"rule_edit,omitempty"`
 	Outage   *Outage   `json:"outage,omitempty"`
 	// These four belong to a native journal.
-	Repo         *RepoSettings `json:"repo,omitempty"`
+	Repo         *RepoRecord   `json:"repo,omitempty"`
 	Rename       *Rename       `json:"rename,omitempty"`
 	ReviewerEdit *ReviewerEdit `json:"reviewer_edit,omitempty"`
 	Filters      *Filters      `json:"filters,omitempty"`
-	Pull         *Pull         `json:"pull,omitempty"`
+	// Batch holds settings that were saved together. They land together or
+	// not at all.
+	Batch []Event `json:"batch,omitempty"`
+	Pull  *Pull   `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
 	Reviews []Review    `json:"reviews,omitempty"`
@@ -568,7 +571,7 @@ type State struct {
 	fleetRules     map[string]bool      // rule IDs accepted as fleet rules, from version 19
 	prCommands     map[int64]time.Time  // handled comment IDs and when each was written
 
-	repos      map[string]RepoSettings // nil until the journal owns its settings
+	repos      map[string]RepoRecord // nil until the journal owns its settings
 	filters    Filters
 	renames    map[string]string    // former repository names, and what they became
 	policyBase uint64               // last change to rules for every repository
@@ -576,6 +579,10 @@ type State struct {
 	answered   map[string]time.Time // newest answer per account
 	noticed    map[string]time.Time // and newest notice that it cannot review
 	busy       map[string][]span    // when each reviewer could not be asked, oldest first
+
+	settingsRevision uint64 // last change a person made to settings
+
+	batching map[*Job]bool // to activate once every change of a batch is made
 
 	version uint8 // format of the record being applied
 	legacy  bool  // only on the historical scheduler used by replay
@@ -780,7 +787,7 @@ func (s *State) Check(e Event) error {
 	}
 	n := 0
 	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
-		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil,
+		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -859,6 +866,8 @@ func (s *State) Check(e Event) error {
 		return s.checkPRCommand(*e.PRCommand, e.At, e.Version)
 	case e.Outage != nil:
 		return s.checkOutage(*e.Outage, e.Version, e.At)
+	case e.Batch != nil:
+		return s.checkBatch(e)
 	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
 		return s.checkSettings(e)
 	case e.RuleEdit != nil:
@@ -1014,6 +1023,10 @@ func (s *State) Apply(e Event) (uint64, error) {
 // Rule expiry doesn't need a journal event. Schedule the first eligible
 // instant now, and only reschedule if conditions change before it arrives.
 func (s *State) activate(j *Job) {
+	if s.batching != nil {
+		s.batching[j] = true
+		return
+	}
 	r := j.Rounds[j.Pull.Head]
 	if !r.Started.IsZero() && !r.Started.After(s.Now) {
 		if r.early != nil && !j.Unverified {
@@ -1050,9 +1063,24 @@ func (s *State) Accept(e Event) uint64 {
 		*s = *e.Restore.state()
 		return s.Seq
 	}
+	if e.Batch != nil {
+		s.batch(e, nil) // it was checked
+		return s.Seq
+	}
 	s.Now, s.Seq, s.version = e.At, s.Seq+1, e.Version
+	s.accept(e)
 	if s.Native() {
+		s.noteBusy()
+	}
+	return s.Seq
+}
+
+func (s *State) accept(e Event) {
+	if s.Native() && s.batching == nil {
 		s.keepStages(e)
+	}
+	if e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil || e.RuleEdit != nil || e.Policy != nil || e.Outage != nil || e.Repo != nil && !s.learnsID(*e.Repo) {
+		s.settingsRevision = s.Seq
 	}
 	switch {
 	case e.Import != nil:
@@ -1314,10 +1342,6 @@ func (s *State) Accept(e Event) uint64 {
 	if j := s.Jobs[s.about(e)]; j != nil {
 		j.changed = s.Now
 	}
-	if s.Native() {
-		s.noteBusy()
-	}
-	return s.Seq
 }
 
 // about names the pull request an accepted event changed, if it is one.

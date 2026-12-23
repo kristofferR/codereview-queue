@@ -309,8 +309,10 @@ func TestAutomaticReportsNeedStandingPermission(t *testing.T) {
 	}
 	g := auto()
 	j.refuses(Event{Report: &g}, "automatic reports are off")
-	j.refuses(Event{Repo: &RepoSettings{Repo: p.Repo, Removed: true, Reason: "gone", AutoReport: true}}, "nothing else")
-	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true}})
+	if gone, err := j.s.Try(Event{Repo: &RepoRecord{Repo: p.Repo, Removed: true, Reason: "gone", Options: Options{AutoReport: new(true)}}}); err != nil || gone.AutoReports(p.Repo) {
+		t.Fatal("a removed repository gets reports", err)
+	}
+	j.record(Event{Repo: &RepoRecord{Repo: p.Repo, Options: Options{AutoReport: new(true)}}})
 	if j.s.Check(Event{Version: 20, At: j.s.Now, Report: &g}) == nil {
 		t.Fatal("an older journal version admitted an automatic report")
 	}
@@ -355,7 +357,7 @@ func TestAutomaticReportsNeedStandingPermission(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Turning it off stops a reserved write that was not sent yet.
-	j.record(Event{Repo: &RepoSettings{Repo: p.Repo}})
+	j.record(Event{Repo: &RepoRecord{Repo: p.Repo}})
 	if j.s.CanReport(next.Digest, j.s.Now) == nil || j.s.AutoReports(p.Repo) {
 		t.Fatal("still publishing after the permission was withdrawn")
 	}
@@ -382,8 +384,8 @@ func TestOnlyFinishedCommentsAreFoldedAway(t *testing.T) {
 		cfg.Cleanup = cleanup
 		return Event{ReviewerEdit: &ReviewerEdit{Name: name, Set: cfg}}
 	}
-	j.refuses(Event{Repo: &RepoSettings{Repo: p.Repo, AutoCleanup: true}}, "needs auto_report")
-	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true, AutoCleanup: true}}, set("codex", "delete"), set("cubic", "minimize"))
+	j.refuses(Event{Repo: &RepoRecord{Repo: p.Repo, Options: Options{AutoCleanup: new(true)}}}, "needs auto_report")
+	j.record(Event{Repo: &RepoRecord{Repo: p.Repo, Options: Options{AutoReport: new(true), AutoCleanup: new(true)}}}, set("codex", "delete"), set("cubic", "minimize"))
 	comment := func(name string, id int64, body string, findings ...Finding) Review {
 		r := Review{Request: Request{p.Target, name}, Result: "clean", CommentID: id, Body: body, Observed: j.s.Now}
 		if len(findings) > 0 {
@@ -451,7 +453,7 @@ func TestOnlyFinishedCommentsAreFoldedAway(t *testing.T) {
 		j.refuses(Event{Report: &bad}, "cleanup requires")
 	}
 	j.record(Event{Report: &g}, Event{Reported: &ReportOutcome{Receipt: j.s.Seq + 1, Digest: g.Digest, Status: "confirmed", SummaryID: 9, CommentID: 1}})
-	j.record(Event{Repo: &RepoSettings{Repo: p.Repo, AutoReport: true}})
+	j.record(Event{Repo: &RepoRecord{Repo: p.Repo, Options: Options{AutoReport: new(true)}}})
 	next := approvedReport(j.s, ReportGrant{Target: p.Target, Kind: "minimize", Actor: "owner", SummaryID: 9, BodyDigest: reportHash("report"),
 		CommentID: 5, BotLogin: "cubic[bot]", BotDigest: reportHash("settled problem"), Auto: true})
 	j.refuses(Event{Report: &next}, "off for this repository")

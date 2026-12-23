@@ -129,7 +129,7 @@ func Run(o Options, now time.Time) (*Plan, error) {
 	plan.Notes = append(set.Notes, hist.Notes...)
 	off := 0
 	for _, r := range set.Repos {
-		if r.Autofix && !snap.Repos[r.Repo].Autofix {
+		if r.Autofix && !after.FixesUnattended(r.Repo) {
 			off++
 		}
 	}
@@ -208,7 +208,9 @@ func (p *Plan) reviewers(snap *v3.Snapshot, set *Settings) {
 
 func (p *Plan) describe(snap *v3.Snapshot, now time.Time) {
 	for _, repo := range slices.Sorted(maps.Keys(snap.Repos)) {
-		p.Repositories = append(p.Repositories, repo)
+		if repo != v3.Everywhere {
+			p.Repositories = append(p.Repositories, repo)
+		}
 	}
 	p.Rules = snap.Policy.Rules
 	k := &p.Kept

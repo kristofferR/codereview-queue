@@ -2,6 +2,7 @@ package v3
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -32,9 +33,10 @@ type Snapshot struct {
 	// PRCommands are the comments that were used up, so none runs twice.
 	PRCommands map[int64]time.Time `json:"pr_commands,omitzero"`
 	// Repos is nil until the journal owns its settings.
-	Repos          map[string]RepoSettings   `json:"repos,omitzero"`
+	Repos          map[string]RepoRecord     `json:"repos,omitzero"`
 	Filters        Filters                   `json:"filters,omitzero"`
 	PolicyBase     uint64                    `json:"policy_base,omitzero"`
+	SettingsRev    uint64                    `json:"settings_revision,omitzero"`
 	RepoPolicy     map[string]uint64         `json:"repo_policy,omitzero"`
 	Prior          map[string]ImportedJob    `json:"prior,omitzero"`
 	Renames        map[string]string         `json:"renames,omitzero"`
@@ -243,7 +245,7 @@ func (s *State) Snapshot() (*Snapshot, error) {
 		Policy: s.Policy, PolicyRevision: s.PolicyRevision, FleetRules: s.fleetRules, PRCommands: s.prCommands,
 		WeeklyFires: s.weeklyFires, Usage: s.Usage, Until: s.Until, Last: s.Last,
 		CommentRetryAt: s.commentRetryAt, Outages: s.outages, Returns: s.returns, Receipts: s.receipts,
-		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy,
+		Repos: s.repos, Filters: s.filters, PolicyBase: s.policyBase, RepoPolicy: s.repoPolicy, SettingsRev: s.settingsRevision,
 		Prior: s.Prior, Renames: s.renames, Answered: s.answered, Noticed: s.noticed,
 		Busy: snapshotSpans(s.busy),
 	}
@@ -536,7 +538,7 @@ func (n *Snapshot) Validate() error {
 		}
 	}
 	for repo, r := range n.Repos {
-		if !ValidRepo(repo) && !r.everything() || r.Repo != repo {
+		if !ValidRepo(repo) && !r.covers() || r.Repo != repo || repo == Everywhere && n.Version < 24 {
 			return fmt.Errorf("settings of %s are filed under %q", r.Repo, repo)
 		}
 	}
@@ -665,6 +667,10 @@ func (n *Snapshot) state() *State {
 	if s.Native() {
 		s.repoPolicy = map[string]uint64{} // always made together
 	}
+	s.settingsRevision = n.SettingsRev
+	if n.Version < 24 {
+		s.repos = convert(n.Repos, RepoRecord.spelledOut)
+	}
 	keep(&s.repoPolicy, n.RepoPolicy)
 	keep(&s.busy, restoreSpans(n.Busy))
 	keep(&s.answered, n.Answered)
@@ -702,6 +708,24 @@ func (n *Snapshot) state() *State {
 		s.Jobs[r.Grant.Key()].lastReport = i + 1
 	}
 	return s
+}
+
+// Clone copies everything, to try a change on. It costs as much as writing
+// the state down.
+func (s *State) Clone() (*State, error) {
+	n, err := s.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(n)
+	if err != nil {
+		return nil, err
+	}
+	var copied Snapshot
+	if err := json.Unmarshal(data, &copied); err != nil {
+		return nil, err
+	}
+	return copied.state(), nil
 }
 
 // A snapshot starts a journal, or stands in the middle of one put back

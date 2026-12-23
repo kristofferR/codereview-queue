@@ -100,7 +100,7 @@ func newCommandWriter(t *testing.T, enabled bool) *commandWriter {
 	t.Cleanup(func() { w.stop() })
 	for _, e := range []v3.Event{
 		{Policy: &v3.Policy{Reviewers: catalog.Reviewers(), Rules: []v3.Rule{{ID: "all", Reviewers: map[string]v3.Selection{"codex": {Mode: "required", MustAnswer: true}}}}}},
-		{Repo: &v3.RepoSettings{Repo: "o/r", Commands: enabled}},
+		{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Commands: new(enabled)}}},
 	} {
 		if err := w.c.store.Apply(e); err != nil {
 			t.Fatal(err)
@@ -246,7 +246,7 @@ func TestPRCommandsNeedTheSettingAndAWayToAnswer(t *testing.T) {
 	if d := w.sweep(); d.Hold != "" || w.gateway.lookups != 0 {
 		t.Fatal("a command ran on a repository that does not take them")
 	}
-	if err := w.c.store.Apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r", Commands: true}}); err != nil {
+	if err := w.c.store.Apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{Commands: new(true)}}}); err != nil {
 		t.Fatal(err)
 	}
 	w.c.active.client = w.gateway.pilotGateway // a gateway without the reaction route

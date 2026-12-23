@@ -143,9 +143,9 @@ func TestRepositoryCanKeepItsRequests(t *testing.T) {
 	if got := j.s.NextTidy(none, j.s.Now); len(got) != 1 || got[0].Handoff != sent {
 		t.Fatalf("tidying is on unless a repository says otherwise: %+v", got)
 	}
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", KeepRequests: true}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{KeepRequests: new(true)}}})
 	j.refuses(Event{Tidy: &Tidy{Handoff: sent, Status: TidyReserved}}, "no request comment")
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r"}}, Event{Tidy: &Tidy{Handoff: sent, Status: TidyReserved}}, Event{Tidy: &Tidy{Handoff: sent, Status: TidyDeleted}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r"}}, Event{Tidy: &Tidy{Handoff: sent, Status: TidyReserved}}, Event{Tidy: &Tidy{Handoff: sent, Status: TidyDeleted}})
 	for _, s := range j.both() {
 		if !s.Commands()[0].Removed() {
 			t.Fatal("lost the record of a deleted comment")

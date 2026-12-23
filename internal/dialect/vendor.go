@@ -40,7 +40,7 @@ func PrimaryVendor(login string) (Vendor, bool) {
 			"answering as you push. It is the reviewer crq queues around: its allowance " +
 			"is per-account and shared, which is why one review at a time fires fleet-wide.",
 		Cost: "Free for public repositories. Paid per developer for private ones, with " +
-			"usage-based overage past the plan's allowance — see crq cost.",
+			"usage-based overage past the plan's allowance.",
 		Setup: []string{
 			"Sign in at coderabbit.ai with GitHub and authorise the app.",
 			"Add the repositories you want reviewed.",

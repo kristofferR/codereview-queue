@@ -44,7 +44,7 @@ func newKeptReports(t *testing.T, dir string, g *testReportWriter) (*keptReports
 		}
 		policy := v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]"}},
 			Rules: []v3.Rule{{ID: "base", Reviewers: map[string]v3.Selection{"audit": {Mode: "required"}}}}}
-		for _, e := range []v3.Event{{Policy: &policy}, {Repo: &v3.RepoSettings{Repo: "o/r"}}} {
+		for _, e := range []v3.Event{{Policy: &policy}, {Repo: &v3.RepoRecord{Repo: "o/r"}}} {
 			if err := c.store.Apply(e); err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestReportsStayUpToDateOnceTurnedOn(t *testing.T) {
 	k.apply(v3.Event{Hold: &v3.Hold{Target: k.pull.Target, Release: true}})
 	k.until("**Ready to merge.**", 4) // the same text as two edits ago
 
-	k.apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r"}})
+	k.apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r"}})
 	k.apply(v3.Event{Hold: &v3.Hold{Target: k.pull.Target, Reason: privateDiagnostic}})
 	k.until("**Ready to merge.**", 4)
 }
@@ -133,7 +133,7 @@ func TestReportsNeverOverwriteAPerson(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			g := new(testReportWriter)
 			k, _ := newKeptReports(t, t.TempDir(), g)
-			k.apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true}})
+			k.apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{AutoReport: new(true)}}})
 			k.observe(func(*v3.Pull) {})
 			k.until("**Review in progress.**", 1)
 			g.mu.Lock()
@@ -154,7 +154,7 @@ func TestLostReportIsFoundAgainAfterRestart(t *testing.T) {
 	g := new(testReportWriter)
 	g.lose = true
 	k, stop := newKeptReports(t, dir, g)
-	k.apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true}})
+	k.apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{AutoReport: new(true)}}})
 	k.observe(func(*v3.Pull) {})
 	k.until("**Review in progress.**", 1)
 	stop()
@@ -191,7 +191,7 @@ func TestReportKeeperWaitsItsTurn(t *testing.T) {
 	second.PR = 2
 	next := func(at time.Time) *reportJob { return keeper.next(s, at) }
 	apply(v3.Event{Policy: &policy})
-	apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true}})
+	apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{AutoReport: new(true)}}})
 	apply(v3.Event{Pull: &first, Snapshot: true})
 	apply(v3.Event{Pull: &second, Snapshot: true})
 	grant := func(job *reportJob, kind string, id int64, before, body string) {
@@ -246,7 +246,7 @@ func TestReportKeeperWaitsItsTurn(t *testing.T) {
 	g := v3.ReportGrant{Target: second.Target, Kind: report.Create, Actor: "operator", Auto: true, BodyDigest: report.BodyDigest("lost")}
 	g.Digest = g.ComputeDigest()
 	apply(v3.Event{Report: &g})
-	apply(v3.Event{Repo: &v3.RepoSettings{Repo: "o/r"}})
+	apply(v3.Event{Repo: &v3.RepoRecord{Repo: "o/r"}})
 	if job = next(at); job == nil || job.pending != g.Digest {
 		t.Fatalf("turning reports off orphaned a write without an answer: %+v", job)
 	}
@@ -271,7 +271,7 @@ func TestReportThatNeverArrivedIsSentAgain(t *testing.T) {
 		lost.Digest = lost.ComputeDigest()
 		for _, e := range []v3.Event{
 			{Policy: &v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]"}}, Rules: []v3.Rule{{ID: "base", Reviewers: map[string]v3.Selection{"audit": {Mode: "required"}}}}}},
-			{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true}}, {Pull: &pull, Snapshot: true}, {Report: &lost},
+			{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{AutoReport: new(true)}}}, {Pull: &pull, Snapshot: true}, {Report: &lost},
 		} {
 			e.At = time.Now().UTC().Add(-age)
 			if err := store.Apply(e); err != nil {
@@ -363,7 +363,7 @@ func TestLostCleanupNeverHoldsUpThePullRequest(t *testing.T) {
 	lost.Digest = lost.ComputeDigest()
 	for _, e := range []v3.Event{
 		{Policy: &v3.Policy{Reviewers: map[string]v3.Reviewer{"audit": {Login: "audit[bot]", Cleanup: "minimize"}}, Rules: []v3.Rule{{ID: "base", Reviewers: map[string]v3.Selection{"audit": {Mode: "required"}}}}}},
-		{Repo: &v3.RepoSettings{Repo: "o/r", AutoReport: true, AutoCleanup: true}}, {Pull: &pull, Snapshot: true, Reviews: []v3.Review{review}}, {Report: &lost},
+		{Repo: &v3.RepoRecord{Repo: "o/r", Options: v3.Options{AutoReport: new(true), AutoCleanup: new(true)}}}, {Pull: &pull, Snapshot: true, Reviews: []v3.Review{review}}, {Report: &lost},
 	} {
 		e.At = at
 		if err := store.Apply(e); err != nil {

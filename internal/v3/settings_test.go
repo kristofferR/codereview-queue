@@ -1,6 +1,9 @@
 package v3
 
 import (
+	"bytes"
+	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -20,7 +23,7 @@ func nativeJournal(t *testing.T) (*journal, Pull) {
 		"local":  {Model: "gpt"},
 	}, Rules: []Rule{{ID: "all", Reviewers: map[string]Selection{"codex": gate}, Deadline: &window}}}
 	j := &journal{t: t, s: New()}
-	j.record(Event{Policy: &policy}, Event{Repo: &RepoSettings{Repo: "o/r"}}, Event{Repo: &RepoSettings{Repo: "o/two"}},
+	j.record(Event{Policy: &policy}, Event{Repo: &RepoRecord{Repo: "o/r"}}, Event{Repo: &RepoRecord{Repo: "o/two"}},
 		Event{Pull: &p, Snapshot: true})
 	return j, p
 }
@@ -130,7 +133,7 @@ func TestRuleEditsStayInTheirRepository(t *testing.T) {
 	elsewhere.Repo = "o/two"
 	j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{finding}}, Event{Pull: &other, Snapshot: true, Reviews: []Review{elsewhere}},
 		Event{Work: &WorkEvent{Target: p.Target, Action: "claim", Host: "mac", Runner: "manual"}},
-		Event{Repo: &RepoSettings{Repo: "o/two", Autofix: true}})
+		Event{Repo: &RepoRecord{Repo: "o/two", Options: Options{Autofix: new(true)}}})
 	two := j.s.PolicyFor("o/two")
 	j.record(set(Rule{ID: "repo", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": {Mode: "optional"}}}))
 	for _, s := range j.both() {
@@ -159,9 +162,9 @@ func TestOwnedRepositories(t *testing.T) {
 	if j.s.NextCommand("codex", j.s.Now) == nil {
 		t.Fatal("an owned repository is not asked for reviews")
 	}
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true}}, "needs a reason")
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/new", Removed: true, Reason: "gone"}}, "not in the queue")
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true, Reason: "archived"}})
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/r", Removed: true}}, "needs a reason")
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/new", Removed: true, Reason: "gone"}}, "not in the queue")
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", Removed: true, Reason: "archived"}})
 	for _, s := range j.both() {
 		if s.Owns("o/r") || s.NextCommand("codex", s.Now) != nil || len(s.Repos()) != 1 {
 			t.Fatal("a removed repository is still asked for reviews")
@@ -169,7 +172,7 @@ func TestOwnedRepositories(t *testing.T) {
 	}
 	j.refuses(Event{Reserve: &req}, "no longer eligible")
 	j.refuses(Event{Pull: &p, Snapshot: true}, "in-scope")
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r"}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r"}})
 	if j.s.NextCommand("codex", j.s.Now) == nil {
 		t.Fatal("a repository that came back is not asked for reviews")
 	}
@@ -179,7 +182,7 @@ func TestOldJournalsKeepTheirSettings(t *testing.T) {
 	m, _ := accountFixture(gate, gate)
 	j := &journal{t: t, s: New()}
 	j.record(Event{Import: &m})
-	repo := Event{Repo: &RepoSettings{Repo: "o/r"}}
+	repo := Event{Repo: &RepoRecord{Repo: "o/r"}}
 	j.refuses(repo, "migrate it")
 	repo.At, repo.Version = base, 20
 	if err := New().Check(repo); err == nil {
@@ -335,7 +338,7 @@ func TestManualVerdictsNeverReachALiveWriter(t *testing.T) {
 	j := &journal{t: t, s: New()}
 	policy := Policy{Reviewers: map[string]Reviewer{"codex": {Login: "codex[bot]", Command: "@codex review"}}, Rules: []Rule{{ID: "all", Reviewers: map[string]Selection{"codex": gate}}}}
 	j.record(Event{Policy: &policy}, Event{Pull: &p}, Event{Review: &Review{Request: Request{p.Target, "codex"}, Result: "clean", Observed: base}})
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r"}}, "start a new journal")
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/r"}}, "start a new journal")
 }
 
 func TestRoundWaitsForItsFirstStage(t *testing.T) {
@@ -710,8 +713,8 @@ func TestSettingsWaitForWorkInProgress(t *testing.T) {
 	req := Request{p.Target, "codex"}
 	j.record(Event{Reserve: &req})
 	id := j.s.Seq
-	j.refuses(Event{Repo: &RepoSettings{Repo: "o/r", Removed: true, Reason: "gone"}}, "settle unconfirmed")
-	j.record(Event{Repo: &RepoSettings{Repo: "o/three"}})
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/r", Removed: true, Reason: "gone"}}, "settle unconfirmed")
+	j.record(Event{Repo: &RepoRecord{Repo: "o/three"}})
 	if j.s.CanDeliver(id, j.s.Now) != nil {
 		t.Fatal("another repository stopped this request")
 	}
@@ -728,12 +731,12 @@ func TestSettingsWaitForWorkInProgress(t *testing.T) {
 
 func TestRenameMovesEverythingAtOnce(t *testing.T) {
 	j, p := nativeJournal(t)
-	j.record(Event{Repo: &RepoSettings{Repo: "o/r", ID: 7, Autofix: true}},
+	j.record(Event{Repo: &RepoRecord{Repo: "o/r", ID: 7, Options: Options{Autofix: new(true)}}},
 		set(Rule{ID: ReviewersRuleID("o/r"), Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"cubic": gate}, Only: true}),
 		set(Rule{ID: ReviewersRuleID("o/new"), Scope: Scope{Repo: "o/new"}, Reviewers: map[string]Selection{"rabbit": gate}, Only: true}),
 		set(Rule{ID: "docs", Scope: Scope{Repo: "o/r", Label: "docs"}, OnePass: new(bool)}))
 	j.refuses(Event{Rename: &Rename{From: "o/none", To: "o/new"}}, "a repository in the queue")
-	id := RepoSettings{Repo: "o/two", ID: 8}
+	id := RepoRecord{Repo: "o/two", ID: 8}
 	before := j.s.PolicyFor("o/two")
 	j.record(Event{Repo: &id}, Event{Rename: &Rename{From: "o/r", To: "o/new"}})
 	moved := p
@@ -758,7 +761,7 @@ func TestRenameMovesEverythingAtOnce(t *testing.T) {
 		t.Fatal(d)
 	}
 	// What a person said about the new name wins, and the old one is free.
-	j.record(Event{Repo: &RepoSettings{Repo: "o/gone"}}, Event{Repo: &RepoSettings{Repo: "o/gone", Removed: true, Reason: "no"}},
+	j.record(Event{Repo: &RepoRecord{Repo: "o/gone"}}, Event{Repo: &RepoRecord{Repo: "o/gone", Removed: true, Reason: "no"}},
 		Event{Rename: &Rename{From: "o/new", To: "o/gone"}})
 	for _, s := range j.both() {
 		if _, known := s.RepoSettings("o/new"); known || s.Owns("o/gone") || s.RepoWithID(7) != "o/gone" {
@@ -769,9 +772,9 @@ func TestRenameMovesEverythingAtOnce(t *testing.T) {
 
 func TestFollowedOwnerSurvivesASnapshot(t *testing.T) {
 	j, _ := nativeJournal(t)
-	j.record(Event{Repo: &RepoSettings{Repo: "o/*", Autofix: true}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/*", Options: Options{Autofix: new(true)}}})
 	for _, s := range j.both() {
-		if owners := s.Owners(); len(owners) != 1 || !owners[0].Autofix || len(s.Repos()) != 2 {
+		if owners := s.Owners(); len(owners) != 1 || !*owners[0].Autofix || len(s.Repos()) != 2 {
 			t.Fatal("lost a followed owner", owners, s.Repos())
 		}
 	}
@@ -795,7 +798,7 @@ func TestRenameCarriesPullRequests(t *testing.T) {
 	// Another repository takes the old name, with a pull request 2 of its own.
 	stranger := p
 	stranger.PR = 2
-	j.record(Event{Pull: &next, Snapshot: true}, Event{Pull: &held, Snapshot: true}, Event{Repo: &RepoSettings{Repo: "o/r"}}, Event{Pull: &stranger, Snapshot: true})
+	j.record(Event{Pull: &next, Snapshot: true}, Event{Pull: &held, Snapshot: true}, Event{Repo: &RepoRecord{Repo: "o/r"}}, Event{Pull: &stranger, Snapshot: true})
 	for _, s := range j.both() {
 		if s.CurrentRepo("o/mid") != "o/new" || s.CurrentRepo("o/r") != "o/r" || s.CurrentRepo("o/new") != "o/new" {
 			t.Fatal("wrong current names", s.renames)
@@ -878,7 +881,7 @@ func TestRenameKeepsTheRecordInUse(t *testing.T) {
 		p.Branch = "o/r" // a branch may be called anything
 		now := p
 		now.Repo, now.HeadRepo = "o/new", "o/new"
-		j.record(Event{Repo: &RepoSettings{Repo: "o/new"}}, Event{Pull: &p, Snapshot: true}, Event{Pull: &now, Snapshot: true})
+		j.record(Event{Repo: &RepoRecord{Repo: "o/new"}}, Event{Pull: &p, Snapshot: true}, Event{Pull: &now, Snapshot: true})
 		if tc.old != "" {
 			j.record(Event{Hold: &Hold{Target: p.Target, Reason: tc.old}})
 		}
@@ -906,7 +909,7 @@ func TestRenameAfterReviewsUnderBothNames(t *testing.T) {
 	p.StackBase, p.BaseBranch = "o/r", "o/r" // an integration branch
 	now := p
 	now.Repo, now.HeadRepo = "o/new", "o/new"
-	j.record(Event{Repo: &RepoSettings{Repo: "o/new"}})
+	j.record(Event{Repo: &RepoRecord{Repo: "o/new"}})
 	for _, pull := range []Pull{p, now} {
 		j.record(Event{Pull: &pull, Snapshot: true})
 		sent := j.ask(pull, "codex")
@@ -1036,4 +1039,205 @@ func TestReviewerIdentityIsFixed(t *testing.T) {
 	cubic.Login = "someone[bot]"
 	j.refuses(Event{ReviewerEdit: &ReviewerEdit{Name: "cubic", Set: cubic}}, "stable identity")
 	j.refuses(Event{Filters: &Filters{SkipAuthors: []string{"Dependabot"}}}, "lowercase")
+}
+
+// testdata/native-21.jsonl was recorded by the last program that wrote version
+// 21, with what it made of it. There every option it left out means off.
+func TestVersion21KeepsItsSettings(t *testing.T) {
+	data, err := os.ReadFile("testdata/native-21.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("testdata/native-21.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Replay(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// That program also started journals with a snapshot of its own version.
+	snap, err := s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.Version = 23 // the last one that did
+	restored, err := snap.Restore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*State{s, restored, trimmed(t, s)} {
+		var got strings.Builder
+		for _, r := range s.Repos() {
+			fmt.Fprintf(&got, "%s autofix=%t merge=%q keep_requests=%t commands=%t auto_report=%t auto_cleanup=%t\n", r.Repo, r.Autofix, r.Merge, r.KeepRequests, r.Commands, r.AutoReport, r.AutoCleanup)
+		}
+		for _, d := range s.Decisions(s.Now) {
+			fmt.Fprintf(&got, "%s %s: %s [%s] %s\n", d.Pull.Key(), d.Action, d.Reason, d.AutofixBlocked, modes(d))
+		}
+		if got.String() != string(want) {
+			t.Fatalf("got\n%s\nwant\n%s", got.String(), want)
+		}
+	}
+	// A value for everywhere changes none of them until somebody lets it.
+	before := s.Repos()
+	e := Event{At: s.Now, Version: JournalVersion, Repo: &RepoRecord{Repo: Everywhere, Options: Options{Merge: new("rebase"), KeepRequests: new(true)}}}
+	apply(t, s, e)
+	if !slices.Equal(before, s.Repos()) {
+		t.Fatal("an old record followed a new value", s.Repos())
+	}
+}
+
+func TestOptionsComeFromTheNearestRecord(t *testing.T) {
+	j, p := nativeJournal(t)
+	at := func(repo string) Switches {
+		r, _ := j.s.RepoSettings(repo)
+		return r.Switches
+	}
+	put := func(repo string, o Options) { j.record(Event{Repo: &RepoRecord{Repo: repo, Options: o}}) }
+	put(Everywhere, Options{Merge: new("squash"), Autofix: new(true), AutoReport: new(true)})
+	put("o/*", Options{Autofix: new(false)})
+	put("p/one", Options{})
+	put("o/r", Options{Merge: new("")})
+	for _, s := range j.both() {
+		if s.MergeMethod("o/r") != "" || s.MergeMethod("o/two") != "squash" || s.MergeMethod("p/one") != "squash" ||
+			s.mayAutofix("o/r") || !s.mayAutofix("p/one") || !s.AutoReports("o/r") {
+			t.Fatal("not the nearest value", s.Repos())
+		}
+		if len(s.Owners()) != 1 || len(s.Repos()) != 3 || s.Owns(Everywhere) && slices.ContainsFunc(s.Repos(), func(r RepoSettings) bool { return r.Repo == Everywhere }) {
+			t.Fatal("everywhere is no repository", s.Repos())
+		}
+	}
+	// Taking the owner's word back leaves what holds everywhere.
+	j.record(Event{Repo: &RepoRecord{Repo: "o/*", Removed: true, Reason: "enough"}})
+	if !at("o/two").Autofix || at("o/r").Merge != "" {
+		t.Fatal(at("o/two"), at("o/r"))
+	}
+	// Folding comments away needs the report they go into, wherever that is set.
+	put("o/two", Options{AutoCleanup: new(true)})
+	j.refuses(Event{Repo: &RepoRecord{Repo: "o/two", Options: Options{AutoCleanup: new(true), AutoReport: new(false)}}}, "needs auto_report")
+	put(Everywhere, Options{})
+	if j.s.AutoCleanup("o/two") {
+		t.Fatal("cleans up without a report")
+	}
+	j.refuses(Event{Repo: &RepoRecord{Repo: Everywhere, Removed: true, Reason: "no"}}, "nothing else")
+
+	// A merge that is on its way holds up what would change it, and only that.
+	put("o/r", Options{Merge: new("squash")})
+	j.record(Event{Pull: &p, Snapshot: true, Reviews: reviewed(p)})
+	m := mergeOf(p)
+	j.record(Event{Merge: &m})
+	put(Everywhere, Options{Merge: new("rebase")})
+	j.refuses(Event{Repo: &RepoRecord{Repo: Everywhere, Options: Options{Commands: new(true)}}}, "being merged")
+	if e := (Event{At: j.s.Now, Version: 23, Repo: &RepoRecord{Repo: Everywhere}}); j.s.Check(e) == nil {
+		t.Fatal("an older record speaks for everywhere")
+	}
+	snap, err := j.s.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Version = 23; snap.Validate() == nil {
+		t.Fatal("an older snapshot speaks for everywhere")
+	}
+	// Zero is what such a record left out, so writing it changes nothing.
+	gone := RepoRecord{Repo: "p/one", Removed: true, Reason: "done", Options: Options{Autofix: new(false), Merge: new("")}}
+	if err := j.s.Check(Event{At: j.s.Now, Version: 23, Repo: &gone}); err != nil {
+		t.Fatal(err)
+	}
+	gone.Autofix = new(true)
+	if j.s.Check(Event{At: j.s.Now, Version: 23, Repo: &gone}) == nil {
+		t.Fatal("an older removal has options")
+	}
+}
+
+func TestSettingsSavedTogether(t *testing.T) {
+	j, p := nativeJournal(t)
+	before, revision := j.s.Seq, j.s.SettingsRevision()
+	need := Rule{ID: ReviewersRuleID("o/new"), Scope: Scope{Repo: "o/new"}, Reviewers: map[string]Selection{"shy": gate}, Only: true}
+	batch := []Event{
+		{ReviewerEdit: &ReviewerEdit{Name: "shy", Set: Reviewer{Login: "shy[bot]"}}}, // the rule needs it
+		{RuleEdit: &RuleEdit{ID: need.ID, Set: &need}},
+		{Repo: &RepoRecord{Repo: "o/new"}},
+		{Filters: &Filters{SkipLabels: []string{"wip"}}},
+		{Outage: &Outage{Reviewer: "cubic", Owner: "o", Since: base, Manual: true, Means: "no credits"}},
+	}
+	bad := need
+	bad.Reviewers = map[string]Selection{"nobody": gate}
+	j.refuses(Event{Batch: append(slices.Clone(batch), Event{RuleEdit: &RuleEdit{ID: bad.ID, Set: &bad}})}, "unknown reviewer")
+	j.refuses(Event{Batch: []Event{batch[0], {Hold: &Hold{Target: p.Target, Reason: "x"}}}}, "only settings")
+	j.refuses(Event{Batch: batch[:1]}, "two changes")
+	if j.s.Seq != before || j.s.Policy.Reviewers["shy"].Login != "" {
+		t.Fatal("a refused change left something behind")
+	}
+	// What the copy came to is what the real one comes to, also where two
+	// changes of one batch meet on a request that is out.
+	j.ask(p, "codex")
+	short, long := j.s.Policy.Reviewers["codex"], j.s.Policy.Reviewers["codex"]
+	short.Lease, short.Slots, long.Lease, long.Slots = Duration(5*time.Minute), 1, Duration(2*time.Hour), 1
+	batch = append(batch, Event{ReviewerEdit: &ReviewerEdit{Name: "codex", Set: short}}, Event{ReviewerEdit: &ReviewerEdit{Name: "codex", Set: long}})
+	tried, err := j.s.Try(Event{At: j.s.Now, Batch: batch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := j.s.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	real.Accept(Event{At: j.s.Now, Version: JournalVersion, Batch: batch})
+	if diff := stateDiff(tried, real); diff != "" {
+		t.Fatal(diff)
+	}
+	before = j.s.Seq
+	j.record(Event{Batch: batch})
+	for _, s := range j.both() {
+		if s.Seq != before+1 || s.SettingsRevision() != s.Seq || s.SettingsRevision() == revision || !s.Owns("o/new") ||
+			s.Policy.ruleIndex(need.ID) < 0 || len(s.Filters().SkipLabels) != 1 || !s.AccountOut("cubic", "o/r") || s.PolicyFor("o/new") != s.Seq {
+			t.Fatalf("saved only part of it: %+v", s.repos)
+		}
+	}
+	// What crq learns by itself is not a person's change.
+	revision = j.s.SettingsRevision()
+	j.record(Event{Repo: &RepoRecord{Repo: "o/new", ID: 9}}, Event{Pull: &p, Snapshot: true})
+	if j.s.SettingsRevision() != revision {
+		t.Fatal("somebody's unsaved change would be refused for nothing")
+	}
+}
+
+// What is saved together happens at once. Rules that only hold between two of
+// the changes start no round, so nobody is late in one later.
+func TestABatchStartsNoRoundHalfway(t *testing.T) {
+	j, p := nativeJournal(t)
+	optional := map[string]Selection{"codex": {Mode: "optional"}}
+	j.record(set(Rule{ID: "app", Scope: Scope{Repo: "o/r"}, Reviewers: optional, Only: true}))
+	head := p
+	head.Head = strings.Repeat("d", 40)
+	j.record(Event{Pull: &head, Snapshot: true})
+	pinned := Rule{ID: "one", Scope: Scope{Repo: "o/r", PRs: []int{p.PR}}, Reviewers: optional, Only: true}
+	j.record(Event{Batch: []Event{{RuleEdit: &RuleEdit{ID: "app"}}, set(pinned)}})
+	for _, s := range j.both() {
+		if started := s.Jobs[p.Key()].Rounds[head.Head].Started; !started.IsZero() {
+			t.Fatal("a round began at", started)
+		}
+	}
+	j.at = 3 * time.Hour
+	j.record(Event{RuleEdit: &RuleEdit{ID: "one"}})
+	for _, s := range j.both() {
+		if d := why(t, s, head.Target, s.Now, "review"); reviewer(d, "codex").Status != "ready" {
+			t.Fatalf("%+v", d.Reviewers)
+		}
+	}
+}
+
+func TestABatchBringsAccountsBackLast(t *testing.T) {
+	j, p := nativeJournal(t)
+	j.ask(p, "codex")
+	off := Rule{ID: "pause", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{"codex": {Mode: "off"}, "cubic": gate}}
+	j.record(Event{Outage: &Outage{Reviewer: "codex", Owner: "o", Since: j.s.Now, Manual: true, Means: "no credits"}}, set(off))
+	j.at = time.Hour
+	j.record(Event{Tick: true})
+	j.record(Event{Batch: []Event{{Outage: &Outage{Reviewer: "codex", Owner: "o", Back: j.s.Now}}, {RuleEdit: &RuleEdit{ID: off.ID}}}})
+	for _, s := range j.both() {
+		if d := why(t, s, p.Target, s.Now, "review"); reviewer(d, "codex").Status != "ready" {
+			t.Fatalf("%+v", d.Reviewers)
+		}
+	}
 }

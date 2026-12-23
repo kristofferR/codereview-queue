@@ -28,7 +28,7 @@ func TestWhoseTurn(t *testing.T) {
 	need := func(name string, sel Selection) Event {
 		return set(Rule{ID: "more", Scope: Scope{Repo: "o/r"}, Reviewers: map[string]Selection{name: sel}})
 	}
-	merge := Event{Repo: &RepoSettings{Repo: "o/r", Merge: "squash"}}
+	merge := Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Merge: new("squash")}}}
 	ask := func(j *journal, p Pull, name string) {
 		j.record(Event{Reserve: &Request{p.Target, name}})
 		j.record(Event{Delivery: &Delivery{Status: "posted", Handoff: j.s.Seq, CommentID: int64(j.s.Seq), CreatedAt: j.s.Now.Add(time.Second), Actor: "operator"}})
@@ -198,22 +198,22 @@ func TestWhoseTurn(t *testing.T) {
 			play: func(j *journal, p Pull) { j.record(gated(p, "blocked", "branch protection")) }},
 		{name: "question", turn: "you", code: "agent_question", reason: "crq's fixer on desk asked a question.", since: 10 * time.Second,
 			play: func(j *journal, p Pull) {
-				j.record(Event{Repo: &RepoSettings{Repo: "o/r", Autofix: true}}, see(p, review(p, "codex", "findings", bug(p))))
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true)}}}, see(p, review(p, "codex", "findings", bug(p))))
 				work(j, p, launched(j, p), "question", "")
 			}},
 		{name: "its process is still there", turn: "you", code: "agent_stuck", reason: "crq's fixer on desk is done, but a process still uses its checkout.", since: 10 * time.Second,
 			play: func(j *journal, p Pull) {
-				j.record(Event{Repo: &RepoSettings{Repo: "o/r", Autofix: true}}, see(p, review(p, "codex", "findings", bug(p))))
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true)}}}, see(p, review(p, "codex", "findings", bug(p))))
 				work(j, p, launched(j, p), "draining", "")
 			}},
 		{name: "asked to stop", turn: "you", code: "agent_stuck", reason: "Somebody asked for crq's fixer on desk to stop. Check that it has.", since: 9 * time.Second,
 			play: func(j *journal, p Pull) {
-				j.record(Event{Repo: &RepoSettings{Repo: "o/r", Autofix: true}}, see(p, review(p, "codex", "findings", bug(p))))
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true)}}}, see(p, review(p, "codex", "findings", bug(p))))
 				work(j, p, launched(j, p), "cancel", "")
 			}},
 		{name: "its thread failed", turn: "you", code: "agent_stuck", reason: "crq's fixer on desk failed. T3 may resume it, or you settle it there.", since: 10 * time.Second,
 			play: func(j *journal, p Pull) {
-				j.record(Event{Repo: &RepoSettings{Repo: "o/r", Autofix: true}}, see(p, review(p, "codex", "findings", bug(p))))
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true)}}}, see(p, review(p, "codex", "findings", bug(p))))
 				work(j, p, launched(j, p), "recovery", "")
 			}},
 

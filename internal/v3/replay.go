@@ -26,8 +26,9 @@ const (
 // what was set for a repository apart from what applies everywhere, and saves
 // settings together. Before it, an option a record left out was off. Version
 // 25 records when a person asks one reviewer again, or merges. Version 26 keeps
-// a list of what happened in its snapshot.
-const JournalVersion = 26
+// a list of what happened in its snapshot. Version 27 sets how pull requests are
+// fixed unattended, which may change while one is being fixed.
+const JournalVersion = 27
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

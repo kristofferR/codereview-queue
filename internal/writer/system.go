@@ -108,8 +108,13 @@ type toolView struct {
 }
 
 type fixerView struct {
-	Running      bool     `json:"running"`
-	Repositories []string `json:"repositories"` // that it may fix
+	Running      bool           `json:"running"`
+	Machine      string         `json:"machine,omitempty"`
+	Since        time.Time      `json:"since,omitzero"`
+	Repositories []string       `json:"repositories"` // that it may fix
+	Models       []fixerModel   `json:"models"`
+	MaxAttempts  int            `json:"max_attempts,omitempty"`
+	Problems     []fixerProblem `json:"problems"`
 }
 
 type sessionView struct {
@@ -331,12 +336,19 @@ func (c *control) reading(s *v3.State, view *githubView) checkup {
 
 // fixer says whether anybody on this machine fixes what may be fixed unattended.
 func (c *control) fixer(s *v3.State) fixerView {
-	out := fixerView{Repositories: []string{}}
+	allowed := c.fixerStatus()
+	out := fixerView{Repositories: []string{}, Models: []fixerModel{}, Problems: allowed.problems(s)}
+	if allowed != nil {
+		out.Machine, out.Models, out.MaxAttempts = allowed.Machine, append(out.Models, allowed.Models...), allowed.MaxAttempts
+	}
 	for _, r := range s.Repos() {
 		if s.FixesUnattended(r.Repo) {
 			out.Repositories = append(out.Repositories, r.Repo)
 			out.Running = out.Running || c.fixerRuns(r.Repo)
 		}
+	}
+	if allowed != nil && errors.Is(checkFixerLock(fleetLock(c.dir)), errHasFixer) {
+		out.Running, out.Since = true, allowed.Since
 	}
 	return out
 }
@@ -348,6 +360,8 @@ func (c *control) fixing(f fixerView) checkup {
 		out.Detail = "no repository may be fixed unattended"
 	case !f.Running:
 		out.State, out.Detail, out.Fix = "warn", "no fixer runs on this machine", []string{runFixer}
+	case len(f.Problems) > 0:
+		out.State, out.Detail = "warn", "running, but not everything can be fixed"
 	}
 	return out
 }

@@ -58,6 +58,11 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
     --commands                     people with write access may use /crq comments
     --auto-report                  keep one report comment on each pull request
     --auto-cleanup                 fold finished bot comments into that report
+    --fix-model NAME|default       what an unattended fix runs with, out of what the fixer's
+    --fix-effort LEVEL|default     own file allows
+    --fix-attempts N               how often it tries one pull request, 5 unless set
+    --fix-from minor|potential|major|critical
+                                   the least serious finding it starts for
 
 An option stays as it is unless you name it. Turn one off with --autofix=false.
 

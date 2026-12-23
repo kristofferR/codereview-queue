@@ -55,6 +55,23 @@ func settingsCommand(cmd string, args []string) (method, path string, body []byt
 				in.Merge = &v
 				return nil
 			})
+			choice := func(name, usage string, set **string) {
+				fs.Func(name, usage, func(v string) error {
+					if v == "default" {
+						v = ""
+					}
+					*set = &v
+					return nil
+				})
+			}
+			choice("fix-model", "the model of an unattended fix, or default", &in.FixModel)
+			choice("fix-effort", "how hard it thinks, or default", &in.FixEffort)
+			choice("fix-from", "the least serious finding it starts for", &in.FixFrom)
+			fs.Func("fix-attempts", "how often it tries one pull request", func(v string) error {
+				n, err := strconv.Atoi(v)
+				in.FixAttempts = &n
+				return err
+			})
 		}
 		if err := parseSettings(fs, args[2:]); err != nil {
 			return "", "", nil, err

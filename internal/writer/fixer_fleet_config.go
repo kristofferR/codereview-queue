@@ -2,6 +2,7 @@ package writer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,6 +23,11 @@ type fixerFile struct {
 	Concurrency int               `json:"concurrency"`
 	Interval    string            `json:"interval"`
 	Repos       []json.RawMessage `json:"repos"`
+	// Models are what may be chosen for a repository, from any machine and
+	// from the dashboard. Without them every fix uses its entry's model.
+	Models      []json.RawMessage `json:"models"`
+	MaxAttempts int               `json:"max_attempts"`
+	Logs        bool              `json:"logs"`
 }
 
 type fixerRepo struct {
@@ -73,7 +80,7 @@ func fixerFleetCommand(ctx context.Context, dir, host string, args []string, out
 	if err != nil {
 		return fmt.Errorf("fixer fleet %s: %w", path, err)
 	}
-	fleet.once = *once
+	fleet.once, fleet.status.File = *once, path
 	if *hostOnly {
 		return fleet.checkHost(ctx, out)
 	}
@@ -100,7 +107,7 @@ func fixerObject(data []byte, dst any) error {
 			return err
 		}
 		name := key.(string)
-		if seen[name] || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz") != "" {
+		if seen[name] || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz_") != "" {
 			return fmt.Errorf("expected a unique lowercase field, got %q", name)
 		}
 		seen[name] = true
@@ -116,7 +123,7 @@ func fixerObject(data []byte, dst any) error {
 }
 
 func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
-	cfg := fixerFile{Concurrency: 1, Interval: "1m"}
+	cfg := fixerFile{Concurrency: 1, Interval: "1m", MaxAttempts: v3.MaxFixAttempts, Logs: true}
 	if err := fixerObject(data, &cfg); err != nil {
 		return nil, err
 	}
@@ -124,7 +131,21 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 	if err != nil || interval < time.Second || cfg.Concurrency < 1 || cfg.Concurrency > 4 || len(cfg.Repos) == 0 {
 		return nil, errors.New("expected nonempty repos, concurrency 1 to 4 and an interval of at least a second")
 	}
-	fleet := &fixerFleet{interval: interval, concurrency: cfg.Concurrency}
+	if cfg.MaxAttempts < 1 || cfg.MaxAttempts > v3.MaxFixAttempts {
+		return nil, fmt.Errorf("max_attempts is 1 to %d", v3.MaxFixAttempts)
+	}
+	fleet := &fixerFleet{interval: interval, concurrency: cfg.Concurrency,
+		status: fixerStatus{Machine: host, MaxAttempts: cfg.MaxAttempts, Logs: cfg.Logs, Models: []fixerModel{}, Problems: []fixerProblem{}}}
+	for i, raw := range cfg.Models {
+		m, err := parseFixerModel(raw)
+		if err == nil && slices.ContainsFunc(fleet.status.Models, func(have fixerModel) bool { return have.Name == m.Name && have.Provider == m.Provider }) {
+			err = fmt.Errorf("%s is there twice", m.Name)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("models[%d]: %w", i, err)
+		}
+		fleet.status.Models = append(fleet.status.Models, m)
+	}
 	seen := map[string]bool{}
 	for i, raw := range cfg.Repos {
 		var entry fixerRepo
@@ -154,6 +175,31 @@ func parseFixerFleet(data []byte, dir, host string) (*fixerFleet, error) {
 			return nil, fmt.Errorf("%s: %w", repo, err)
 		}
 		fleet.repos = append(fleet.repos, f)
+		fleet.status.Entries = append(fleet.status.Entries, fixerEntry{Repo: repo, Provider: entry.Provider, Model: entry.Model})
+		if !entry.Publish {
+			fleet.status.Problems = append(fleet.status.Problems, fixerProblem{repo, "A fix stays on this machine, because its entry does not publish. Somebody has to push it."})
+		}
 	}
 	return fleet, nil
+}
+
+func parseFixerModel(raw json.RawMessage) (fixerModel, error) {
+	var m fixerModel
+	if err := fixerObject(raw, &m); err != nil {
+		return m, err
+	}
+	model := autofix.Model{Provider: m.Provider, Name: m.Name}
+	if err := model.Validate(); err != nil {
+		return m, err
+	}
+	if !v3.ValidModel(m.Name) {
+		return m, fmt.Errorf("%q cannot be chosen as a model", m.Name)
+	}
+	for _, effort := range m.Efforts {
+		if !slices.Contains(v3.FixEfforts, effort) {
+			return m, fmt.Errorf("an effort is one of %s", strings.Join(v3.FixEfforts, ", "))
+		}
+	}
+	m.Title, m.Efforts = cmp.Or(m.Title, model.DisplayName()), append([]string{}, m.Efforts...)
+	return m, nil
 }

@@ -544,6 +544,9 @@ func (n *Snapshot) Validate() error {
 		if !ValidRepo(repo) && !r.covers() || r.Repo != repo || repo == Everywhere && n.Version < 24 {
 			return fmt.Errorf("settings of %s are filed under %q", r.Repo, repo)
 		}
+		if err := r.checkFixes(n.Version); err != nil {
+			return fmt.Errorf("settings of %s: %w", repo, err)
+		}
 	}
 	jobs := make(map[string]*SnapshotJob, len(n.Jobs))
 	for i := range n.Jobs {

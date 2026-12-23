@@ -291,7 +291,8 @@ Everything of the row above, and:
         "deadline": "3h0m0s",
         "on_timeout": "skip",
         "options": {"autofix": false, "merge": "squash", "keep_requests": false, "commands": true,
-                    "auto_report": false, "auto_cleanup": false}
+                    "auto_report": false, "auto_cleanup": false, "fix_model": "", "fix_effort": "",
+                    "fix_attempts": 5, "fix_from": "minor"}
       },
       "other_rules": ["docs-only"],
       "read": {"at": "2026-12-23T00:01:07Z", "archived": false},
@@ -339,6 +340,11 @@ Everything of the row above, and:
   always there, 30 minutes if nobody set one.
 - `waiting` counts pull requests that wait for a reviewer.
 - `merge` is `""` (people merge), `merge`, `squash` or `rebase`.
+- `fix_model` and `fix_effort` are what an automatic fix runs with, and `""` is the
+  fixer's own choice. Offer only what `fixer.models` in
+  [`/api/system`](#get-apisystem) lists, and up to `fixer.max_attempts` for
+  `fix_attempts`. crq refuses the rest. `fix_from` is the least serious finding a
+  fix starts for: `minor` (every one), `potential`, `major` or `critical`.
 - `asked_by` is `comment`, `itself` (it cannot be asked), or `worker` (a local
   model through `crq review`).
 - `required_in` and `optional_in` count repositories, `open` pull requests.
@@ -455,7 +461,13 @@ Everything of the row above, and:
   "tools": [
     {"name": "gh", "purpose": "signs crq in to GitHub", "required": true, "found": true, "path": "/usr/bin/gh", "version": "2.94.0"}
   ],
-  "fixer": {"running": false, "repositories": ["example/app"]},
+  "fixer": {
+    "running": true, "machine": "studio", "since": "2026-12-22T20:04:10Z",
+    "repositories": ["example/app", "example/site"],
+    "models": [{"name": "gpt-6.2-sol", "title": "GPT-6.2 Sol", "provider": "codex", "efforts": ["low", "medium", "high"]}],
+    "max_attempts": 10,
+    "problems": [{"repo": "example/site", "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site."}]
+  },
   "sessions": [
     {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "omarchy", "runner": "t3",
      "phase": "running", "since": "2026-12-22T23:33:00Z", "seen": "2026-12-23T00:03:10Z", "thread": "0d1c…"}
@@ -475,7 +487,12 @@ Everything of the row above, and:
   hour of requests, and up to a week back for agents.
 - `tools` only has what the service itself runs. It cannot see anybody's PATH, so
   the rest is in `crq doctor`.
-- `fixer.repositories` are the ones that may be fixed unattended.
+- `fixer.repositories` are the ones that may be fixed unattended. `models` and
+  `max_attempts` come from the fixer's own file on that machine, also while it does
+  not run. If none ever ran there, `models` is empty and `max_attempts` is left out.
+  A model fits the repositories that this file fixes with the same `provider`.
+- `fixer.problems` is what does not fit together, for a person. `repo` is left out
+  when it is about the fixer as a whole.
 - `sessions` are the claims of crq's own fixer that are not settled.
 
 ## `GET /api/discover?owner=NAME`

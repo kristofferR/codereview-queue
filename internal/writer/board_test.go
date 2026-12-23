@@ -272,9 +272,22 @@ func TestBoard(t *testing.T) {
 	example(t, "settings-preview.json", preview)
 
 	// The same evening, with crq's own fixer on one of them.
-	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: v3.Options{Autofix: new(true)}}})
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: v3.Options{Autofix: new(true), FixAttempts: new(12)}}})
+	q.do(v3.Event{Repo: &v3.RepoRecord{Repo: "example/site", Options: v3.Options{Autofix: new(true), Merge: new("squash")}}})
 	q.do(v3.Event{Work: &v3.WorkEvent{Target: broken.Target, Action: "claim", Host: "omarchy", Runner: "t3"}})
-	c.dir = "/home/me/.local/state/crq/journal"
+	c.dir = t.TempDir()
+	allowed := fixerStatus{Machine: "studio", Since: q.at.Add(-26 * time.Hour), File: "/home/me/.config/crq/fixer-fleet.json", MaxAttempts: 10,
+		Models: []fixerModel{{Name: "gpt-6.2-sol", Title: "GPT-6.2 Sol", Provider: "codex", Efforts: []string{"low", "medium", "high", "xhigh"}},
+			{Name: "gpt-6.2-luna", Title: "GPT-6.2 Luna", Provider: "codex", Efforts: []string{"low", "medium"}}},
+		Entries: []fixerEntry{{Repo: "example/app", Provider: "codex", Model: "gpt-6.2-luna"}}}
+	if err := allowed.write(c.dir); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := lockFixer(fleetLock(c.dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
 	c.process.version, c.process.started, c.process.account, c.process.login = "3.0.0", q.at.Add(-4*time.Hour), evenGitHub{q.at}, new("alex")
 	c.process.tools = []toolView{{Name: "gh", Purpose: "signs crq in to GitHub", Required: true, Found: true, Path: "/usr/bin/gh", Version: "2.94.0"}}
 	if c.intake, err = intake.New(intake.Config{Repos: []string{"example/site"}, WebhookPerHour: 1, PollPerHour: 1},
@@ -283,7 +296,7 @@ func TestBoard(t *testing.T) {
 	}
 	c.intake.RecordScan("example/site", github.Listing{Err: gh.ErrNotFound})
 	system := c.system(q.s, q.at, c.process.account.Requests(time.Hour))
-	system.Journal.Bytes, system.Journal.Limit = 6_487_190, 8<<20
+	system.Journal.Path, system.Journal.Bytes, system.Journal.Limit = "/home/me/.local/state/crq/journal", 6_487_190, 8<<20
 	example(t, "system.json", system)
 }
 

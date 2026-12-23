@@ -15,6 +15,9 @@ import (
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
 )
 
+// asBefore is how pull requests are fixed where nobody said anything about it.
+var asBefore = v3.Fixes{Attempts: 5, From: "minor"}
+
 func TestSettingsLandTogetherOrNotAtAll(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "w")
 	c, stop := startNative(t, dir, new(nativeGateway))
@@ -89,7 +92,7 @@ func TestSettingsLandTogetherOrNotAtAll(t *testing.T) {
 	send(http.MethodPut, at("/api/filters", 0), `{"skip_labels":["wip"]}`, 409, "changed")
 	send(http.MethodPost, "/api/settings", `{"changes":[{"repo":{"repo":"*","merge":"squash"},"remove_rule":"nothing"}]}`, 400, "")
 	send(http.MethodPost, "/api/settings", `{"changes":[{"repo":{"repo":"o/first","merge":"squash"},"repo":{"repo":"o/second"}}]}`, 400, "")
-	if now := settings(); now.Repositories[0].Result.Options != (v3.Switches{Commands: true}) || len(now.Filters.SkipLabels) != 0 {
+	if now := settings(); now.Repositories[0].Result.Options != (v3.Switches{Commands: true, Fixes: asBefore}) || len(now.Filters.SkipLabels) != 0 {
 		t.Fatal("an old page changed something", now.Repositories[0])
 	}
 	send(http.MethodPost, at("/api/settings", settings().Revision), `{"changes":[{"reviewers":{"repo":"*","reviewers":{"codex":{"mode":"required"},"sol":{"mode":"optional"}}}}]}`, 200, "")
@@ -215,6 +218,7 @@ func TestNobodyTurnsAnOptionOnByAccident(t *testing.T) {
 	}
 	check := func(repo string, want v3.Switches) {
 		t.Helper()
+		want.Fixes = asBefore
 		if r, _ := q.s.RepoSettings(repo); r.Switches != want {
 			t.Fatalf("%s: got %+v, want %+v", repo, r.Switches, want)
 		}
@@ -410,5 +414,108 @@ func TestPreviewKeepsWhatIsNoFilter(t *testing.T) {
 	back := settingsChange{Account: &accountChange{Reviewer: "greptile", Owner: "example"}}
 	if _, err = (&control{}).preview(q.s, q.at, nil, []settingsChange{back, {RemoveRule: "large"}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAFixUsesOnlyWhatItsMachineAllows(t *testing.T) {
+	q := &evening{t: t, s: v3.New()}
+	q.clock(18, 0)
+	q.do(v3.Event{Policy: &v3.Policy{Reviewers: map[string]v3.Reviewer{"codex": {Login: "codex[bot]", Command: "@codex review"}}, Rules: []v3.Rule{{ID: "all", Reviewers: map[string]v3.Selection{"codex": {Mode: "required"}}}}}})
+	c := &control{dir: t.TempDir()}
+	try := func(in repoPatch) error {
+		e, err := c.changes(q.s, q.at, nil, []settingsChange{{Repo: &in}})
+		if err == nil {
+			q.do(e)
+		}
+		return err
+	}
+	refused := func(in repoPatch, why string) {
+		t.Helper()
+		if err := try(in); err == nil || !strings.Contains(err.Error(), why) {
+			t.Fatalf("want %q, got %v", why, err)
+		}
+	}
+	for _, repo := range []string{"example/app", "example/site", "example/tool"} {
+		if err := try(repoPatch{Repo: repo, Options: v3.Options{Autofix: new(true)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("sol")}}, "no fixer has run on this machine yet")
+	for _, bad := range []v3.Options{{FixModel: new("--yolo")}, {FixEffort: new("max")}, {FixAttempts: new(0)}, {FixAttempts: new(21)}, {FixFrom: new("nit")}} {
+		if _, err := q.s.Try(v3.Event{Repo: &v3.RepoRecord{Repo: "example/app", Options: bad}}); err == nil {
+			t.Fatalf("accepted %v", bad.Set())
+		}
+	}
+	allowed := fixerStatus{Machine: "studio", File: "/etc/fixer.json", MaxAttempts: 9, Models: []fixerModel{
+		{Name: "sol", Provider: "codex", Efforts: []string{"low", "high"}}, {Name: "luna", Provider: "codex", Efforts: []string{"low"}}, {Name: "opus", Provider: "claude", Efforts: []string{"high"}},
+		{Name: "both", Provider: "codex", Efforts: []string{"low"}}, {Name: "both", Provider: "claude", Efforts: []string{"high"}}},
+		Entries: []fixerEntry{{Repo: "example/*", Provider: "codex", Model: "luna"}, {Repo: "example/site", Provider: "claude", Model: "opus"}}}
+	if err := allowed.write(c.dir); err != nil {
+		t.Fatal(err)
+	}
+	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("opus")}}, "does not allow the model opus here. It allows sol, luna, both")
+	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixEffort: new("high")}}, "does not allow the effort high") // luna is its default
+	refused(repoPatch{Repo: "example/site", Options: v3.Options{FixModel: new("sol")}}, "It allows opus, both")
+	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixAttempts: new(10)}}, "allows at most 9 tries")
+	for _, in := range []repoPatch{
+		{Repo: "example/app", Options: v3.Options{FixModel: new("sol"), FixEffort: new("high"), FixAttempts: new(9), FixFrom: new("major")}},
+		{Repo: "example/site", Options: v3.Options{FixEffort: new("high")}},
+		{Repo: "*", Options: v3.Options{FixModel: new("both"), FixEffort: new("high")}},
+		{Repo: "*", Options: v3.Options{FixModel: new("sol")}},
+	} {
+		if err := try(in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused(repoPatch{Repo: "example/app", Options: v3.Options{FixModel: new("luna")}}, "the effort high") // which it still has
+	if r, _ := q.s.RepoSettings("example/app"); r.Fixes != (v3.Fixes{Model: "sol", Effort: "high", Attempts: 9, From: "major"}) {
+		t.Fatalf("%+v", r.Fixes)
+	}
+	if err := try(repoPatch{Repo: "other/app", Options: v3.Options{Autofix: new(true)}}); err != nil {
+		t.Fatal(err)
+	}
+	// Its owner allows less from now on.
+	if allowed.MaxAttempts = 6; allowed.write(c.dir) != nil {
+		t.Fatal("not written")
+	}
+	var got []string
+	for _, p := range c.fixerStatus().problems(q.s) {
+		got = append(got, p.Repo+": "+p.Text)
+	}
+	want := []string{
+		"example/app: It is set to 9 tries, and /etc/fixer.json allows 6.",
+		"example/site: Nothing is fixed here: the fixer on studio does not allow the model sol here. It allows opus, both.",
+		"other/app: Automatic fixes are on, but no entry in /etc/fixer.json covers it. Add one there for other/app.",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%q", got)
+	}
+
+	// A fix that runs keeps what it began with, so it is in nobody's way.
+	p := q.pull("example/app", 7, "Broken")
+	q.see(p, q.review(p, "codex", "findings", v3.Finding{ID: "one", Title: "Bug", Head: p.Head}))
+	q.do(v3.Event{Work: &v3.WorkEvent{Target: p.Target, Action: "claim", Host: "studio", Runner: "codex"}})
+	revision := q.s.Jobs[p.Key()].Revision
+	for _, place := range []string{"example/app", "example/*", "*"} {
+		if err := try(repoPatch{Repo: place, Options: v3.Options{FixAttempts: new(3)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Something else changes with it, but not in this repository.
+	if err := try(repoPatch{Repo: "example/app", Options: v3.Options{FixFrom: new("minor")}}); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := c.changes(q.s, q.at, nil, []settingsChange{{Repo: &repoPatch{Repo: "*", Options: v3.Options{Autofix: new(true), FixAttempts: new(4)}}}}); err != nil {
+		t.Fatal(err)
+	} else if _, err := q.s.Try(e); err != nil {
+		t.Fatal(err)
+	}
+	if q.s.Jobs[p.Key()].Revision != revision {
+		t.Fatal("how the next one is fixed disturbed this one")
+	}
+	off, _ := q.s.RepoRecord("example/app")
+	off.Autofix = new(false)
+	if _, err := q.s.Try(v3.Event{Repo: &off}); err == nil || !strings.Contains(err.Error(), "settle work receipt") {
+		t.Fatal("took away the permission of a fix that runs", err)
 	}
 }

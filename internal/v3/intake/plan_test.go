@@ -201,3 +201,24 @@ func TestPlanAlwaysComesBack(t *testing.T) {
 		t.Fatal("the other repository is not read", got)
 	}
 }
+
+// A poll is only chosen when it is next. Somebody who waits goes before it.
+func TestPlanLeavesTheTurnToWhoeverWaits(t *testing.T) {
+	s := scheduler(t)
+	s.config.NextRead = func(_ string, _ int, last time.Time) time.Time { return last }
+	s.hooks.saveUp(time.Now().Add(-time.Hour))
+	s.Listed("acme/repo", 5, "new", false)
+	now := time.Now().Add(time.Hour)
+	s.Hint("acme/repo", 1)
+	s.next(now)
+	s.Hint("acme/repo", 2)
+	s.checks[target{"acme/repo", 2}] = &verification{done: make(chan struct{}), waiting: 1}
+	if s.plan(now); len(s.polls.pending) != 0 {
+		t.Fatal("chose a poll although somebody waits")
+	}
+	s.next(now)
+	s.Hint("acme/repo", 1) // which has to wait
+	if s.plan(now); len(s.polls.pending) != 1 {
+		t.Fatal("chose none")
+	}
+}

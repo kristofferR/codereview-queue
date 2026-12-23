@@ -272,6 +272,148 @@ func TestFirstRoundIsReadAtOnce(t *testing.T) {
 	}
 }
 
+// Reads are saved up in a quiet moment for whoever waits for one. A restart
+// begins without them.
+func TestAPersonIsNotPaced(t *testing.T) {
+	for budget, saved := range map[int]int{600: 10, 240: 5} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			s, err := New(Config{Repos: []string{"acme/repo"}, WebhookPerHour: budget},
+				func(context.Context, []string, func(string, int)) error { return nil },
+				func(context.Context, string, int) error { time.Sleep(100 * time.Millisecond); return nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			go s.Run(ctx)
+			atOnce := func() (n int) {
+				for from := time.Now(); ; from = time.Now() {
+					if err := s.RefreshOnce(ctx, "acme/repo", 1); err != nil {
+						t.Fatal(err)
+					}
+					if time.Since(from) > 100*time.Millisecond {
+						return n
+					}
+					n++
+				}
+			}
+			if n := atOnce(); n != 1 {
+				t.Fatalf("%d at once after a restart", n)
+			}
+			time.Sleep(2 * time.Minute)
+			if n := atOnce(); n != saved {
+				t.Fatalf("%d of %d at once", n, saved)
+			}
+			// The second delivery keeps its distance from the first, and whoever
+			// waits does not stand in line behind it.
+			time.Sleep(2 * time.Minute)
+			s.Hint("acme/repo", 2)
+			time.Sleep(2 * time.Second)
+			s.Hint("acme/repo", 2)
+			time.Sleep(time.Second)
+			if s.Status().WebhookPending != 1 {
+				t.Fatal("the deliveries of one push were read one by one")
+			}
+			from := time.Now()
+			if err := s.RefreshOnce(ctx, "acme/repo", 1); err != nil || time.Since(from) != 100*time.Millisecond || s.Status().WebhookPending != 1 {
+				t.Fatal("waited", time.Since(from), err)
+			}
+		})
+	}
+}
+
+// Deliveries get every fourth read however many wait, but in a burst the next
+// ones of a push still keep their distance.
+func TestDeliveriesGetEveryFourthRead(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		step time.Duration
+		want []int
+	}{
+		{time.Minute, []int{11, 12, 13, 1, 14, 15, 16, 1, 17, 1}},
+		{100 * time.Millisecond, []int{11, 12, 13, 1, 14, 15, 16, 17, 0}},
+	} {
+		s := scheduler(t)
+		s.hooks = newQueue(600)
+		s.hooks.saveUp(now.Add(-time.Hour))
+		s.Hint("acme/repo", 1)
+		for i := 11; i <= 17; i++ {
+			s.Hint("acme/repo", i)
+			s.checks[target{"acme/repo", i}] = &verification{done: make(chan struct{}), waiting: 1}
+		}
+		for i, want := range tc.want {
+			next, _, _, _ := s.next(now.Add(time.Duration(i) * tc.step))
+			if next.pr != want {
+				t.Fatalf("after %d of %s: %d, want %d", i, tc.step, next.pr, want)
+			}
+			if next.pr == 1 {
+				s.Hint("acme/repo", 1)
+			}
+		}
+	}
+}
+
+func TestNobodyWaitsForAnAbandonedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		s := scheduler(t)
+		var reads []int
+		s.observe = func(_ context.Context, _ string, pr int) error {
+			reads = append(reads, pr)
+			time.Sleep(time.Minute)
+			return nil
+		}
+		s.Hint("acme/repo", 9)
+		go s.Run(ctx)
+		synctest.Wait()
+		gone, leave := context.WithCancel(ctx)
+		go s.RefreshOnce(gone, "acme/repo", 1)
+		synctest.Wait()
+		go s.RefreshOnce(ctx, "acme/repo", 2)
+		synctest.Wait()
+		leave()
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if !slices.Equal(reads, []int{9, 2, 1}) {
+			t.Fatal(reads)
+		}
+	})
+}
+
+func TestNoHourGetsMorePriorityReadsThanItsBudget(t *testing.T) {
+	for budget, saved := range map[int]int{1: 1, 7: 1, 30: 4, 60: 5, 240: 5, 600: 10, 3000: 20} {
+		s := scheduler(t)
+		s.hooks = newQueue(budget)
+		begun := time.Now()
+		if s.hooks.saveUp(begun); s.hooks.burst != saved {
+			t.Fatalf("saves up %d with a budget of %d", s.hooks.burst, budget)
+		}
+		var reads []time.Time
+		for now := begun; now.Before(begun.Add(9 * time.Hour)); {
+			if at := now.Sub(begun) - 3*time.Hour; at > 0 && at%(90*time.Minute) < 20*time.Minute {
+				now = now.Add(20*time.Minute - at%(90*time.Minute)) // a quiet moment before each busy hour
+			}
+			s.Hint("acme/repo", 1)
+			s.Hint("acme/repo", 2)
+			s.checks[target{"acme/repo", 2}] = &verification{done: make(chan struct{}), waiting: 1}
+			if next, _, _, wait := s.next(now); next.pr != 0 {
+				reads = append(reads, now)
+			} else {
+				now = now.Add(wait)
+			}
+		}
+		for i, from := range reads {
+			if last := i + budget; last < len(reads) && reads[last].Before(from.Add(time.Hour)) {
+				t.Fatalf("more than %d reads in the hour from %s", budget, from.Sub(begun))
+			}
+		}
+		if n, _ := slices.BinarySearchFunc(reads, begun.Add(3*time.Hour), time.Time.Compare); n < budget*3*85/100 {
+			t.Fatalf("only %d reads in three busy hours with a budget of %d", n, budget)
+		}
+	}
+}
+
 func TestPendingPollPromotedWithoutSpendingPollBudget(t *testing.T) {
 	s := scheduler(t)
 	s.polls = newQueue(120)
@@ -289,7 +431,7 @@ func TestPendingPollPromotedWithoutSpendingPollBudget(t *testing.T) {
 		pr      int
 		hook    bool
 	}{
-		{0, 2, true}, {0, 1, false}, {14 * time.Second, 0, false}, {15 * time.Second, 4, true}, {30 * time.Second, 3, false},
+		{0, 2, true}, {0, 1, false}, {14 * time.Second, 0, false}, {s.hooks.refill, 4, true}, {30 * time.Second, 3, false},
 	} {
 		next, hook, _, _ := s.next(now.Add(tc.elapsed))
 		if next.pr != tc.pr || hook != tc.hook {
@@ -372,7 +514,7 @@ func TestFailedCloseHintRetriesWithinWebhookBudget(t *testing.T) {
 		synctest.Wait()
 		for range 2 {
 			before := len(reads)
-			time.Sleep(15*time.Second - time.Nanosecond)
+			time.Sleep(s.hooks.refill - time.Nanosecond)
 			synctest.Wait()
 			if len(reads) != before || s.Status().WebhookPending != 1 {
 				t.Fatalf("premature or lost retry: reads %v, status %+v", reads, s.Status())
@@ -424,7 +566,7 @@ func TestFailedHintDoesNotStarveOtherHints(t *testing.T) {
 		s.Hint("acme/repo", 8)
 		go s.Run(ctx)
 		synctest.Wait()
-		time.Sleep(15 * time.Second)
+		time.Sleep(s.hooks.refill)
 		synctest.Wait()
 		if !slices.Equal(reads, []int{7, 8}) || s.Status().WebhookPending != 1 {
 			t.Fatalf("reads %v, status %+v", reads, s.Status())

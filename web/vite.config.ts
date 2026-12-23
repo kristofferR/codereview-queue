@@ -6,7 +6,7 @@ import { examples } from "./dev/examples";
 
 const dir = process.env.CRQ_EXAMPLES;
 
-// Built assets land in ../internal/serve/dist so go:embed picks them up.
+// Built assets land in ../internal/v3/dashboard/dist so go:embed picks them up.
 export default defineConfig({
   plugins: [
     react(),
@@ -14,6 +14,6 @@ export default defineConfig({
     tailwindcss(),
     dir ? examples(dir) : undefined,
   ],
-  build: { outDir: "../internal/serve/dist", emptyOutDir: true },
+  build: { outDir: "../internal/v3/dashboard/dist", emptyOutDir: true },
   server: { proxy: dir ? undefined : { "/api": "http://127.0.0.1:7777" } },
 });

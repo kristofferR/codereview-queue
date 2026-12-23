@@ -124,6 +124,18 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	}
 	gate := MergeSeen{State: strings.ToLower(s.MergeStateStatus)}
 	var reviews []v3.Review
+	// Reviewers' own checks are no CI. One that failed only because its findings
+	// are open is named in red, unless another one still runs or failed for a
+	// reason of its own.
+	red, unclear := "", false
+	ownCheck := func(c check, findings bool) {
+		switch ci := c.ci(); {
+		case ci.State == CIFail && findings:
+			red = cmp.Or(red, ci.Name)
+		case ci.State != CIPass:
+			unclear = true
+		}
+	}
 	for _, c := range s.checks.Nodes {
 		var fact v3.Check
 		if c.Type == "CheckRun" {
@@ -133,12 +145,14 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 			}
 			if run.App.Slug != "" && catalog.ReviewerCheck(policy, run) {
 				if catalog.CheckOwner(policy, run) == "" {
+					ownCheck(c, false)
 					continue // app-only statuses have no review or CI verdict
 				}
 				if run.Status == "completed" && (run.CompletedAt.IsZero() || run.CompletedAt.Before(run.StartedAt) || run.CompletedAt.After(now)) ||
 					run.Status != "completed" && (run.StartedAt.IsZero() || run.StartedAt.After(now)) {
 					return v3.Pull{}, nil, fmt.Errorf("unverifiable reviewer check time")
 				}
+				ownCheck(c, catalog.CheckReported(policy, run))
 				if r, ok := catalog.Check(policy, p.Target, run); ok {
 					r.CheckID = c.ID
 					reviews = append(reviews, r)
@@ -150,6 +164,9 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 				fact.PassReason = strings.ToLower(c.Conclusion)
 			}
 		} else if c.Type == "StatusContext" && catalog.ReviewerCheck(policy, gh.CheckRun{Name: c.Context}) {
+			// Anybody who can push may write one, so it proves nothing. At most it
+			// repeats the check, or says that a review still runs.
+			unclear = unclear || c.ci().State == CIPending
 			continue
 		}
 		ci := c.ci()
@@ -404,7 +421,10 @@ func (s snapshot) observe(repo string, policy v3.Policy, now time.Time, skip fun
 	slices.SortStableFunc(reviews, func(a, b v3.Review) int {
 		return cmp.Or(a.Observed.Compare(b.Observed), cmp.Compare(a.Reviewer, b.Reviewer), cmp.Compare(a.URL, b.URL))
 	})
-	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate, p.Behind)
+	if unclear {
+		red = ""
+	}
+	p.Merge, p.Reason, p.ReviewBlocked = s.merge(gate, p.Behind, red)
 	return p, reviews, nil
 }
 
@@ -529,7 +549,8 @@ func (s snapshot) awaitsApproval() string {
 
 // GitHub must explicitly agree that the PR is clean, including protections
 // such as required checks which haven't produced any status context yet.
-func (s snapshot) merge(seen MergeSeen, behind bool) (string, string, bool) {
+// red is a reviewer's own check that failed for its findings alone.
+func (s snapshot) merge(seen MergeSeen, behind bool, red string) (string, string, bool) {
 	g := MergeGate(seen)
 	// A failing check identifies work but cannot authorize automated fixes
 	// while a person or a repository rule still blocks publication.
@@ -567,6 +588,8 @@ func (s snapshot) merge(seen MergeSeen, behind bool) (string, string, bool) {
 		return "wait", g.Wait, false
 	case s.Mergeable == "MERGEABLE" && (s.MergeStateStatus == "CLEAN" || s.MergeStateStatus == "HAS_HOOKS"):
 		return "ready", "", false
+	case s.Mergeable == "MERGEABLE" && s.MergeStateStatus == "UNSTABLE" && red != "":
+		return "wait", v3.ReviewerRed + red, false
 	default:
 		return "wait", "GitHub has not confirmed merge readiness", true
 	}

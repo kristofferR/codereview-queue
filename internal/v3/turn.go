@@ -133,6 +133,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	if running := p.checks("pending"); len(running) > 0 {
 		return github("checks_running", "Waits for "+names(running, 3)+" on GitHub.", j.gateSince)
 	}
+	if name, red := strings.CutPrefix(p.Reason, ReviewerRed); p.Merge == "wait" && red {
+		return github("checks_running", "Waits for "+name+" to pass on GitHub, which is a reviewer's own check.", j.gateSince)
+	}
 	return github("merge_check", "GitHub works out whether it can be merged.", j.gateSince)
 }
 

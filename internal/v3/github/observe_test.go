@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kristofferR/codereview-queue/internal/dialect"
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/catalog"
@@ -497,6 +498,41 @@ func TestFleetExclusionsUseTheObservedPull(t *testing.T) {
 }
 
 // GitHub blocks the merge while a required check is only queued.
+// Some reviewers fail a check of their own as long as they have findings. That
+// is a reason to fix them, and none to wait for GitHub.
+func TestAReviewersFailedCheckIsNoMystery(t *testing.T) {
+	policy := v3.Policy{Reviewers: catalog.Reviewers()}
+	bot := policy.Reviewers["codzee"]
+	for _, tc := range []struct {
+		name, state, verdict, build string
+		merge, reason               string
+		fixable                     bool
+	}{
+		{"its findings are open", "UNSTABLE", "FAILURE", "SUCCESS", "wait", v3.ReviewerRed + bot.CheckName, true},
+		{"it still runs", "UNSTABLE", "", "SUCCESS", "wait", "GitHub has not confirmed merge readiness", false},
+		{"it was cancelled", "UNSTABLE", "CANCELLED", "SUCCESS", "wait", "GitHub has not confirmed merge readiness", false},
+		{"somebody has to act for it", "UNSTABLE", "ACTION_REQUIRED", "SUCCESS", "wait", "GitHub has not confirmed merge readiness", false},
+		{"something else is unstable", "UNSTABLE", "SUCCESS", "SUCCESS", "wait", "GitHub has not confirmed merge readiness", false},
+		{"the build failed too", "UNSTABLE", "FAILURE", "FAILURE", "fix", "CI failed: build", true},
+		{"a rule asks for it", "BLOCKED", "FAILURE", "SUCCESS", "blocked", "branch protection still blocks merging (a required check, a required approval, or another rule)", false},
+	} {
+		run := fields{"__typename": "CheckRun", "name": bot.CheckName, "status": "COMPLETED", "conclusion": tc.verdict, "startedAt": at.Add(-time.Minute), "completedAt": at,
+			"checkSuite": fields{"app": fields{"slug": bot.AppSlug}, "commit": fields{"oid": head}}}
+		if tc.verdict == "" {
+			run["status"], run["conclusion"], run["completedAt"] = "IN_PROGRESS", nil, nil
+		}
+		p := pullPage()
+		p["mergeStateStatus"] = tc.state
+		p["statusCheckRollup"] = fields{"commit": fields{"oid": head}, "contexts": connectionOf(run,
+			fields{"__typename": "StatusContext", "context": dialect.CodzeeStatus, "state": "FAILURE"}, // which anybody could write
+			fields{"__typename": "StatusContext", "context": "build", "state": tc.build})}
+		pull, _, err := Observe(t.Context(), &fakeObserver{pages: []fields{p}, permission: "ADMIN"}, policy, "org/app", 7, at)
+		if err != nil || pull.Merge != tc.merge || pull.Reason != tc.reason || (pull.MayBeFixed() && !pull.ReviewBlocked) != tc.fixable || len(pull.Checks) != 1 {
+			t.Errorf("%s: %s (%s), blocked %t, %v", tc.name, pull.Merge, pull.Reason, pull.ReviewBlocked, err)
+		}
+	}
+}
+
 func TestQueuedCheckIsNotABlocker(t *testing.T) {
 	for state, want := range map[string]string{"PENDING": "wait", "SUCCESS": "blocked", "FAILURE": "blocked"} {
 		p := pullPage()

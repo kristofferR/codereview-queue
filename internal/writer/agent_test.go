@@ -381,6 +381,12 @@ func TestAgentCheckpointGates(t *testing.T) {
 	f.p.Merge = "wait"
 	f.seed(f.findings("Initial evidence", "one"))
 	f.report("hold", "next")
+	f.p.Reason = v3.ReviewerRed + "Codzee review" // which is about the findings that are fixed now
+	f.seed(f.findings("Initial evidence", "one"))
+	f.report("push", "next")
+	f.p.Reason = ""
+	f.seed(f.findings("Initial evidence", "one"))
+	f.report("hold", "next")
 	f.seed(f.snapshot("running"))
 	f.report("hold", "next")
 	f.seed(e)

@@ -324,6 +324,11 @@ func TestWhoseTurn(t *testing.T) {
 				p.Head = head2
 				j.record(gated(p, "wait", "not confirmed"))
 			}},
+		{name: "a reviewer's own check", turn: "github", code: "checks_running", reason: "Waits for Codzee review to pass on GitHub, which is a reviewer's own check.", since: 5 * time.Second,
+			play: func(j *journal, p Pull) {
+				p.Head = head2
+				j.record(gated(p, "wait", ReviewerRed+"Codzee review"))
+			}},
 		{name: "checks run again", turn: "github", code: "checks_running", reason: "Waits for build on GitHub.", since: 6 * time.Second,
 			play: func(j *journal, p Pull) {
 				j.record(gated(p, "ready", ""))

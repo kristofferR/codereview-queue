@@ -20,6 +20,8 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/gh"
 	"github.com/kristofferR/codereview-queue/internal/v3"
+	"github.com/kristofferR/codereview-queue/internal/v3/github"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 	"github.com/kristofferR/codereview-queue/internal/v3/journal"
 )
 
@@ -142,7 +144,7 @@ func TestWhoIsSignedIn(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	}
-	check("ok", "signed in") // nobody waits for GitHub to say it
+	check("warn", "not checked yet") // nobody waits for GitHub to say it
 	if p.look(t.Context()) {
 		t.Fatal("knows what it was not told")
 	}
@@ -219,6 +221,44 @@ func TestAPageHearsOfEveryChange(t *testing.T) {
 			return
 		}
 	}
+}
+
+// After a start everything is read again. Until then nothing is known to be fine.
+func TestReadingIsNotFineBeforeItWasDone(t *testing.T) {
+	q := newEvening(t)
+	q.clock(22, 0)
+	first, second := q.pull("example/app", 400, "One"), q.pull("example/site", 401, "Two")
+	q.see(first)
+	q.see(second)
+	q.clock(22, 30)
+	c := &control{host: "omarchy", process: process{started: q.at}}
+	var err error
+	if c.intake, err = intake.New(intake.Config{Repos: []string{"example/app", "example/site"}, WebhookPerHour: 1, PollPerHour: 1},
+		func(context.Context, []string, func(string, int)) error { return nil }, func(context.Context, string, int) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check := func(state, detail string, waiting int) {
+		t.Helper()
+		var view githubView
+		if got := c.reading(q.s, &view); got.State != state || got.Detail != detail || view.Reads.Waiting != waiting {
+			t.Fatalf("%+v, %d waiting", got, view.Reads.Waiting)
+		}
+	}
+	check("warn", "not checked yet", 0)
+	q.do(v3.Event{Invalidate: []v3.Target{first.Target, second.Target}}) // as a start does
+	check("warn", "reading 2 pull requests", 2)
+	q.clock(22, 31)
+	q.see(first)
+	check("warn", "reading 1 pull request", 1)
+	q.see(second)
+	c.intake.RecordScan("example/app", github.Listing{})
+	check("warn", "not checked yet", 0)
+	c.intake.RecordScan("example/site", github.Listing{})
+	check("ok", "up to date", 0)
+	q.do(v3.Event{Invalidate: []v3.Target{first.Target}}) // it is read again all the time
+	check("ok", "up to date", 0)
+	c.intake.Hint("example/app", 402) // the listing found one that nobody has read
+	check("warn", "reading 1 pull request", 1)
 }
 
 func TestMachinesAreWhereCRQWasUsed(t *testing.T) {

@@ -61,6 +61,12 @@ func AutomatedRunner(name string) bool {
 
 const WorkLease = 2 * time.Minute
 
+var threadRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$`)
+
+// ValidThread reports whether id can be a T3 thread, such as "mcp:" and a UUID
+// for one that its command line started.
+func ValidThread(id string) bool { return threadRE.MatchString(id) }
+
 // An interactive editor has no background heartbeat while fixing and testing.
 const ManualLease = 2 * time.Hour
 
@@ -472,7 +478,7 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 		}
 		return s.canFix(j, s.evaluate(j, now, s.occupied(now)), e.Target, w.Runner, version)
 	case "bind":
-		if w.Phase != "starting" || w.Runner == "t3" && !nameRE.MatchString(e.ThreadID) ||
+		if w.Phase != "starting" || w.Runner == "t3" && (!ValidThread(e.ThreadID) || version < 32 && !nameRE.MatchString(e.ThreadID)) ||
 			w.Runner == "codex" && (e.ThreadID != "" || w.CancelRequested || w.expired(now)) {
 			return errors.New("only a starting worker can bind its execution")
 		}

@@ -342,8 +342,12 @@ func (c coordinator) failed(ctx context.Context, left autofix.Result) error {
 	return err
 }
 
+// T3 keeps the program of a session open for two minutes after its last answer.
+// Only one that stays much longer needs a person.
+const drainTime = 5 * time.Minute
+
 func (c coordinator) follow(ctx context.Context, d v3.Decision) (v3.Decision, error) {
-	var lastHeartbeat time.Time
+	var lastHeartbeat, ended time.Time
 	for {
 		w := d.Work.Work
 		action, err := c.checkout.Progress(ctx, w)
@@ -353,21 +357,31 @@ func (c coordinator) follow(ctx context.Context, d v3.Decision) (v3.Decision, er
 		if action == w.Phase && (action == "question" || action == "recovery") {
 			return d, nil
 		}
+		if action == "heartbeat" {
+			ended = time.Time{} // it got another message
+		}
 		e := v3.WorkEvent{Action: action}
 		if action == "finished" || action == "failed" || action == "canceled" {
 			if busy, err := c.checkout.Busy(ctx); err != nil {
 				return v3.Decision{}, err
+			} else if busy && w.Phase == "draining" {
+				return d, nil
 			} else if busy {
-				if w.Phase == "draining" {
-					return d, nil
+				if ended.IsZero() {
+					ended = time.Now()
 				}
-				return c.send(ctx, v3.WorkEvent{Action: "draining"})
+				action = "heartbeat"
+				if time.Since(ended) > drainTime {
+					action = "draining"
+				}
+				e.Action = action
+			} else {
+				result, err := c.checkout.Inspect(ctx, w.Head)
+				if err != nil {
+					return v3.Decision{}, err
+				}
+				e.Commit, e.Dirty = result.Commit, &result.Dirty
 			}
-			result, err := c.checkout.Inspect(ctx, w.Head)
-			if err != nil {
-				return v3.Decision{}, err
-			}
-			e.Commit, e.Dirty = result.Commit, &result.Dirty
 		}
 		if action != "heartbeat" || time.Since(lastHeartbeat) >= v3.WorkLease/4 {
 			d, err = c.send(ctx, e)

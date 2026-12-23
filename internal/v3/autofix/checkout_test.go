@@ -1,6 +1,8 @@
 package autofix
 
 import (
+	"cmp"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,12 +140,12 @@ case "$1 $2" in
     test "$*" = "--provider codex --model local-test --option reasoningEffort=high project-a -"
     cat > ../prompt
     echo start >> ../starts
-    echo '{"threadId":"thread-b","projectId":"project-a","runId":"run-c"}' ;;
+    echo '{"threadId":"mcp:thread-b","projectId":"project-a","runId":"run-c"}' ;;
   "thread list")
     test "$4 $5" = "--project project-a"
-    echo '[{"threadId":"thread-b","projectId":"project-a","title":"crq o/r#1 fix 7"}]' ;;
+    printf '[{"threadId":"mcp:thread-b","projectId":"project-a","title":"crq o/r#1 fix 7"%s}]' "$(cat ../listed 2>/dev/null)" ;;
   "thread show")
-    test "$3 $4 $5 $6" = "--json --messages 0 thread-b"
+    test "$3 $4 $5 $6" = "--json --messages 0 mcp:thread-b"
     cat ../status ;;
   *) exit 13 ;;
 esac`
@@ -170,10 +172,10 @@ esac`
 	if _, err := c.Start(ctx, denied, Model{"codex", "local-test", "high"}, ""); err == nil {
 		t.Fatal("held grant reached T3")
 	}
-	if id, err := c.Start(ctx, d, Model{"codex", "local-test", "high"}, "instructions from stdin"); err != nil || id != "thread-b" {
+	if id, err := c.Start(ctx, d, Model{"codex", "local-test", "high"}, "instructions from stdin"); err != nil || id != "mcp:thread-b" {
 		t.Fatalf("launch: %q %v", id, err)
 	}
-	if w.ThreadID, err = c.Recover(ctx, w); err != nil || w.ThreadID != "thread-b" {
+	if w.ThreadID, err = c.Recover(ctx, w); err != nil || w.ThreadID != "mcp:thread-b" {
 		t.Fatalf("recover: %q %v", w.ThreadID, err)
 	}
 	b, err := os.ReadFile(filepath.Join(c.root, "prompt"))
@@ -190,26 +192,36 @@ esac`
 		}
 	}
 	w.Phase = "running"
-	for _, tc := range []struct{ state, expected string }{
-		{`"status":"running","pendingRequestCount":1`, "question"},
-		{`"status":"running","activeRunId":"run-c"`, "heartbeat"},
-		{`"status":"idle","latestRunId":"run-c","pendingBackgroundTasks":[{}]`, "heartbeat"},
-		{`"status":"failed","snoozed":true`, "recovery"},
-		{`"status":"failed","snoozed":false`, "recovery"},
-		{`"status":"failed","settled":true`, "failed"},
-		{`"status":"failed","archived":true`, "failed"},
-		{`"status":"interrupted"`, "canceled"},
-		{`"status":"idle","latestRunId":"run-c"`, "finished"},
-		{`"status":"idle","latestRunId":"run-c","worktreePath":"/another"`, ""},
-		{`"status":"idle"`, ""},
+	// T3 answers a part of this in show and the rest only in list.
+	const completed = `"status":"completed","latestRunId":"run-c","activeRunId":null`
+	for _, tc := range []struct{ state, listed, expected, newer string }{
+		{`"status":"running","pendingRequestCount":1`, "", "question", ""},
+		{`"status":"waiting","latestRunId":"run-c"`, `,"waitingForInput":true`, "question", ""},
+		{`"status":"waiting","latestRunId":"run-c"`, "", "heartbeat", ""},
+		{`"status":"running","activeRunId":"run-c"`, "", "heartbeat", ""},
+		{completed, `,"pendingBackgroundTasks":[{}]`, "heartbeat", ""},
+		{completed, `,"blockedOnThreadWait":true`, "heartbeat", ""},
+		{`"status":"failed","snoozed":true`, "", "recovery", ""},
+		{`"status":"failed","snoozed":false`, "", "recovery", ""},
+		{`"status":"failed","settled":true`, "", "failed", ""},
+		{`"status":"failed","archived":true`, "", "failed", ""},
+		{`"status":"interrupted"`, "", "canceled", ""},
+		{`"status":"cancelled"`, "", "canceled", ""},
+		{completed, `,"pendingBackgroundTasks":[],"waitingForInput":false`, "finished", ""},
+		{completed + `,"worktreePath":"/another"`, "", "", ""},
+		{`"status":"idle","latestRunId":null`, "", "", ""},
+		// A new message arrived after show had answered.
+		{completed, "", "heartbeat", `"status":"queued","latestRunId":"run-c"`},
+		{completed, "", "heartbeat", `"status":"completed","latestRunId":"run-d"`},
 	} {
-		state := `{"error":null,"thread":{"threadId":"thread-b","projectId":"project-a",` + tc.state + `}}`
-		if err := os.WriteFile(filepath.Join(c.root, "status"), []byte(state), 0600); err != nil {
+		state := `{"error":null,"thread":{"threadId":"mcp:thread-b","projectId":"project-a",` + tc.state + `}}`
+		if err := errors.Join(os.WriteFile(filepath.Join(c.root, "status"), []byte(state), 0600),
+			os.WriteFile(filepath.Join(c.root, "listed"), []byte(","+cmp.Or(tc.newer, tc.state)+tc.listed), 0600)); err != nil {
 			t.Fatal(err)
 		}
 		got, err := c.Progress(ctx, w)
 		if got != tc.expected || (err == nil) != (got != "") {
-			t.Errorf("progress %s: %s %v", tc.state, got, err)
+			t.Errorf("progress %s %s: %s %v", tc.state, tc.listed, got, err)
 		}
 	}
 	starts, err := os.ReadFile(filepath.Join(c.root, "starts"))

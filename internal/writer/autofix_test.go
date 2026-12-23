@@ -50,12 +50,12 @@ case "$1 $2" in
     echo "$5" > ../title
     cat > ../prompt
     echo '{}' ;;
- "thread list") printf '[{"threadId":"existing","projectId":"project","title":"%s"}]' "$(cat ../title)" ;;
- "thread show")
+ "thread list"|"thread show")
     state='"status":"running","pendingRequestCount":1'
     if test -f ../limited; then state='"status":"failed","snoozed":false'; fi
     if test -f ../stopped; then state='"status":"interrupted"'; fi
-    printf '{"thread":{"projectId":"project","threadId":"existing",%s}}' "$state" ;;
+    thread=$(printf '{"projectId":"project","threadId":"existing","title":"%s",%s}' "$(cat ../title)" "$state")
+    if test "$2" = list; then echo "[$thread]"; else echo "{\"thread\":$thread}"; fi ;;
  *) exit 1 ;;
 esac`
 	if err := os.WriteFile(filepath.Join(dir, "t3"), []byte(script), 0700); err != nil {

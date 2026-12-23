@@ -8,10 +8,11 @@ limit across them. Its own file says what a fix may do on this machine:
 - `"runner": "codex"` makes a [bounded proposal](v3-codex.md), and is the one we
   recommend. The model receives excerpts for located findings. Only crq edits the
   checkout. It needs Linux and a Codex subscription.
-- `"runner": "t3"`, or no `runner`, starts a full T3 session. So far it has only
-  been tested with a stand-in for T3, not with real sessions. Verify the
+- `"runner": "t3"`, or no `runner`, starts a full T3 session with any provider that
+  T3 has. It can read and run everything in the checkout. Verify the
   provider's actual permissions first. A checkout path and a prompt cannot
-  restrict what an agent does on the machine.
+  restrict what an agent does on the machine. Each fix is a project of its own in
+  T3 and stays there afterwards.
 
 Copy [the example](../examples/v3/fixer-fleet.json) outside any worker
 checkout. Replace the repository names, PR numbers, provider and model names.

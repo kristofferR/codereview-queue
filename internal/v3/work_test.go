@@ -108,7 +108,17 @@ func TestFixOwnershipSurvivesLostHandoffs(t *testing.T) {
 		t.Fatal(d.Work)
 	}
 	reject(claim)
-	w.Action, w.ProjectID, w.ThreadID = "bind", "", "thread-1"
+	w.Action, w.ProjectID, w.ThreadID = "bind", "", "mcp:fd44709f-ebb5"
+	if old, now := s.Check(Event{At: s.Now, Version: 31, Work: &w}), s.Check(Event{At: s.Now, Version: JournalVersion, Work: &w}); old == nil || now != nil {
+		t.Fatal("T3's own thread id: ", old, now)
+	}
+	for _, id := range []string{"", "-x", "mcp:a b", "a/b"} {
+		bad := w
+		if bad.ThreadID = id; s.Check(Event{At: s.Now, Version: JournalVersion, Work: &bad}) == nil {
+			t.Fatalf("bound the thread %q", id)
+		}
+	}
+	w.ThreadID = "thread-1"
 	send(w)
 	reject(w)
 	w.Action, w.ThreadID = "question", ""

@@ -26,7 +26,7 @@ import (
 func TestFixerFleetAllowlist(t *testing.T) {
 	dir := t.TempDir()
 	const entry = `{"repo":"O/r","provider":"fixture","model":"test","effort":"high","prs":[1,3]}`
-	const good = `{"interval":"10s","concurrency":4,"repos":[` + entry + `]}`
+	const good = `{"interval":"10s","concurrency":4,"models":[{"name":"gpt-6.2-sol","provider":"fixture","efforts":["low","high"]},{"name":"test","provider":"fixture"}],"max_attempts":3,"repos":[` + entry + `]}`
 	fleet, err := parseFixerFleet([]byte(good), dir, "host")
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +35,11 @@ func TestFixerFleetAllowlist(t *testing.T) {
 	if f.repo != "o/r" || !f.prs[3] || f.prs[2] || f.Runner() != "t3" || f.model.Effort != "high" || f.validator != "" || fleet.concurrency != 4 || fleet.interval != 10*time.Second {
 		t.Fatal("scope, model or publication default changed", fleet)
 	}
+	st := fleet.status
+	if len(st.Models) != 2 || st.Models[0].Title != "GPT-6.2-Sol" || len(st.Models[0].Efforts) != 2 || st.MaxAttempts != 3 || !st.Logs || st.Entries[0] != (fixerEntry{"o/r", "fixture", "test"}) ||
+		st.allows("o/r", v3.Fixes{Model: "gpt-6.2-sol", Effort: "high"}) != nil || st.allows("o/r", v3.Fixes{Effort: "low"}) == nil {
+		t.Fatalf("what may be chosen changed: %+v", st)
+	}
 	for _, change := range [][2]string{
 		{entry, ""}, {entry, entry + "," + strings.ToLower(entry)},
 		{"10s", "500ms"}, {"4", "5"}, {"4", "0"},
@@ -42,6 +47,7 @@ func TestFixerFleetAllowlist(t *testing.T) {
 		{"[1,3]", "[]"}, {"[1,3]", "null"}, {"[1,3]", "[1,1]"}, {"[1,3]", "[0]"},
 		{`"model"`, `"publish":true,"model"`}, {`"model"`, `"runner":"unknown","model"`},
 		{`"model"`, `"validate":"/check","model"`}, {`"model":"test"`, `"model":""`},
+		{`"high"]`, `"max"]`}, {`"name":"test"`, `"name":"gpt-6.2-sol"`}, {`"name":"test"`, `"name":"--yolo"`}, {`"name":"test"`, `"name":"Model A"`}, {`"max_attempts":3`, `"max_attempts":0`}, {`"max_attempts":3`, `"max_attempts":21`},
 	} {
 		data := strings.Replace(good, change[0], change[1], 1)
 		if _, err := parseFixerFleet([]byte(data), dir, "host"); err == nil {

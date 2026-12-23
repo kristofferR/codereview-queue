@@ -63,6 +63,14 @@ publish still need verification at execution time.
   T3 provider instance and optional `effort` level or `option=value`. For
   `"runner": "codex"` use `"provider": "codex"`, a model slug and optional
   `minimal`, `low`, `medium`, `high` or `xhigh` effort.
+- `models` lists what may be chosen for a repository with [`crq repos add
+  --fix-model`](v3-settings.md#automatic-fixes) or on the dashboard. Each has a
+  `name` and the `provider` it belongs to, and can have a `title` and the `efforts`
+  it may use. It fits entries with the same provider. Without the list every fix
+  uses its entry's own `model` and `effort`.
+- `max_attempts` caps how often one pull request is tried, whatever was chosen
+  there. It is 20 unless set.
+- `"logs": false` keeps the text of a fix on this machine.
 - To enable publishing in one entry, set both `"publish": true` and
   `"validate": "/absolute/path/to/profile.json"` there. Use a trusted JSON
   [validation profile](v3-validation.md) bound to that exact repository. The T3 runner also

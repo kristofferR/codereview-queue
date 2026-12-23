@@ -53,7 +53,9 @@ func (f fixer) readMarker(target v3.Target) (*fixerReceipt, error) {
 	return &m, nil
 }
 
-func fixRecord(path string, dst any) (bool, error) {
+func fixRecord(path string, dst any) (bool, error) { return privateRecord(path, 64<<10, dst) }
+
+func privateRecord(path string, limit int64, dst any) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -61,7 +63,7 @@ func fixRecord(path string, dst any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 64<<10 {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > limit {
 		return false, errors.New("expected a private regular fix record")
 	}
 	if dst != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -46,6 +47,10 @@ type Options struct {
 	Commands     *bool   `json:"commands,omitempty"`
 	AutoReport   *bool   `json:"auto_report,omitempty"`
 	AutoCleanup  *bool   `json:"auto_cleanup,omitempty"`
+	FixModel     *string `json:"fix_model,omitempty"`
+	FixEffort    *string `json:"fix_effort,omitempty"`
+	FixAttempts  *int    `json:"fix_attempts,omitempty"`
+	FixFrom      *string `json:"fix_from,omitempty"`
 }
 
 // RepoSettings is what applies to one repository now.
@@ -75,6 +80,57 @@ type Switches struct {
 	// then minimizes or deletes them, as each reviewer's cleanup says. It
 	// does nothing without the report.
 	AutoCleanup bool `json:"auto_cleanup"`
+	Fixes
+}
+
+// Fixes is how a pull request is fixed unattended. The fixer's own file on its
+// machine says what may be chosen, and what a worker may do.
+type Fixes struct {
+	// Model and Effort are what the worker runs with. Empty is what the
+	// fixer's file says.
+	Model  string `json:"fix_model"`
+	Effort string `json:"fix_effort"`
+	// Attempts is how often it tries one pull request before a person has to
+	// look.
+	Attempts int `json:"fix_attempts"`
+	// From is the least serious finding it starts for.
+	From string `json:"fix_from"`
+}
+
+var defaultFixes = Fixes{Attempts: 5, From: dialect.SeverityMinor}
+
+var (
+	// FixEfforts are how hard a model can be told to think.
+	FixEfforts = []string{"minimal", "low", "medium", "high", "xhigh"}
+	// FixSeverities are what a fix can start from, the least serious first.
+	FixSeverities = []string{dialect.SeverityMinor, dialect.SeverityPotential, dialect.SeverityMajor, dialect.SeverityCritical}
+)
+
+// MaxFixAttempts is the most that fix_attempts can be. A fixer may allow less.
+const MaxFixAttempts = 20
+
+// modelRE is a model as T3 or Codex name it. It is passed on as one argument.
+var modelRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@+\[\]-]{0,119}$`)
+
+// ValidModel reports a name that can be chosen as fix_model.
+func ValidModel(name string) bool { return modelRE.MatchString(name) }
+
+// checkFixes checks the values, not whether a fixer allows them.
+func (o Options) checkFixes(version uint8) error {
+	switch {
+	case o.FixModel == nil && o.FixEffort == nil && o.FixAttempts == nil && o.FixFrom == nil:
+	case version < 27:
+		return errors.New("how pull requests are fixed requires journal version 27 or later")
+	case o.FixModel != nil && *o.FixModel != "" && !ValidModel(*o.FixModel):
+		return errors.New("fix_model is the name of a model, or empty for the fixer's own choice")
+	case o.FixEffort != nil && *o.FixEffort != "" && !slices.Contains(FixEfforts, *o.FixEffort):
+		return fmt.Errorf("fix_effort is %s, or empty for the fixer's own choice", strings.Join(FixEfforts, ", "))
+	case o.FixAttempts != nil && (*o.FixAttempts < 1 || *o.FixAttempts > MaxFixAttempts):
+		return fmt.Errorf("fix_attempts is 1 to %d", MaxFixAttempts)
+	case o.FixFrom != nil && !slices.Contains(FixSeverities, *o.FixFrom):
+		return fmt.Errorf("fix_from is one of %s", strings.Join(FixSeverities, ", "))
+	}
+	return nil
 }
 
 // over puts what o sets on top of w.
@@ -85,7 +141,16 @@ func (o Options) over(w Switches) Switches {
 	put(&w.Commands, o.Commands)
 	put(&w.AutoReport, o.AutoReport)
 	put(&w.AutoCleanup, o.AutoCleanup)
+	put(&w.Model, o.FixModel)
+	put(&w.Effort, o.FixEffort)
+	put(&w.Attempts, o.FixAttempts)
+	put(&w.From, o.FixFrom)
 	return w
+}
+
+// spelled sets every option to what w says.
+func (w Switches) spelled() Options {
+	return Options{&w.Autofix, &w.Merge, &w.KeepRequests, &w.Commands, &w.AutoReport, &w.AutoCleanup, &w.Model, &w.Effort, &w.Attempts, &w.From}
 }
 
 // With is o, changed by what more sets.
@@ -96,8 +161,13 @@ func (o Options) With(more Options) Options {
 			*f.to = *f.from
 		}
 	}
-	if more.Merge != nil {
-		o.Merge = more.Merge
+	for _, f := range []struct{ to, from **string }{{&o.Merge, &more.Merge}, {&o.FixModel, &more.FixModel}, {&o.FixEffort, &more.FixEffort}, {&o.FixFrom, &more.FixFrom}} {
+		if *f.from != nil {
+			*f.to = *f.from
+		}
+	}
+	if more.FixAttempts != nil {
+		o.FixAttempts = more.FixAttempts
 	}
 	return o
 }
@@ -129,7 +199,8 @@ func (o Options) Cautious() Options {
 }
 
 // OptionNames are the options as a person names them, in JSON.
-var OptionNames = []string{"autofix", "merge", "keep_requests", "commands", "auto_report", "auto_cleanup"}
+var OptionNames = []string{"autofix", "merge", "keep_requests", "commands", "auto_report", "auto_cleanup",
+	"fix_model", "fix_effort", "fix_attempts", "fix_from"}
 
 // Set names the options o sets itself.
 func (o Options) Set() []string {
@@ -155,6 +226,14 @@ func (o Options) without(name string) (Options, bool) {
 		o.AutoReport = nil
 	case "auto_cleanup":
 		o.AutoCleanup = nil
+	case "fix_model":
+		o.FixModel = nil
+	case "fix_effort":
+		o.FixEffort = nil
+	case "fix_attempts":
+		o.FixAttempts = nil
+	case "fix_from":
+		o.FixFrom = nil
 	}
 	return o, o != before
 }
@@ -195,7 +274,7 @@ func asIfActive(records map[string]RepoRecord, repo string) Switches {
 // it leaves open and that would not be what it was.
 func (s *State) keeping(repo string, was Switches) RepoRecord {
 	r, now := s.repos[repo], asIfActive(s.repos, repo)
-	all := Options{&was.Autofix, &was.Merge, &was.KeepRequests, &was.Commands, &was.AutoReport, &was.AutoCleanup}
+	all := was.spelled()
 	for _, name := range OptionNames {
 		if _, set := r.without(name); set {
 			continue
@@ -248,8 +327,7 @@ func (r RepoRecord) spelledOut() RepoRecord {
 		r.Options = Options{}
 		return r
 	}
-	w := r.over(Switches{})
-	r.Options = Options{&w.Autofix, &w.Merge, &w.KeepRequests, &w.Commands, &w.AutoReport, &w.AutoCleanup}
+	r.Options = r.over(Switches{}).spelled().withoutFixes() // there were none
 	return r
 }
 
@@ -260,6 +338,7 @@ func appliesTo(records map[string]RepoRecord, repo string) RepoSettings {
 	if r.Removed {
 		return out
 	}
+	out.Fixes = defaultFixes
 	for _, wider := range []string{Everywhere, ownerOf(repo)} {
 		if wider != repo && !records[wider].Removed {
 			out.Switches = records[wider].over(out.Switches)
@@ -344,6 +423,11 @@ func (s *State) AccountOut(reviewer, repo string) bool { return s.outage(reviewe
 func (s *State) RepoSettings(repo string) (RepoSettings, bool) {
 	_, known := s.repos[repo]
 	return appliesTo(s.repos, repo), known
+}
+
+// RepoSettingsWith returns what would apply to r's place if r were recorded.
+func (s *State) RepoSettingsWith(r RepoRecord) RepoSettings {
+	return appliesTo(s.withRepo(r), r.Repo)
 }
 
 // RepoRecord returns what was set for repo itself.
@@ -458,6 +542,9 @@ func (s *State) checkSettings(e Event) error {
 		if r.Removed != (strings.TrimSpace(r.Reason) != "") || r.Removed && (r.Repo == Everywhere || e.Version < 24 && r.over(Switches{}) != (Switches{})) {
 			return errors.New("removing a repository needs a reason and nothing else")
 		}
+		if err := r.checkFixes(e.Version); err != nil {
+			return err
+		}
 		if e.Version < 24 {
 			r = r.spelledOut()
 		}
@@ -480,7 +567,7 @@ func (s *State) checkSettings(e Event) error {
 		if r.AutoCleanup != nil && *r.AutoCleanup && !now.AutoReport && !r.Removed && !dormant {
 			return errors.New("auto_cleanup archives comments in the report, so it needs auto_report")
 		}
-		return s.checkSettled(s.changedBy(next, r.Repo)...)
+		return s.checkSettled(s.disturbs(r, next, e.Version)...)
 	case e.Rename != nil:
 		if _, known := s.repos[e.Rename.From]; !known || !ValidRepo(e.Rename.From) || !ValidRepo(e.Rename.To) {
 			return errors.New("a rename needs a repository in the queue and its new name")
@@ -631,6 +718,26 @@ func (s *State) changedBy(next map[string]RepoRecord, name string) []string {
 	return out
 }
 
+// disturbs lists the repositories whose pull requests a new record matters to.
+// How they are fixed does not: that is for the next fix, and one that runs
+// keeps what it began with.
+func (s *State) disturbs(r RepoRecord, next map[string]RepoRecord, version uint8) []string {
+	was, known := s.repos[r.Repo]
+	if version >= 27 && (known || r.covers()) && was.Removed == r.Removed && reflect.DeepEqual(was.withoutFixes(), r.withoutFixes()) {
+		return nil
+	}
+	return slices.DeleteFunc(s.changedBy(next, r.Repo), func(repo string) bool {
+		was, now := appliesTo(s.repos, repo), appliesTo(next, repo)
+		now.Fixes = was.Fixes
+		return version >= 27 && repo != r.Repo && was == now
+	})
+}
+
+func (o Options) withoutFixes() Options {
+	o.FixModel, o.FixEffort, o.FixAttempts, o.FixFrom = nil, nil, nil, nil
+	return o
+}
+
 func (s *State) acceptSettings(e Event) {
 	if e.Repo != nil && s.version < 24 {
 		r := e.Repo.spelledOut()
@@ -648,7 +755,7 @@ func (s *State) acceptSettings(e Event) {
 			slices.SortStableFunc(s.Policy.Rules, func(a, b Rule) int { return CompareScopes(a.Scope, b.Scope) })
 		}
 		next := s.withRepo(*e.Repo)
-		changed := s.changedBy(next, e.Repo.Repo)
+		changed := s.disturbs(*e.Repo, next, s.version)
 		s.repos = next
 		delete(s.renames, e.Repo.Repo) // the name is in use again
 		for _, j := range s.Jobs {

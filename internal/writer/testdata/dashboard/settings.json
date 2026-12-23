@@ -49,7 +49,11 @@
           "keep_requests": false,
           "commands": true,
           "auto_report": false,
-          "auto_cleanup": false
+          "auto_cleanup": false,
+          "fix_model": "",
+          "fix_effort": "",
+          "fix_attempts": 5,
+          "fix_from": "minor"
         }
       },
       "other_rules": [
@@ -94,7 +98,11 @@
           "keep_requests": false,
           "commands": true,
           "auto_report": false,
-          "auto_cleanup": false
+          "auto_cleanup": false,
+          "fix_model": "",
+          "fix_effort": "",
+          "fix_attempts": 5,
+          "fix_from": "minor"
         }
       },
       "other_rules": [

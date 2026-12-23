@@ -23,6 +23,7 @@ type fixerFleet struct {
 	once          bool
 	cursor        int
 	inputMismatch map[string]fixResult
+	status        fixerStatus // what its file allows, with File only for a fleet
 }
 
 func (fleet *fixerFleet) overview(ctx context.Context) (snapshot, error) {
@@ -135,6 +136,18 @@ func (fleet *fixerFleet) run(ctx context.Context, out io.Writer) error {
 		}
 		defer lock.Close()
 		owners[f.repo] = f
+	}
+	if fleet.status.File != "" {
+		// One file per machine says what may be chosen there.
+		lock, err := lockFixer(fleetLock(fleet.repos[0].dir))
+		if err != nil {
+			return fmt.Errorf("crq fixer --fleet: %w", errors.Join(err, errors.New("put all repositories in one file")))
+		}
+		defer lock.Close()
+		fleet.status.Since = time.Now().UTC()
+		if err := fleet.status.write(fleet.repos[0].dir); err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup

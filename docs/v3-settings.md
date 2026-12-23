@@ -23,6 +23,9 @@ crq repos remove example/app --reason "archived"
 | `--commands`, `--commands=false` | let people with write access post [`/crq` commands](v3-pr-commands.md) |
 | `--auto-report`, `--auto-report=false` | keep one [report comment](v3-reports.md#keep-it-up-to-date) on each pull request up to date |
 | `--auto-cleanup`, `--auto-cleanup=false` | [fold finished bot comments](v3-reports.md#fold-away-finished-bot-comments) into that report |
+| `--fix-model NAME`, `--fix-effort LEVEL`, or `default` | what an [unattended fix](#automatic-fixes) runs with |
+| `--fix-attempts N` | how often it tries one pull request before a person has to look, 1 to 20, 5 unless set |
+| `--fix-from minor`, `potential`, `major` or `critical` | the least serious finding it starts for, `minor` unless set |
 
 `*` sets an option for every repository, also for those you add later:
 
@@ -56,6 +59,22 @@ When GitHub reports a new name for a repository, its settings and rules move
 to that name. If it went to another owner, it keeps the options it had. One you
 removed stays removed under its new name, if you follow its owner. If you
 already added the new name, its own settings win.
+
+### Automatic fixes
+
+`--autofix` says where a [fixer](v3-fixer-fleet.md) may start by itself. The
+other options say how. What a fix may do on that machine, and which models can
+be chosen at all, is only in the fixer's own file there: the dashboard has no
+login, so it chooses among what the owner of the machine allowed. crq refuses a
+model or an effort that the file does not name, and never uses another one
+instead. The dashboard's page about crq itself lists what does not fit together.
+
+- A fix starts when one open finding is at least as serious as `--fix-from`, and
+  then gets all of them. A finding without a severity always counts, and so do a
+  failed check and a merge conflict.
+- `--fix-attempts` counts fixes in a row, on one commit or on the fixer's own last
+  push. A commit by somebody else starts the count again.
+- A change applies to the next fix. One that runs keeps what it began with.
 
 ## Reviewers
 

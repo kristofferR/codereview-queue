@@ -1,6 +1,10 @@
 {
   "concurrency": 2,
   "interval": "1m",
+  "max_attempts": 5,
+  "models": [
+    {"name": "example-model", "provider": "codex", "efforts": ["low", "medium", "high"]}
+  ],
   "repos": [
     {
       "repo": "example/app",

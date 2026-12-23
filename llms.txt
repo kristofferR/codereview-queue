@@ -4,8 +4,8 @@
 > Macroscope, Greptile and others) for reviews, one queue for all repositories,
 > and tells agents the next step on a pull request as JSON.
 
-This describes 3.0, which is not released yet. If `crq version` says 2.x, use
-`crq help` and https://github.com/kristofferR/codereview-queue/blob/v2.2.0/llms.txt
+This describes 3.0. If `crq version` says 2.x, use `crq help` and
+https://github.com/kristofferR/codereview-queue/blob/v2.2.0/llms.txt
 
 `crq serve` runs on one machine. It finds pull requests, asks for reviews, is
 the only process that talks to GitHub, and keeps its state in a journal. Every

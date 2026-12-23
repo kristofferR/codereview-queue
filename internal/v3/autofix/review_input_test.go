@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/kristofferR/codereview-queue/internal/v3"
 )
 
 func TestReviewReadsOnlyCommittedBranchChanges(t *testing.T) {
@@ -37,6 +39,11 @@ func TestReviewReadsOnlyCommittedBranchChanges(t *testing.T) {
 		t.Fatalf("wrong branch scope: %+v %v", scope, input.seen)
 	}
 	scope.Files[0] = "other.go"
+	again, err := PrepareReview(t.Context(), dir, "o/r", base, head, v3.Dismissal{Title: "Overflow", Path: "a.go", Line: 1, Reason: "prices are \"small\""})
+	if err != nil || again.Scope().Digest == scope.Digest ||
+		!bytes.Contains(again.prompt, []byte(`"dismissed":[{"title":"Overflow","path":"a.go","line":1,"reason":"prices are \"small\""}]`)) {
+		t.Fatal("the model has to hear what was dismissed, and why", err)
+	}
 	changes, err := reviewed(input)
 	if err != nil ||
 		len(changes) != 3 || changes[0].Before != "base\n" || changes[0].After != "edited\nline two" || changes[0].AfterMode != "100755" ||
@@ -217,12 +224,13 @@ func TestReviewNoticesTextThatTurnsIntoSomethingElse(t *testing.T) {
 func TestReviewUsesAllTheRoomItHas(t *testing.T) {
 	s := newStackFixture(t)
 	g := objectGit{dir: s.dir, maxOutput: maxReviewRead}
+	dismissed := []v3.Dismissal{{Title: "Overflow", Reason: "prices are small"}}
 	for extra, want := range map[int]int{-3: 0, 1: 1} { // the estimate may be three bytes too high, never too low
 		f := reviewFile{ID: 1, Path: "a.txt", BeforeMode: "000000", AfterMode: "100644", ids: [2]string{noBlob, noBlob}}
-		f.After = strings.Repeat("x", maxReviewData-len(encode(reviewData{[]reviewFile{f}, nil}))-len(`,"after":""`)+extra)
+		f.After = strings.Repeat("x", maxReviewData-len(encode(reviewData{[]reviewFile{f}, nil, dismissed}))-len(`,"after":""`)+extra)
 		f.size = len(encode(f))
-		files, missing, err := g.fit(t.Context(), []reviewFile{f}, nil)
-		if n := len(encode(reviewData{files, missing})); err != nil || len(missing) != want || want == 0 && n != maxReviewData-3 {
+		files, missing, err := g.fit(t.Context(), []reviewFile{f}, nil, dismissed)
+		if n := len(encode(reviewData{files, missing, dismissed})); err != nil || len(missing) != want || want == 0 && n != maxReviewData-3 {
 			t.Fatalf("%d left out, %d of %d bytes, %v", len(missing), n, maxReviewData, err)
 		}
 	}

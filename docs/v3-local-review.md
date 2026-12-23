@@ -111,6 +111,12 @@ crq review audit example/app 12 --source . --head "$head" --id "$id" --digest "$
 crq why example/app 12
 ```
 
+If findings of this reviewer were dismissed on the pull request before, the
+model gets the latest 30 with what it said then and the reasons. The preview
+lists them under `dismissed`. They count as data, like the code. The model is
+told not to report the same issue again without new evidence, and to say what is
+new if it does.
+
 The client checks local source and provider setup before taking a slot.
 The writer refreshes watched PRs and their parents, checks the base, head,
 policy, queue order and budget, then records the request. The worker has

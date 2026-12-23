@@ -17,6 +17,8 @@ type reviewerIntent struct {
 	Take     bool   `json:"take,omitempty"`
 	Revision uint64 `json:"policy_revision,omitempty"`
 	Base     string `json:"base,omitempty"`
+	// Dismissed is what the preview gave the model.
+	Dismissed []v3.Dismissal `json:"dismissed,omitempty"`
 }
 
 type reviewerTicket struct {
@@ -25,6 +27,8 @@ type reviewerTicket struct {
 	Revision uint64    `json:"policy_revision,omitempty"`
 	Until    time.Time `json:"until,omitzero"`
 	Pending  bool      `json:"pending,omitempty"`
+	// Dismissed goes to the model as well, so a preview shows it.
+	Dismissed []v3.Dismissal `json:"dismissed,omitempty"`
 }
 
 func (c *control) reviewerGrant(ctx context.Context, in reviewerIntent) (reviewerTicket, error) {
@@ -52,15 +56,16 @@ func (c *control) reviewerGrant(ctx context.Context, in reviewerIntent) (reviewe
 		}
 		j := s.Jobs[in.Key()]
 		if j == nil || j.Pull.Target != in.Target || j.Pull.BaseHead == "" ||
-			in.Take && (j.Pull.BaseHead != in.Base || in.Revision != s.PolicyRevision) {
-			return v3.Event{}, errors.New("review target, base or policy changed, preview the current assignment")
+			in.Take && (j.Pull.BaseHead != in.Base || in.Revision != s.PolicyRevision || !slices.Equal(s.Dismissed(in.Request), in.Dismissed)) {
+			return v3.Event{}, errors.New("review target, base, policy or dismissed findings changed, preview the current assignment")
 		}
 		watched := c.intake != nil && c.intake.Watches(in.Repo)
 		if watched != j.HasSnapshot() || watched && (!j.VerifiedHead() || j.Pull.HeadRepo != in.Repo) {
 			return v3.Event{}, errors.New("model review needs a verified same-repository head and an active watch")
 		}
 		event := v3.Event{Request: &in.Request, RequestID: in.ID, ReviewBase: j.Pull.BaseHead, At: now, Version: v3.JournalVersion}
-		ticket = reviewerTicket{Base: j.Pull.BaseHead, Revision: s.PolicyRevision, Receipt: v3.Receipt{Offer: v3.Offer{Request: in.Request, ReviewerConfig: cfg}}}
+		ticket = reviewerTicket{Base: j.Pull.BaseHead, Revision: s.PolicyRevision, Receipt: v3.Receipt{Offer: v3.Offer{Request: in.Request, ReviewerConfig: cfg}},
+			Dismissed: s.Dismissed(in.Request)}
 		return event, nil
 	}
 	var err error

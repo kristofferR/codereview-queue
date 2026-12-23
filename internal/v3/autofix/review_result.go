@@ -91,8 +91,9 @@ func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) 
 			return ReviewResult{}, bad
 		}
 		ids[id] = true
-		out.Findings = append(out.Findings, v3.Finding{ID: id, Title: title, Head: r.scope.Head, Path: path, Line: line})
-		fmt.Fprintf(&notes, "%s (%s)\n%s\n\n", title, id, detail)
+		found := v3.Finding{ID: id, Title: title, Head: r.scope.Head, Path: path, Line: line}
+		out.Findings = append(out.Findings, found)
+		fmt.Fprintf(&notes, "%s%s\n\n", found.Section(), detail)
 	}
 	missing := listNotShown(r.scope.NotShown)
 	switch {
@@ -104,7 +105,7 @@ func (r ReviewInput) result(reviewer string, data []byte) (ReviewResult, error) 
 		notes.WriteString("The model found nothing in the files it saw, but some text changes could not be shown to it.\n\n")
 	}
 	if missing != "" {
-		notes.WriteString("Changed but not shown to the model: " + missing)
+		notes.WriteString(v3.NotShown + missing)
 	}
 	out.Body = strings.TrimSpace(notes.String())
 	return out, nil

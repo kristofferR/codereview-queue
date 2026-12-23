@@ -364,6 +364,8 @@ export type Preview = {
   asked: { reviewer: string; title: string; pulls: number }[];
   stop_waiting: number;
   start_waiting: number;
+  /** Pull requests where somebody gets more or less time. */
+  deadlines?: number;
   text: string;
 };
 
@@ -439,7 +441,7 @@ export type System = {
     runner: string;
     phase: string;
     since: string;
-    log?: boolean;
+    thread?: string;
   }[];
 };
 

@@ -97,6 +97,7 @@ it("closes a finding only in a way that is offered, for the commit it was opened
   expect(sent[0].body).toEqual({
     repo: "o/app",
     pr: 7,
+    head: "aaa",
     threads: ["thread:T1", "thread:T2"],
     do: "resolve",
   });

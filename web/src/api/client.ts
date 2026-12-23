@@ -103,11 +103,6 @@ export const queries = {
     }),
   timeline: () => view<Timeline>(["timeline"], "/api/timeline?minutes=60&ahead=45", () => 60_000),
   system: () => view<System>(["system"], "/api/system"),
-  log: (receipt: number) =>
-    view<{ text: string; bytes: number; truncated: boolean }>(
-      ["log", receipt],
-      `/api/system/log/${receipt}`,
-    ),
   discover: (owner: string) =>
     view<Discovered>(["discover", owner], `/api/discover?owner=${encodeURIComponent(owner)}`),
 };
@@ -120,14 +115,7 @@ export const readActivity = (before: number | undefined, repo: string, signal: A
 };
 
 /** What changes with the queue, and so is read again after an event. */
-export const LIVE = new Set<unknown>([
-  "dashboard",
-  "pull",
-  "timeline",
-  "activity",
-  "system",
-  "log",
-]);
+export const LIVE = new Set<unknown>(["dashboard", "pull", "timeline", "activity", "system"]);
 
 export const client = new QueryClient({
   defaultOptions: {

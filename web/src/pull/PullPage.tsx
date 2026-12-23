@@ -418,6 +418,7 @@ function CloseFinding({
         ? write("dismiss", { ...at, head, findings: ids, reason })
         : write("threads", {
             ...at,
+            head,
             threads: ids,
             do: how,
             reason: how === "decline" ? reason : undefined,

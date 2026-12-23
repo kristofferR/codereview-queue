@@ -72,8 +72,7 @@ async function run(pull: Pull, action: Action, reason?: string): Promise<string>
     case "without":
     case "with":
       await write("without", {
-        repo: pull.repo,
-        pr: pull.pr,
+        ...at,
         reviewer: action.reviewer,
         undo: action.id === "with" || undefined,
       });
@@ -251,7 +250,7 @@ export function MergeButton({
     return (
       <>
         <Button look={look} onClick={() => setInstead(true)}>
-          How to merge
+          {only.command ? "How to merge" : "Not yet"}
         </Button>
         {instead && (
           <Instead

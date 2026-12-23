@@ -1,22 +1,8 @@
-import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { useSuspenseQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { queries } from "./api/client";
-import type { System as System_ } from "./api/types";
 import { setTheme, type Theme, useTheme } from "./theme";
-import { Dialog } from "./ui/Dialog";
-import {
-  Button,
-  Command,
-  Count,
-  Lamp,
-  Mute,
-  Page,
-  Panel,
-  PullLink,
-  Ref,
-  Select,
-  Title,
-} from "./ui/parts";
+import { Command, Count, Lamp, Mute, Page, Panel, PullLink, Ref, Select, Title } from "./ui/parts";
 import { clock, duration, many, since, useNow } from "./ui/time";
 
 const LAMPS = { ok: "ready", warn: "limited", bad: "out" } as const;
@@ -24,7 +10,6 @@ const megabytes = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 
 export function System() {
   const { data } = useSuspenseQuery(queries.system());
-  const [log, setLog] = useState<System_["sessions"][number]>();
   const now = useNow();
   const { github, journal, fixer } = data;
   const hour = github.allowances.reduce(
@@ -138,17 +123,9 @@ export function System() {
                   </PullLink>
                 }
               >
-                <span className="flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    {s.runner} is {s.phase}
-                    {s.machine && ` on ${s.machine}`}, started {since(s.since, now)} ago
-                  </span>
-                  {s.log && (
-                    <Button look="quiet" onClick={() => setLog(s)}>
-                      Read its log
-                    </Button>
-                  )}
-                </span>
+                {s.runner} is {s.phase}
+                {s.machine && ` on ${s.machine}`}, started {since(s.since, now)} ago
+                {s.thread && ", in a T3 thread"}
               </Row>
             ))}
           </Rows>
@@ -180,7 +157,6 @@ export function System() {
           </Row>
         </Rows>
       </Part>
-      {log && <Log session={log} onClose={() => setLog(undefined)} />}
     </Page>
   );
 }
@@ -255,21 +231,6 @@ const Counts = ({ title, rows }: { title: string; rows: { name: string; count: n
     </tbody>
   </table>
 );
-
-function Log({ session, onClose }: { session: System_["sessions"][number]; onClose: () => void }) {
-  const { data, error } = useQuery(queries.log(session.receipt));
-  return (
-    <Dialog title={`Log of ${session.key}`} onClose={onClose}>
-      {error && <p className="text-bad">{error.message}</p>}
-      {data?.truncated && <Mute>Only the end of {megabytes(data.bytes)}.</Mute>}
-      {data && (
-        <pre className="max-h-[60dvh] overflow-auto rounded bg-sunk p-3 font-mono text-[13px] whitespace-pre-wrap">
-          {data.text || "It is empty."}
-        </pre>
-      )}
-    </Dialog>
-  );
-}
 
 function Appearance() {
   const theme = useTheme();

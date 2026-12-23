@@ -17,7 +17,6 @@ function example(dir: string, name: string) {
 
 const NAMES: [RegExp, string][] = [
   [/^\/api\/pr\//, "pr"],
-  [/^\/api\/system\/log\//, "system-log"],
   [/^\/api\/dashboard\/settings\/preview/, "settings-preview"],
   [/^\/api\/dashboard\/merge/, "merge"],
   [/^\/api\/(\w+)/, "$1"],

@@ -176,6 +176,11 @@ func TestWhoseTurn(t *testing.T) {
 				one, none := 1, int64(0)
 				j.record(need("cubic", gate), see(p, review(p, "codex", "clean")), set(Rule{ID: "one", Scope: Scope{Repo: "o/r"}, MaxReviewRounds: &one, BudgetCents: &none}))
 			}},
+		{name: "cancelled", turn: "you", code: "round_cancelled", reason: "The review round of this commit was cancelled.", since: 7 * time.Second,
+			play: func(j *journal, p Pull) {
+				j.ask(p, "codex")
+				j.record(cancelOf(p))
+			}},
 		{name: "disputed", turn: "you", code: "disputed_findings", reason: "The same findings were dismissed twice.", since: -1,
 			play: func(j *journal, p Pull) {
 				j.record(see(p, review(p, "codex", "findings", bug(p))))
@@ -324,6 +329,11 @@ func TestWhoseTurn(t *testing.T) {
 				p.Head = head2
 				j.record(gated(p, "wait", "not confirmed"))
 			}},
+		{name: "a reviewer's own check", turn: "github", code: "checks_running", reason: "Waits for Codzee review to pass on GitHub, which is a reviewer's own check.", since: 5 * time.Second,
+			play: func(j *journal, p Pull) {
+				p.Head = head2
+				j.record(gated(p, "wait", ReviewerRed+"Codzee review"))
+			}},
 		{name: "checks run again", turn: "github", code: "checks_running", reason: "Waits for build on GitHub.", since: 6 * time.Second,
 			play: func(j *journal, p Pull) {
 				j.record(gated(p, "ready", ""))
@@ -386,6 +396,19 @@ func TestWhoseTurn(t *testing.T) {
 		{name: "about to merge", turn: "github", code: "auto_merge", reason: "crq merges it in a moment.", since: 5 * time.Second,
 			play: func(j *journal, p Pull) { j.record(merge, see(p, review(p, "codex", "clean"))) }},
 
+		{name: "the fixer gave up", turn: "you", code: "fix_gave_up", reason: "The fixer tried once. Its commit did not pass the checks.", since: 10 * time.Second,
+			play: func(j *journal, p Pull) {
+				j.record(Event{Repo: &RepoRecord{Repo: "o/r", Options: Options{Autofix: new(true), FixAttempts: new(1)}}}, see(p, review(p, "codex", "findings", bug(p))))
+				r := claim(j, p, "codex")
+				w := WorkEvent{Target: p.Target, Host: "desk", Receipt: r}
+				for _, step := range []struct{ action, outcome string }{{"start", ""}, {"bind", ""}, {"failed", OutcomeChecks}, {"ack", OutcomeChecks}} {
+					next := w
+					if next.Action, next.Outcome = step.action, step.outcome; step.action == "ack" {
+						next.Reason = "the fixer settled it"
+					}
+					j.record(Event{Work: &next})
+				}
+			}},
 		{name: "draft", turn: "parked", code: "draft", reason: "It is a draft.", since: 5 * time.Second,
 			play: func(j *journal, p Pull) {
 				p.Draft = true

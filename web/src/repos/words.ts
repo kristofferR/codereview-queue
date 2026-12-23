@@ -16,8 +16,9 @@ export const MERGES: [Options["merge"], string, string][] = [
   ["rebase", "Rebase", "by crq, rebased"],
 ];
 
+type OnOff = { [K in OptionName]: Options[K] extends boolean ? K : never }[OptionName];
 type Toggle = {
-  name: Exclude<OptionName, "merge">;
+  name: OnOff;
   short: string;
   title: string;
   hint: string;

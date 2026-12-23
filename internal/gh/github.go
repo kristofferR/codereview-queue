@@ -456,6 +456,14 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &APIError{Method: http.MethodPost, URL: g.graphBase, Status: resp.StatusCode, Body: string(b)}
 	}
+	if sentOnce(ctx) && len(envelope.Errors) > 0 {
+		if out != nil { // what it did can be in there all the same
+			_ = json.Unmarshal(envelope.Data, out)
+		}
+		if kind := envelope.Errors[0].Type; kind == "" || kind == "RATE_LIMITED" { // not a refusal
+			return fmt.Errorf("%w: %s", ErrUnconfirmed, envelope.Errors[0].Message)
+		}
+	}
 	// A result may explicitly opt into partial data for named optional
 	// fields. Every error must be accepted. Throttling was handled above.
 	for _, problem := range envelope.Errors {
@@ -467,7 +475,11 @@ func (g *GitHub) GraphQL(ctx context.Context, query string, variables map[string
 	if out == nil {
 		return nil
 	}
-	return json.Unmarshal(envelope.Data, out)
+	err = json.Unmarshal(envelope.Data, out)
+	if err != nil && sentOnce(ctx) {
+		return fmt.Errorf("%w: it makes no sense", ErrUnconfirmed)
+	}
+	return err
 }
 
 type graphQLEnvelope struct {
@@ -495,6 +507,9 @@ retry:
 		}
 		payload, readErr := io.ReadAll(io.LimitReader(resp.Body, maxForwardBody+1))
 		resp.Body.Close()
+		if sentOnce(ctx) && (readErr != nil || !json.Valid(payload)) {
+			return nil, graphQLEnvelope{}, fmt.Errorf("%w: it came in part", ErrUnconfirmed)
+		}
 		if readErr != nil {
 			return nil, graphQLEnvelope{}, readErr
 		}
@@ -513,6 +528,11 @@ retry:
 				rl := graphQLRateLimit(resp.Header, msg)
 				rl.Method, rl.URL = http.MethodPost, g.graphBase
 				g.countRequest(ctx, http.MethodPost, g.graphBase, outcomeLimited)
+				if sentOnce(ctx) { // it can run out while the answer is put together
+					resp.Body = io.NopCloser(bytes.NewReader(payload))
+					resp.ContentLength = int64(len(payload))
+					return resp, envelope, nil
+				}
 				// The reset header is always the primary window's. It is the
 				// moment this allowance returns only when the allowance is what
 				// ran out.
@@ -561,6 +581,9 @@ func (g *GitHub) decorate(req *http.Request) {
 	if g.gatewayURL != "" {
 		req.Header.Set("Accept", "application/vnd.github+json")
 		req.Header.Set("X-CRQ-Client", "1")
+		if sentOnce(req.Context()) {
+			req.Header.Set("X-CRQ-Once", "1")
+		}
 		caller := Caller
 		if caller == "" && g.requests != nil {
 			caller = g.requests.self
@@ -751,6 +774,9 @@ func (g *GitHub) sendWith(ctx context.Context, method, fullURL string, body []by
 			req.Header.Set("If-None-Match", cached.etag)
 		}
 		tw.sentAt = time.Now()
+		if sentOnce(ctx) {
+			return g.doOnce(ctx, req, fullURL)
+		}
 		resp, err := g.httpClient.Do(req)
 		if err != nil {
 			// Caller cancelled or its deadline passed: surface that, don't retry.

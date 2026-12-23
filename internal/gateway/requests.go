@@ -16,12 +16,22 @@ func CallerOf(ctx context.Context) string {
 	return caller
 }
 
-func withCaller(r *http.Request) context.Context {
-	caller := strings.TrimSpace(r.Header.Get("X-CRQ-Caller"))
-	if caller == "" {
-		return r.Context()
+type onceKey struct{}
+
+// OnceOf reports a request that its client does not want repeated, because it
+// could happen twice.
+func OnceOf(ctx context.Context) bool { return ctx.Value(onceKey{}) != nil }
+
+// fromClient is the context of a request with what its client said about it.
+func fromClient(r *http.Request) context.Context {
+	ctx := r.Context()
+	if caller := strings.TrimSpace(r.Header.Get("X-CRQ-Caller")); caller != "" {
+		ctx = context.WithValue(ctx, callerKey{}, caller)
 	}
-	return context.WithValue(r.Context(), callerKey{}, caller)
+	if r.Header.Get("X-CRQ-Once") == "1" {
+		ctx = context.WithValue(ctx, onceKey{}, true)
+	}
+	return ctx
 }
 
 // handleRequests reports what this server asked of GitHub recently, by caller

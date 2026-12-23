@@ -45,6 +45,8 @@ type repositoryView struct {
 	OtherRules  []string    `json:"other_rules"`
 	Read        *readView   `json:"read,omitempty"`
 	Suggestions []string    `json:"suggestions"`
+	// Fixer is left out where the fixer's file covers nothing.
+	Fixer *fixerChoice `json:"fixer,omitempty"`
 }
 
 // applied is what holds for a pull request that no narrower rule covers.
@@ -69,9 +71,10 @@ type readView struct {
 }
 
 type ownerView struct {
-	Repo         string      `json:"repo"`
-	Own          ownSettings `json:"own"`
-	Repositories int         `json:"repositories"`
+	Repo         string       `json:"repo"`
+	Own          ownSettings  `json:"own"`
+	Repositories int          `json:"repositories"`
+	Fixer        *fixerChoice `json:"fixer,omitempty"` // as for a repository
 }
 
 type removedView struct {
@@ -155,9 +158,10 @@ func (c *control) settingsView(s *v3.State, now time.Time) settingsView {
 			waiting[d.Pull.Repo]++
 		}
 	}
+	allowed := c.fixerStatus()
 	required, optional, owned := map[string]int{}, map[string]int{}, map[string]int{}
 	for _, r := range s.Repos() {
-		row := repositoryView{Repo: r.Repo, Open: open[r.Repo], Waiting: waiting[r.Repo], Own: own(s, r.Repo), Result: result(s, r.Repo, now), OtherRules: []string{}, Suggestions: []string{}}
+		row := repositoryView{Repo: r.Repo, Open: open[r.Repo], Waiting: waiting[r.Repo], Own: own(s, r.Repo), Result: result(s, r.Repo, now), OtherRules: []string{}, Suggestions: []string{}, Fixer: allowed.choice(r.Repo)}
 		for _, choice := range row.Result.Reviewers {
 			if choice.Mode == "required" {
 				required[choice.Name]++
@@ -176,7 +180,7 @@ func (c *control) settingsView(s *v3.State, now time.Time) settingsView {
 	}
 	c.addScans(s, now, view.Repositories)
 	for _, r := range s.Owners() {
-		view.Owners = append(view.Owners, ownerView{r.Repo, own(s, r.Repo), owned[strings.TrimSuffix(r.Repo, "/*")]})
+		view.Owners = append(view.Owners, ownerView{r.Repo, own(s, r.Repo), owned[strings.TrimSuffix(r.Repo, "/*")], allowed.choice(r.Repo)})
 	}
 	for _, r := range s.RemovedRepos() {
 		view.Removed = append(view.Removed, removedView{r.Repo, r.Reason})

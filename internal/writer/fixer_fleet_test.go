@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,7 +27,7 @@ import (
 func TestFixerFleetAllowlist(t *testing.T) {
 	dir := t.TempDir()
 	const entry = `{"repo":"O/r","provider":"fixture","model":"test","effort":"high","prs":[1,3]}`
-	const good = `{"interval":"10s","concurrency":4,"repos":[` + entry + `]}`
+	const good = `{"interval":"10s","concurrency":4,"models":[{"name":"gpt-6.2-sol","provider":"fixture","efforts":["low","high"]},{"name":"test","provider":"fixture"}],"max_attempts":3,"repos":[` + entry + `]}`
 	fleet, err := parseFixerFleet([]byte(good), dir, "host")
 	if err != nil {
 		t.Fatal(err)
@@ -35,6 +36,11 @@ func TestFixerFleetAllowlist(t *testing.T) {
 	if f.repo != "o/r" || !f.prs[3] || f.prs[2] || f.Runner() != "t3" || f.model.Effort != "high" || f.validator != "" || fleet.concurrency != 4 || fleet.interval != 10*time.Second {
 		t.Fatal("scope, model or publication default changed", fleet)
 	}
+	st := fleet.status
+	if len(st.Models) != 2 || st.Models[0].Title != "GPT-6.2-Sol" || len(st.Models[0].Efforts) != 2 || st.MaxAttempts != 3 || !st.Logs || st.Entries[0] != (fixerEntry{Repo: "o/r", Provider: "fixture", Model: "test", Effort: "high"}) ||
+		st.allows("o/r", v3.Fixes{Model: "gpt-6.2-sol", Effort: "high"}) != nil || st.allows("o/r", v3.Fixes{Effort: "low"}) == nil {
+		t.Fatalf("what may be chosen changed: %+v", st)
+	}
 	for _, change := range [][2]string{
 		{entry, ""}, {entry, entry + "," + strings.ToLower(entry)},
 		{"10s", "500ms"}, {"4", "5"}, {"4", "0"},
@@ -42,6 +48,7 @@ func TestFixerFleetAllowlist(t *testing.T) {
 		{"[1,3]", "[]"}, {"[1,3]", "null"}, {"[1,3]", "[1,1]"}, {"[1,3]", "[0]"},
 		{`"model"`, `"publish":true,"model"`}, {`"model"`, `"runner":"unknown","model"`},
 		{`"model"`, `"validate":"/check","model"`}, {`"model":"test"`, `"model":""`},
+		{`"high"]`, `"max"]`}, {`"name":"test"`, `"name":"gpt-6.2-sol"`}, {`"name":"test"`, `"name":"--yolo"`}, {`"name":"test"`, `"name":"Model A"`}, {`"max_attempts":3`, `"max_attempts":0`}, {`"max_attempts":3`, `"max_attempts":21`},
 	} {
 		data := strings.Replace(good, change[0], change[1], 1)
 		if _, err := parseFixerFleet([]byte(data), dir, "host"); err == nil {
@@ -56,7 +63,17 @@ func TestFixerFleetAllowlist(t *testing.T) {
 func fleetJob(repo, host string, pr int) v3.Decision {
 	p := v3.Pull{Target: v3.Target{Repo: repo, PR: pr, Head: strings.Repeat("a", 40)}, HeadRepo: repo, ManagedHead: true,
 		BaseHead: strings.Repeat("b", 40), BaseBranch: "main", DefaultBranch: "main", Branch: "patch", Merge: "fix"}
-	return v3.Decision{Action: "fix", Pull: p, PolicyRevision: 1, AutofixHost: host}
+	return v3.Decision{Action: "fix", Pull: p, PolicyRevision: 1, AutofixHost: host, FixPlan: &v3.FixPlan{}}
+}
+
+// mark records w as a claim of this fixer.
+func (f fixer) mark(t *testing.T, w v3.Work) string {
+	t.Helper()
+	path := f.markerPath(w.Receipt)
+	if err := reserveFix(path, fixerReceipt{w.Target, w.Host, w.Receipt, f.validatorID, w.Runner}); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func serveFixerFixture(t *testing.T, dir string, handler http.HandlerFunc) {
@@ -127,9 +144,7 @@ func TestFixerFleetPropagationDisabled(t *testing.T) {
 		Jobs: []v3.Decision{fleetJob(f.repo, f.host, 1), fleetJob(f.repo, f.host, 2), fleetJob(f.repo, f.host, 3)}}
 	d := &view.Jobs[0]
 	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: "t3", Phase: "question"}}
-	if err := reserveFix(f.markerPath(d.Pull.Target), fixerReceipt{Target: d.Pull.Target, Host: f.host, Receipt: 5}); err != nil {
-		t.Fatal(err)
-	}
+	f.mark(t, d.Work.Work)
 	view.Jobs[2].Pull.Behind = true
 	view.Jobs[2].AutofixBlocked = "behind"
 	q := fleet.candidates(view, nil)[0]
@@ -158,7 +173,8 @@ func TestMismatchedDependencyInputsDoNotStarveFleet(t *testing.T) {
 func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 	dir := t.TempDir()
 	fleet := fixerFleet{concurrency: 2}
-	view := snapshot{PolicyRevision: 1, Host: "host", Fixes: []string{"o/a", "o/b", "o/c"}, Active: []string{"o/a", "o/b", "o/c"}}
+	// Another repository's rules changed last, which is none of their business.
+	view := snapshot{PolicyRevision: 2, Host: "host", Fixes: []string{"o/a", "o/b", "o/c"}, Active: []string{"o/a", "o/b", "o/c"}}
 	for _, repo := range view.Active {
 		fleet.repos = append(fleet.repos, fixer{repo: repo, dir: dir, host: "host"})
 		view.Jobs = append(view.Jobs, fleetJob(repo, "host", 1), fleetJob(repo, "host", 2))
@@ -178,27 +194,25 @@ func TestFixerFleetFairRefillAndRecovery(t *testing.T) {
 	check(map[string]bool{"o/a#1": true}, "o/c#1")
 	d := &view.Jobs[0]
 	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: "host", Runner: "t3", Phase: "question"}}
-	if err := reserveFix(fleet.repos[0].markerPath(d.Pull.Target), fixerReceipt{Target: d.Pull.Target, Host: "host", Receipt: 5}); err != nil {
-		t.Fatal(err)
-	}
+	fleet.repos[0].mark(t, d.Work.Work)
 	check(nil, "o/a#1", "o/b#1")
 	d.Work.Phase = "recovery"
 	check(nil, "o/c#1", "o/a#1")
 	// A different runner still owns one slot. Do not adopt that receipt.
-	d.Work.Runner = "codex"
+	d.Work.Runner, d.Work.Receipt = "codex", 6
 	check(nil, "o/b#1")
 	check(nil, "o/c#1")
 	fleet.concurrency = 1
 	check(nil)
 	d.Work.Phase = "claimed"
 	d.Work.Expired = true
-	check(nil, "o/a#2")
+	check(nil, "o/a#2") // nobody works on it, but it is not this fixer's
 }
 
 func TestFixerReportsUnboundSources(t *testing.T) {
 	dir := t.TempDir()
 	f := fixer{dir: dir, repo: "o/r", host: "host", runner: "codex"}
-	fleet := fixerFleet{repos: []fixer{f}, concurrency: 1}
+	fleet := fixerFleet{dir: dir, repos: []fixer{f}, concurrency: 1}
 	c, _ := startWith(t, dir, func(c *control) {
 		c.host = f.host
 	})
@@ -211,8 +225,10 @@ func TestFixerReportsUnboundSources(t *testing.T) {
 		{Request: req, Result: "findings", Unbound: true, Body: "private evidence", Observed: time.Now().UTC(),
 			Findings: []v3.Finding{{ID: "thread:1", Path: "main.go", Title: "stale"}}},
 	}}
-	if err := c.store.Apply(seen); err != nil {
-		t.Fatal(err)
+	for _, e := range []v3.Event{{Repo: &v3.RepoRecord{Repo: f.repo, Options: v3.Options{Autofix: new(true)}}}, seen} {
+		if err := c.store.Apply(e); err != nil {
+			t.Fatal(err)
+		}
 	}
 	view, err := fleet.overview(t.Context())
 	if err != nil || len(view.Jobs) != 1 || len(view.Jobs[0].FixEvidence) != 0 {
@@ -258,14 +274,16 @@ func TestScopedFixerLaunch(t *testing.T) {
 			defer cancel()
 			co := coordinator{socket: filepath.Join(dir, "control.sock"), automatic: true, coverage: f.coverage}
 			claim := v3.WorkEvent{Action: "claim", Target: p.Target, Host: f.host, Runner: runner}
-			if err := c.store.Apply(review("other/one.go")); err != nil {
-				t.Fatal(err)
+			for _, e := range []v3.Event{{Repo: &v3.RepoRecord{Repo: f.repo, Options: v3.Options{Autofix: new(true)}}}, review("other/one.go")} {
+				if err := c.store.Apply(e); err != nil {
+					t.Fatal(err)
+				}
 			}
 			d, err := c.current(f.repo, p.PR)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if b := f.candidates([]v3.Decision{d}, d.PolicyRevision, nil); len(b.launch) != 0 || len(b.problems) != 1 ||
+			if b := f.candidates([]v3.Decision{d}, nil); len(b.launch) != 0 || len(b.problems) != 1 ||
 				b.problems[0].Phase != "manual_review" || !strings.Contains(b.problems[0].Problem, "allowed_paths") {
 				t.Fatal("outside profile should not spend a claim", b, d)
 			}
@@ -295,54 +313,302 @@ func TestScopedFixerLaunch(t *testing.T) {
 	}
 }
 
-func TestFixerFleetInterruptedReceipts(t *testing.T) {
+// What becomes of a claim after its fixer ended, was restarted or lost an answer.
+func TestFixerGoesOnWithItsOwnClaims(t *testing.T) {
+	commit := strings.Repeat("c", 40)
+	validated := func(d *v3.Decision, path string) {
+		d.Work.Commit, d.Work.PublishUntil = commit, time.Now().Add(-time.Minute)
+		if err := reserveFix(path+".validated", commit); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
-		runner, phase string
-		expired       bool
-		occupied      int
+		name, runner, phase string
+		change              func(d *v3.Decision, path string)
+		only, occupied      int
+		due                 bool
+		over, problem       string
 	}{
-		{"codex", "running", false, 1},
-		{"codex", "starting", true, 1},
-		{"t3", "claimed", false, 1},
-		{"t3", "claimed", true, 0},
-		{"t3", "finished", false, 0},
+		{name: "a local worker of a fixer that is gone", runner: "codex", phase: "running", occupied: 1},
+		{name: "and once its claim ran out", runner: "codex", phase: "running", change: func(d *v3.Decision, _ string) { d.Work.Expired = true }, occupied: 1, due: true, over: v3.OutcomeRestarted},
+		{name: "claimed a moment ago", runner: "t3", phase: "claimed", occupied: 1},
+		{name: "claimed, and never started", runner: "t3", phase: "claimed", change: func(d *v3.Decision, _ string) { d.Work.Expired = true }, due: true, over: v3.OutcomeRestarted},
+		{name: "a T3 thread goes on without a fixer", runner: "t3", phase: "running", change: func(d *v3.Decision, _ string) { d.Work.Expired = true }, occupied: 1, due: true},
+		{name: "it failed, but nobody settled it", runner: "codex", phase: "failed", change: func(d *v3.Decision, _ string) { d.Work.Outcome = v3.OutcomeWorker }, due: true, over: v3.OutcomeWorker},
+		{name: "it failed, and nobody said why", runner: "t3", phase: "failed", due: true, over: v3.OutcomeWorker},
+		{name: "somebody stopped its thread in T3", runner: "t3", phase: "canceled"},
+		{name: "somebody stopped it here, but it was done", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Commit, d.Work.CancelRequested = commit, true }, due: true, over: "stopped"},
+		{name: "somebody stopped it, and it still runs", runner: "t3", phase: "running", change: func(d *v3.Decision, _ string) { d.Work.CancelRequested = true }, occupied: 1, due: true},
+		{name: "it found nothing to change", runner: "t3", phase: "finished", due: true, over: v3.OutcomeNothing},
+		{name: "it left a mess", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Dirty = true }, due: true, over: v3.OutcomeUnusable},
+		{name: "ready to publish", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Commit = commit }, due: true},
+		{name: "ready, but read again first", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Commit, d.Unverified, d.Pull.BaseHead = commit, true, commit }},
+		{name: "the base moved", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Commit, d.Pull.BaseHead = commit, commit }, due: true, over: v3.OutcomeOutdated},
+		{name: "fixes were switched off", runner: "t3", phase: "finished", change: func(d *v3.Decision, _ string) { d.Work.Commit, d.AutofixHost = commit, "" }, due: true, over: v3.OutcomeKept},
+		{name: "its file leaves this one out now", runner: "t3", phase: "finished", only: 2, change: func(d *v3.Decision, _ string) { d.Work.Commit = commit }, due: true, over: v3.OutcomeKept},
+		{name: "and it may have been pushed before that", runner: "t3", phase: "finished", only: 2, change: validated, due: true},
+		{name: "ended while it was validated", runner: "t3", phase: "finished", change: func(d *v3.Decision, path string) {
+			d.Work.Commit = commit
+			if err := reserveFix(path+".publish", commit); err != nil {
+				t.Fatal(err)
+			}
+		}, due: true, over: v3.OutcomeRestarted},
+		{name: "the push was not confirmed", runner: "t3", phase: "finished", change: validated, due: true},
+		{name: "nor was it when somebody stopped it", runner: "t3", phase: "finished", change: func(d *v3.Decision, path string) {
+			validated(d, path)
+			d.Work.CancelRequested = true
+		}, due: true},
+		{name: "GitHub has more by now", runner: "t3", phase: "finished", change: func(d *v3.Decision, path string) {
+			validated(d, path)
+			d.Work.Pushed, d.Pull.Head = true, strings.Repeat("d", 40)
+		}, due: true, over: "pushed"},
+		{name: "GitHub has it", runner: "t3", phase: "finished", change: func(d *v3.Decision, path string) {
+			validated(d, path)
+			d.Work.Pushed, d.Pull.Head = true, commit
+		}, due: true},
+		{name: "the rules changed after the grant", runner: "t3", phase: "finished", change: func(d *v3.Decision, path string) {
+			validated(d, path)
+			d.Work.Pushed, d.Pull.Head = true, commit
+			d.Work.PolicyRevision++
+		}, problem: "policy changed"},
 	} {
-		t.Run(tc.runner+"-"+tc.phase, func(t *testing.T) {
-			f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", runner: tc.runner, validatorID: "checks"}
+		t.Run(tc.name, func(t *testing.T) {
+			f := fixer{repo: "o/a", dir: t.TempDir(), host: "host", runner: tc.runner, validator: "/check", validatorID: "checks"}
+			if tc.only != 0 {
+				f.prs = map[int]bool{tc.only: true}
+			}
 			d := fleetJob(f.repo, f.host, 1)
-			w := v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: tc.runner, Phase: tc.phase, PolicyRevision: d.PolicyRevision}
-			path := f.markerPath(w.Target)
-			// A coordinator may exit after the claim but before its local write.
-			if tc.phase != "claimed" || tc.expired {
-				if err := reserveFix(path, fixerReceipt{w.Target, w.Host, w.Receipt, f.validatorID, tc.runner}); err != nil {
-					t.Fatal(err)
-				}
+			p := d.Pull
+			d.Work = &v3.WorkStatus{Work: v3.Work{Target: p.Target, Receipt: 5, Host: f.host, Runner: tc.runner, Phase: tc.phase, PolicyRevision: d.PolicyRevision,
+				Branch: p.Branch, BaseBranch: p.BaseBranch, BaseHead: p.BaseHead}}
+			path := f.mark(t, d.Work.Work)
+			if tc.change != nil {
+				tc.change(&d, path)
 			}
-			if tc.phase == "finished" {
-				w.Commit, w.Pushed, w.PublishUntil = strings.Repeat("c", 40), true, time.Now()
-				d.Pull.Head = w.Commit
-				d.PolicyRevision++
-				if err := reserveFix(path+".validated", w.Commit); err != nil {
-					t.Fatal(err)
-				}
-			}
-			d.Work = &v3.WorkStatus{Work: w, Expired: tc.expired}
 			next := fleetJob(f.repo, f.host, 2)
-			next.PolicyRevision = d.PolicyRevision
 			next.Findings = []v3.Finding{{ID: "one", Head: next.Pull.Head, Path: "src.go"}}
-			view := snapshot{Jobs: []v3.Decision{d, next}, PolicyRevision: d.PolicyRevision, Active: []string{f.repo},
-				Host: f.host, Fixes: []string{f.repo}}
+			view := snapshot{Jobs: []v3.Decision{d, next}, PolicyRevision: d.PolicyRevision, Active: []string{f.repo}, Host: f.host, Fixes: []string{f.repo}}
 			fleet := fixerFleet{repos: []fixer{f}, concurrency: 1}
 			q := fleet.candidates(view, nil)[0]
-			if q.occupied != tc.occupied || len(q.resume) != 0 || len(q.problems) != 1 || q.problems[0].Receipt != w.Receipt ||
-				q.problems[0].Phase != "needs_recovery" {
-				t.Fatalf("unrecoverable receipt in queue: %+v", q)
+			if q.occupied != tc.occupied || len(q.resume) == 1 != tc.due || len(q.launch) != 1 {
+				t.Fatalf("%d occupied, %d to go on with, %d to begin", q.occupied, len(q.resume), len(q.launch))
 			}
-			b := fleet.selectJobs(view, nil)
-			if len(b.jobs) != 1-tc.occupied || len(b.jobs) > 0 && b.jobs[0].Pull.PR != 2 {
-				t.Fatal("incorrect remaining capacity", b)
+			if tc.problem == "" && len(q.problems) > 0 || tc.problem != "" && (len(q.problems) != 1 || !strings.Contains(q.problems[0].Problem, tc.problem) || q.problems[0].Receipt != 5) {
+				t.Fatal(q.problems)
+			}
+			want := tc.over
+			if want == "stopped" || want == "pushed" {
+				want = ""
+			}
+			if outcome, over, _ := f.over(d); over != (tc.over != "") || over && outcome != want {
+				t.Fatal(outcome, over)
+			}
+			f.validator, f.runner = "", tc.runner
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if due, err := f.due(d); err != nil || due {
+				t.Fatal("went on with somebody else's claim", err)
 			}
 		})
+	}
+}
+
+// An entry for an owner or for everything covers what no line names, as soon as
+// fixes are on there. The most precise entry counts as a whole.
+func TestFixerFleetWideEntries(t *testing.T) {
+	const entry = `{"repo":%q,"provider":"fixture","model":%q,"publish":true,"validate":"checks"%s}`
+	file := func(lines ...string) string { return `{"repos":[` + strings.Join(lines, ",") + `]}` }
+	fleet, err := parseFixerFleet([]byte(file(fmt.Sprintf(entry, "*", "every", ""), fmt.Sprintf(entry, "example/app", "named", `,"prs":[2]`), fmt.Sprintf(entry, "Example/*", "owner", ""))), t.TempDir(), "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{fmt.Sprintf(entry, "*", "m", `,"prs":[1]`), fmt.Sprintf(entry, "example/*", "m", `,"propagate":true`), fmt.Sprintf(entry, "*/app", "m", ""),
+		strings.Replace(fmt.Sprintf(entry, "*", "m", ""), `"checks"`, `"/profile.json"`, 1), strings.Replace(fmt.Sprintf(entry, "*", "m", ""), `true`, `false`, 1)} {
+		if _, err := parseFixerFleet([]byte(file(bad)), t.TempDir(), "host"); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	view := snapshot{Fixes: []string{"example/app", "example/site", "other/app"}, Jobs: []v3.Decision{fleetJob("other/off", "host", 1), fleetJob("other/begun", "host", 1)}}
+	view.Jobs[1].Work = &v3.WorkStatus{Work: v3.Work{Host: "host", Runner: "t3", Phase: "running"}}
+	var got []string
+	for _, f := range fleet.covered(view) {
+		got = append(got, f.repo+" "+f.model.Name)
+	}
+	if !slices.Equal(got, []string{"example/site owner", "other/app every", "other/begun every"}) {
+		t.Fatal(got)
+	}
+	fleet.repos = append(fleet.repos, fleet.covered(view)...)
+	if again := fleet.covered(view); len(again) != 0 {
+		t.Fatal("covered twice", again)
+	}
+}
+
+// Only a look at GitHub that begins after the grant ended tells that a push
+// never arrived. Until then, and without an answer, the claim stays.
+func TestLostPush(t *testing.T) {
+	commit, other := strings.Repeat("c", 40), strings.Repeat("d", 40)
+	for i, tc := range []struct {
+		name    string
+		ended   bool
+		answer  func(d *v3.Decision) bool // false for no answer
+		outcome string
+		err     string
+	}{
+		{"it can still arrive", false, func(*v3.Decision) bool { return true }, "", "does not have the push yet"},
+		{"GitHub does not answer", true, func(*v3.Decision) bool { return false }, "", "cannot ask GitHub"},
+		{"it was not read", true, func(d *v3.Decision) bool { d.Unverified = true; return true }, "", "unconfirmed"},
+		{"it never arrived", true, func(*v3.Decision) bool { return true }, v3.OutcomeKept, "does not have the push"},
+		{"somebody else pushed", true, func(d *v3.Decision) bool { d.Pull.Head = other; return true }, v3.OutcomeOutdated, "somebody else"},
+		{"it did arrive, though somebody stopped it", true, func(d *v3.Decision) bool {
+			d.Work.Pushed, d.Work.CancelRequested, d.Pull.Head = true, true, commit
+			return true
+		}, "", ""},
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			f := fixer{repo: "o/a", dir: dir, host: "host", validator: "/check", validatorID: "checks"}
+			d := fleetJob(f.repo, f.host, 1)
+			until := time.Now().Add(time.Minute)
+			if tc.ended {
+				until = time.Now().Add(-time.Second)
+			}
+			d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Receipt: 5, Host: f.host, Runner: "t3", Phase: "finished", Commit: commit, PublishUntil: until}}
+			if err := reserveFix(f.mark(t, d.Work.Work)+".validated", commit); err != nil {
+				t.Fatal(err)
+			}
+			serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+				answer := d
+				work := *d.Work
+				answer.Work = &work
+				if r.Method != http.MethodPost || r.URL.Path != "/api/refresh" {
+					t.Errorf("asked for something else: %s %s", r.Method, r.URL)
+				}
+				if !tc.answer(&answer) {
+					http.Error(w, "GitHub is away", http.StatusServiceUnavailable)
+					return
+				}
+				writeJSON(w, answer)
+			})
+			// Also if its file leaves this pull request out by now.
+			f.prs = map[int]bool{2: true}
+			err := f.attempt(t.Context(), &coordinator{socket: filepath.Join(dir, "control.sock"), automatic: true, owner: d.Work.Work}, d, &fixResult{})
+			if outcomeOf(err) != tc.outcome || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+				t.Fatal(tc.name, outcomeOf(err), err)
+			}
+		})
+	}
+}
+
+// A repository that only a wide entry covers is locked before anything is chosen
+// there, and what began until then takes its slot.
+func TestWideEntryLooksAgain(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := parseFixerFleet([]byte(`{"repos":[{"repo":"*","provider":"fixture","model":"test"}]}`), dir, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet.once = true
+	begun, waiting := fleetJob("o/r", "host", 1), fleetJob("o/r", "host", 2)
+	begun.Work = &v3.WorkStatus{Work: v3.Work{Target: begun.Pull.Target, Host: "host", Runner: "t3", Phase: "question", Receipt: 9}}
+	reads := 0
+	serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/overview" {
+			t.Errorf("began a second fix: %s", r.URL)
+		}
+		view := snapshot{PolicyRevision: 1, Host: "host", Fixes: []string{"o/r"}, Active: []string{"o/r"}, Jobs: []v3.Decision{waiting}}
+		if reads++; reads > 1 {
+			view.Jobs = append(view.Jobs, begun)
+		}
+		writeJSON(w, view)
+	})
+	if err := fleet.run(t.Context(), io.Discard); err != nil || reads != 2 {
+		t.Fatal(reads, err)
+	}
+}
+
+// A page can only say why a pull request is left alone if the fixer tells.
+func TestFixerSaysWhatItLeavesAlone(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fleet, err := parseFixerFleet([]byte(`{"repos":[{"repo":"o/r","provider":"fixture","model":"test"}]}`), dir, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet.once, fleet.status.File = true, "/etc/fixer.json"
+	d := fleetJob("o/r", "host", 1)
+	d.FixPlan.Fixes.Model = "unknown"
+	serveFixerFixture(t, dir, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, snapshot{Host: "host", Fixes: []string{"o/r"}, Active: []string{"o/r"}, Jobs: []v3.Decision{d}})
+	})
+	left := func() string {
+		_ = fleet.run(t.Context(), io.Discard)
+		return (&control{dir: dir}).fixerStatus().Left["o/r#1"]
+	}
+	if got := left(); !strings.Contains(got, "names no models to choose from") {
+		t.Fatal(got)
+	}
+	d.FixPlan.Fixes.Model = ""
+	fleet.repos[0].prs = map[int]bool{2: true}
+	if got := left(); got != "the fixer's file leaves this pull request out" {
+		t.Fatal(got)
+	}
+	if q := fleet.candidates(snapshot{Host: "host", Fixes: []string{"o/r"}, Active: []string{"o/r"}, Jobs: []v3.Decision{d}}, nil)[0]; len(q.problems) != 0 || len(q.excluded) != 1 {
+		t.Fatal("what the owner of the file wants is no problem", q.problems)
+	}
+	// Whatever keeps it from telling must not keep it from fixing.
+	if err := os.Mkdir(fixerStatusPath(dir)+".new", 0700); err != nil {
+		t.Fatal(err)
+	}
+	was := fleet.status.Left
+	if err := fleet.tell(snapshot{}, fixBatch{}); err == nil || len(fleet.status.Left) != len(was) {
+		t.Fatal("took a failure for told", err)
+	}
+	if err := os.Remove(fixerStatusPath(dir) + ".new"); err != nil {
+		t.Fatal(err)
+	}
+	d.Action = "wait"
+	if got := left(); got != "" {
+		t.Fatal("still says", got)
+	}
+}
+
+// A fix uses what somebody chose, if the file allows it, and nothing instead.
+func TestFixerChoosesTheModel(t *testing.T) {
+	fleet, err := parseFixerFleet([]byte(`{"models":[{"name":"luna","provider":"p","efforts":["low"]},{"name":"sol","provider":"p","efforts":["low","high"]},{"name":"opus","provider":"other"}],
+		"repos":[{"repo":"o/r","provider":"p","model":"luna","effort":"low"}]}`), t.TempDir(), "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, d := fleet.repos[0], fleetJob("o/r", "host", 1)
+	for _, tc := range []struct{ model, effort, want string }{
+		{"", "", "luna low"}, {"sol", "", "sol "}, {"sol", "high", "sol high"}, {"luna", "", "luna low"}, {"opus", "", ""}, {"", "high", ""}, {"unknown", "", ""},
+	} {
+		d.FixPlan.Fixes = v3.Fixes{Model: tc.model, Effort: tc.effort}
+		m, err := f.choose(d)
+		if (err == nil) != (tc.want != "") || err == nil && m.Name+" "+m.Effort != tc.want {
+			t.Errorf("%s %s: got %v, %v", tc.model, tc.effort, m, err)
+		}
+		if q := f.candidates([]v3.Decision{d}, nil); len(q.launch) == 1 != (tc.want != "") || len(q.problems) == 1 != (tc.want == "") {
+			t.Errorf("%s %s: %+v", tc.model, tc.effort, q)
+		}
+	}
+	// And after its own failure it waits, longer each time.
+	d.FixPlan = &v3.FixPlan{Tries: 2}
+	d.Work = &v3.WorkStatus{Work: v3.Work{Target: d.Pull.Target, Host: "host", Runner: "t3", Phase: "failed", Outcome: v3.OutcomeWorker, Acknowledged: true}}
+	for minutes, begins := range map[int]bool{9: false, 11: true} {
+		d.Work.Updated = time.Now().Add(-time.Duration(minutes) * time.Minute)
+		if q := f.candidates([]v3.Decision{d}, nil); len(q.launch) == 1 != begins {
+			t.Errorf("%d minutes after the second try: %+v", minutes, q)
+		}
 	}
 }
 

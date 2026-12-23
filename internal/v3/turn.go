@@ -57,7 +57,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		// last seen stays true until then, or a restart would empty every group.
 		seen := *j
 		seen.Unverified = false
+		plan := cmp.Or(d.FixPlan, s.fixPlan(j)) // d has what this machine allows
 		j, d = &seen, refusedAgain(d, s.evaluate(&seen, now, s.occupied(now)))
+		d.FixPlan = plan
 	}
 	github := func(code, reason string, since time.Time) Turn {
 		return Turn{Turn: TurnGitHub, Code: code, Reason: reason, Since: since}
@@ -72,7 +74,7 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	if j.Hold != "" {
 		return Turn{Turn: TurnYou, Code: "on_hold", Reason: "On hold: " + sentence(j.Hold), Since: j.heldAt}
 	}
-	if w := s.workOwner(p); w != nil {
+	if w := s.workOwner(p); w != nil && (w.Key() == p.Key() || d.Blame.Code != "round_cancelled") {
 		t := s.workTurn(w, len(d.Findings), now)
 		switch {
 		case w.Key() == p.Key():
@@ -94,6 +96,9 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 	case j.Unverified:
 		return github("reading", "crq has not read it from GitHub yet.", time.Time{})
 	}
+	if d.Blame.Code == "round_cancelled" { // whatever the stack or a lost request does
+		return s.personTurn(j, d)
+	}
 	if parent, stale := s.waitsBelow(p); parent != "" {
 		t := parked("stack_parent", "Waits for "+parent+", which is below it in the stack.")
 		t.WaitsFor, t.Since = parent, s.Jobs[parent].heldAt // nobody keeps when one fell behind
@@ -105,7 +110,7 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		return github("reading", "crq has to read its stack from GitHub again.", time.Time{})
 	}
 	settling := github("settling", "crq checks whether its last comment reached GitHub.", time.Time{})
-	if lost {
+	if lost && d.CancelledAt.IsZero() {
 		return settling
 	}
 	switch d.Action {
@@ -128,8 +133,14 @@ func (s *State) Turn(d Decision, now time.Time) Turn {
 		}
 		return t
 	}
+	if since := s.untestedSince(p); !since.IsZero() {
+		return github("checks_running", "Waits for the checks on GitHub. Nothing else tests this fix.", since)
+	}
 	if running := p.checks("pending"); len(running) > 0 {
 		return github("checks_running", "Waits for "+names(running, 3)+" on GitHub.", j.gateSince)
+	}
+	if name, red := strings.CutPrefix(p.Reason, ReviewerRed); p.Merge == "wait" && red {
+		return github("checks_running", "Waits for "+name+" to pass on GitHub, which is a reviewer's own check.", j.gateSince)
 	}
 	return github("merge_check", "GitHub works out whether it can be merged.", j.gateSince)
 }
@@ -232,6 +243,11 @@ func (w Work) Who() string {
 
 func (s *State) fixTurn(j *Job, d Decision) Turn {
 	p := d.Pull
+	if d.FixPlan != nil {
+		if why := d.FixPlan.GaveUp(); why != "" {
+			return Turn{Turn: TurnYou, Code: "fix_gave_up", Reason: why, Since: d.FixPlan.last.Ended}
+		}
+	}
 	t, failed := Turn{Turn: TurnNobody, Since: j.gateSince}, p.checks("fail")
 	switch {
 	case len(d.Findings) > 0:
@@ -315,9 +331,15 @@ func (s *State) personTurn(j *Job, d Decision) Turn {
 	if i := slices.IndexFunc(d.Reviewers, func(r ReviewerStatus) bool { return r.Name == d.Blame.Reviewer }); i >= 0 {
 		return s.culpritTurn(j, d, d.Reviewers[i])
 	}
+	if since := s.untestedSince(d.Pull); d.Pull.Merge != "blocked" && d.Blame.Code == "" && !since.IsZero() {
+		return Turn{Turn: TurnYou, Code: "merge_blocked", Reason: "No check on GitHub ran for this fix, and nothing else tested it.", Since: since}
+	}
 	code, since := d.Blame.Code, time.Time{}
 	if code == "" || code == "no_reviewer" {
 		since = j.gateSince
+	}
+	if code == "round_cancelled" {
+		since = d.CancelledAt
 	}
 	if code == "" {
 		code = BlockedBy(d.Pull.Reason)
@@ -325,6 +347,7 @@ func (s *State) personTurn(j *Job, d Decision) Turn {
 	return Turn{Turn: TurnYou, Code: code, Since: since, Reason: map[string]string{
 		"disputed_findings":    "The same findings were dismissed twice.",
 		"no_reviewer":          "No required reviewer is set for it.",
+		"round_cancelled":      "The review round of this commit was cancelled.",
 		"reviewer_unavailable": "No required reviewer could review it.",
 		"changes_requested":    "Somebody requested changes on GitHub.",
 		"open_threads":         "Somebody's review thread on GitHub is still open.",

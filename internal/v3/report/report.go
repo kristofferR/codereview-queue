@@ -34,17 +34,18 @@ const (
 
 // Summary renders the comment from the journal alone, without the change
 // summary that needs a live read. Its text is stable while the decision and
-// evidence stay the same, even as the clock advances.
-func Summary(s *v3.State, repo string, pr int, now time.Time) (string, error) {
+// evidence stay the same, even as the clock advances. behalf names a person
+// in the note above a model's text, or nobody.
+func Summary(s *v3.State, repo string, pr int, now time.Time, behalf string) (string, error) {
 	d, err := s.Why(repo, pr, now)
 	if err != nil {
 		return "", err
 	}
-	return preview(s, d), nil
+	return preview(s, d, behalf), nil
 }
 
-func preview(s *v3.State, d v3.Decision) string {
-	return render(s, d, Snapshot{}, nil, automatic(s, d))
+func preview(s *v3.State, d v3.Decision, behalf string) string {
+	return render(s, d, Snapshot{Behalf: behalf}, nil, automatic(s, d))
 }
 
 // automatic leaves out the comments an automatic report may not fold away. It
@@ -58,8 +59,8 @@ func automatic(s *v3.State, d v3.Decision) map[int64]v3.CleanupCandidate {
 
 // View identifies what Summary shows, to notice a change without reading
 // GitHub. The change summary only moves along with the commit.
-func View(s *v3.State, repo string, pr int, now time.Time) (string, error) {
-	body, err := Summary(s, repo, pr, now)
+func View(s *v3.State, repo string, pr int, now time.Time, behalf string) (string, error) {
+	body, err := Summary(s, repo, pr, now, behalf)
 	return BodyDigest(body), err
 }
 
@@ -106,7 +107,7 @@ func render(s *v3.State, d v3.Decision, live Snapshot, archived []summary.Block,
 	b.WriteString(archive)
 	var note string
 	if text != nil && strings.Contains(b.String(), summary.Described) {
-		note, _ = summary.Note(text.Model) // the journal only takes a valid name
+		note, _ = summary.Note(text.Model, live.Behalf) // both were checked before
 	}
 	return summary.Stamp(d.Pull.Key(), note, b.String())
 }
@@ -166,6 +167,9 @@ func blockers(d v3.Decision, findings int, stale bool) []string {
 	inReview := !p.Draft && p.SkipReason == ""
 	if d.Hold != "" {
 		add("Reviews are on hold")
+	}
+	if !d.CancelledAt.IsZero() {
+		add("The review round of this commit was cancelled")
 	}
 	if findings > 0 {
 		add("%s to fix", count(findings, "open finding"))

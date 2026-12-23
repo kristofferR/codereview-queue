@@ -231,8 +231,9 @@ func runProposal(ctx context.Context, cmd *exec.Cmd, leaseUntil time.Time) ([]by
 	return data, nil
 }
 
-// No model text, CLI diagnostics or tool replies are logged. Reject tool
-// activity even if a later message looks like a well-formed edit.
+// CLI diagnostics and tool replies are never logged, and the model's text only
+// in the log of its fix. Reject tool activity even if a later message looks like
+// a well-formed edit.
 func proposalResponse(r io.Reader) ([]byte, error) {
 	const limit = 2 << 20
 	input := &io.LimitedReader{R: r, N: limit}

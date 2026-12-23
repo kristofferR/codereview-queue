@@ -98,6 +98,7 @@ func serveCommand(ctx context.Context, args []string, out io.Writer) error {
 func serve(ctx context.Context, cfg config.Config, client *gh.GitHub, listen net.Listener, allowHosts []string, dir string, opts writer.Options) error {
 	defer listen.Close()
 	opts.WebhookSecret, opts.Version = cfg.Env()["CRQ_V3_WEBHOOK_SECRET"], version
+	opts.OnBehalfOf = strings.TrimSpace(cfg.Env()["CRQ_ON_BEHALF_OF"])
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return err

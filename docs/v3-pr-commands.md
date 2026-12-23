@@ -7,6 +7,7 @@ a pull request. It has to be the first line of a new comment.
 | --- | --- |
 | `/crq review` | Moves this pull request to the front of the queue, so the reviewers that still owe an answer are asked first here |
 | `/crq re-review [reviewer]` | Asks for one fresh pass on the same commit, from everyone or only from that reviewer |
+| `/crq cancel` | Ends the review round of this commit. Nobody else is asked, and nobody is waited for. It approves nothing. A push starts a new round, and a later `/crq review` goes on with this one. Written before crq saw the current commit, it is refused, because it may be about the one before |
 | `/crq explain` | Replies with the action, the reason and who has not answered |
 | `/crq stop [reason]` | Holds the pull request, also across pushes. A review that is being requested or already running is not cancelled |
 | `/crq resume` | Lifts the hold |

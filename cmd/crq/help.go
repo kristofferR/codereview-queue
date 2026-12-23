@@ -45,6 +45,10 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
 		{"hold", "REPO PR [HEAD] --reason TEXT", "stop reviewing it until crq unhold", ""},
 		{"unhold", "REPO PR [HEAD]", "go on reviewing it", ""},
 		{"prioritize", "REPO PR", "review it before the others", ""},
+		{"cancel", "REPO PR [HEAD] [--undo]", "ask and wait for nobody on this commit", `
+A push starts a new round by itself, and --undo goes on with this one. It
+approves nothing: a cancelled commit is never done and never merged by crq. A
+request that was sent is not sent again, and an answer that still comes counts.`},
 		{"refresh", "REPO PR", "read it from GitHub now", ""},
 	}},
 	{"SETTINGS", []entry{
@@ -58,6 +62,11 @@ Exit 0 clean or skipped, 10 findings, 2 timeout or rate limit.
     --commands                     people with write access may use /crq comments
     --auto-report                  keep one report comment on each pull request
     --auto-cleanup                 fold finished bot comments into that report
+    --fix-model NAME|default       what an unattended fix runs with, out of what the fixer's
+    --fix-effort LEVEL|default     own file allows
+    --fix-attempts N               how often it tries one pull request, 5 unless set
+    --fix-from minor|potential|major|critical
+                                   the least serious finding it starts for
 
 An option stays as it is unless you name it. Turn one off with --autofix=false.
 
@@ -122,7 +131,7 @@ starting 2.x again.
 		{"requests", "[--window 15m]", "what was asked of GitHub, and by whom", ""},
 	}},
 	{"FIXING AND MAINTENANCE, on the machine crq serve runs on", []entry{
-		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host]", "fix findings unattended", ""},
+		{"fixer", "REPO ... | --fleet FILE [--once | --check | --check-host] | log RECEIPT [--follow]", "fix findings unattended", ""},
 		{"autofix", "REPO PR --head SHA --source PATH ... | --resume|--cancel|--ack|--cleanup|--abandon N", "one fix session", ""},
 		{"validate", "REPO SOURCE SHA PROFILE", "run a repository's checks in isolation", ""},
 		{"review", "--source PATH --base SHA --head SHA | NAME REPO PR ...", "review with your Codex subscription", `
@@ -157,7 +166,6 @@ var retired = map[string]string{
 	"init":        "Use crq serve install, then crq repos add OWNER/REPO",
 	"fleet":       "Use crq reviewers set '*' and crq filters",
 	"solver":      "Use crq repos add REPO --autofix, crq rule set and the crq fixer configuration",
-	"cancel":      "Use crq hold",
 	"threads":     "Use crq feedback, which lists every open thread",
 	"cost":        "Set prices with crq reviewers edit NAME --cents N and limits with crq rule set --budget-cents",
 	"tidy":        "crq deletes its own answered requests itself, see crq repos add --keep-requests",

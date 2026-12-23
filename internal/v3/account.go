@@ -35,7 +35,7 @@ type Outage struct {
 
 func outageKey(reviewer, owner string) string { return reviewer + "/" + owner }
 
-// Key names the account as `crq reviewers` does, e.g. greptile/kristofferr.
+// Key names the account as `crq reviewers` does, e.g. greptile/example.
 func (o Outage) Key() string { return outageKey(o.Reviewer, o.Owner) }
 
 // AccountStatus is shown on a reviewer whose account is out.

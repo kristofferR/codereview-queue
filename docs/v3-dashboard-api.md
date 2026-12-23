@@ -39,7 +39,7 @@ An open pull request waits for exactly one party.
 
 `turn` | `reason_code`
 --- | ---
-`you` | `ready_to_merge`, `on_hold`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
+`you` | `ready_to_merge`, `on_hold`, `round_cancelled`, `no_reviewer`, `reviewer_late` (missed its limit), `reviewer_silent` (did not react to two requests), `reviewer_unavailable` (account out, or cannot review this), `reviewer_refused` (crq cannot ask it), `reviewer_to_start` (a model reviewer, which starts by hand), `review_limit` (the round limit or a budget is reached), `disputed_findings`, `fix_gave_up` (crq's own fixer does not try again), `changes_requested`, `open_threads` (a person's), `check_needs_approval`, `merge_blocked` (approvals or branch rules), `agent_question`, `agent_stuck` (a process or thread it left behind)
 `nobody` | `findings`, `conflict`, `check_failed`, `behind`, `agent_lost` (its claim ran out)
 `agent` | `agent_fixing`, `agent_finishing` (pushed, not reported yet), `stack_fix` (the claim is on another layer)
 `reviewer` | `reviewer_running`, `reviewer_asked`, `reviewer_limited` (no allowance left for now), `reviewer_queued` (its turn in the queue has not come), `reviewer_awaited` (crq cannot ask it, so it has to come by itself), `reviewer_optional` (crq merges once an optional review is in)
@@ -53,7 +53,7 @@ An open pull request waits for exactly one party.
   "now": "2026-12-23T00:04:00Z",
   "revision": 41872,
   "settings_revision": 41020,
-  "host": "omarchy",
+  "host": "studio",
   "counts": {"open": 52, "you": 20, "nobody": 14, "agent": 2, "reviewer": 9, "github": 3, "parked": 4},
   "pulls": [
     {
@@ -102,11 +102,11 @@ An open pull request waits for exactly one party.
       "head": "91b7d1e4f0c2a9b7d1e4f0c2a9b7d1e4f0c4f0c2",
       "turn": "agent",
       "reason_code": "agent_fixing",
-      "reason": "Claude on omarchy is fixing 3 findings.",
+      "reason": "Claude on studio is fixing 3 findings.",
       "since": "2026-12-22T23:52:00Z",
       "findings": 3,
       "problems": [],
-      "agent": {"name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+      "agent": {"name": "Claude", "machine": "studio", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
                 "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"},
       "reviewers": [
         {"name": "codex", "title": "Codex", "mode": "required", "state": "findings",
@@ -125,7 +125,7 @@ An open pull request waits for exactly one party.
   ],
   "agents": [
     {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
-     "name": "Claude", "machine": "omarchy", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
+     "name": "Claude", "machine": "studio", "runner": "manual", "receipt": 398, "since": "2026-12-22T23:52:00Z",
      "seen": "2026-12-23T00:01:12Z", "until": "2026-12-23T02:01:12Z", "phase": "claimed"}
   ],
   "notices": [
@@ -146,6 +146,8 @@ An open pull request waits for exactly one party.
   reviewer has another one to review first.
 - `priority: true` says that somebody moved it to the front. `hold` holds the
   `reason` and `since` of one that is paused.
+- `cancelled` is since when the review round of this commit is cancelled. With open
+  findings the turn is `findings` all the same, so look at this field to say so.
 - `reading: true` says that crq is reading it again, as it does with everything
   after a restart. Until then the row shows what was last seen.
 - `findings` counts what each reviewer reported. The page of one pull request
@@ -182,6 +184,8 @@ An open pull request waits for exactly one party.
 `pause` | | [hold](#pause-and-resume)
 `resume` | | [hold](#pause-and-resume)
 `prioritize` | | [prioritize](#move-to-the-front)
+`cancel` | | [cancel](#cancel-a-round), while a required review of this commit is under way or due
+`restart` | | [cancel](#cancel-a-round) with `undo`
 `ask` | `reviewer`, `again: true` when it has answered this commit | [ask](#ask-one-reviewer)
 `without` | `reviewer` | [without](#go-on-without-a-reviewer)
 `with` | `reviewer`, takes `without` back | [without](#go-on-without-a-reviewer)
@@ -192,7 +196,8 @@ An open pull request waits for exactly one party.
 
 A closed pull request has none. An action with `unavailable` cannot be done from here. That is one sentence for
 a person, and `command` is what to run instead, if there is something. `merge`
-is there in one of these forms whenever the turn is `ready_to_merge`:
+is there in one of these forms whenever the turn is `ready_to_merge`, and with
+`unavailable` when it is `round_cancelled`:
 
 ```json
 [
@@ -204,6 +209,8 @@ is there in one of these forms whenever the turn is `ready_to_merge`:
 ```
 
 `still_running` are optional reviewers that were asked and have not answered.
+The command for a stack is left out while another layer of it is not ready, and the
+sentence names that one.
 
 ## `GET /api/pr/{owner}/{name}/{pr}`
 
@@ -239,8 +246,13 @@ Everything of the row above, and:
     {"id": "reviewers-example-app", "scope": {"repo": "example/app"},
      "gives": ["CodeRabbit is required", "3 hours to answer, then crq goes on without it"]}
   ],
+  "fixes": [
+    {"receipt": 402, "runner": "codex", "model": "gpt-6.2-sol", "effort": "high", "machine": "studio",
+     "head": "77aa…", "started": "2026-12-22T21:20:00Z", "ended": "2026-12-22T21:26:10Z",
+     "result": "pushed", "text": "Pushed a commit for 3 findings.", "commit": "91b7d1e4…", "log": true}
+  ],
   "log": [
-    {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on omarchy started a fix", "who": "Claude"}
+    {"seq": 41702, "at": "2026-12-22T23:52:00Z", "kind": "claimed", "text": "Claude on studio started a fix", "who": "Claude"}
   ]
 }
 ```
@@ -252,12 +264,35 @@ Everything of the row above, and:
   when that text is about more than this finding.
 - `thread` says that it is a review thread on GitHub. Only those can be resolved
   or declined. A finding from a local review has no `url`.
-- `rounds` is newest first. `state` is as for a reviewer.
+- `rounds` is newest first. `state` is as for a reviewer. One that was cancelled has
+  `cancelled`, the time.
 - `rules` is in the order they apply. A later one wins. One that ends by itself
   has `expires`.
+- `fixes` are the fixes that crq's own fixer began here, newest first, at most 20
+  and the one that runs. `result` is `running`, `pushed`, `nothing`, `failed`, `asked`
+  (a T3 session has a question) or `interrupted`, and `text` says it in a sentence.
+  `head` is the commit it began with, and `thread` is there for a T3 session. `log`
+  says that there is [a log](#get-apilogreceipt), and is left out if there is none
+  or the machine keeps it to itself. `pull.agent` has it too.
 - A closed pull request has `closed` and perhaps `merged`, and no `turn`.
 - `log` is the newest 50 entries of [the activity](#get-apiactivitylimit50beforeseqkeyrepo),
   without `key` and `title`. `/api/activity?key=…` has the rest.
+
+`pr-fixes.json` has the whole answer for one with several fixes.
+
+## `GET /api/log/{receipt}`
+
+```json
+{"receipt": 402, "text": "2026-12-23 UTC\n21:20:00 Fixing example/app#1858 at 91b7d1e4c0 with gpt-6.2-sol, high. This is try 1 of 5.\n…", "bytes": 48211, "truncated": false, "live": true}
+```
+
+- What one fix did. crq's own lines begin with the time on that machine, or say from
+  which day on they are. What others wrote is indented. It is untrusted text, and can hold
+  source. So it needs the header `X-CRQ-Dashboard: 1`, as `/api/discover` does.
+- `live` says that it still grows. Read it again every few seconds until it is `false`.
+- A log keeps its beginning and its end. `truncated` says that the middle is missing.
+- 404 `unknown` when there is none: it is older than 14 days, or not among the last
+  100, or the machine keeps its logs to itself.
 
 ## `GET /api/settings`
 
@@ -291,14 +326,17 @@ Everything of the row above, and:
         "deadline": "3h0m0s",
         "on_timeout": "skip",
         "options": {"autofix": false, "merge": "squash", "keep_requests": false, "commands": true,
-                    "auto_report": false, "auto_cleanup": false}
+                    "auto_report": false, "auto_cleanup": false, "fix_model": "", "fix_effort": "",
+                    "fix_attempts": 5, "fix_from": "minor"}
       },
       "other_rules": ["docs-only"],
       "read": {"at": "2026-12-23T00:01:07Z", "archived": false},
-      "suggestions": ["codzee"]
+      "suggestions": ["codzee"],
+      "fixer": {"models": ["gpt-6.2-sol", "gpt-6.2-luna"], "model": "gpt-6.2-luna", "effort": "medium"}
     }
   ],
-  "owners": [{"repo": "example/*", "own": {"options": {}}, "repositories": 34}],
+  "owners": [{"repo": "example/*", "own": {"options": {}}, "repositories": 34,
+              "fixer": {"models": ["gpt-6.2-sol"], "model": "gpt-6.2-sol"}}],
   "removed": [{"repo": "example/old", "reason": "archived"}],
   "filters": {"skip_authors": ["dependabot[bot]"], "skip_labels": [], "skip_marker": "<!-- crq:skip-autoreview -->"},
   "rules": [
@@ -335,10 +373,19 @@ Everything of the row above, and:
   `only: true` it is the whole list instead.
 - `result` is what applies now to a pull request that no narrower rule covers.
   `other_rules` names the rules in this repository that say anything else.
+- `fixer` is what the fixer's file allows for this repository or owner: the `models` to
+  choose from, and the `model` and `effort` it takes if nobody chooses. It is left out if
+  no entry there covers it, or no fixer ever ran on that machine. A repository can have a
+  more precise entry than its owner, and then other models fit it.
 - `deadline` is how long a reviewer has, and `"0s"` is no limit. In `result` it is
   always there, 30 minutes if nobody set one.
 - `waiting` counts pull requests that wait for a reviewer.
 - `merge` is `""` (people merge), `merge`, `squash` or `rebase`.
+- `fix_model` and `fix_effort` are what an automatic fix runs with, and `""` is the
+  fixer's own choice. Offer only what `fixer.models` in
+  [`/api/system`](#get-apisystem) lists, and up to `fixer.max_attempts` for
+  `fix_attempts`. crq refuses the rest. `fix_from` is the least serious finding a
+  fix starts for: `minor` (every one), `potential`, `major` or `critical`.
 - `asked_by` is `comment`, `itself` (it cannot be asked), or `worker` (a local
   model through `crq review`).
 - `required_in` and `optional_in` count repositories, `open` pull requests.
@@ -375,7 +422,7 @@ Everything of the row above, and:
   ],
   "agents": [
     {"key": "example/app#1858", "title": "Reconnect after a dropped notification",
-     "name": "Claude", "machine": "omarchy", "runner": "manual", "start": "2026-12-22T23:52:00Z"}
+     "name": "Claude", "machine": "studio", "runner": "manual", "start": "2026-12-22T23:52:00Z"}
   ]
 }
 ```
@@ -419,7 +466,7 @@ Everything of the row above, and:
 - `who` is a reviewer, an agent or a GitHub name, and left out if nobody knows.
 - `kind`: `opened`, `pushed`, `asked`, `ask_failed`, `answered`, `limited`,
   `account_out`, `account_back`, `claimed`, `fixed`, `claim_ended`, `paused`,
-  `resumed`, `prioritized`, `dismissed`, `merged`, `merge_failed`, `closed`,
+  `resumed`, `prioritized`, `cancelled`, `restarted`, `dismissed`, `merged`, `merge_failed`, `closed`,
   `settings`.
 - `level` is `ok`, `warn` or `bad`, and left out when it is neither good nor bad.
 
@@ -429,7 +476,7 @@ Everything of the row above, and:
 {
   "now": "2026-12-23T00:04:00Z",
   "version": "3.0.0",
-  "host": "omarchy",
+  "host": "studio",
   "started": "2026-12-22T20:04:00Z",
   "checks": [
     {"id": "github_login", "label": "GitHub", "state": "ok", "detail": "signed in as alex"},
@@ -441,7 +488,7 @@ Everything of the row above, and:
     "allowances": [{"name": "core", "limit": 5000, "remaining": 3871, "resets": "2026-12-23T00:41:00Z"}],
     "paused_until": "2026-12-23T00:20:00Z",
     "requests": {"window": "1h0m0s", "total": 902,
-                 "by_caller": [{"name": "crq@omarchy", "count": 791}],
+                 "by_caller": [{"name": "crq@studio", "count": 791}],
                  "by_endpoint": [{"name": "/graphql", "count": 651}]},
     "reads": {"next_sweep": "2026-12-23T00:06:00Z", "waiting": 2,
               "failed": [{"key": "example/site#44", "reason": "read timed out"}],
@@ -449,15 +496,21 @@ Everything of the row above, and:
   },
   "journal": {"path": "/home/me/.local/state/crq/journal", "bytes": 6487190, "limit_bytes": 8388608, "revision": 41872},
   "machines": [
-    {"name": "omarchy", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
+    {"name": "studio", "roles": ["serve", "agents"], "here": true, "seen": "2026-12-23T00:04:00Z", "version": "3.0.0"},
     {"name": "laptop", "roles": ["commands"], "here": false, "seen": "2026-12-22T23:55:00Z"}
   ],
   "tools": [
     {"name": "gh", "purpose": "signs crq in to GitHub", "required": true, "found": true, "path": "/usr/bin/gh", "version": "2.94.0"}
   ],
-  "fixer": {"running": false, "repositories": ["example/app"]},
+  "fixer": {
+    "running": true, "machine": "studio", "since": "2026-12-22T20:04:10Z",
+    "repositories": ["example/app", "example/site"],
+    "models": [{"name": "gpt-6.2-sol", "title": "GPT-6.2 Sol", "provider": "codex", "efforts": ["low", "medium", "high"]}],
+    "max_attempts": 10,
+    "problems": [{"repo": "example/site", "text": "Automatic fixes are on, but no entry in /home/me/.config/crq/fixer-fleet.json covers it. Add one there for example/site, or for *."}]
+  },
   "sessions": [
-    {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "omarchy", "runner": "t3",
+    {"key": "example/app#104", "title": "Retry a dropped connection", "receipt": 402, "machine": "studio", "runner": "t3",
      "phase": "running", "since": "2026-12-22T23:33:00Z", "seen": "2026-12-23T00:03:10Z", "thread": "0d1c…"}
   ]
 }
@@ -475,8 +528,13 @@ Everything of the row above, and:
   hour of requests, and up to a week back for agents.
 - `tools` only has what the service itself runs. It cannot see anybody's PATH, so
   the rest is in `crq doctor`.
-- `fixer.repositories` are the ones that may be fixed unattended.
-- `sessions` are the claims of crq's own fixer that are not settled.
+- `fixer.repositories` are the ones that may be fixed unattended. `models` and
+  `max_attempts` come from the fixer's own file on that machine, also while it does
+  not run. If none ever ran there, `models` is empty and `max_attempts` is left out.
+  A model fits the repositories that this file fixes with the same `provider`.
+- `fixer.problems` is what does not fit together in a repository, for a person.
+- `sessions` are the claims of crq's own fixer that are not settled. `log` is as in
+  `fixes`.
 
 ## `GET /api/discover?owner=NAME`
 
@@ -553,6 +611,23 @@ POST /api/dashboard/prioritize
 200 {"accepted": true}
 ```
 
+### Cancel a round
+
+```http
+POST /api/dashboard/cancel
+{"repo": "example/site", "pr": 44, "head": "77aa…"}
+{"repo": "example/site", "pr": 44, "head": "77aa…", "undo": true}
+
+200 {"accepted": true}
+```
+
+It is for this one commit. Nobody else is asked about it, nobody is waited for, and
+the slots it held are free at once. A push starts a new round by itself. It approves
+nothing, so the pull request is not ready before `undo`, the action `restart`, or a
+push. A request that was sent stays `asked` and is not sent again. If its answer
+comes, it counts, also what it found. After `restart` everybody who still owes an
+answer has the whole time for it again.
+
 ### Ask one reviewer
 
 ```http
@@ -599,7 +674,9 @@ POST /api/dashboard/threads
 
 Both take the IDs of findings, also those in `also`. `dismiss` only tells crq,
 and is for a finding that is not a review thread. `threads` is for the others. It
-writes on GitHub, and `decline` posts the reason there.
+writes on GitHub, and `decline` posts the reason there. A thread that has that very
+reply from you already does not get it again, so it is safe to repeat a `decline`
+whose answer was lost.
 
 ### Merge
 
@@ -626,7 +703,7 @@ POST /api/dashboard/fix
 {"repo": "example/site", "pr": 44, "head": "77aa…"}
 
 200 {"accepted": true, "receipt": 412}
-409 {"error": "No fixer runs on omarchy, so an agent has to do it.", "code": "no_runner",
+409 {"error": "No fixer runs on studio, so an agent has to do it.", "code": "no_runner",
      "command": "crq next example/site 44", "prompt": "Take over https://github.com/example/site/pull/44. …"}
 ```
 
@@ -658,7 +735,11 @@ POST /api/dashboard/refresh?repo=example/site&pr=44
 
 ### Settings
 
-A page saves a list of changes. They are recorded together or not at all.
+A page saves a list of changes. They are recorded together or not at all. What
+the fixer's file allows is checked by what the whole list leads to, for every place: a
+wider change is refused if a repository or an owner with fixes on would no longer fit.
+The sentence names that place and what does not fit there: the model and the effort, or
+the tries. What did not fit before stops nothing else.
 
 ```http
 POST /api/dashboard/settings?revision=41020

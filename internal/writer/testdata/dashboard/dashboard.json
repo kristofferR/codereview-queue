@@ -1,16 +1,16 @@
 {
   "now": "2026-12-23T00:04:00Z",
-  "revision": 94,
+  "revision": 98,
   "settings_revision": 11,
-  "host": "omarchy",
+  "host": "studio",
   "counts": {
     "agent": 1,
     "github": 1,
     "nobody": 1,
-    "open": 11,
+    "open": 12,
     "parked": 2,
     "reviewer": 4,
-    "you": 2
+    "you": 3
   },
   "pulls": [
     {
@@ -59,6 +59,9 @@
       "actions": [
         {
           "id": "resume"
+        },
+        {
+          "id": "cancel"
         },
         {
           "id": "refresh"
@@ -126,6 +129,63 @@
       ]
     },
     {
+      "key": "example/app#111",
+      "repo": "example/app",
+      "pr": 111,
+      "title": "Rename the export command",
+      "author": "alex",
+      "url": "https://github.com/example/app/pull/111",
+      "branch": "topic-111",
+      "base": "main",
+      "head": "00000000000000000000000000000000000d69a1",
+      "size": {
+        "additions": 333,
+        "deletions": 27,
+        "files": 4
+      },
+      "opened": "2026-12-22T20:48:00Z",
+      "turn": "you",
+      "reason_code": "round_cancelled",
+      "reason": "The review round of this commit was cancelled.",
+      "since": "2026-12-22T23:48:01Z",
+      "cancelled": "2026-12-22T23:48:01Z",
+      "findings": 0,
+      "problems": [],
+      "reviewers": [
+        {
+          "name": "coderabbit",
+          "title": "CodeRabbit",
+          "mode": "optional",
+          "state": "idle",
+          "findings": 0
+        },
+        {
+          "name": "codex",
+          "title": "Codex",
+          "mode": "required",
+          "state": "asked",
+          "since": "2026-12-22T23:48:01Z",
+          "overdue": true,
+          "findings": 0
+        }
+      ],
+      "actions": [
+        {
+          "id": "merge",
+          "unavailable": "The review round of this commit was cancelled, so nothing says that it is fine. Restart it, or merge on GitHub."
+        },
+        {
+          "id": "pause"
+        },
+        {
+          "id": "restart"
+        },
+        {
+          "id": "refresh"
+        }
+      ]
+    },
+    {
       "key": "example/app#104",
       "repo": "example/app",
       "pr": 104,
@@ -169,7 +229,7 @@
       "actions": [
         {
           "id": "fix",
-          "unavailable": "No fixer runs on omarchy, so an agent has to do it.",
+          "unavailable": "No fixer runs on studio, so an agent has to do it.",
           "command": "crq next example/app 104",
           "prompt": "Take over https://github.com/example/app/pull/104. Check out its branch topic-104, run `crq next example/app 104` there and do what it says, until it reports that the pull request is done."
         },
@@ -208,7 +268,7 @@
       "opened": "2026-12-22T19:30:00Z",
       "turn": "agent",
       "reason_code": "agent_fixing",
-      "reason": "Claude on omarchy is fixing 1 finding.",
+      "reason": "Claude on studio is fixing 1 finding.",
       "since": "2026-12-22T23:52:00Z",
       "next": {
         "who": "agent",
@@ -221,9 +281,9 @@
       ],
       "agent": {
         "name": "Claude",
-        "machine": "omarchy",
+        "machine": "studio",
         "runner": "manual",
-        "receipt": 82,
+        "receipt": 86,
         "phase": "claimed",
         "since": "2026-12-22T23:52:00Z",
         "seen": "2026-12-22T23:52:00Z",
@@ -321,6 +381,9 @@
           "id": "prioritize"
         },
         {
+          "id": "cancel"
+        },
+        {
           "id": "refresh"
         }
       ]
@@ -381,6 +444,9 @@
         },
         {
           "id": "prioritize"
+        },
+        {
+          "id": "cancel"
         },
         {
           "id": "without",
@@ -450,6 +516,9 @@
         },
         {
           "id": "prioritize"
+        },
+        {
+          "id": "cancel"
         },
         {
           "id": "without",
@@ -745,9 +814,9 @@
       "key": "example/app#105",
       "title": "Reconnect after a dropped notification",
       "name": "Claude",
-      "machine": "omarchy",
+      "machine": "studio",
       "runner": "manual",
-      "receipt": 82,
+      "receipt": 86,
       "phase": "claimed",
       "since": "2026-12-22T23:52:00Z",
       "seen": "2026-12-22T23:52:00Z",

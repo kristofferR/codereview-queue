@@ -5,8 +5,8 @@ import (
 	"strings"
 )
 
-// Greptile wording. Verified against the live corpus in testdata/greptile/
-// (kristofferR/ha-adjustable-bed and siblings): by default it reviews a pull
+// Greptile wording. Verified against the captured messages in
+// testdata/greptile/: by default it reviews a pull
 // request once, when it opens, and again only when someone comments
 // `@greptile`, which it acknowledges with a 👍 reaction rather than a reply.
 // Each review spends prepaid credits.

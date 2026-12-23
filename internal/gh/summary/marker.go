@@ -13,25 +13,43 @@ import (
 
 const Marker = "<!-- crq:v3:summary "
 
-const (
-	noteStart = "> [!NOTE]\n> 🤖 **"
-	noteEnd   = " responding on behalf of Kristoffer**\n\n"
-)
-
 // Described introduces the only text in a report that a model wrote.
 const Described = "Written by the model named above, from the diff alone:"
 
-var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._+-]{0,79}$`)
+const (
+	model  = `[A-Za-z0-9][A-Za-z0-9 ._+-]{0,79}`
+	person = `\pL[\pL\pM\pN .'’-]{0,79}`
+	wrote  = " wrote the description of this change"
+	asks   = " responding on behalf of "
+)
 
-// Note attributes text that a model wrote. A comment without any has none.
-func Note(model string) (string, error) {
+var (
+	modelName  = regexp.MustCompile(`^` + model + `$`)
+	personName = regexp.MustCompile(`^` + person + `$`)
+	// A report keeps being ours when the name in the settings changes.
+	anyNote = regexp.MustCompile(`^> \[!NOTE\]\n> 🤖 \*\*` + model + `(?:` + wrote + `|` + asks + person + `)\*\*\n\n$`)
+)
+
+// PersonName reports whether a note can name this person.
+func PersonName(name string) bool { return personName.MatchString(name) }
+
+// Note attributes text that a model wrote, and says for whom if behalf names
+// somebody. A comment without any has none.
+func Note(model, behalf string) (string, error) {
 	if model == "" {
 		return "", nil
 	}
 	if !modelName.MatchString(model) || strings.TrimSpace(model) != model {
 		return "", errors.New("invalid report attribution model")
 	}
-	return noteStart + model + noteEnd, nil
+	says := wrote
+	if behalf != "" {
+		if !PersonName(behalf) {
+			return "", errors.New("invalid name in the report attribution")
+		}
+		says = asks + behalf
+	}
+	return "> [!NOTE]\n> 🤖 **" + model + says + "**\n\n", nil
 }
 
 var archiveEscaper = strings.NewReplacer(
@@ -131,12 +149,8 @@ func Parse(key, body string) (prologue, payload string, ok bool) {
 	if !found || strings.Contains(after, Marker) {
 		return "", "", false
 	}
-	if before != "" {
-		model := strings.TrimSuffix(strings.TrimPrefix(before, noteStart), noteEnd)
-		note, err := Note(model)
-		if err != nil || note != before {
-			return "", "", false
-		}
+	if before != "" && !anyNote.MatchString(before) {
+		return "", "", false
 	}
 	_, payload, found = strings.Cut(after, "\n")
 	if !found || payload == "" || body != Stamp(key, before, payload) {

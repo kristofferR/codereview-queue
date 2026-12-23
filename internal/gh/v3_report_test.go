@@ -35,7 +35,7 @@ func TestReportGraphQLThrottleNeverReplaysMutation(t *testing.T) {
 func TestReportUpdateNeverLosesArchivedText(t *testing.T) {
 	const heading = "## Review status · [`aaaaaaaaaaaa`](https://github.com/o/r/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)\n"
 	const archive = "<pre><code>evidence</code></pre>"
-	note, err := summary.Note("Example Model")
+	note, err := summary.Note("Example Model", "")
 	if err != nil {
 		t.Fatal(err)
 	}

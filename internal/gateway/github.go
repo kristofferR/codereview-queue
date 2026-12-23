@@ -75,7 +75,7 @@ func (s *Server) handleGitHub(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid GitHub gateway path"})
 		return
 	}
-	result, err := s.opts.GitHub.Forward(withCaller(r), r.Method, requestURI, body)
+	result, err := s.opts.GitHub.Forward(fromClient(r), r.Method, requestURI, body)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return

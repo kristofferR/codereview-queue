@@ -3,6 +3,7 @@
 package intake
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"errors"
@@ -160,9 +161,26 @@ type queue struct {
 	// a start. The budget of the hour after them pays for them.
 	ahead, taken int
 	begun, paid  time.Time
+	// burst is how many reads are saved up for whoever waits for one. A used
+	// one comes back after refill, and at full they are all there.
+	burst  int
+	refill time.Duration
+	full   time.Time
 }
 
 const startup = 5 * time.Minute
+
+// saveUp lets reads come at once after a quiet moment, about a minute's worth.
+// Refilling is so much slower than the budget that no hour gets more than that,
+// and it begins with one read, so a restart does not hand them out again.
+func (q *queue) saveUp(now time.Time) {
+	q.burst = min(max(q.perHour/60, 5), 20, 1+q.perHour/10)
+	q.refill = (time.Hour-1)/time.Duration(q.perHour-q.burst+1) + 1
+	q.full = now.Add(time.Duration(q.burst-1) * q.refill)
+}
+
+// ready is when a saved up read is there.
+func (q *queue) ready() time.Time { return q.full.Add(-time.Duration(q.burst-1) * q.refill) }
 
 // took plans the next read after one at now.
 func (q *queue) took(now time.Time) {
@@ -187,6 +205,13 @@ func newQueue(perHour int) queue {
 	return queue{pending: make(map[target]*list.Element), spacing: (time.Hour-1)/time.Duration(perHour) + 1, perHour: perHour}
 }
 
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
 func (q *queue) remove(t target) {
 	q.items.Remove(q.pending[t])
 	delete(q.pending, t)
@@ -203,6 +228,7 @@ type Scheduler struct {
 	mu           sync.Mutex
 	hooks, polls queue
 	streak       int
+	passed       int // priority reads somebody waited for, since the last other one
 	status       Status
 	lastRead     time.Time
 	reading      *observation
@@ -304,6 +330,7 @@ type observation struct {
 type verification struct {
 	done       chan struct{}
 	err        error
+	waiting    int  // how many still want to know
 	hint, poll bool // preserve the retry rules of coalesced background reads
 }
 
@@ -358,6 +385,7 @@ func New(c Config, discover func(context.Context, []string, func(string, int)) e
 	// After a start nothing is decided before it has been read again. Half the
 	// hour's budget need not wait, so the other half still reaches the end.
 	s.polls.ahead = c.PollPerHour / 2
+	s.hooks.saveUp(time.Now())
 	s.watched.Store(watched)
 	return s, nil
 }
@@ -457,9 +485,15 @@ func (s *Scheduler) refresh(ctx context.Context, repo string, pr int, retry bool
 		s.checks[t] = check
 	}
 	check.hint = check.hint || retry
+	check.waiting++
+	signal(s.wake) // it need not wait for as long as what is queued
 	s.mu.Unlock()
 	select {
 	case <-ctx.Done():
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		check.waiting--
+		signal(s.wake) // something else may be next now
 		return ctx.Err()
 	case <-check.done:
 		return check.err
@@ -539,7 +573,11 @@ func (s *Scheduler) plan(now time.Time) time.Duration {
 	}
 	var all, closed []open
 	s.mu.Lock()
-	hookFirst := s.streak < 3 && len(s.hooks.pending) > 0 && !now.Before(s.hooks.next)
+	hookFirst := false
+	if s.streak < 3 && len(s.hooks.pending) > 0 {
+		_, at := s.nextHook(now)
+		hookFirst = !now.Before(at)
+	}
 	queued := hookFirst || len(s.polls.pending) > 0
 	wait := max(s.held(now), s.polls.next.Sub(now), s.idleUntil.Sub(now))
 	if !queued && wait <= 0 {
@@ -738,6 +776,31 @@ func (s *Scheduler) sweep(ctx context.Context) {
 	}
 }
 
+// waited reports whether somebody waits for a read of t. Called with mu held.
+func (s *Scheduler) waited(t target) bool { return s.checks[t] != nil && s.checks[t].waiting > 0 }
+
+// nextHook is the priority read to take next, and when it may be. One that
+// somebody waits for goes first and only needs a saved up read. The others also
+// keep their distance from each other, so the many deliveries of one push become
+// a few reads. After three that were waited for it is their turn. Called with mu
+// held, and only if something is queued.
+func (s *Scheduler) nextHook(now time.Time) (target, time.Time) {
+	var waited, other *list.Element
+	for e := s.hooks.items.Front(); e != nil && (waited == nil || other == nil); e = e.Next() {
+		if s.waited(e.Value.(target)) {
+			waited = cmp.Or(waited, e)
+		} else {
+			other = cmp.Or(other, e)
+		}
+	}
+	ready := s.hooks.ready()
+	at := later(ready, s.hooks.next)
+	if waited != nil && (other == nil || s.passed < 3 || now.Before(at)) {
+		return waited.Value.(target), ready
+	}
+	return other.Value.(target), at
+}
+
 // next returns either a target or the delay before a budget frees up.
 // Negative delay means idle until a new hint or discovery wakes the loop.
 func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Duration) {
@@ -752,28 +815,40 @@ func (s *Scheduler) next(now time.Time) (target, bool, *verification, time.Durat
 	}
 	// Under a continuous stream of hints, every fourth eligible read goes
 	// to the safety sweep. Neither consumer can spend the other's budget.
-	hook := hasHook && !now.Before(s.hooks.next)
+	var t target
+	var hookAt time.Time
+	if hasHook {
+		t, hookAt = s.nextHook(now)
+	}
+	hook := hasHook && !now.Before(hookAt)
 	poll := hasPoll && !now.Before(s.polls.next)
 	if !hook && !poll {
-		if !hasPoll || hasHook && s.hooks.next.Before(s.polls.next) {
-			return target{}, false, nil, s.hooks.next.Sub(now)
+		if !hasPoll || hasHook && hookAt.Before(s.polls.next) {
+			return target{}, false, nil, hookAt.Sub(now)
 		}
 		return target{}, false, nil, s.polls.next.Sub(now)
 	}
-	q := &s.hooks
+	q, paced := &s.hooks, true
 	if poll && (!hook || s.streak >= 3) {
-		q = &s.polls
+		q, t = &s.polls, s.polls.items.Front().Value.(target)
 		s.streak = 0
 		s.status.PollReads++
 		signal(s.space)
 	} else {
 		s.streak++
 		s.status.WebhookReads++
+		q.full = later(q.full, now).Add(q.refill)
+		if paced = !s.waited(t); paced {
+			s.passed = 0
+		} else {
+			s.passed++
+		}
 	}
-	t := q.items.Front().Value.(target)
 	q.remove(t)
 	s.lastRead = now
-	q.took(now)
+	if paced {
+		q.took(now)
+	}
 	if k := s.known[t]; k != nil {
 		k.read, k.changed, k.unseen = now, time.Time{}, false
 	}

@@ -11,7 +11,7 @@ import (
 var remoteRoutes = []string{
 	"GET /api/agent", "GET /api/agent/inspect", "GET /api/agent/wait", "POST /api/agent/verify", "POST /api/agent",
 	"GET /api/overview", "GET /api/why", "GET /api/wait", "GET /api/summary", "GET /api/suggestions", "POST /api/refresh",
-	"POST /api/hold", "POST /api/prioritize",
+	"POST /api/hold", "POST /api/prioritize", "POST /api/cancel",
 	"GET /api/repos", "PUT /api/repos", "GET /api/filters", "PUT /api/filters",
 	"GET /api/reviewers", "PUT /api/reviewers", "POST /api/reviewers", "DELETE /api/reviewers", "PUT /api/accounts",
 	"GET /api/policy", "PUT /api/rule", "DELETE /api/rule", "POST /api/rule/preview",

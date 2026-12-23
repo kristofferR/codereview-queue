@@ -46,6 +46,7 @@ type control struct {
 	adopt    chan struct{}
 	process  process
 	stopping chan struct{} // closed once it ends, for whoever listens
+	allowed  allowedFixes
 	// applying keeps an older settings snapshot from replacing a newer one.
 	applying sync.Mutex
 }
@@ -145,6 +146,12 @@ func (c *control) statusWith(s *v3.State, d *v3.Decision, refused map[string]ref
 	}
 	if w := d.Work; w != nil && w.Host != d.AutofixHost {
 		w.MayStart = false
+	}
+	if f := c.fixerStatus(); f != nil && d.FixPlan != nil && f.MaxAttempts < d.FixPlan.Attempts {
+		d.FixPlan.Attempts = f.MaxAttempts // the page shows this one as a problem
+		if why := d.FixPlan.GaveUp(); why != "" {
+			d.AutofixBlocked = why
+		}
 	}
 }
 
@@ -280,6 +287,7 @@ func (c *control) policy(p v3.Policy) error {
 // exposes handoffs, rule edits, raw event input or long-lived waits.
 func (c *control) reads(mux *http.ServeMux) {
 	c.boardRoutes(mux)
+	mux.HandleFunc("GET /api/log/{receipt}", c.serveLog)
 	c.historyRoutes(mux)
 	c.systemRoutes(mux)
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, r *http.Request) {
@@ -319,7 +327,7 @@ func (c *control) reads(mux *http.ServeMux) {
 		repo, pr := target(r)
 		var summary string
 		var err error
-		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC()) })
+		c.store.Read(func(s *v3.State) { summary, err = report.Summary(s, repo, pr, time.Now().UTC(), c.reportPace.behalf) })
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusNotFound)
 			return
@@ -391,6 +399,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if !decodeRequest(w, r, &live) {
 			return
 		}
+		live.Behalf = c.reportPace.behalf
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) { return report.Plan(s, live, now) })
 	})
 	mux.HandleFunc("PUT /api/policy", func(w http.ResponseWriter, r *http.Request) {
@@ -457,6 +466,10 @@ func (c *control) localRoutes() *http.ServeMux {
 			return
 		}
 		d, err := c.work(r.Context(), e)
+		if errors.Is(err, context.Canceled) { // before anything was recorded
+			http.Error(w, "writer shutting down", http.StatusServiceUnavailable)
+			return
+		}
 		d.Advice = v3.Advice{}
 		respond(w, d, err)
 	})

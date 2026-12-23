@@ -7,7 +7,7 @@ import (
 
 func TestSummaryEnvelope(t *testing.T) {
 	for _, model := range []string{"", "Example Model"} {
-		note, err := Note(model)
+		note, err := Note(model, "")
 		if err != nil {
 			t.Fatal(err)
 		}

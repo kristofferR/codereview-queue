@@ -243,8 +243,7 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		Request:  v3.Request{Target: target, Reviewer: name},
 		Observed: run.CompletedAt, Body: run.Output.Summary, URL: run.HTMLURL,
 	}
-	switch dialect.V3Check(strings.ToLower(policy.Reviewers[name].Login), run.Name, run.Output.Title,
-		run.Output.Summary, run.Status, run.Conclusion) {
+	switch checkVerdict(policy, name, run) {
 	case dialect.CheckDoneClean:
 		r.Result = "clean"
 	case dialect.CheckInProgress:
@@ -263,6 +262,18 @@ func Check(policy v3.Policy, target v3.Target, run gh.CheckRun) (v3.Review, bool
 		r.CheckStartedAt = run.StartedAt
 	}
 	return r, !r.Observed.IsZero()
+}
+
+func checkVerdict(policy v3.Policy, name string, run gh.CheckRun) dialect.CheckVerdict {
+	return dialect.V3Check(strings.ToLower(policy.Reviewers[name].Login), run.Name, run.Output.Title,
+		run.Output.Summary, run.Status, run.Conclusion)
+}
+
+// CheckReported says that a reviewer's check ended because it has findings.
+// Check leaves those to the threads and reviews that hold them.
+func CheckReported(policy v3.Policy, run gh.CheckRun) bool {
+	name := CheckOwner(policy, run)
+	return name != "" && checkVerdict(policy, name, run) == dialect.CheckDone
 }
 
 // Submitted extracts body-only findings. Inline findings come from the
@@ -286,20 +297,10 @@ func Submitted(policy v3.Policy, target v3.Target, review gh.Review) (v3.Review,
 		Observed: review.SubmittedAt, Body: review.Body, URL: review.HTMLURL,
 	}
 	meta := dialect.ReviewMeta{ID: review.ID, CommitID: review.CommitID, HTMLURL: review.HTMLURL, SubmittedAt: review.SubmittedAt}
-	var items []dialect.Finding
-	if login == dialect.CodeRabbitLogin {
-		items = dialect.ParseCodeRabbitSubmittedFindings(review.Body, meta)
-	} else if co, found := dialect.CoReviewerByName(login); found && login == co.Login && co.ReviewBodyFindings != nil {
-		items = co.ReviewBodyFindings(review.Body, meta)
-	}
-	for _, item := range items {
-		title := item.Title
-		if title == "" {
-			title = dialect.TitleOf(item.Body)
-		}
+	for _, item := range dialect.SubmittedFindings(login, review.Body, meta) {
 		hash := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", item.Path, item.Line, item.Body)))
 		r.Findings = append(r.Findings, v3.Finding{
-			ID: fmt.Sprintf("review:%d:%x", review.ID, hash[:12]), Title: title, URL: item.URL, Head: target.Head, Path: item.Path, Line: item.Line,
+			ID: fmt.Sprintf("review:%d:%x", review.ID, hash[:12]), Title: item.Title, URL: item.URL, Head: target.Head, Path: item.Path, Line: item.Line,
 		})
 	}
 	switch {

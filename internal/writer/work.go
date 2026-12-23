@@ -185,6 +185,20 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 				}
 			}
 		}
+		if e.Action == "claim" && v3.AutomatedRunner(e.Runner) && !e.Retry {
+			current, err := s.Why(e.Repo, e.PR, now)
+			if err != nil {
+				return v3.Event{}, err
+			}
+			// The journal keeps to what cannot change with a later version. What
+			// the reviewers wrote and this machine's own file count only here.
+			if c.statusWith(s, &current, nil); current.Action == "fix" && current.AutofixBlocked != "" {
+				return v3.Event{}, errors.New(current.AutofixBlocked)
+			}
+		}
+		if j := s.Jobs[e.Key()]; e.Outcome != "" && j != nil && j.Work != nil && j.Work.CancelRequested {
+			e.Outcome = "" // a person stopped it, whatever else happened
+		}
 		return v3.Event{Work: &e}, nil
 	}, func(s *v3.State) {
 		// The prompt and the publication assignment must describe the

@@ -1,0 +1,232 @@
+{
+  "now": "2026-12-23T00:25:40Z",
+  "revision": 116,
+  "pull": {
+    "key": "example/app#110",
+    "repo": "example/app",
+    "pr": 110,
+    "title": "Close idle connections",
+    "author": "alex",
+    "url": "https://github.com/example/app/pull/110",
+    "branch": "topic-110",
+    "base": "main",
+    "head": "7777777777777777777777777777777777777777",
+    "size": {
+      "additions": 330,
+      "deletions": 27,
+      "files": 3
+    },
+    "opened": "2026-12-22T21:04:00Z",
+    "turn": "agent",
+    "reason_code": "agent_fixing",
+    "reason": "crq's fixer on studio is fixing 1 finding.",
+    "since": "2026-12-23T00:24:00Z",
+    "next": {
+      "who": "agent",
+      "what": "claim_ends",
+      "at": "2026-12-23T00:27:40Z"
+    },
+    "findings": 1,
+    "problems": [
+      "findings"
+    ],
+    "agent": {
+      "machine": "studio",
+      "runner": "codex",
+      "receipt": 114,
+      "phase": "running",
+      "since": "2026-12-23T00:24:00Z",
+      "seen": "2026-12-23T00:25:40Z",
+      "until": "2026-12-23T00:27:40Z",
+      "log": true
+    },
+    "reviewers": [
+      {
+        "name": "coderabbit",
+        "title": "CodeRabbit",
+        "mode": "optional",
+        "state": "idle",
+        "findings": 0
+      },
+      {
+        "name": "codex",
+        "title": "Codex",
+        "mode": "required",
+        "state": "findings",
+        "since": "2026-12-23T00:19:00Z",
+        "findings": 1
+      }
+    ],
+    "actions": [
+      {
+        "id": "pause"
+      },
+      {
+        "id": "refresh"
+      }
+    ]
+  },
+  "body": {
+    "labels": [],
+    "merge": {
+      "state": "ready"
+    }
+  },
+  "findings": [
+    {
+      "id": "review:190",
+      "reviewer": "codex",
+      "title": "The timer is never stopped",
+      "at": "2026-12-23T00:19:00Z",
+      "path": "net/pool.go",
+      "line": 40,
+      "actions": [
+        {
+          "id": "dismiss"
+        }
+      ]
+    }
+  ],
+  "dismissed": [],
+  "checks": [
+    {
+      "name": "build",
+      "app": "github-actions",
+      "state": "pass",
+      "url": "https://github.com/example/app/actions/runs/9/job/110"
+    }
+  ],
+  "rounds": [
+    {
+      "commit": "7777777777777777777777777777777777777777",
+      "number": 2,
+      "current": true,
+      "started": "2026-12-23T00:19:00Z",
+      "reviews": [
+        {
+          "reviewer": "codex",
+          "answered": "2026-12-23T00:19:00Z",
+          "state": "findings",
+          "findings": 1,
+          "url": "https://github.com/example/app/pull/110#pullrequestreview-110"
+        }
+      ]
+    },
+    {
+      "commit": "00000000000000000000000000000000000d4ab2",
+      "number": 1,
+      "started": "2026-12-23T00:06:00Z",
+      "reviews": [
+        {
+          "reviewer": "codex",
+          "answered": "2026-12-23T00:06:00Z",
+          "state": "findings",
+          "findings": 3,
+          "url": "https://github.com/example/app/pull/110#pullrequestreview-110"
+        }
+      ]
+    }
+  ],
+  "rounds_limit": 10,
+  "rules": [
+    {
+      "id": "reviewers",
+      "scope": {},
+      "gives": [
+        "CodeRabbit is optional",
+        "Codex is required",
+        "Greptile is not asked",
+        "nobody else is asked",
+        "12 hours to answer"
+      ]
+    }
+  ],
+  "fixes": [
+    {
+      "receipt": 114,
+      "head": "7777777777777777777777777777777777777777",
+      "runner": "codex",
+      "machine": "studio",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "started": "2026-12-23T00:24:00Z",
+      "result": "running",
+      "text": "Working on 1 finding.",
+      "log": true
+    },
+    {
+      "receipt": 108,
+      "head": "00000000000000000000000000000000000d4ab2",
+      "runner": "codex",
+      "machine": "studio",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "started": "2026-12-23T00:15:00Z",
+      "ended": "2026-12-23T00:17:30Z",
+      "result": "pushed",
+      "text": "Pushed a commit for 3 findings.",
+      "commit": "7777777777777777777777777777777777777777"
+    },
+    {
+      "receipt": 103,
+      "head": "00000000000000000000000000000000000d4ab2",
+      "runner": "codex",
+      "machine": "studio",
+      "model": "gpt-6.2-luna",
+      "effort": "high",
+      "started": "2026-12-23T00:07:00Z",
+      "ended": "2026-12-23T00:09:30Z",
+      "result": "failed",
+      "text": "Its commit did not pass the checks.",
+      "outcome": "checks"
+    }
+  ],
+  "log": [
+    {
+      "seq": 114,
+      "at": "2026-12-23T00:24:00Z",
+      "kind": "claimed",
+      "text": "crq's fixer on studio started a fix"
+    },
+    {
+      "seq": 112,
+      "at": "2026-12-23T00:19:00Z",
+      "kind": "fixed",
+      "level": "ok",
+      "text": "crq's fixer on studio pushed a fix"
+    },
+    {
+      "seq": 112,
+      "at": "2026-12-23T00:19:00Z",
+      "kind": "answered",
+      "level": "warn",
+      "who": "codex",
+      "text": "Codex filed 1 finding"
+    },
+    {
+      "seq": 108,
+      "at": "2026-12-23T00:15:00Z",
+      "kind": "claimed",
+      "text": "crq's fixer on studio started a fix"
+    },
+    {
+      "seq": 106,
+      "at": "2026-12-23T00:09:30Z",
+      "kind": "claim_ended",
+      "level": "warn",
+      "text": "crq's fixer on studio stopped without a fix"
+    },
+    {
+      "seq": 103,
+      "at": "2026-12-23T00:07:00Z",
+      "kind": "claimed",
+      "text": "crq's fixer on studio started a fix"
+    },
+    {
+      "seq": 102,
+      "at": "2026-12-23T00:06:00Z",
+      "kind": "opened",
+      "text": "crq began to follow it"
+    }
+  ]
+}

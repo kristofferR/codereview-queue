@@ -18,7 +18,7 @@ import (
 // ManagedBranch applies the additional branch constraints for automatic work.
 func ManagedBranch(p v3.Pull) bool {
 	if !p.ManagedHead || p.HeadRepo != p.Repo || p.ObservationOnly || p.Draft || p.Closed || p.Behind ||
-		p.ReviewBlocked || p.SkipReason != "" || p.Merge != "ready" && p.Merge != "fix" ||
+		p.ReviewBlocked || p.SkipReason != "" || !p.MayBeFixed() ||
 		!v3.ValidRepo(p.Repo) || !fullSHA.MatchString(p.Head) || !fullSHA.MatchString(p.BaseHead) ||
 		p.DefaultBranch == "" || p.BaseBranch == "" || p.Branch == "" || p.Branch == p.DefaultBranch || p.Branch == p.BaseBranch {
 		return false
@@ -31,13 +31,20 @@ func ManagedBranch(p v3.Pull) bool {
 	return true
 }
 
+// OnGitHub stands in place of a validator's path. The owner of the machine
+// leaves it to the pull request's own checks whether a fix is right.
+const OnGitHub = "checks"
+
+// What a push must never decide by itself, so somebody has to look.
+var ErrSensitive = errors.New("sensitive files changed, retain this commit for manual review")
+
 // A path can be replaced and restored between two checks. Hash exactly
 // the stream copied to the private executable that will run.
 type Validator struct{ Path, ID string }
 
 func ValidatorID(path string) (string, error) {
-	if path == "" {
-		return "", nil
+	if path == "" || path == OnGitHub {
+		return path, nil
 	}
 	if IsValidationProfile(path) {
 		_, id, err := readProfile(path, "")
@@ -181,6 +188,7 @@ func (c Checkout) checkPublishPaths(ctx context.Context, base, head string) erro
 		"--diff-merges=first-parent", base + ".." + head, "--"}
 	for _, pattern := range []string{
 		".github/**", ".circleci/**", ".buildkite/**", ".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml",
+		"bitbucket-pipelines.yml", ".travis.yml", ".drone.yml", ".woodpecker/**", ".woodpecker.yml", "appveyor.yml",
 		".gitmodules", ".gitattributes", ".gitconfig", "CODEOWNERS", "AGENTS.md", "CLAUDE.md",
 		".crq/**", ".t3/**", ".codex/**", ".claude/**", ".env", ".env.*", ".npmrc", ".yarnrc*",
 		"*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "credentials.json", "secrets.*",
@@ -192,7 +200,7 @@ func (c Checkout) checkPublishPaths(ctx context.Context, base, head string) erro
 		return fmt.Errorf("check sensitive paths: %w", err)
 	}
 	if found != "" {
-		return errors.New("sensitive files changed, retain this commit for manual review")
+		return ErrSensitive
 	}
 	return nil
 }
@@ -203,16 +211,19 @@ func (c Checkout) checkPublishPaths(ctx context.Context, base, head string) erro
 func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
 	if !ManagedBranch(p) || p.Target != w.Target || p.BaseHead != w.BaseHead || p.Stack != w.Stack || p.Branch != w.Branch || p.BaseBranch != w.BaseBranch ||
 		w.Phase != "finished" || w.Acknowledged || w.Pushed || w.Dirty || w.CancelRequested ||
-		!v3.AutomatedRunner(w.Runner) || !fullSHA.MatchString(w.Commit) || w.Commit == w.Head || authorize == nil || validator.ID == "" || !filepath.IsAbs(validator.Path) {
+		!v3.AutomatedRunner(w.Runner) || !fullSHA.MatchString(w.Commit) || w.Commit == w.Head || authorize == nil || validator.ID == "" || !filepath.IsAbs(validator.Path) && validator.Path != OnGitHub {
 		return errors.New("publication needs an owned, finished worker commit and an absolute validator path")
 	}
-	if w.Runner == "codex" && !IsValidationProfile(validator.Path) {
+	if w.Runner == "codex" && !IsValidationProfile(validator.Path) && validator.Path != OnGitHub {
 		return errors.New("Codex publication requires an isolated validation profile")
+	}
+	if validator.Path == OnGitHub && !p.Tested() {
+		return errors.New("this pull request has no checks on GitHub that could tell whether the fix is right")
 	}
 	if err := c.VerifyResult(ctx, w); err != nil {
 		return err
 	}
-	return validateAndSend(ctx, filepath.Join(c.root, "objects.git"), remoteBranch{p.Repo, p.Branch, p.Head}, w, validator, func(ctx context.Context) (time.Time, error) {
+	return validateAndSend(ctx, c.Log, filepath.Join(c.root, "objects.git"), remoteBranch{p.Repo, p.Branch, p.Head}, w, validator, func(ctx context.Context) (time.Time, error) {
 		if err := c.VerifyResult(ctx, w); err != nil {
 			return time.Time{}, err
 		}
@@ -220,7 +231,7 @@ func (c Checkout) Publish(ctx context.Context, p v3.Pull, w v3.Work, validator V
 	})
 }
 
-func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
+func validateAndSend(ctx context.Context, log *Log, source string, dest remoteBranch, w v3.Work, validator Validator, authorize func(context.Context) (time.Time, error)) error {
 	temp, err := os.MkdirTemp("", "crq-verify-")
 	if err != nil {
 		return err
@@ -230,6 +241,7 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	if err != nil {
 		return err
 	}
+	staged.Log = log
 	if err := staged.Prepare(ctx, source, w.Commit); err != nil {
 		return err
 	}
@@ -245,9 +257,17 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	}
 	validation, stop := context.WithTimeout(ctx, 30*time.Minute)
 	defer stop()
-	if IsValidationProfile(validator.Path) {
+	switch {
+	case validator.Path == OnGitHub:
+		log.Say("The checks on GitHub decide whether it is right.")
+		// Nothing runs here. A link or a submodule could still bring in what
+		// the paths above do not show.
+		if err = checkRange(validation, staged, w, func(string) bool { return true }); err != nil {
+			err = errors.Join(ErrSensitive, err)
+		}
+	case IsValidationProfile(validator.Path):
 		err = validator.runIsolated(validation, staged, temp, w)
-	} else {
+	default:
 		err = validator.runTrusted(validation, staged, temp, w)
 	}
 	if err != nil {
@@ -255,6 +275,9 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	}
 	if err := staged.Ready(ctx, w.Commit); err != nil {
 		return fmt.Errorf("validation modified the candidate: %w", err)
+	}
+	if validator.Path != OnGitHub {
+		log.Say("It passed.")
 	}
 	// Validation itself can edit configuration. Copy objects without credentials
 	// once more, into a store used only to send this exact refspec.
@@ -296,5 +319,6 @@ func validateAndSend(ctx context.Context, source string, dest remoteBranch, w v3
 	if push.Err() != nil {
 		return errors.New("publication grant missing or expired, retaining the receipt")
 	}
+	log.Say("Pushing it to %s.", dest.branch)
 	return dest.transfer(push, send, "", w.Commit)
 }

@@ -3,7 +3,7 @@ import { Link, useParams } from "@tanstack/react-router";
 import clsx from "clsx";
 import { type ReactNode, useState } from "react";
 import { queries, write } from "../api/client";
-import type { Finding, LogItem, PullPage as Page_, Pull, Reviewer } from "../api/types";
+import type { Finding, Fix, LogItem, PullPage as Page_, Pull, Reviewer } from "../api/types";
 import { Dialog } from "../ui/Dialog";
 import {
   Area,
@@ -11,6 +11,7 @@ import {
   buttonClass,
   Count,
   Dot,
+  look,
   Mute,
   Page,
   PullLink,
@@ -21,6 +22,7 @@ import {
 import { clock, many, since, span, useNow } from "../ui/time";
 import { complain, say } from "../ui/toast";
 import { ActionButton, find, mainAction, reread } from "./actions";
+import { FixLogDialog } from "./FixLog";
 import { details, Prose } from "./prose";
 
 export function PullPage() {
@@ -90,15 +92,14 @@ export function PullPage() {
                   ? "It was closed without a merge."
                   : body.merge?.state === "fix" && body.merge.reason
                     ? `GitHub cannot merge it: ${body.merge.reason}.`
-                    : body.auto_merge
-                      ? `crq merges it by itself: ${body.auto_merge}.`
-                      : "A person merges it when everything above is done."}
+                    : whoMerges(pull, body.auto_merge)}
             </p>
             {body.stack && <Mute>It is part of a stack, so its layers are merged together.</Mute>}
           </Step>
         </ol>
 
         <div className="mt-2 grid gap-4">
+          <Fixes fixes={data.fixes ?? []} now={now} />
           <Rounds data={data} now={now} />
           <Rules rules={data.rules} />
           <Dismissed items={data.dismissed} />
@@ -122,13 +123,27 @@ export function PullPage() {
   );
 }
 
+/** Who merges it. The note says why crq has not yet, and is left out where people merge. */
+export function whoMerges({ reason_code, reason }: Pull, note?: string) {
+  if ((reason_code === "merging" || reason_code === "auto_merge") && reason) return reason;
+  if (!note) return "A person merges it when everything above is done.";
+  if (note.startsWith("not done")) return "crq merges it by itself when everything above is done.";
+  if (note.endsWith("on the next pass")) return "crq merges it by itself in a moment.";
+  return `crq has not merged it: ${note}.`;
+}
+
 function Standing({ pull, now }: { pull: Pull; now: number }) {
   return (
     <p className="text-[1.13em]">
       {pull.turn && <Dot turn={pull.turn} />}
       {pull.reason ?? (pull.merged ? "Merged." : pull.closed ? "Closed." : "")}
       {pull.agent && ` Started ${since(pull.agent.since, now)} ago.`}
-      {!pull.agent && pull.turn === "you" && pull.since && ` For ${since(pull.since, now)}.`}
+      {pull.reason_code === "round_cancelled" && pull.cancelled
+        ? ` That was ${since(pull.cancelled, now)} ago.`
+        : !pull.agent &&
+          pull.turn === "you" &&
+          pull.since &&
+          ` It has waited for ${since(pull.since, now)}.`}
       {pull.next?.at && Date.parse(pull.next.at) > now && pull.turn === "reviewer" && (
         <Mute> About {clock(pull.next.at, now)}.</Mute>
       )}
@@ -142,6 +157,9 @@ function Standing({ pull, now }: { pull: Pull; now: number }) {
           .
         </>
       )}
+      {pull.cancelled && pull.reason_code !== "round_cancelled" && (
+        <Mute> The review round of this commit was cancelled.</Mute>
+      )}
       {pull.reading && <Mute> crq is reading it again, this is what it last saw.</Mute>}
     </p>
   );
@@ -151,7 +169,12 @@ function Actions({ pull }: { pull: Pull }) {
   const main = mainAction(pull);
   const rest = (pull.actions ?? []).filter(
     (a) =>
-      a !== main && ["pause", "resume", "prioritize", "fix", "release", "merge"].includes(a.id),
+      a !== main &&
+      ["pause", "resume", "cancel", "restart", "prioritize", "fix", "release", "merge"].includes(
+        a.id,
+      ) &&
+      // A merge that cannot be done, and nothing to do instead, is only in the way.
+      !(a.id === "merge" && a.unavailable && !a.command),
   );
   const people = (pull.actions ?? []).filter(
     (a) => a !== main && ["ask", "without", "with"].includes(a.id),
@@ -329,7 +352,7 @@ function FindingRow({
   finding: Finding;
   onClose: () => void;
 }) {
-  const [square, word] = SEVERITY[f.severity ?? ""] ?? ["bg-parked", ""];
+  const [square, word] = look(SEVERITY, f.severity) ?? ["bg-parked", ""];
   const parts = details(f.title, f.text);
   const by = [f.reviewer, ...(f.also ?? []).map((a) => a.reviewer)].map((name) => who(pull, name));
   return (
@@ -528,19 +551,65 @@ function Checks({
 const More = ({
   title,
   count,
+  open,
   children,
 }: {
   title: string;
   count?: number;
+  open?: boolean;
   children: ReactNode;
 }) => (
-  <details>
+  <details open={open || undefined}>
     <summary className="font-semibold">
       {title} {count !== undefined && <Count>{count}</Count>}
     </summary>
     <div className="mt-2 pl-4">{children}</div>
   </details>
 );
+
+const RESULT: Record<string, [tone: string, words: string]> = {
+  running: ["text-reviewer", "is at it"],
+  pushed: ["text-ok", "pushed a fix"],
+  nothing: ["text-mute", "changed nothing"],
+  failed: ["text-bad", "failed"],
+  asked: ["text-nobody", "had a question"],
+  interrupted: ["text-bad", "was interrupted"],
+};
+
+/** What the fixer did here. An agent that a person started is in the log below. */
+function Fixes({ fixes, now }: { fixes: Fix[]; now: number }) {
+  const [reading, setReading] = useState<Fix>();
+  if (!fixes.length) return null;
+  return (
+    <More title="Automatic fixes" count={fixes.length} open={fixes[0].result === "running"}>
+      <ul className="grid gap-2.5">
+        {fixes.map((fix) => {
+          const [tone, words] = look(RESULT, fix.result) ?? ["text-mute", fix.result];
+          return (
+            <li key={fix.receipt} className="flex flex-wrap items-baseline justify-between gap-x-3">
+              <div>
+                <span>{fix.model || fix.runner}</span> <span className={tone}>{words}</span>{" "}
+                <Mute>
+                  {since(fix.started, now)} ago
+                  {fix.ended && `, after ${span(Date.parse(fix.ended) - Date.parse(fix.started))}`}
+                  {fix.effort && `, ${fix.effort} effort`}
+                  {fix.thread && ", in a T3 thread"}
+                </Mute>
+                {fix.text && <p>{fix.text}</p>}
+              </div>
+              {fix.log && (
+                <Button look="quiet" onClick={() => setReading(fix)}>
+                  {fix.result === "running" ? "Follow it" : "Read its log"}
+                </Button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {reading && <FixLogDialog receipt={reading.receipt} onClose={() => setReading(undefined)} />}
+    </More>
+  );
+}
 
 function Rounds({ data, now }: { data: Page_; now: number }) {
   if (!data.rounds.length) return null;
@@ -561,6 +630,7 @@ function Rounds({ data, now }: { data: Page_; now: number }) {
               <Mute>
                 {round.current ? "the current commit" : ""}
                 {round.started && `${round.current ? ", " : ""}${since(round.started, now)} ago`}
+                {round.cancelled && `, cancelled ${since(round.cancelled, now)} ago`}
               </Mute>
             </p>
             <ul>

@@ -176,11 +176,11 @@ func (v agentView) plan(local agentCheckout) agentReport {
 		r.Action = "done"
 	case v.Action == "fix" || v.Action == "done":
 		switch {
-		case len(r.Pending) != 0:
+		case len(r.Pending) != 0 && v.CancelledAt.IsZero():
 			r.Action, r.Reason = v.pendingAction()
 		case v.Pull.Merge == "blocked" || v.Pull.ReviewBlocked || v.Pull.Behind:
 			r.Action, r.Reason = "blocked", "resolve the merge blocker before pushing"
-		case v.Pull.Merge != "ready" && v.Pull.Merge != "fix":
+		case !v.Pull.MayBeFixed():
 			r.Action, r.Reason = "hold", "wait for GitHub to confirm merge readiness"
 		case local.dirty:
 			r.Action, r.Reason = "fix", "verify and commit the local changes, then rerun next before pushing"

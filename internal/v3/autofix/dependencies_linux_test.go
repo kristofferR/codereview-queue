@@ -339,7 +339,7 @@ test "$NODE_OPTIONS" = --disable-wasm-trap-handler`)
 		t.Fatal(err)
 	}
 	for _, argv := range p.commands {
-		if err := p.run(t.Context(), tree, argv); err != nil {
+		if err := p.run(t.Context(), nil, tree, argv); err != nil {
 			t.Fatal(argv[0], err)
 		}
 	}

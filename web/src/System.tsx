@@ -1,8 +1,23 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { queries } from "./api/client";
+import { FixLogDialog } from "./pull/FixLog";
 import { setTheme, type Theme, useTheme } from "./theme";
-import { Command, Count, Lamp, Mute, Page, Panel, PullLink, Ref, Select, Title } from "./ui/parts";
+import {
+  Button,
+  Command,
+  Count,
+  Lamp,
+  look,
+  Mute,
+  Page,
+  Panel,
+  PullLink,
+  Ref,
+  Select,
+  split,
+  Title,
+} from "./ui/parts";
 import { clock, duration, many, since, useNow } from "./ui/time";
 
 const LAMPS = { ok: "ready", warn: "limited", bad: "out" } as const;
@@ -10,6 +25,7 @@ const megabytes = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
 
 export function System() {
   const { data } = useSuspenseQuery(queries.system());
+  const [reading, setReading] = useState<number>();
   const now = useNow();
   const { github, journal, fixer } = data;
   const hour = github.allowances.reduce(
@@ -105,7 +121,7 @@ export function System() {
                 m.here || (m.seen && now - Date.parse(m.seen) < 86_400_000) ? "ready" : "unused"
               }
             >
-              {m.roles.map((role) => ROLES[role] ?? role).join(", ")}
+              {m.roles.map((role) => look(ROLES, role) ?? role).join(", ")}
               {m.version && `, crq ${m.version}`}
               {!m.here && m.seen && `, last seen ${since(m.seen, now)} ago`}
             </Row>
@@ -119,6 +135,12 @@ export function System() {
             ? `The fixer is running for ${many(fixer.repositories.length, "repository", "repositories")}.`
             : "No fixer is running. Agents that you start yourself work without one."}
         </p>
+        {fixer.problems?.map((p) => (
+          <p key={`${p.repo}${p.text}`} className="mb-2.5">
+            {p.repo && <b className="font-semibold">{split(p.repo).name}: </b>}
+            <span className="text-bad">{p.text}</span>
+          </p>
+        ))}
         {data.sessions.length > 0 && (
           <Rows>
             {data.sessions.map((s) => (
@@ -133,6 +155,11 @@ export function System() {
                 {s.runner} is {s.phase}
                 {s.machine && ` on ${s.machine}`}, started {since(s.since, now)} ago
                 {s.thread && ", in a T3 thread"}
+                {s.log && (
+                  <Button look="quiet" className="ml-2" onClick={() => setReading(s.receipt)}>
+                    Follow it
+                  </Button>
+                )}
               </Row>
             ))}
           </Rows>
@@ -164,6 +191,9 @@ export function System() {
           </Row>
         </Rows>
       </Part>
+      {reading !== undefined && (
+        <FixLogDialog receipt={reading} onClose={() => setReading(undefined)} />
+      )}
     </Page>
   );
 }

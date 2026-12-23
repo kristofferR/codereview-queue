@@ -8,10 +8,11 @@ import (
 
 // RoundRecord is what happened on one commit, for a person to read.
 type RoundRecord struct {
-	Head    string
-	Came    time.Time // when crq first saw the commit, zero if nobody wrote that down
-	Started time.Time
-	Reviews []ReviewRecord
+	Head      string
+	Came      time.Time // when crq first saw the commit, zero if nobody wrote that down
+	Started   time.Time
+	Cancelled time.Time // zero unless somebody cancelled it
+	Reviews   []ReviewRecord
 }
 
 type ReviewRecord struct {
@@ -41,7 +42,7 @@ func (s *State) Rounds(key string) []RoundRecord {
 	out := make([]RoundRecord, 0, len(heads))
 	for _, head := range heads {
 		r := j.Rounds[head]
-		round := RoundRecord{Head: head, Came: r.came, Started: r.Started}
+		round := RoundRecord{Head: head, Came: r.came, Started: r.Started, Cancelled: r.cancelled}
 		target := j.Pull.Target
 		target.Head = head
 		for name, a := range r.attempts {

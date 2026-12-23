@@ -22,7 +22,7 @@
   "repositories": [
     {
       "repo": "example/app",
-      "open": 10,
+      "open": 11,
       "waiting": 3,
       "own": {
         "options": {}
@@ -49,13 +49,25 @@
           "keep_requests": false,
           "commands": true,
           "auto_report": false,
-          "auto_cleanup": false
+          "auto_cleanup": false,
+          "fix_model": "",
+          "fix_effort": "",
+          "fix_attempts": 5,
+          "fix_from": "minor"
         }
       },
       "other_rules": [
         "large"
       ],
-      "suggestions": []
+      "suggestions": [],
+      "fixer": {
+        "models": [
+          "gpt-6.2-sol",
+          "gpt-6.2-luna"
+        ],
+        "model": "gpt-6.2-luna",
+        "effort": "medium"
+      }
     },
     {
       "repo": "example/site",
@@ -94,7 +106,11 @@
           "keep_requests": false,
           "commands": true,
           "auto_report": false,
-          "auto_cleanup": false
+          "auto_cleanup": false,
+          "fix_model": "",
+          "fix_effort": "",
+          "fix_attempts": 5,
+          "fix_from": "minor"
         }
       },
       "other_rules": [
@@ -149,7 +165,7 @@
         "nobody else is asked",
         "12 hours to answer"
       ],
-      "open": 11,
+      "open": 12,
       "list": true
     },
     {

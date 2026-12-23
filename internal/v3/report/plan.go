@@ -25,6 +25,8 @@ type Snapshot struct {
 	Verified bool `json:"-"`
 	// Auto plans what the writer publishes without asking anybody.
 	Auto bool `json:"-"`
+	// Behalf is the person named in the note above a model's text, or empty.
+	Behalf string `json:"-"`
 }
 
 type Comment struct {
@@ -134,7 +136,7 @@ func Plan(s *v3.State, live Snapshot, now time.Time) (Proposal, error) {
 		}
 	}
 	body := render(s, d, live, archived, fold)
-	p := Proposal{Target: live.Target, Action: Create, Body: body, View: BodyDigest(preview(s, d)), RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
+	p := Proposal{Target: live.Target, Action: Create, Body: body, View: BodyDigest(preview(s, d, live.Behalf)), RetryChecks: d.RetryChecks, RestackOnto: d.RestackOnto}
 	if owned.ID != 0 {
 		p.Action, p.SummaryID = Update, owned.ID
 	}

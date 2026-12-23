@@ -160,9 +160,7 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 		}
 		d = s.evaluate(j, now, s.occupied(now))
 		d.Work = w
-		if s.busyCommand(p.Target) && !p.Closed && j.Hold == "" {
-			d.Action, d.Reason = "wait", "reconciling a reserved GitHub command"
-		}
+		s.awaitCommand(j, &d)
 	}
 	if d.Action == "advance" {
 		if _, err := s.reviewActivity(j, d, p.Target, true); err != nil {
@@ -199,6 +197,7 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 // still decides whether the result can be published. Unattended work waits.
 func (s *State) reviewActivity(j *Job, d Decision, target Target, interactive bool) (bool, error) {
 	required := false
+	cancelled := interactive && j.Rounds[target.Head].isCancelled()
 	for _, r := range d.Reviewers {
 		if r.Status == "skipped" {
 			required = true // selected by policy, waived for this round only
@@ -208,6 +207,9 @@ func (s *State) reviewActivity(j *Job, d Decision, target Target, interactive bo
 			continue
 		}
 		required = true
+		if cancelled {
+			continue // nobody waits for it, not even to know whether it was asked
+		}
 		if s.legacy && !r.InFlight && r.Status != "running" && r.Status != "requested" {
 			continue // old fix grants could outlive a deadline-masked review
 		}

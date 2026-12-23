@@ -925,6 +925,21 @@ func TestRenameKeepsTheRecordInUse(t *testing.T) {
 	}
 }
 
+func TestRenameKeepsACancelledRound(t *testing.T) {
+	j, p := nativeJournal(t)
+	now := p
+	now.Repo, now.HeadRepo = "o/new", "o/new"
+	j.record(Event{Repo: &RepoRecord{Repo: "o/new"}}, Event{Pull: &now, Snapshot: true}, cancelOf(p))
+	sent := j.ask(now, "codex")
+	j.record(Event{Pull: &now, Snapshot: true, Reviews: []Review{{Request: Request{now.Target, "codex"}, Result: "clean", Observed: sent.Add(500 * time.Millisecond)}}},
+		Event{Rename: &Rename{From: "o/r", To: "o/new"}})
+	for _, s := range j.both() {
+		if s.Jobs[now.Key()].Rounds[now.Head].cancelled.IsZero() {
+			t.Fatal("goes on with a round somebody cancelled")
+		}
+	}
+}
+
 // Reviews that are over do not make a record one that somebody relies on.
 func TestRenameAfterReviewsUnderBothNames(t *testing.T) {
 	j, p := nativeJournal(t)

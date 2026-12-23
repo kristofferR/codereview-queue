@@ -10,6 +10,11 @@ const answer = (name: string) =>
   readFileSync(`../internal/writer/testdata/dashboard/${name}.json`, "utf8");
 
 beforeEach(() => {
+  // jsdom has no dialogs.
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = () => {};
   vi.stubGlobal(
     "EventSource",
     class {
@@ -21,7 +26,7 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", { getItem: () => null });
   vi.stubGlobal("scrollTo", () => {});
   vi.stubGlobal("fetch", async (path: string) => {
-    const name = path.split(/[/?]/)[2];
+    const name = path.endsWith("/110") ? "pr-fixes" : path.split(/[/?]/)[2];
     return new Response(answer(name), { headers: { "Content-Type": "application/json" } });
   });
 });
@@ -34,7 +39,9 @@ afterEach(() => {
 it.each([
   ["/", "Needs a fix, nobody is on it"],
   ["/pr/example/app/104", "Retry forever when the server is gone"],
+  ["/pr/example/app/110", "Its commit did not pass the checks."],
   ["/repos", "Never reviewed"],
+  ["/repos?repo=example%2Fapp", "It is set to 12 tries"],
   ["/reviewers", "Usual answer"],
   ["/activity", "What crq did, the newest first."],
   ["/system", "Is everything in place"],

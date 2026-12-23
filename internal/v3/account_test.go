@@ -9,7 +9,7 @@ import (
 )
 
 // A transferred repository with Codex and Greptile as co-reviewers and the
-// metered primary turned off, like SelfHQ.
+// metered primary turned off.
 func accountFixture(codex, greptile Selection) (Import, Pull) {
 	m, p := dispatchFixture()
 	m.Policy.Reviewers["codex"] = Reviewer{Login: "codex[bot]", Command: "@codex review"}
@@ -260,7 +260,7 @@ func back(at time.Time) Event {
 	return Event{Outage: &Outage{Reviewer: "greptile", Owner: "o", Back: at}}
 }
 
-// The SelfHQ pull requests that stayed stuck: a request the reviewer could
+// A pull request that stays stuck: a request the reviewer could
 // not serve, a round that ran out in the meantime, and an account that works
 // again. The writer never journaled the outage itself.
 func TestReturnedAccountIsAskedAgain(t *testing.T) {

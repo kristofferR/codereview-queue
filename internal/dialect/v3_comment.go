@@ -9,7 +9,7 @@ type CommentReview struct {
 	Head      string
 	Result    string    // clean, findings, unavailable, or empty without a verdict
 	Completed time.Time // the run's own date, rounded down to the minute, or zero
-	Findings  []Finding // only Title, Path and Line are set
+	Findings  []Finding // only Title, Path and Line are set, and Severity if the comment names it
 	// Complete says that Findings covers everything the comment calls open.
 	// Only then does a missing finding mean that the bot closed it.
 	Complete bool

@@ -34,7 +34,7 @@ func Parse(body string) (name, reviewer string, ok bool) {
 	}
 	args := words[2:]
 	switch name = strings.ToLower(words[1]); name {
-	case v3.CommandReview, v3.CommandExplain, v3.CommandResume:
+	case v3.CommandReview, v3.CommandExplain, v3.CommandResume, v3.CommandCancel:
 		if len(args) == 0 {
 			return name, "", true
 		}
@@ -51,7 +51,7 @@ func Parse(body string) (name, reviewer string, ok bool) {
 	return "", "", true
 }
 
-const syntax = "Use `/crq review`, `/crq re-review [reviewer]`, `/crq explain`, `/crq stop [reason]` or `/crq resume` as the first line of a new comment."
+const syntax = "Use `/crq review`, `/crq re-review [reviewer]`, `/crq explain`, `/crq cancel`, `/crq stop [reason]` or `/crq resume` as the first line of a new comment."
 
 var refusals = map[string]string{
 	v3.RefusedEdited:          "crq does not run edited comments. Post the command as a new comment.",
@@ -71,6 +71,9 @@ var refusals = map[string]string{
 	v3.RefusedNoAnswer:        "There is no review of this commit to repeat yet. `/crq review` asks for one.",
 	v3.RefusedCannotAsk:       "crq cannot ask for this review again, because that reviewer only starts by itself. Push a new commit, or name another reviewer.",
 	v3.RefusedMerging:         "This commit is already being merged, and crq cannot stop that any more.",
+	v3.RefusedNoRound:         "No review of this commit is under way or due, so there is nothing to cancel.",
+	v3.RefusedCancelled:       "The review round of this commit was cancelled. `/crq review` starts it again.",
+	v3.RefusedNewerCommit:     "crq first saw the current commit after this comment was written. Post `/crq cancel` again to cancel the review round of this one.",
 }
 
 // Refusal words the reply to a command that did not run. It is empty for

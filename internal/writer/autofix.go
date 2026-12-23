@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"path/filepath"
 	"time"
 
@@ -23,6 +24,7 @@ type coordinator struct {
 	owner     v3.Work
 	automatic bool
 	coverage  autofix.Coverage
+	checked   bool // the checks on GitHub decide, so a grant needs some
 }
 
 func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, out io.Writer) error {
@@ -102,7 +104,9 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 		}
 		defer lock.Close()
 		target := v3.Target{Repo: repo, PR: pr, Head: *head}
-		d, err = c.send(ctx, v3.WorkEvent{Target: target, Host: host, Action: "claim", Runner: f.Runner(), Retry: *retry})
+		e := claim(target, host, f.Runner(), m)
+		e.Retry = *retry
+		d, err = c.send(ctx, e)
 		if err != nil {
 			return err
 		}
@@ -115,12 +119,10 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 			}, m, string(instructions))
 		}
 	} else {
-		_, path, _, _ := command("why", args[:2], nil)
-		var b bytes.Buffer
-		if err := request(ctx, c.socket, "GET", path, nil, &b); err != nil {
+		if d, err = c.read(ctx, "why", args[0], args[1]); err != nil {
 			return err
 		}
-		if json.Unmarshal(b.Bytes(), &d) != nil || d.Work == nil || !v3.AutomatedRunner(d.Work.Runner) || d.Work.Receipt != receipt || d.Work.Host != host {
+		if d.Work == nil || !v3.AutomatedRunner(d.Work.Runner) || d.Work.Receipt != receipt || d.Work.Host != host {
 			return errors.New("use the recorded worker receipt on the owning host")
 		}
 		// Cleanup and already-finished resumes can return this inspection
@@ -171,6 +173,73 @@ func fixCommand(ctx context.Context, dir string, args []string, in io.Reader, ou
 	}{d, c.checkout.Path})
 }
 
+// read is what crq knows, or with "refresh" what GitHub says from now on.
+func (c coordinator) read(ctx context.Context, name, repo, pr string) (v3.Decision, error) {
+	method, path, _, err := command(name, []string{repo, pr}, nil)
+	if err != nil {
+		return v3.Decision{}, err
+	}
+	var b bytes.Buffer
+	var d v3.Decision
+	if err := request(ctx, c.socket, method, path, nil, &b); err != nil {
+		return d, err
+	}
+	return d, json.Unmarshal(b.Bytes(), &d)
+}
+
+// ended is why a fix is over, with what the journal keeps of that.
+type ended struct {
+	outcome string
+	error
+}
+
+func (e ended) Unwrap() error { return e.error }
+
+// outcomeOf is empty for an error after which the fix may still go on.
+func outcomeOf(err error) string {
+	var e ended
+	switch {
+	case errors.As(err, &e):
+		return e.outcome
+	case errors.Is(err, autofix.ErrNoEdits):
+		return v3.OutcomeNothing
+	case errors.Is(err, autofix.ErrUnusable):
+		return v3.OutcomeUnusable
+	case errors.Is(err, autofix.ErrSensitive):
+		return v3.OutcomeKept
+	}
+	return ""
+}
+
+// serverAway reports that crq serve did not answer, as while it is restarted.
+func serverAway(err error) bool {
+	var op net.Error
+	return errors.As(err, &op) || errors.Is(err, errRestart) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// neverSent reports a message that crq serve cannot have received, so sending it
+// again cannot do anything twice.
+func neverSent(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial" || errors.Is(err, errRestart)
+}
+
+// deliver waits for a server that is away for a moment.
+func (c coordinator) deliver(ctx context.Context, body []byte, out io.Writer) error {
+	last := time.Now().Add(v3.WorkLease / 2)
+	for wait := 100 * time.Millisecond; ; wait = min(2*wait, 2*time.Second) {
+		err := request(ctx, c.socket, "POST", "/api/work", body, out)
+		if err == nil || !c.automatic || !neverSent(err) || time.Now().After(last) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, error) {
 	if e.Action != "claim" {
 		e.Target, e.Host, e.Receipt = c.owner.Target, c.owner.Host, c.owner.Receipt
@@ -180,12 +249,13 @@ func (c coordinator) send(ctx context.Context, e v3.WorkEvent) (v3.Decision, err
 		req.Action = "auto_" + e.Action
 		req.Coverage = c.coverage
 	}
+	req.NeedsChecks = c.checked && e.Action == "begin_publish"
 	body, err := json.Marshal(req)
 	if err != nil {
 		return v3.Decision{}, err
 	}
 	var buf bytes.Buffer
-	if err := request(ctx, c.socket, "POST", "/api/work", body, &buf); err != nil {
+	if err := c.deliver(ctx, body, &buf); err != nil {
 		return v3.Decision{}, err
 	}
 	var d v3.Decision
@@ -201,7 +271,7 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	if c.owner.Runner == "codex" {
 		lock, err := lockFixer(c.localLock())
 		if err != nil {
-			return v3.Decision{}, err
+			return v3.Decision{}, ended{v3.OutcomeSetup, err}
 		}
 		defer lock.Close()
 	}
@@ -235,12 +305,14 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	if err != nil {
 		stop()
 		<-done
-		_, recordErr := c.send(ctx, v3.WorkEvent{Action: "failed"})
-		return v3.Decision{}, errors.Join(err, recordErr)
+		return v3.Decision{}, ended{v3.OutcomeSetup, errors.Join(err, c.failed(ctx, autofix.Result{}))}
 	}
 	d, err := c.send(preparing, v3.WorkEvent{Action: "start", ProjectID: project})
 	stop()
 	<-done
+	if err != nil && !serverAway(err) { // it was refused, so nothing runs
+		return v3.Decision{}, ended{v3.OutcomeOutdated, err}
+	}
 	if err != nil {
 		return v3.Decision{}, err
 	}
@@ -249,6 +321,7 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 	if c.automatic && !sameFix(d, c.owner) {
 		return v3.Decision{}, errors.New("automatic launch no longer authorized")
 	}
+	c.logTask(d)
 	if c.owner.Runner == "codex" {
 		return c.runCodex(ctx, d, m, prompt)
 	}
@@ -257,6 +330,16 @@ func (c coordinator) launch(ctx context.Context, prepare func(context.Context) e
 		return v3.Decision{}, err
 	}
 	return c.send(ctx, v3.WorkEvent{Action: "bind", ThreadID: id})
+}
+
+// failed says so for somebody who started a fix by hand. A fixer settles its own
+// once it has looked whether a person stopped it.
+func (c coordinator) failed(ctx context.Context, left autofix.Result) error {
+	if c.automatic {
+		return nil
+	}
+	_, err := c.send(ctx, v3.WorkEvent{Action: "failed", Commit: left.Commit, Dirty: &left.Dirty})
+	return err
 }
 
 func (c coordinator) follow(ctx context.Context, d v3.Decision) (v3.Decision, error) {

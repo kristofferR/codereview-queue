@@ -67,6 +67,13 @@ func codeFile(name string) bool {
 	return false
 }
 
+var (
+	// ErrUnusable marks an answer of the model that cannot become a commit.
+	ErrUnusable = errors.New("the model's answer cannot be used")
+	// ErrNoEdits is its way to say that it is unsure, or that nothing is wrong.
+	ErrNoEdits = errors.New("the model proposed no change")
+)
+
 const maxSource = 2 << 20
 const maxPrompt = 256 << 10
 const maxEdits = 64 << 10
@@ -210,20 +217,50 @@ func (c Checkout) Propose(ctx context.Context, d v3.Decision, m Model, notes str
 	if _, _, err := CommitAuthor(); err != nil {
 		return Proposal{}, err
 	}
+	for _, f := range p.files {
+		c.Log.Say("It gets %s, %d lines from line %d.", f.Path, strings.Count(f.Text, "\n"), f.StartLine)
+	}
 	data, err := codexResponse(ctx, m, prompt, editSchema, d.Work.LeaseUntil)
 	if err != nil {
 		return Proposal{}, err
 	}
 	if err := p.decode(data); err != nil {
-		return Proposal{}, err
+		c.Log.Say("It answered:")
+		c.Log.Show(string(data))
+		return Proposal{}, errors.Join(ErrUnusable, err)
 	}
+	c.Log.Say("It proposes:")
+	c.Log.Show(p.String())
 	return p, nil
+}
+
+// String is the proposal for a person.
+func (p Proposal) String() string {
+	var out strings.Builder
+	for _, e := range p.edits {
+		name := e.File
+		for _, f := range p.files {
+			if f.ID == e.File {
+				name = f.Path
+			}
+		}
+		fmt.Fprintln(&out, name)
+		for _, part := range []struct{ sign, text string }{{"- ", e.Before}, {"+ ", e.After}} {
+			for line := range strings.Lines(part.text) {
+				fmt.Fprintln(&out, part.sign+strings.TrimSuffix(line, "\n"))
+			}
+		}
+	}
+	return out.String()
 }
 
 func (p *Proposal) decode(data []byte) error {
 	var edits []json.RawMessage
-	if len(data) > maxEdits || !utf8.Valid(data) || strictFields(data, map[string]any{"edits": &edits}) != nil || len(edits) == 0 || len(edits) > 32 {
+	if len(data) > maxEdits || !utf8.Valid(data) || strictFields(data, map[string]any{"edits": &edits}) != nil || edits == nil || len(edits) > 32 {
 		return errors.New("expected 1 to 32 bounded exact replacements, retaining receipt for inspection")
+	}
+	if len(edits) == 0 {
+		return ErrNoEdits
 	}
 	parsed := make([]replacement, len(edits))
 	for i, raw := range edits {
@@ -287,7 +324,7 @@ func (c Checkout) ApplyProposal(ctx context.Context, w v3.Work, p Proposal) erro
 	}
 	changes, err := p.changes()
 	if err != nil {
-		return err
+		return errors.Join(ErrUnusable, err)
 	}
 	if err = c.Ready(ctx, w.Head); err != nil {
 		return err
@@ -337,7 +374,7 @@ func (c Checkout) ApplyProposal(ctx context.Context, w v3.Work, p Proposal) erro
 		return err
 	}
 	if _, err = c.git(ctx, "diff", "--cached", "--check"); err != nil {
-		return errors.New("proposed patch failed git diff --check")
+		return errors.Join(ErrUnusable, errors.New("proposed patch failed git diff --check"))
 	}
 	_, err = c.git(ctx, "-c", "user.name="+author, "-c", "user.email="+email, "commit", "-q", "-m", fmt.Sprintf("fix: address review findings in PR #%d", p.target.PR))
 	return err

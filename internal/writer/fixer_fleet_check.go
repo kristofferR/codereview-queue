@@ -49,7 +49,7 @@ type fixerHostReport struct {
 // Host checks deliberately have no ready flag or queue counts. There may
 // be no writer, journal or transfer yet.
 func (fleet *fixerFleet) checkHost(ctx context.Context, out io.Writer) error {
-	status := fixerHostReport{true, fleet.repos[0].host, fleet.concurrency, fleet.hostChecks(ctx)}
+	status := fixerHostReport{true, fleet.host, fleet.concurrency, fleet.hostChecks(ctx)}
 	for _, repo := range status.Repos {
 		if len(repo.Problems) != 0 {
 			status.Passed = false
@@ -66,8 +66,8 @@ func (fleet *fixerFleet) checkHost(ctx context.Context, out io.Writer) error {
 
 func (fleet *fixerFleet) hostChecks(ctx context.Context) []fixerHostRepo {
 	probe := sync.OnceValue(func() error { return autofix.CheckCodex(ctx) })
-	entries := make([]fixerHostRepo, len(fleet.repos))
-	for i, f := range fleet.repos {
+	entries := make([]fixerHostRepo, len(fleet.repos)+len(fleet.wide))
+	for i, f := range fleet.entries() {
 		entry := fixerHostRepo{
 			Repo: f.repo, PRs: slices.Sorted(maps.Keys(f.prs)), Runner: f.Runner(), Publish: f.validator != "",
 			Propagate: f.propagate,
@@ -91,15 +91,15 @@ func (fleet *fixerFleet) hostChecks(ctx context.Context) []fixerHostRepo {
 }
 
 func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
-	first := fleet.repos[0]
-	if _, err := autofix.Local(first.dir, 1); err != nil {
+	if _, err := autofix.Local(fleet.dir, 1); err != nil {
 		return err
 	}
 	view, err := fleet.overview(ctx)
 	if err != nil {
 		return fmt.Errorf("read fixer overview: %w", err)
 	}
-	status := fixerReadiness{Ready: true, Host: first.host, Concurrency: fleet.concurrency}
+	fleet.repos = append(fleet.repos, fleet.covered(view)...)
+	status := fixerReadiness{Ready: true, Host: fleet.host, Concurrency: fleet.concurrency}
 	host := fleet.hostChecks(ctx)
 	for i, q := range fleet.candidates(view, nil) {
 		f := fleet.repos[i]
@@ -127,8 +127,13 @@ func (fleet *fixerFleet) check(ctx context.Context, out io.Writer) error {
 			}
 			entry.Problems = append(entry.Problems, reason)
 		}
-		status.Ready = status.Ready && len(entry.Problems) == 0
 		status.Repos = append(status.Repos, entry)
+	}
+	for _, wide := range host[len(fleet.repos):] {
+		status.Repos = append(status.Repos, fixerRepoReadiness{fixerHostRepo: wide})
+	}
+	for _, repo := range status.Repos {
+		status.Ready = status.Ready && len(repo.Problems) == 0
 	}
 	if err := printJSON(out, status); err != nil {
 		return err

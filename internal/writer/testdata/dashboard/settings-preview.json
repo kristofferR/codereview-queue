@@ -3,7 +3,7 @@
     "example/app",
     "example/site"
   ],
-  "pulls": 11,
+  "pulls": 12,
   "asked": [
     {
       "reviewer": "cubic",
@@ -13,6 +13,6 @@
   ],
   "stop_waiting": 0,
   "start_waiting": 1,
-  "deadlines": 1,
-  "text": "2 repositories change. Cubic will be asked about 5 open pull requests. 1 pull request starts waiting for a reviewer. The deadline changes for 1 open pull request."
+  "deadlines": 2,
+  "text": "2 repositories change. Cubic will be asked about 5 open pull requests. 1 pull request starts waiting for a reviewer. The deadline changes for 2 open pull requests."
 }

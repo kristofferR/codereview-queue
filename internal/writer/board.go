@@ -48,6 +48,7 @@ type pullRow struct {
 	Next      *nextStep       `json:"next,omitempty"`
 	Priority  bool            `json:"priority,omitempty"`
 	Hold      *holdRow        `json:"hold,omitempty"`
+	Cancelled time.Time       `json:"cancelled,omitzero"` // the round of this commit
 	Findings  int             `json:"findings"`
 	Problems  []string        `json:"problems"`
 	Agent     *agentClaim     `json:"agent,omitempty"`
@@ -76,6 +77,7 @@ type agentClaim struct {
 	Seen    time.Time `json:"seen"`
 	Until   time.Time `json:"until,omitzero"`
 	Thread  string    `json:"thread,omitempty"`
+	Log     bool      `json:"log,omitempty"` // see serveLog
 }
 
 type agentRow struct {
@@ -150,10 +152,13 @@ type board struct {
 
 	host      string
 	fixerRuns func(repo string) bool
+	allowed   *fixerStatus
+	fleetRuns bool // the fixer that allowed is about
 }
 
 func (c *control) board(s *v3.State, now time.Time) *board {
-	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns}
+	b := &board{s: s, now: now, paces: map[string]v3.Pace{}, refused: c.refusals(), host: c.host, fixerRuns: c.fixerRuns, allowed: c.fixerStatus()}
+	b.fleetRuns = b.allowed.runs(c.dir)
 	for _, d := range s.Decisions(now) {
 		if !d.Pull.Closed {
 			c.explainWith(s, &d, now, b.refused)
@@ -224,6 +229,7 @@ func (b *board) row(d v3.Decision) pullRow {
 		Turn: d.Whose, Reading: j.Unverified, Priority: d.Priority != 0, Findings: len(d.Findings), Problems: problems(d), Agent: claimOf(d.Work),
 		Reviewers: []reviewerState{},
 	}
+	row.Cancelled = d.CancelledAt
 	if j.Hold != "" {
 		row.Hold = &holdRow{Reason: j.Hold, Since: j.HeldAt()}
 	}
@@ -323,6 +329,8 @@ func (b *board) state(d v3.Decision, r v3.ReviewerStatus) reviewerState {
 		}
 	case "waiting":
 		out.State = "queued"
+	case "cancelled":
+		out.State = "idle"
 	default: // observing: crq cannot ask it, or has to look first
 		if out.State = "idle"; r.Mode == "required" {
 			out.State = "awaited"
@@ -496,7 +504,14 @@ type pullPage struct {
 	Rounds      []roundRow     `json:"rounds"`
 	RoundsLimit int            `json:"rounds_limit,omitempty"`
 	Rules       []ruleRow      `json:"rules"`
+	Fixes       []fixRow       `json:"fixes"`
 	Log         []activityItem `json:"log"`
+}
+
+// fixRow is one unattended fix.
+type fixRow struct {
+	v3.Fix
+	Log bool `json:"log,omitempty"`
 }
 
 type findingRow struct {
@@ -537,11 +552,12 @@ type checkRow struct {
 }
 
 type roundRow struct {
-	Commit  string      `json:"commit"`
-	Number  int         `json:"number"`
-	Current bool        `json:"current,omitempty"`
-	Started time.Time   `json:"started,omitzero"`
-	Reviews []reviewRow `json:"reviews"`
+	Commit    string      `json:"commit"`
+	Number    int         `json:"number"`
+	Current   bool        `json:"current,omitempty"`
+	Started   time.Time   `json:"started,omitzero"`
+	Cancelled time.Time   `json:"cancelled,omitzero"`
+	Reviews   []reviewRow `json:"reviews"`
 }
 
 type reviewRow struct {
@@ -586,7 +602,13 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 	note, _ := s.MergeNote(key, now)
 	page := &pullPage{Now: now, Revision: s.Seq, Pull: b.row(d), Findings: []findingRow{}, RoundsLimit: d.MaxReviewRounds,
 		Body:      pullBody{Labels: append([]string{}, p.Labels...), Stack: p.Stack, Merge: mergeState{p.Merge, p.Reason}, AutoMerge: note},
-		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}}
+		Dismissed: []dismissal{}, Checks: []checkRow{}, Rounds: []roundRow{}, Rules: []ruleRow{}, Fixes: []fixRow{}}
+	for _, f := range j.Fixes() {
+		page.Fixes = append(page.Fixes, fixRow{f, c.hasLog(f.Receipt)})
+	}
+	if a := page.Pull.Agent; a != nil {
+		a.Log = c.hasLog(a.Receipt)
+	}
 	for _, f := range report.Findings(d, j, s.Policy) {
 		page.Findings = append(page.Findings, findingRow{f, findingActions(d, f)})
 	}
@@ -601,7 +623,7 @@ func (c *control) pullPage(s *v3.State, key string, now time.Time) (*pullPage, e
 	}
 	rounds := s.Rounds(key)
 	for i, r := range rounds {
-		row := roundRow{Commit: r.Head, Number: len(rounds) - i, Current: r.Head == p.Head, Started: r.Started, Reviews: []reviewRow{}}
+		row := roundRow{Commit: r.Head, Number: len(rounds) - i, Current: r.Head == p.Head, Started: r.Started, Cancelled: r.Cancelled, Reviews: []reviewRow{}}
 		for _, v := range r.Reviews {
 			row.Reviews = append(row.Reviews, reviewRow{v.Reviewer, v.Asked, v.Began, v.Answered, verdicts[v.Result], v.Findings, report.Source(p.Target, v.URL)})
 		}

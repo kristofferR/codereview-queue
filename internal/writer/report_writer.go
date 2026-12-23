@@ -69,7 +69,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 			return
 		}
 		p.previous = s.LastReport(target.Key())
-		p.live.SummaryID, p.live.Auto = s.ReportSummaryID(target.Key()), auto
+		p.live.SummaryID, p.live.Auto, p.live.Behalf = s.ReportSummaryID(target.Key()), auto, c.reportPace.behalf
 		p.proposal, err = report.Plan(s, p.live, time.Now().UTC())
 	})
 	if err != nil {

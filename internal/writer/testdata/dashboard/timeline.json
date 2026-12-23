@@ -66,6 +66,14 @@
           "state": "clean"
         },
         {
+          "key": "example/app#111",
+          "title": "Rename the export command",
+          "commit": "00000000000000000000000000000000000d69a1",
+          "start": "2026-12-22T23:48:01Z",
+          "end": "2026-12-22T23:48:01Z",
+          "state": "unanswered"
+        },
+        {
           "key": "example/site#12",
           "title": "New front page",
           "commit": "0000000000000000000000000000000000017334",
@@ -107,7 +115,7 @@
       "key": "example/app#105",
       "title": "Reconnect after a dropped notification",
       "name": "Claude",
-      "machine": "omarchy",
+      "machine": "studio",
       "runner": "manual",
       "start": "2026-12-22T23:52:00Z"
     }

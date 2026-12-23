@@ -1,59 +1,50 @@
 package writer
 
 import (
+	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/autofix"
 )
 
-// Only receipts claimed by this fixer may be resumed automatically. Keep a
-// permanent per-head record even after the writer moves on to another head.
+// fixerReceipt is this machine's own record of a claim. Only a claim that has
+// one is resumed or settled without a person.
 type fixerReceipt struct {
 	Target    v3.Target
 	Host      string
 	Receipt   uint64
 	Validator string
-	Runner    string `json:",omitempty"`
+	Runner    string
 }
 
-func (f fixer) markerPath(t v3.Target) string {
-	return filepath.Join(f.dir, fmt.Sprintf("fixer-%x", sha256.Sum256([]byte(t.Key()+"\x00"+t.Head))))
+func (f fixer) markerPath(receipt uint64) string {
+	return filepath.Join(f.dir, fmt.Sprintf("fixer-%d", receipt))
 }
 
+// marker is nil for a claim that somebody else made.
 func (f fixer) marker(w v3.Work) (*fixerReceipt, error) {
-	m, err := f.readMarker(w.Target)
-	if err != nil || m == nil || m.Host != w.Host || m.Receipt != w.Receipt {
-		return nil, err
-	}
-	if m.Runner == "" {
-		m.Runner = "t3"
-	}
-	if m.Runner != w.Runner || m.Runner != f.Runner() {
-		return nil, errors.New("automatic receipt runner changed, inspect the original configuration")
-	}
-	return m, nil
-}
-
-func (f fixer) readMarker(target v3.Target) (*fixerReceipt, error) {
 	var m fixerReceipt
-	if present, err := fixRecord(f.markerPath(target), &m); !present || err != nil {
+	if present, err := fixRecord(f.markerPath(w.Receipt), &m); !present || err != nil {
 		return nil, err
 	}
-	if m.Target != target || m.Host == "" || m.Receipt == 0 {
+	if m.Target != w.Target || m.Host != w.Host || m.Receipt != w.Receipt || m.Runner != w.Runner {
 		return nil, errors.New("inconsistent automatic fix record, reconcile the original receipt")
 	}
 	return &m, nil
 }
 
-func fixRecord(path string, dst any) (bool, error) {
+func fixRecord(path string, dst any) (bool, error) { return privateRecord(path, 64<<10, dst) }
+
+func privateRecord(path string, limit int64, dst any) (bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -61,7 +52,7 @@ func fixRecord(path string, dst any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 64<<10 {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > limit {
 		return false, errors.New("expected a private regular fix record")
 	}
 	if dst != nil {
@@ -99,30 +90,179 @@ func reserveFix(path string, value any) error {
 }
 
 func sameFix(d v3.Decision, w v3.Work) bool {
-	p := d.Pull
 	return d.Work != nil && !d.Work.Acknowledged && !d.Work.CancelRequested && d.Work.Host == w.Host && d.Work.Receipt == w.Receipt &&
 		v3.AutomatedRunner(w.Runner) && d.Work.Runner == w.Runner &&
-		d.AutofixHost == w.Host && d.PolicyRevision == w.PolicyRevision && p.Target == w.Target &&
-		p.Stack == w.Stack && p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch && eligibleFix(d)
+		d.AutofixHost == w.Host && unchanged(d, w) && eligibleFix(d)
 }
 
-func resumeProblem(w v3.Work) error {
-	if w.Phase == "claimed" {
-		return errors.New("claim interrupted before launch, inspect and cancel it before manual retry")
+// unchanged reports that the pull request and its rules are still those that w
+// was claimed for.
+func unchanged(d v3.Decision, w v3.Work) bool {
+	p := d.Pull
+	return !p.Closed && p.Target == w.Target && d.PolicyRevision == w.PolicyRevision && p.Stack == w.Stack &&
+		p.Branch == w.Branch && p.BaseHead == w.BaseHead && p.BaseBranch == w.BaseBranch
+}
+
+// process works on one pull request until its fix is published, waits for
+// somebody, or is over. A fix that is over without a push is settled, so the
+// next try or a person can go on. What this cannot settle, a later scan does.
+func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
+	c := coordinator{socket: filepath.Join(f.dir, "control.sock"), automatic: true}
+	var err error
+	over := false
+	if d.Work != nil && !d.Work.Acknowledged {
+		c.owner = d.Work.Work
+		if c.checkout, err = autofix.Local(f.dir, c.owner.Receipt); err != nil {
+			return err
+		}
+		if _, over, err = f.over(d); err != nil {
+			return err
+		}
 	}
-	if w.Runner == "codex" && w.Phase != "finished" {
-		return errors.New("local worker interrupted, inspect the original receipt before recovery")
+	if over {
+		c.checkout.Log = f.log(c.owner.Receipt)
+	} else {
+		err = f.attempt(ctx, &c, d, r)
+	}
+	defer func() { c.checkout.Log.Close() }()
+	if c.owner.Receipt == 0 || r.Phase == published {
+		return err
+	}
+	// Also when the fixer is asked to stop. Its own worker has ended by then.
+	last, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer stop()
+	outcome := outcomeOf(err)
+	if ctx.Err() != nil && outcome != "" && outcome != v3.OutcomeKept && outcome != v3.OutcomeNothing {
+		outcome = v3.OutcomeRestarted // it failed because it was stopped
+	}
+	return errors.Join(err, f.settle(last, c, outcome, err, r))
+}
+
+// log is nil if it cannot be written. A fix does not depend on it.
+func (f fixer) log(receipt uint64) *autofix.Log {
+	log, err := autofix.OpenLog(f.dir, receipt)
+	if err != nil {
+		return nil
+	}
+	return log
+}
+
+// over reports a claim that came to its end without a push, though nobody has
+// settled it, and what became of it. What a fixer did not live to say counts
+// once its claim has run out.
+func (f fixer) over(d v3.Decision) (string, bool, error) {
+	w := d.Work
+	m, err := f.marker(w.Work)
+	if m == nil || err != nil {
+		return "", false, err
+	}
+	path := f.markerPath(w.Receipt)
+	switch {
+	case w.Pushed: // and nobody can confirm it any more
+		return "", w.CancelRequested || !d.Unverified && d.Pull.Head != w.Commit, nil
+	case !w.PublishUntil.IsZero():
+		return "", false, nil // only a new look at GitHub tells, see publish
+	case w.CancelRequested && w.Terminal():
+		return "", true, nil
+	case w.Phase == "failed":
+		return cmp.Or(w.Outcome, v3.OutcomeWorker), true, nil
+	case w.Phase == "canceled": // in T3, where it can go on
+		return "", false, nil
+	case w.Phase != "finished":
+		return v3.OutcomeRestarted, w.Expired && (w.Runner == "codex" || w.Phase == "claimed"), nil
+	case w.Commit == "" && !w.Dirty:
+		return v3.OutcomeNothing, true, nil
+	case w.Dirty:
+		return v3.OutcomeUnusable, true, nil
+	case !f.pushes(d):
+		return v3.OutcomeKept, true, nil
+	case !d.Unverified && !unchanged(d, w.Work):
+		return v3.OutcomeOutdated, true, nil
+	}
+	spent, err := fixRecord(path+".publish", nil)
+	return v3.OutcomeRestarted, spent || m.Validator != f.validatorID, err
+}
+
+// due reports a claim that this fixer can go on with now.
+func (f fixer) due(d v3.Decision) (bool, error) {
+	if _, over, err := f.over(d); over || err != nil {
+		return over, err
+	}
+	m, err := f.marker(d.Work.Work)
+	if m == nil || err != nil || d.Work.Runner != f.Runner() {
+		return false, err
+	}
+	switch d.Work.Phase {
+	case "finished":
+		return f.canReconcile(d, *m)
+	case "claimed", "failed", "canceled":
+		return false, nil
+	}
+	return d.Work.Runner == "t3", nil // a local worker ended with its fixer
+}
+
+// settle ends a claim that is over. It never does while a worker may still run
+// or a push may still arrive, and the writer checks that too. Without an outcome
+// it was stopped by a person, or its push was seen but is not the latest any more.
+func (f fixer) settle(ctx context.Context, c coordinator, outcome string, cause error, r *fixResult) error {
+	d, err := c.read(ctx, "why", c.owner.Repo, strconv.Itoa(c.owner.PR))
+	if err != nil || d.Work == nil || d.Work.Receipt != c.owner.Receipt || d.Work.Acknowledged || time.Now().Before(d.Work.PublishUntil) {
+		return err
+	}
+	if outcome == "" || d.Work.Pushed {
+		over := false
+		if outcome, over, err = f.over(d); err != nil || !over {
+			return err
+		}
+	}
+	c.owner = d.Work.Work
+	if err := c.requireStopped(ctx); err != nil {
+		return err
+	}
+	if c.owner.CancelRequested {
+		outcome = "" // a person stopped it
+	}
+	if !c.owner.Terminal() {
+		e := v3.WorkEvent{Action: "failed", Outcome: outcome}
+		if left, err := c.checkout.Inspect(ctx, c.owner.Head); err == nil {
+			e.Commit, e.Dirty = left.Commit, &left.Dirty
+		}
+		if c.owner.Runner == "t3" && c.owner.Phase != "claimed" && c.owner.ThreadID == "" {
+			e = v3.WorkEvent{Action: "abandon", Outcome: outcome, Reason: "T3 has no thread for it"}
+		}
+		if d, err = c.send(ctx, e); err != nil {
+			return err
+		}
+	}
+	if d, err = c.send(ctx, v3.WorkEvent{Action: "ack", Outcome: outcome, Reason: "settled by the fixer"}); err != nil {
+		return err
+	}
+	r.Receipt, r.Phase, r.Next = c.owner.Receipt, cmp.Or(outcome, "canceled"), ""
+	text := cmp.Or(v3.OutcomeText(outcome), "Somebody stopped it.")
+	if d.Work.Pushed {
+		r.Phase, text = published, "GitHub has it."
+	}
+	c.checkout.Log.Say("%s", text)
+	if cause != nil {
+		c.checkout.Log.Show(cause.Error())
+	}
+	f.logDone(c.owner.Receipt, fixEnd{r.Phase, !d.Work.Pushed && (d.Work.Commit != "" || d.Work.Dirty)})
+	if w := d.Work.Work; w.Commit == "" && !w.Dirty {
+		_ = c.checkout.Cleanup(ctx, w) // it keeps whatever is left in there
 	}
 	return nil
 }
 
-func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
-	c := coordinator{socket: filepath.Join(f.dir, "control.sock"), automatic: true}
+func (f fixer) attempt(ctx context.Context, c *coordinator, d v3.Decision, r *fixResult) error {
 	launch := d.Work == nil || d.Work.Acknowledged
 	var source autofix.FixSource
 	var err error
+	model := f.model
 	if launch {
 		if err := checkCoverage(f.coverage, d); err != nil {
+			return err
+		}
+		if model, err = f.choose(d); err != nil {
 			return err
 		}
 		validator := autofix.Validator{Path: f.validator, ID: f.validatorID}
@@ -136,39 +276,36 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 		defer source.Close()
 		c.coverage = f.coverage
 		revision := d.PolicyRevision
-		d, err = c.send(ctx, v3.WorkEvent{Action: "claim", Target: d.Pull.Target, Host: f.host, Runner: f.Runner()})
+		d, err = c.send(ctx, claim(d.Pull.Target, f.host, f.Runner(), model))
 		if err != nil {
 			return err
 		}
-		r.Receipt, r.Phase = d.Work.Receipt, d.Work.Phase
-		if d.Work.Phase != "claimed" || d.Work.Receipt == 0 || d.Work.Attempts != 0 || d.Work.Runner != f.Runner() ||
-			d.PolicyRevision != revision || !sameFix(d, d.Work.Work) {
-			return errors.New("claim changed or no longer eligible, inspect the receipt before starting")
+		c.owner = d.Work.Work
+		r.Receipt, r.Phase = c.owner.Receipt, c.owner.Phase
+		if c.checkout, err = autofix.Local(f.dir, c.owner.Receipt); err != nil {
+			return err
 		}
-		if err := reserveFix(f.markerPath(d.Work.Target), fixerReceipt{d.Work.Target, f.host, d.Work.Receipt, validator.ID, f.Runner()}); err != nil {
-			return fmt.Errorf("cannot record this attempt, reconcile the claim: %w", err)
+		if err := reserveFix(f.markerPath(c.owner.Receipt), fixerReceipt{c.owner.Target, f.host, c.owner.Receipt, validator.ID, f.Runner()}); err != nil {
+			return ended{v3.OutcomeSetup, fmt.Errorf("cannot record this attempt: %w", err)}
 		}
-	} else if err := resumeProblem(d.Work.Work); err != nil {
-		return err
-	}
-	if d.Work.Runner != f.Runner() {
-		return errors.New("resume the original runner on the owning host")
-	}
-	c.owner = d.Work.Work
-	r.Receipt, r.Phase = c.owner.Receipt, c.owner.Phase
-	c.checkout, err = autofix.Local(f.dir, c.owner.Receipt)
-	if err != nil {
-		return err
-	}
-	if launch {
+		if now, err := f.choose(d); err != nil || now != model || c.owner.Phase != "claimed" || c.owner.Runner != f.Runner() ||
+			d.PolicyRevision != revision || !sameFix(d, c.owner) {
+			return ended{v3.OutcomeOutdated, errors.New("the pull request or its settings changed with the claim")}
+		}
+		c.checkout.Log = f.log(c.owner.Receipt)
+		c.checkout.Log.Say("Fixing %s at %.10s with %s. This is try %d of %d.", c.owner.Key(), c.owner.Head,
+			strings.TrimSuffix(model.Name+", "+model.Effort, ", "), d.FixPlan.Tries, d.FixPlan.Attempts)
 		p := d.Pull
 		var instructions string
 		if c.owner.Runner == "t3" {
 			instructions = "Leave a clean local commit on the assigned head after testing. If a finding is disputed or you need input, ask in this thread."
 		}
-		d, err = c.launch(ctx, func(ctx context.Context) error { return source.Prepare(ctx, c.checkout, p) }, f.model, instructions)
-	} else if c.owner.Phase == "starting" {
+		d, err = c.launch(ctx, func(ctx context.Context) error { return source.Prepare(ctx, c.checkout, p) }, model, instructions)
+	} else if r.Receipt, r.Phase, c.checkout.Log = c.owner.Receipt, c.owner.Phase, f.log(c.owner.Receipt); c.owner.Phase == "starting" {
 		id, recoverErr := c.checkout.Recover(ctx, c.owner)
+		if errors.Is(recoverErr, autofix.ErrNoThread) && d.Work.Expired {
+			return ended{v3.OutcomeSetup, recoverErr}
+		}
 		if recoverErr != nil {
 			return fmt.Errorf("launch unconfirmed, keep the receipt for recovery: %w", recoverErr)
 		}
@@ -176,34 +313,54 @@ func (f fixer) process(ctx context.Context, d v3.Decision, r *fixResult) error {
 	}
 	if err != nil {
 		r.Phase = "needs_recovery"
-		return fmt.Errorf("inspect this receipt and recover any existing worker before retrying: %w", err)
+		return fmt.Errorf("receipt %d: %w", c.owner.Receipt, err)
 	}
 	switch d.Work.Phase {
 	case "running", "question", "draining", "recovery":
-		r.Phase = d.Work.Phase
+		if c.owner.ThreadID == "" {
+			c.checkout.Log.Say("It works in the T3 thread %s.", d.Work.ThreadID)
+		}
+		was := d.Work.Phase
+		r.Phase = was
 		d, err = c.follow(ctx, d)
 		if err != nil {
 			return err
 		}
+		if d.Work.Phase != was {
+			switch d.Work.Phase {
+			case "question":
+				c.checkout.Log.Say("It asks something in T3, and waits for the answer.")
+			case "recovery":
+				c.checkout.Log.Say("Its run failed, but T3 may go on with it.")
+			case "draining":
+				c.checkout.Log.Say("It is done, but something still runs in its checkout.")
+			}
+		}
 	}
 	c.owner = d.Work.Work
 	r.Phase, r.Next = c.owner.Phase, d.Work.Next
-	if c.owner.Phase == "failed" {
-		return errors.New("fix failed, inspect the retained receipt before any manual retry")
-	}
-	if c.owner.Phase != "finished" || f.validator == "" {
+	if c.owner.Phase != "finished" || c.owner.Commit == "" || c.owner.Dirty || !f.pushes(d) && c.owner.PublishUntil.IsZero() {
 		return nil
 	}
-	return f.publish(ctx, c, d, r)
+	return f.publish(ctx, *c, d, r)
+}
+
+// claim names the model, if it is one that the journal can name.
+func claim(t v3.Target, host, runner string, m autofix.Model) v3.WorkEvent {
+	e := v3.WorkEvent{Action: "claim", Target: t, Host: host, Runner: runner}
+	if v3.ValidModel(m.Name) {
+		e.Model, e.Effort = m.Name, m.Effort
+	}
+	return e
 }
 
 func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fixResult) error {
 	w := c.owner
 	m, err := f.marker(w)
-	if err != nil || m == nil || m.Validator == "" || m.Validator != f.validatorID || w.Dirty || w.Commit == "" || w.CancelRequested || w.Acknowledged {
+	if err != nil || m == nil || m.Validator == "" || m.Validator != f.validatorID || w.Dirty || w.Commit == "" || w.CancelRequested && w.PublishUntil.IsZero() || w.Acknowledged {
 		return errors.Join(err, errors.New("retaining result for manual inspection"))
 	}
-	path := f.markerPath(w.Target)
+	path := f.markerPath(w.Receipt)
 	// A spent validation or an ambiguous push cannot trigger another push.
 	// Only a positive validation and authorization can lead to automatic ack.
 	if w.PublishUntil.IsZero() {
@@ -211,15 +368,17 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 			return errors.New("no automatic grant for this publication, inspect the receipt")
 		}
 		if !sameFix(d, w) {
-			return errors.New("ownership, PR or policy changed, retaining the local commit")
+			return errors.New("the pull request changed or cannot be fixed right now, keeping the local commit")
 		}
 		id, err := autofix.ValidatorID(f.validator)
 		if err != nil || id != m.Validator {
-			return errors.New("validator changed since launch, retaining the local commit")
+			return ended{v3.OutcomeRestarted, errors.New("the validator changed since the fix began")}
 		}
 		if err := reserveFix(path+".publish", w.Commit); err != nil {
 			return fmt.Errorf("cannot reserve publication, check for an earlier attempt: %w", err)
 		}
+		c.checkout.Log.Say("It made the commit %.10s.", w.Commit)
+		asked, granted := false, false
 		err = c.checkout.Publish(ctx, d.Pull, w, autofix.Validator{Path: f.validator, ID: m.Validator}, func(ctx context.Context) (time.Time, error) {
 			id, err := autofix.ValidatorID(f.validator)
 			if err != nil || id != m.Validator {
@@ -231,6 +390,8 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 			if err := reserveFix(path+".validated", w.Commit); err != nil {
 				return time.Time{}, err
 			}
+			asked = true
+			c.checked = f.validator == autofix.OnGitHub
 			current, err := c.send(ctx, v3.WorkEvent{Action: "begin_publish", Commit: w.Commit})
 			if err != nil {
 				return time.Time{}, err
@@ -239,14 +400,36 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 				current.Work.Phase != "finished" || current.Work.Dirty {
 				return time.Time{}, errors.New("writer did not confirm ownership of this commit")
 			}
+			granted = true
 			return current.Work.PublishUntil, nil
 		})
-		if err != nil {
+		switch {
+		case err != nil && !asked && outcomeOf(err) == "":
+			return ended{v3.OutcomeChecks, err}
+		case err != nil && asked && !granted && !serverAway(err):
+			return ended{v3.OutcomeOutdated, err}
+		case err != nil: // also a push whose answer was lost
+			c.checkout.Log.Say("Nobody confirmed the push. crq asks GitHub, and never pushes it again.")
 			return err
 		}
-	} else if !w.Pushed {
-		if err := reserveFix(path+".rechecked", w.Commit); err != nil {
-			return fmt.Errorf("cannot reserve a publication check: %w", err)
+	} else if !w.Pushed || w.CancelRequested {
+		// A push that nobody confirmed. It can still arrive until its grant ends,
+		// so only a look at GitHub that began after that says it did not.
+		late := time.Now().After(w.PublishUntil)
+		current, err := c.read(ctx, "refresh", w.Repo, strconv.Itoa(w.PR))
+		switch {
+		case err != nil:
+			return fmt.Errorf("cannot ask GitHub about the push yet: %w", err)
+		case current.Work == nil || current.Work.Receipt != w.Receipt || current.Unverified:
+			return errors.New("publication unconfirmed, retaining the receipt and checkout")
+		case current.Work.Pushed && current.Work.CancelRequested:
+			return nil // it was too late to stop it, so there is only the claim to settle
+		case !current.Work.Pushed && !late:
+			return errors.New("GitHub does not have the push yet")
+		case !current.Work.Pushed && current.Pull.Head != w.Head:
+			return ended{v3.OutcomeOutdated, errors.New("somebody else pushed meanwhile")}
+		case !current.Work.Pushed:
+			return ended{v3.OutcomeKept, errors.New("GitHub does not have the push")}
 		}
 	}
 	var validated string
@@ -272,7 +455,9 @@ func (f fixer) publish(ctx context.Context, c coordinator, d v3.Decision, r *fix
 		return err
 	}
 	c.owner = ack.Work.Work
-	r.Phase, r.Next = "published", ""
+	r.Phase, r.Next = published, ""
+	c.checkout.Log.Say("GitHub has it.")
+	f.logDone(c.owner.Receipt, fixEnd{Outcome: published})
 	return c.cleanup(ctx)
 }
 

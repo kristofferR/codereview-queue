@@ -42,6 +42,7 @@ REPO PR may be left out in the checkout. Answers are JSON.
 - crq unclaim [REPO PR] [--receipt N] [--reason TEXT]
 - crq status [REPO PR] [--line | --json]: a table without --json
 - crq hold REPO PR --reason TEXT, crq unhold REPO PR, crq prioritize REPO PR
+- crq cancel REPO PR [--undo]: ask and wait for nobody on this commit, approves nothing
 - crq repos [add REPO|OWNER/* [--autofix] | remove REPO --reason TEXT]
 - crq reviewers [REPO], crq reviewers set REPO|* --must-answer A,B [--optional C]
 - crq rule set ID REPO|* [--prs|--label|--branch|--author ...] [--skip NAME]

@@ -2,8 +2,10 @@ package writer
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
@@ -16,7 +18,8 @@ type stackAttempt struct {
 }
 
 func (f fixer) stackMarker(p v3.StackPlan) string {
-	return fmt.Sprintf("%s.stack.%d", f.markerPath(p.Target), p.ParentReceipt)
+	of := sha256.Sum256([]byte(p.Target.Key() + "\x00" + p.Target.Head))
+	return filepath.Join(f.dir, fmt.Sprintf("fixer-%x.stack.%d", of, p.ParentReceipt))
 }
 
 func (f fixer) ownsStack(p v3.StackPlan, t v3.Target) bool {

@@ -37,6 +37,8 @@ export type ActionId =
   | "with"
   | "fix"
   | "release"
+  | "cancel"
+  | "restart"
   | "refresh"
   | "dismiss"
   | "resolve"
@@ -81,6 +83,8 @@ export type Agent = {
   seen?: string;
   until?: string;
   thread?: string;
+  /** `/api/log/{receipt}` has what it does. */
+  log?: boolean;
 };
 
 export type Pull = {
@@ -107,6 +111,8 @@ export type Pull = {
   priority?: boolean;
   reading?: boolean;
   hold?: { reason?: string; since?: string };
+  /** When a person cancelled the round of this commit. */
+  cancelled?: string;
   findings: number;
   problems: Problem[];
   agent?: Agent;
@@ -217,11 +223,38 @@ export type PullPage = {
     number: number;
     current?: boolean;
     started?: string;
+    cancelled?: string;
     reviews: Review[];
   }[];
   rounds_limit?: number;
   rules: { id: string; scope: Scope; gives: string[]; expires?: string }[];
   log?: LogItem[];
+  /** What a fixer did here, newest first. */
+  fixes?: Fix[];
+};
+
+export type Fix = {
+  receipt: number;
+  runner: string;
+  model?: string;
+  effort?: string;
+  machine?: string;
+  started: string;
+  ended?: string;
+  result: Known<"running" | "pushed" | "nothing" | "failed" | "asked" | "interrupted">;
+  text?: string;
+  commit?: string;
+  log?: boolean;
+  thread?: string;
+};
+
+export type FixLog = {
+  receipt: number;
+  text: string;
+  bytes: number;
+  truncated?: boolean;
+  /** It is still being written. */
+  live?: boolean;
 };
 
 export type Mode = "required" | "optional" | "off";
@@ -250,6 +283,12 @@ export type Options = {
   commands: boolean;
   auto_report: boolean;
   auto_cleanup: boolean;
+  /** How a fixer works here. Empty is what its own file says. */
+  fix_model: string;
+  fix_effort: string;
+  fix_attempts: number;
+  /** The least serious finding it starts for. */
+  fix_from: "minor" | "potential" | "major" | "critical";
 };
 export type OptionName = keyof Options;
 
@@ -282,6 +321,8 @@ export type RepoRow = {
     options: Options;
   };
   other_rules: string[];
+  /** What the fixer's file allows here, and takes when nothing is chosen. */
+  fixer?: { models: string[]; model?: string; effort?: string };
   read?: { at?: string; archived?: boolean; error?: string };
   suggestions?: string[];
 };
@@ -325,7 +366,12 @@ export type Settings = {
   revision: number;
   everywhere: ReviewerList & { options: Partial<Options> };
   repositories: RepoRow[];
-  owners: { repo: string; own: { options?: Partial<Options> }; repositories: number }[];
+  owners: {
+    repo: string;
+    own: { options?: Partial<Options> };
+    repositories: number;
+    fixer?: RepoRow["fixer"];
+  }[];
   removed: { repo: string; reason?: string }[];
   filters: Filters;
   /** `list` is one that only holds the reviewers and the time of a place. */
@@ -432,7 +478,17 @@ export type System = {
     version?: string;
     fix?: string[];
   }[];
-  fixer: { running: boolean; repositories: string[] };
+  fixer: {
+    running: boolean;
+    machine?: string;
+    since?: string;
+    repositories: string[];
+    /** The ones that the owner of that machine lets a page choose from. */
+    models?: { name: string; title?: string; efforts?: string[] }[];
+    /** The most tries that the owner of that machine allows. */
+    max_attempts?: number;
+    problems?: { repo?: string; text: string }[];
+  };
   sessions: {
     key: string;
     receipt: number;
@@ -441,6 +497,7 @@ export type System = {
     phase: string;
     since: string;
     thread?: string;
+    log?: boolean;
   }[];
 };
 

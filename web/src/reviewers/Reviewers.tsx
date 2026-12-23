@@ -16,6 +16,7 @@ import {
   headline,
   Input,
   Lamp,
+  look,
   Mute,
   PullLink,
   Ref,
@@ -66,7 +67,7 @@ export function Reviewers() {
               <Lamp state={r.state} />
               <b className="font-semibold">{r.title}</b>
               <Mute className="ml-[17px] hidden text-[0.92em] md:block">
-                {WORD[r.state] ?? r.state}
+                {look(WORD, r.state) ?? r.state}
               </Mute>
             </button>
           ))}

@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -59,7 +60,7 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 	if merge, ok := b.mergeAction(d, row); ok {
 		out = append(out, merge)
 	}
-	if row.Turn.Turn == v3.TurnNobody && row.Code != "agent_lost" {
+	if row.Turn.Turn == v3.TurnNobody && row.Code != "agent_lost" || row.Code == "fix_gave_up" {
 		out = append(out, b.fixAction(d))
 	}
 	if claim := row.Agent; claim != nil && row.Code == "agent_lost" && claim.Runner != "stack" {
@@ -74,6 +75,11 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 	}
 	if slices.ContainsFunc(row.Reviewers, func(r reviewerState) bool { return r.State == "queued" || r.State == "limited" }) {
 		out = append(out, action{ID: "prioritize"})
+	}
+	if accepts(v3.Event{Cancel: &v3.Cancel{Target: p.Target}}) {
+		out = append(out, action{ID: "cancel"})
+	} else if accepts(v3.Event{Cancel: &v3.Cancel{Target: p.Target, Undo: true}}) {
+		out = append(out, action{ID: "restart"})
 	}
 	left, _ := withoutRule(b.s, p.Target)
 	for _, r := range row.Reviewers {
@@ -94,6 +100,9 @@ func (b *board) actions(d v3.Decision, row pullRow) []action {
 }
 
 func (b *board) mergeAction(d v3.Decision, row pullRow) (action, bool) {
+	if row.Code == "round_cancelled" {
+		return action{ID: "merge", Unavailable: "The review round of this commit was cancelled, so nothing says that it is fine. Restart it, or merge on GitHub."}, true
+	}
 	if d.Action != "done" || row.Reading {
 		return action{}, false
 	}
@@ -104,8 +113,14 @@ func (b *board) mergeAction(d v3.Decision, row pullRow) (action, bool) {
 			return action{}, false
 		}
 		out.Method, out.Unavailable = "", report.Sentence(err.Error())
-		if p.Stack != "" {
-			out.Command = "gh stack merge " + p.Stack + " --squash"
+		if p.Stack != "" { // the command merges all of it
+			if i := slices.IndexFunc(b.all, func(o v3.Decision) bool {
+				return o.Pull.Repo == p.Repo && o.Pull.Stack == p.Stack && o.Action != "done"
+			}); i >= 0 {
+				out.Unavailable += " It has to wait for " + b.all[i].Pull.Key() + ", which is not ready."
+			} else {
+				out.Command = "gh stack merge " + p.Stack + " --squash"
+			}
 		}
 		return out, true
 	}
@@ -141,11 +156,25 @@ func (b *board) releaseAction(p v3.Pull, w *agentClaim) action {
 // fixAction never pretends. Only a running fixer or somebody's agent fixes.
 func (b *board) fixAction(d v3.Decision) action {
 	p, out := d.Pull, action{ID: "fix"}
-	if d.AutofixHost != "" && d.AutofixBlocked == "" && b.fixerRuns(p.Repo) {
+	why, runs := d.AutofixBlocked, d.AutofixHost != "" && b.fixerRuns(p.Repo)
+	if entry := b.allowed.entry(p.Repo); why == "" && b.fleetRuns && entry != nil && entry.Checks && !p.Tested() {
+		why = "it " + noChecks
+	}
+	if why == "" && b.fleetRuns {
+		why = cmp.Or(b.allowed.Left[p.Key()], b.allowed.Left[p.Repo])
+	}
+	if d.FixPlan != nil && d.FixPlan.GaveUp() != "" { // which it says also while none runs
+		why, runs = d.FixPlan.GaveUp(), true
+	}
+	switch {
+	case runs && why == "":
 		out.Unavailable = "The fixer on " + b.host + " takes it by itself."
 		return out
+	case runs:
+		out.Unavailable = report.Sentence(why) + " An agent has to do it."
+	default:
+		out.Unavailable = "No fixer runs on " + b.host + ", so an agent has to do it."
 	}
-	out.Unavailable = "No fixer runs on " + b.host + ", so an agent has to do it."
 	out.Command = fmt.Sprintf("crq next %s %d", p.Repo, p.PR)
 	out.Prompt = fmt.Sprintf("Take over https://github.com/%s/pull/%d. Check out its branch %s, run `%s` there and do what it says, until it reports that the pull request is done.",
 		p.Repo, p.PR, p.Branch, out.Command)
@@ -412,9 +441,9 @@ func whatIsLeft(done []gh.DeclinedThread, all int, keepOpen bool, err error) str
 		say = append(say, "The reply is at "+last.URL+", but GitHub did not close that thread. Resolve it, and do not decline it again.")
 	}
 	left := all - len(done)
-	if errors.Is(err, gh.ErrReplyUnconfirmed) {
+	if errors.Is(err, gh.ErrUnconfirmed) {
 		left--
-		say = append(say, "GitHub's answer about the thread after "+done[len(done)-1].URL+" was lost, so look there before you decline it again.")
+		say = append(say, "GitHub's answer about the thread after "+done[len(done)-1].URL+" was lost. Decline it again with the same reason, and crq looks for that reply first.")
 	}
 	if left > 0 {
 		say = append(say, fmt.Sprintf("%d of %d threads have no reply yet.", left, all))
@@ -424,7 +453,6 @@ func whatIsLeft(done []gh.DeclinedThread, all int, keepOpen bool, err error) str
 
 type threadClient interface {
 	GraphQL(ctx context.Context, query string, vars map[string]any, out any) error
-	GraphQLOnce(ctx context.Context, query string, vars map[string]any, out any) error
 }
 
 // release gives up a claim whose agent is gone. What it left in its checkout
@@ -471,7 +499,7 @@ func (c *control) release(in releasing) error {
 // browserRoutes are what a page may do. Everything else stays with the
 // command line.
 var browserRoutes = []string{
-	"POST /api/hold", "POST /api/prioritize", "POST /api/refresh", "POST /api/ask", "POST /api/without", "POST /api/dismiss",
+	"POST /api/hold", "POST /api/prioritize", "POST /api/cancel", "POST /api/refresh", "POST /api/ask", "POST /api/without", "POST /api/dismiss",
 	"POST /api/threads", "POST /api/merge", "POST /api/fix", "POST /api/release", "POST /api/settings", "POST /api/settings/preview",
 }
 

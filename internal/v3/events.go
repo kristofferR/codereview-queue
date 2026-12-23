@@ -183,9 +183,10 @@ type Event struct {
 	Filters      *Filters      `json:"filters,omitempty"`
 	// Batch holds settings that were saved together. They land together or
 	// not at all.
-	Batch []Event `json:"batch,omitempty"`
-	Ask   *Ask    `json:"ask,omitempty"`
-	Pull  *Pull   `json:"pull,omitempty"`
+	Batch  []Event `json:"batch,omitempty"`
+	Ask    *Ask    `json:"ask,omitempty"`
+	Cancel *Cancel `json:"cancel,omitempty"`
+	Pull   *Pull   `json:"pull,omitempty"`
 	// A GitHub observation publishes its pull and evidence together so no
 	// worker can take a request while its answer is being recorded.
 	Reviews []Review    `json:"reviews,omitempty"`
@@ -244,6 +245,8 @@ type Round struct {
 	// again is when a person asked one reviewer once more. Its earlier answers
 	// do not count, and the others' stay.
 	again             map[string]Asked
+	cancelled         time.Time // by a person, see Cancel
+	freed             uint64    // requests up to this record hold no slot, it was cancelled since
 	legacyPass        *carriedPass
 	confirmPending    bool
 	repeatedDismissal bool
@@ -428,12 +431,14 @@ type Job struct {
 	childGrant    *Work           // still reserved if a new observation removes the stack
 	lastStack     *Work           // inspect the last grant even after a new fix starts
 	Work          *Work
+	fixes         []Fix // unattended ones before Work, the latest last
 	observedHead  string
 	readStartedAt time.Time
 	readTimed     bool
 	ReviewedHeads int
 	Updated       time.Time
 	gateSince     time.Time // see noteGate
+	headSince     time.Time // when crq saw this commit replace another one
 	readySince    time.Time // when it was first ready to merge, while GitHub only looks again
 	changed       time.Time // last event of any kind, not only a new observation
 	Revision      uint64
@@ -591,6 +596,8 @@ type State struct {
 
 	settingsRevision uint64 // last change a person made to settings
 	activity         []Activity
+
+	untested map[string]UntestedFix // by commit
 
 	batching map[*Job]bool // to activate once every change of a batch is made
 
@@ -797,7 +804,7 @@ func (s *State) Check(e Event) error {
 	}
 	n := 0
 	for _, present := range []bool{e.Restore != nil, e.Import != nil, e.Reserve != nil, e.Delivery != nil, e.Tidy != nil, e.Report != nil, e.Reported != nil, e.ChangeText != nil, e.Merge != nil, e.Policy != nil, e.RuleEdit != nil, e.Outage != nil,
-		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil, e.Ask != nil,
+		e.Repo != nil, e.Rename != nil, e.ReviewerEdit != nil, e.Filters != nil, e.Batch != nil, e.Ask != nil, e.Cancel != nil,
 		e.Pull != nil, e.Invalidate != nil, e.Request != nil, e.Review != nil, e.Resolve != nil, e.Prioritize != nil, e.Hold != nil, e.PRCommand != nil, e.Work != nil, e.Propagation != nil, e.Tick} {
 		if present {
 			n++
@@ -884,6 +891,11 @@ func (s *State) Check(e Event) error {
 		}
 		_, err := s.CanAsk(e.Ask.Request, e.At)
 		return err
+	case e.Cancel != nil:
+		if e.Version < 29 {
+			return fmt.Errorf("cancelling a review round needs journal version 29 or later")
+		}
+		return s.CanCancel(*e.Cancel, e.At)
 	case e.Repo != nil || e.Rename != nil || e.ReviewerEdit != nil || e.Filters != nil:
 		return s.checkSettings(e)
 	case e.RuleEdit != nil:
@@ -1124,6 +1136,8 @@ func (s *State) accept(e Event) {
 		s.acceptWork(*e.Work)
 	case e.Ask != nil:
 		s.acceptAsk(e.Ask.Request)
+	case e.Cancel != nil:
+		s.acceptCancel(*e.Cancel)
 	case e.Hold != nil:
 		j := s.Jobs[e.Hold.Key()]
 		if e.Hold.ReconciledV2 {
@@ -1205,6 +1219,9 @@ func (s *State) accept(e Event) {
 				old.Started = time.Time{}
 			}
 			j.observed = nil
+			if j.Pull.Head != "" {
+				j.headSince = s.Now
+			}
 		}
 		j.noteGate(p, s.Now)
 		j.Pull, j.Revision, j.Updated = p, s.Seq, s.Now
@@ -1219,6 +1236,7 @@ func (s *State) accept(e Event) {
 			if !j.readTimed {
 				j.readStartedAt = s.Now
 			}
+			s.seeUntested(p.Head)
 			if w := j.Work; w != nil && w.Commit == p.Head {
 				// Publication is historical. Cleanup separately requires a
 				// new observation with this commit still at the tip.
@@ -1394,6 +1412,8 @@ func (s *State) about(e Event) string {
 		return e.Prioritize.Key()
 	case e.Ask != nil:
 		return e.Ask.Key()
+	case e.Cancel != nil:
+		return e.Cancel.Key()
 	case e.Hold != nil:
 		return e.Hold.Key()
 	case e.PRCommand != nil:

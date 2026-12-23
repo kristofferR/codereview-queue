@@ -28,6 +28,7 @@ type control struct {
 	commands   prCommands
 	reportPace reportPace
 	tidyNext   map[string]time.Time     // per PR, when the sender reads its requests again
+	fixedNext  map[string]time.Time     // and the threads of its fixes
 	mergeNext  map[string]time.Time     // per PR, when the sender looks at its merge again
 	reporting  sync.Map                 // PR key while applying or reconciling an action
 	branches   map[string]*branchLookup // by repository and branch
@@ -421,7 +422,7 @@ func (c *control) localRoutes() *http.ServeMux {
 		if !decodeRequest(w, r, &event) {
 			return
 		}
-		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Report != nil || event.Reported != nil || event.ChangeText != nil || event.Merge != nil ||
+		if event.Import != nil || event.Reserve != nil || event.Delivery != nil || event.Tidy != nil || event.Fixed != nil || event.Report != nil || event.Reported != nil || event.ChangeText != nil || event.Merge != nil ||
 			event.Version != 0 || !event.At.IsZero() || event.Request != nil || event.RequestID != "" || event.Policy != nil || event.RuleEdit != nil || event.Outage != nil ||
 			event.Repo != nil || event.Rename != nil || event.ReviewerEdit != nil || event.Filters != nil ||
 			event.Batch != nil || event.Ask != nil || event.Snapshot || event.Invalidate != nil || event.PRCommand != nil || event.Work != nil || event.Propagation != nil || event.Tick {

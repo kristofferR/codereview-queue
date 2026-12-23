@@ -120,3 +120,28 @@ func TestLogNeverStopsAFix(t *testing.T) {
 	log.file.Close()
 	log.Say("the disk is full")
 }
+
+// Several programs add to one log, and the date is there once a day.
+func TestLogSaysTheDateOnce(t *testing.T) {
+	dir := t.TempDir()
+	say := func(text string) {
+		t.Helper()
+		log, err := OpenLog(dir, 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.Say("%s", text)
+		log.Close()
+	}
+	say("one")
+	yesterday := time.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(LogPath(dir, 7), yesterday, yesterday); err != nil {
+		t.Fatal(err)
+	}
+	say("two")
+	say("three")
+	text, err := os.ReadFile(LogPath(dir, 7))
+	if n := strings.Count(string(text), time.Now().Format(logDay)); err != nil || n != 2 {
+		t.Fatalf("%d dates in\n%s, %v", n, text, err)
+	}
+}

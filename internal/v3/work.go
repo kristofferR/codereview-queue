@@ -285,9 +285,13 @@ func (s *State) canFix(j *Job, d Decision, target Target, runner string, version
 		if w := j.Work; w != nil && w.Acknowledged && w.Pushed && w.Commit == target.Head && AutomatedRunner(w.Runner) && w.assignment != nil {
 			// A push can change a thread's title and line without resolving it.
 			// A clean review elsewhere does not establish that this fix worked.
-			for old := range w.assignment.findings {
+			// Its reviewer has to look again first. Then crq resolves it, or
+			// that reviewer still finds something, which is a new try.
+			for old, source := range w.given() {
 				if resolved, present := j.threads[old.ID]; present && !resolved {
-					return errors.New("verify the published fix and resolve its outstanding thread before another automatic fix")
+					if answered, content := j.looked(d, source.Reviewer); version < 31 || !answered || content {
+						return errors.New("verify the published fix and resolve its outstanding thread before another automatic fix")
+					}
 				}
 			}
 		}

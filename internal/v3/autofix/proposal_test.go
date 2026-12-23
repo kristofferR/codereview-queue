@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -73,6 +74,18 @@ func TestProposalRequiresCurrentLocation(t *testing.T) {
 	if _, _, err := c.proposalInput(t.Context(), d, ""); err != nil {
 		t.Fatal(err)
 	}
+	// The thread of an earlier fix waits for its reviewer, and is no part of this one.
+	old := v3.Finding{ID: "thread:0", Path: "private.go", Title: "Earlier head · the other half", Line: 1}
+	both := d
+	both.Findings = append([]v3.Finding{old}, d.Findings...)
+	both.FixEvidence = append(slices.Clone(d.FixEvidence), v3.Review{Request: r.Request, Unbound: true, Body: "about the other half", Findings: []v3.Finding{old}})
+	if _, prompt, err := c.proposalInput(t.Context(), both, ""); err != nil || !bytes.Contains(prompt, []byte("also allow zero")) || bytes.Contains(prompt, []byte("other half")) {
+		t.Fatalf("%v, asked with %s", err, prompt)
+	}
+	both.Findings[0].ID = "thread-reply:0"
+	if _, _, err := c.proposalInput(t.Context(), both, ""); err == nil || !strings.Contains(err.Error(), "disputed") {
+		t.Fatal("a reviewer that stands by its finding needs a person", err)
+	}
 	r.Unbound = true
 	if _, _, err := c.proposalInput(t.Context(), d, ""); err == nil {
 		t.Fatal("accepted outdated thread")
@@ -81,6 +94,20 @@ func TestProposalRequiresCurrentLocation(t *testing.T) {
 	r.Head = strings.Repeat("0", 40)
 	if _, _, err := c.proposalInput(t.Context(), d, ""); err == nil {
 		t.Fatal("accepted a location from a previous commit")
+	}
+}
+
+// An overview has no reviews. Threads on earlier commits do not count for its limits.
+func TestOldThreadsDoNotUseUpTheLimit(t *testing.T) {
+	d := v3.Decision{Findings: []v3.Finding{{ID: "thread:new", Path: "lib.go", Title: "A leak"}}}
+	for i := range 40 {
+		d.Findings = append(d.Findings, v3.Finding{ID: fmt.Sprint("thread:", i), Path: "docs/old.md", Title: v3.EarlierHead + "a typo"})
+	}
+	if got, _, err := Sources(d); err != nil || len(got) != 1 || got[0].ID != "thread:new" {
+		t.Fatal(got, err)
+	}
+	if d.Findings = d.Findings[1:]; CheckSources(d) == nil {
+		t.Fatal("nothing here has a place in the current commit")
 	}
 }
 

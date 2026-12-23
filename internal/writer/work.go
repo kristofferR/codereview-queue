@@ -13,11 +13,14 @@ import (
 
 // Keep review bodies inside the writer while screening possible launches.
 func proposalSources(s *v3.State, d v3.Decision) error {
-	d.FixEvidence = s.Jobs[d.Pull.Key()].FixEvidence()
-	if d.FixEvidence == nil {
+	return autofix.CheckSources(withEvidence(s, d))
+}
+
+func withEvidence(s *v3.State, d v3.Decision) v3.Decision {
+	if d.FixEvidence = s.Jobs[d.Pull.Key()].FixEvidence(); d.FixEvidence == nil {
 		d.FixEvidence = []v3.Review{}
 	}
-	return autofix.CheckSources(d)
+	return d
 }
 
 // Path scope is a launch precondition, not a journal policy. Older writers
@@ -27,11 +30,17 @@ type workRequest struct {
 	Coverage autofix.Coverage `json:"allowed_paths,omitzero"`
 }
 
-func checkCoverage(coverage autofix.Coverage, d v3.Decision) error {
+func checkCoverage(coverage autofix.Coverage, d v3.Decision, runner string) error {
 	if !coverage.Scoped() {
 		return nil
 	}
-	for _, f := range d.Findings {
+	findings := d.Findings
+	if runner == "codex" {
+		if located, _, err := autofix.Sources(d); err == nil {
+			findings = located
+		}
+	}
+	for _, f := range findings {
 		if !coverage.Allows(f.Path) {
 			return errors.New("finding outside the validator's allowed_paths or missing a file location, manual review required")
 		}
@@ -176,7 +185,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 			if err != nil {
 				return v3.Event{}, err
 			}
-			if err := checkCoverage(req.Coverage, current); err != nil {
+			if err := checkCoverage(req.Coverage, withEvidence(s, current), runner); err != nil {
 				return v3.Event{}, err
 			}
 			if proposal {

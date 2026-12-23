@@ -466,7 +466,8 @@ Everything of the row above, and:
 - `who` is a reviewer, an agent or a GitHub name, and left out if nobody knows.
 - `kind`: `opened`, `pushed`, `asked`, `ask_failed`, `answered`, `limited`,
   `account_out`, `account_back`, `claimed`, `fixed`, `claim_ended`, `paused`,
-  `resumed`, `prioritized`, `cancelled`, `restarted`, `dismissed`, `merged`, `merge_failed`, `closed`,
+  `resumed`, `prioritized`, `cancelled`, `restarted`, `dismissed`, `thread_resolved`,
+  `merged`, `merge_failed`, `closed`,
   `settings`.
 - `level` is `ok`, `warn` or `bad`, and left out when it is neither good nor bad.
 

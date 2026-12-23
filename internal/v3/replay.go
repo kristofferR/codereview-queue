@@ -30,8 +30,9 @@ const (
 // fixed unattended, which may change while one is being fixed. Version 28 keeps
 // what became of such fixes, and lets a fixer try more than once. Version 29 can
 // cancel the review round of one commit. Version 30 knows a fix that only the
-// checks on GitHub test, and waits for them.
-const JournalVersion = 30
+// checks on GitHub test, and waits for them. Version 31 resolves the threads that
+// an unattended fix was made for.
+const JournalVersion = 31
 
 // Replay uses only recorded inputs and time. No config, credentials or
 // network are needed. A malformed or rejected event stops the entire replay.

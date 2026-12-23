@@ -230,7 +230,8 @@ func (s *State) noteAnswers(j *Job, was glimpse) {
 		a, old := round.attempts[name], was.answers[name]
 		target := j.Pull.Target
 		switch {
-		case !a.current.answered.IsZero() && (old.answered.IsZero() || old.result != a.current.result) && s.isNews(was.key, name, a.current.answered):
+		case !a.current.answered.IsZero() && (old.answered.IsZero() && s.isNews(was.key, name, a.current.answered) ||
+			!old.answered.IsZero() && old.result != a.current.result): // it can file more after it had found nothing
 			n := 0
 			if a.current.result == "findings" {
 				n = j.foundSince(Request{target, name}, a.current.answered)

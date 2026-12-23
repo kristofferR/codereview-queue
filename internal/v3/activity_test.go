@@ -182,6 +182,15 @@ func TestNothingIsToldTwice(t *testing.T) {
 		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{found}})
 		j.tells(p.Key(), n, "Codex filed 1 finding", "Codex found nothing", "Codex filed 1 finding")
 	})
+	t.Run("a finding after it had found nothing", func(t *testing.T) {
+		j, p := nativeJournal(t)
+		n := len(j.s.activity)
+		clean := Review{Request: Request{p.Target, "codex"}, Result: "clean", Observed: j.s.Now}
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{clean}}, Event{Tick: true})
+		found := Review{Request: clean.Request, Result: "findings", Observed: j.s.Now, Findings: []Finding{{ID: "a", Title: "Wrong", Head: p.Head}}}
+		j.record(Event{Pull: &p, Snapshot: true, Reviews: []Review{clean, found}}, Event{Pull: &p, Snapshot: true, Reviews: []Review{clean, found}})
+		j.tells(p.Key(), n, "Codex found nothing", "Codex filed 1 finding")
+	})
 	t.Run("a pull request that closes while crq merges it", func(t *testing.T) {
 		for _, merged := range []bool{false, true} { // at another commit
 			j, p := nativeJournal(t)

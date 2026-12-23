@@ -74,7 +74,7 @@ func queuedReview(ctx context.Context, dir string, args []string, out io.Writer,
 	if err := model.ValidateCodex(); err != nil {
 		return err
 	}
-	input, err := autofix.PrepareReview(ctx, *source, repo, preview.Base, in.Head)
+	input, err := autofix.PrepareReview(ctx, *source, repo, preview.Base, in.Head, preview.Dismissed...)
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,7 @@ func queuedReview(ctx context.Context, dir string, args []string, out io.Writer,
 	if err := worker.check(ctx); err != nil {
 		return err
 	}
-	in.Take, in.Revision, in.Base = true, preview.Revision, scope.Base
+	in.Take, in.Revision, in.Base, in.Dismissed = true, preview.Revision, scope.Base, preview.Dismissed
 	g, err := reviewTicket(ctx, dir, in)
 	if err != nil {
 		return err

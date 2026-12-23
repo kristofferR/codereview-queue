@@ -230,6 +230,34 @@ func TestQueuedReviewLostReport(t *testing.T) {
 	}
 }
 
+func TestQueuedReviewHearsWhatWasDismissed(t *testing.T) {
+	dir, args, _ := reviewFixture(t)
+	cli(t, dir, "policy", strings.Replace(reviewPolicy, `"budget_cents":7`, `"budget_cents":14`, 1))
+	var digests []string
+	worker := subscriptionReview{check: func(context.Context) error { return nil },
+		run: func(r autofix.ReviewInput, _ context.Context, _ autofix.Model, _ string, _ time.Time) (autofix.ReviewResult, error) {
+			digests = append(digests, r.Scope().Digest)
+			return autofix.ReviewResult{Result: "findings", Findings: []v3.Finding{{ID: "local:1", Title: "Overflow", Head: r.Scope().Head, Path: "a.go", Line: 1}}}, nil
+		}}
+	if err := queuedReview(t.Context(), dir, args, io.Discard, worker); err != nil {
+		t.Fatal(err)
+	}
+	cli(t, dir, "event", fmt.Sprintf(`{"resolve":{"repo":"o/r","pr":1,"head":"%s","id":"local:1","reason":"prices are small"}}`, args[6]))
+	args[4] = "test-2"
+	var preview reviewerTicket
+	out := cli(t, dir, append(append([]string{"review"}, args...), "--check")...)
+	if err := json.Unmarshal([]byte(out), &preview); err != nil || len(preview.Dismissed) != 1 || preview.Dismissed[0].Reason != "prices are small" {
+		t.Fatal("the preview has to show what is sent", out, err)
+	}
+	take := reviewerIntent{Request: v3.Request{Target: v3.Target{Repo: "o/r", PR: 1, Head: args[6]}, Reviewer: "audit"}, ID: "test-2", Take: true, Revision: preview.Revision, Base: preview.Base}
+	if _, err := reviewTicket(t.Context(), dir, take); err == nil || !strings.Contains(err.Error(), "dismissed findings changed") {
+		t.Fatal("started with another list than the preview showed", err)
+	}
+	if err := queuedReview(t.Context(), dir, args, io.Discard, worker); err != nil || len(digests) != 2 || digests[0] == digests[1] {
+		t.Fatal("the second round got the same input", digests, err)
+	}
+}
+
 func TestQueuedReviewUnavailable(t *testing.T) {
 	dir, args, _ := reviewFixture(t)
 	failed := errors.New("reviewer interrupted")

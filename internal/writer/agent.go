@@ -123,7 +123,9 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	q.Set("pr", strconv.Itoa(v.Pull.PR))
 	q.Del("branch")
 	initial := local
-	hint, tries, looked := "", 0, false
+	hint, tries := "", 0
+	var sought string // what the last refresh was for
+	var looked time.Time
 	reread := func() error {
 		q.Set("receipt", strconv.FormatUint(v.Receipt, 10))
 		again, err := agentRequest[agentView](ctx, link, "/api/agent?"+q.Encode(), nil)
@@ -163,7 +165,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			initial.repo = v.Pull.Repo
 		}
 		local, localErr = checkout()
-		tries, looked = 0, false
+		tries = 0
 		return false, nil
 	}
 	for {
@@ -191,11 +193,15 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 		if !release {
 			mine := v.Enabled && v.Receipt != 0 && w != nil && !w.CancelRequested
 			// Origin may have more than crq knows. A push shows there first, and
-			// nothing else tells whether a claim that ran out was in vain.
+			// nothing else tells whether a claim that ran out was in vain. A
+			// waiter wakes often, so it does not look again each time.
 			sent, at := lastPush(ctx, local.branch)
+			recent := sent != p.Head && time.Since(at) < 2*time.Minute
 			ahead := sent != p.Head && contains(ctx, sent, p.Head) && contains(ctx, local.head, sent)
-			if v.Enabled && cmd != "dismiss" && !looked && (ahead || mine && w.Expired && local.head != p.Head) {
-				looked = true
+			seek := sent + " " + p.Head
+			if v.Enabled && cmd != "dismiss" && (recent || ahead || mine && w.Expired && local.head != p.Head) &&
+				(sought != seek || recent && time.Since(looked) >= notShownWait) {
+				sought, looked = seek, time.Now()
 				if exchange(ctx, link, http.MethodPost, "/api/refresh?"+q.Encode(), nil, io.Discard) == nil {
 					if err := reread(); err != nil {
 						return err
@@ -203,7 +209,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 					continue
 				}
 			}
-			if v.Enabled && cmd != "dismiss" && ahead && time.Since(at) < 2*time.Minute {
+			if v.Enabled && cmd != "dismiss" && ahead && recent && (v.Receipt != 0 || w == nil || w.Acknowledged) {
 				if stop, err := answer(v.notShown(local, sent)); stop {
 					return err
 				}
@@ -314,9 +320,12 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	}
 }
 
+// notShownWait is how long to wait before looking for a push again.
+const notShownWait = 10 * time.Second
+
 // notShown is the next step while GitHub does not show a push that origin took.
 func (v agentView) notShown(local agentCheckout, sent string) agentReport {
-	r, soon := v.plan(local), v.Now.Add(10*time.Second)
+	r, soon := v.plan(local), v.Now.Add(notShownWait)
 	r.Action, r.Reason, r.Push, r.RecheckAfter, r.Converged = "hold", "the push has arrived, but GitHub does not show it on the pull request yet", nil, &soon, false
 	if local.head == sent && !local.dirty {
 		r.Action, r.LocalWork, r.LocalWorkReason = "wait", false, ""

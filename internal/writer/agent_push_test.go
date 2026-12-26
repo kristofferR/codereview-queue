@@ -1,7 +1,9 @@
 package writer
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -228,4 +230,28 @@ func TestAgentWaitsForItsPushToShow(t *testing.T) {
 	f, _ := claimed(t)
 	f.pushes(agentCommit(t), 3*time.Minute)
 	f.report("push", "next")
+}
+
+// A waiter wakes on every change of the journal. Each of those must not cost a
+// read of GitHub.
+func TestAgentDoesNotReadGitHubOnEveryWake(t *testing.T) {
+	f, _ := claimed(t)
+	commit := agentCommit(t)
+	f.report("push", "next")
+	f.pushes(commit, 0)
+	before := f.reads.Load()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, []string{"--dir", f.dir, "next", "--wait"}, strings.NewReader(""), io.Discard) }()
+	for range 20 {
+		f.seed(v3.Event{Prioritize: &f.p.Target})
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if <-done == nil {
+		t.Fatal("wait did not wait for the push to show")
+	}
+	if n := f.reads.Load() - before; n != 1 {
+		t.Fatalf("read GitHub %d times", n)
+	}
 }

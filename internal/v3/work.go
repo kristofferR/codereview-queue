@@ -545,10 +545,9 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 	return nil
 }
 
-// returnWindows gives a reviewer its whole window if that ran out during the
-// claim that ends now. Nobody could be asked about the claimed pull request and
-// its stack, so nobody is late. A rule that says what happens at a deadline
-// means the whole wait, and keeps to it.
+// returnWindows gives a reviewer its whole window if that ran out while the
+// claim that ends now kept it from being asked, so nobody is late. A rule that
+// says what happens at a deadline means the whole wait, and keeps to it.
 func (s *State) returnWindows(j *Job) {
 	w := j.Work
 	for _, o := range s.Jobs {
@@ -557,7 +556,7 @@ func (s *State) returnWindows(j *Job) {
 			continue
 		}
 		r, e := o.Rounds[p.Head], s.Policy.resolve(p, s.Now)
-		if r == nil || r.Started.IsZero() {
+		if r == nil || r.Started.IsZero() || !w.holdsBack(p) {
 			continue
 		}
 		for name := range e.reviewers {

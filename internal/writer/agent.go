@@ -123,18 +123,48 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	q.Set("pr", strconv.Itoa(v.Pull.PR))
 	q.Del("branch")
 	initial := local
-	hint, tries := "", 0
+	hint, tries, looked := "", 0, false
+	reread := func() error {
+		q.Set("receipt", strconv.FormatUint(v.Receipt, 10))
+		again, err := agentRequest[agentView](ctx, link, "/api/agent?"+q.Encode(), nil)
+		if err == nil {
+			v = again
+		}
+		return err
+	}
 	// The pull request can move while a request about it is under way, most of
 	// all right after a push. Look at it again instead of giving up.
 	again := func(err error) (bool, error) {
 		var refused *refusedAction
-		if cmd == "dismiss" || o.Renew || tries == 3 || !errors.As(err, &refused) || refused.code != "changed" {
+		if cmd == "dismiss" || tries == 3 || !errors.As(err, &refused) || refused.code != "changed" {
 			return false, err
 		}
 		tries++
+		if err := reread(); err != nil {
+			return false, err
+		}
+		o.Renew = o.Renew && v.Work != nil && v.Work.Expired // that may have been recorded
+		return true, nil
+	}
+	// answer prints r, or waits until something changes and reports false.
+	answer := func(r agentReport) (bool, error) {
+		r.Hint = hint
+		if !o.Wait || r.RecheckAfter == nil {
+			return true, printJSON(out, r)
+		}
+		q.Set("after", strconv.FormatUint(v.Sequence, 10))
+		q.Set("until", r.RecheckAfter.Format(time.RFC3339Nano))
 		q.Set("receipt", strconv.FormatUint(v.Receipt, 10))
-		v, err = agentRequest[agentView](ctx, link, "/api/agent?"+q.Encode(), nil)
-		return err == nil, err
+		var err error
+		if v, err = agentRequest[agentView](ctx, link, "/api/agent/wait?"+q.Encode(), nil); err != nil {
+			return true, err
+		}
+		if slices.Contains(v.Formerly, initial.repo) {
+			initial.repo = v.Pull.Repo
+		}
+		local, localErr = checkout()
+		tries, looked = 0, false
+		return false, nil
 	}
 	for {
 		p, w := v.Pull, v.Work
@@ -159,12 +189,38 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			return reportBlocked("checkout or branch does not match the pull request")
 		}
 		if !release {
+			mine := v.Enabled && v.Receipt != 0 && w != nil && !w.CancelRequested
+			// Origin may have more than crq knows. A push shows there first, and
+			// nothing else tells whether a claim that ran out was in vain.
+			sent, at := lastPush(ctx, local.branch)
+			ahead := sent != p.Head && contains(ctx, sent, p.Head) && contains(ctx, local.head, sent)
+			if v.Enabled && cmd != "dismiss" && !looked && (ahead || mine && w.Expired && local.head != p.Head) {
+				looked = true
+				if exchange(ctx, link, http.MethodPost, "/api/refresh?"+q.Encode(), nil, io.Discard) == nil {
+					if err := reread(); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			if v.Enabled && cmd != "dismiss" && ahead && time.Since(at) < 2*time.Minute {
+				if stop, err := answer(v.notShown(local, sent)); stop {
+					return err
+				}
+				continue
+			}
 			here := local.matches(ctx, p)
 			// A claim is about one head. A newer one that grew out of it and is
 			// part of this checkout is what the claim was for, no matter who
 			// pushed when or what was committed here since.
-			moved := v.Enabled && v.Receipt != 0 && w != nil && !w.CancelRequested && p.Head != w.Head
-			if moved && cmd != "dismiss" && (w.Pushed || here && contains(ctx, p.Head, w.Head)) {
+			var from string
+			if mine {
+				if from = w.Head; w.Pushed { // which has moved it once already
+					from = w.Commit
+				}
+			}
+			moved := mine && (p.Head != w.Head || w.Pushed)
+			if moved && cmd != "dismiss" && here && contains(ctx, p.Head, from) {
 				intent := agentIntent{Target: p.Target, Branch: local.branch, Host: local.host, Receipt: v.Receipt,
 					LocalHead: local.head, Release: true, Reason: "pushed, the pull request is at " + p.Head}
 				settled, err := agentRequest[agentView](ctx, link, "/api/agent?landed=true", &intent)
@@ -174,7 +230,7 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 					}
 					continue
 				}
-				if !w.Pushed {
+				if w.Commit != p.Head {
 					hint = fmt.Sprintf("the pull request moved to %.10s before next said push, and that ended this claim. If you pushed it: a push can throw away a review that is still running, so commit, run next, and push when it says so", p.Head)
 				}
 				v, o.Renew = settled, false
@@ -189,8 +245,8 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			case !here:
 				return reportBlocked(fmt.Sprintf("this checkout does not contain %.10s, the head of the pull request. Fetch and merge it here, then run next", p.Head))
 			case moved:
-				return reportBlocked(fmt.Sprintf("the branch was rewritten: %.10s does not contain %.10s, the commit this claim is for. "+
-					"Check that nothing got lost, run crq unclaim --receipt %d --reason \"what became of the old commits\", then next", p.Head, w.Head, v.Receipt))
+				return reportBlocked(fmt.Sprintf("the branch was rewritten: %.10s does not contain %.10s, where it was before. "+
+					"Check that nothing got lost, run crq unclaim --receipt %d --reason \"what became of the old commits\", then next", p.Head, from, v.Receipt))
 			case v.Receipt != 0 && w != nil && w.Commit != "" && !contains(ctx, local.head, w.Commit):
 				return reportBlocked(fmt.Sprintf("this checkout lost %.10s, which next recorded for this claim, as after an amend or a rebase. "+
 					"Bring it back with git merge, or run crq unclaim --receipt %d --reason \"what replaced it\", then next", w.Commit, v.Receipt))
@@ -252,28 +308,20 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 				v = released
 			}
 		}
-		r := v.plan(local)
-		r.Hint, tries = hint, 0
-		if r.Push != nil && justPushed(ctx, r.Push) {
-			soon := v.Now.Add(10 * time.Second)
-			r.Action, r.Reason, r.Push, r.RecheckAfter = "wait", "the push has arrived, but GitHub does not show it on the pull request yet", nil, &soon
-			r.LocalWork, r.LocalWorkReason = false, ""
-		}
-		if !o.Wait || r.RecheckAfter == nil {
-			return printJSON(out, r)
-		}
-		q.Set("after", strconv.FormatUint(v.Sequence, 10))
-		q.Set("until", r.RecheckAfter.Format(time.RFC3339Nano))
-		q.Set("receipt", strconv.FormatUint(v.Receipt, 10))
-		v, err = agentRequest[agentView](ctx, link, "/api/agent/wait?"+q.Encode(), nil)
-		if err != nil {
+		if stop, err := answer(v.plan(local)); stop {
 			return err
 		}
-		if slices.Contains(v.Formerly, initial.repo) {
-			initial.repo = v.Pull.Repo
-		}
-		local, localErr = checkout()
 	}
+}
+
+// notShown is the next step while GitHub does not show a push that origin took.
+func (v agentView) notShown(local agentCheckout, sent string) agentReport {
+	r, soon := v.plan(local), v.Now.Add(10*time.Second)
+	r.Action, r.Reason, r.Push, r.RecheckAfter, r.Converged = "hold", "the push has arrived, but GitHub does not show it on the pull request yet", nil, &soon, false
+	if local.head == sent && !local.dirty {
+		r.Action, r.LocalWork, r.LocalWorkReason = "wait", false, ""
+	}
+	return r
 }
 
 // canRelease reports a claim that needed no commit after all.

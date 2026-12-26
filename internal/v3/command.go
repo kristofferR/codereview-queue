@@ -211,8 +211,11 @@ func (s *State) mayAsk(j *Job) bool {
 		return false
 	}
 	owner := s.workOwner(p)
-	return owner == nil || owner.Runner == "manual" && owner.Target == p.Target
+	return owner == nil || !owner.holdsBack(p)
 }
+
+// holdsBack reports a claim that keeps reviewers from being asked about p.
+func (w *Work) holdsBack(p Pull) bool { return w.Runner != "manual" || w.Target != p.Target }
 
 // A required stage may still need dispatch while another reviewer's
 // findings await a fix. Optional commands never start a round by themselves,

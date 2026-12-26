@@ -532,10 +532,7 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 			e.Action, e.Reason = "ack", a.Reason
 			return e, nil
 		}
-		e.Action, e.Dirty = "finished", new(bool) // edits after the push are the next fix
-		if !w.Pushed {
-			e.Commit = a.Head
-		}
+		e.Action, e.Commit, e.Dirty = "finished", a.Head, new(bool) // edits after the push are the next fix
 		return e, nil
 	}
 	if a.Release {

@@ -31,6 +31,17 @@ func (f *agentFixture) arrives(head string, observed bool) {
 	}
 }
 
+// pushes is what git push leaves in the checkout.
+func (f *agentFixture) pushes(commit string, ago time.Duration) {
+	f.t.Helper()
+	log := fixtureGit(f.t, "rev-parse", "--git-path", "logs/refs/remotes/origin/feature")
+	fixtureGit(f.t, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "update-ref", "--create-reflog", "refs/remotes/origin/feature", commit)
+	entry := fmt.Sprintf("%040d %s Test <test@example.invalid> %d +0000\tupdate by push\n", 0, commit, time.Now().Add(-ago).Unix())
+	if err := os.WriteFile(log, []byte(entry), 0600); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *agentFixture) settled(want, commit string) agentReport {
 	f.t.Helper()
 	r := f.report(want, "next")
@@ -114,12 +125,14 @@ func TestAgentSettlesItsOwnPush(t *testing.T) {
 }
 
 func TestAgentSettlesItsPushAfterTheLease(t *testing.T) {
-	for _, args := range [][]string{{"next"}, {"next", "--receipt", "3", "--renew"}} {
-		f, _ := expiredAgentFix(t)
-		commit := agentCommit(t) // which next never recorded
-		f.arrives(commit, true)
-		if r := f.report("wait", args...); r.Receipt != 0 || !r.Work.Acknowledged || r.Work.Commit != commit {
-			t.Fatalf("%v left a claim that ran out in the way: %+v", args, r.Work)
+	for _, observed := range []bool{true, false} {
+		for _, args := range [][]string{{"next"}, {"next", "--receipt", "3", "--renew"}} {
+			f, _ := expiredAgentFix(t)
+			commit := agentCommit(t) // which next never recorded
+			f.arrives(commit, observed)
+			if r := f.report("wait", args...); r.Receipt != 0 || !r.Work.Acknowledged || r.Work.Commit != commit {
+				t.Fatalf("%v left a claim that ran out in the way: %+v", args, r.Work)
+			}
 		}
 	}
 }
@@ -156,6 +169,15 @@ func TestAgentKeepsAClaimThatDidNotLand(t *testing.T) {
 	f.arrives(rewritten, true)
 	kept(f, claim.Receipt, "the branch was rewritten")
 
+	// The push was there, and then the branch went back to where it was.
+	f, claim = claimed(t)
+	mine = agentCommit(t)
+	f.report("push", "next")
+	f.p.Head = mine
+	f.seed(f.snapshot(""))
+	f.arrives(claim.Head, true)
+	kept(f, claim.Receipt, "the branch was rewritten")
+
 	f, claim = claimed(t)
 	f.arrives(agentCommit(t), true)
 	t.Setenv("CRQ_V3_AGENT_ID", "other")
@@ -182,26 +204,28 @@ func TestAgentSettlesOnceAcrossALostAnswer(t *testing.T) {
 	}
 }
 
-// GitHub can take a moment to show a push that origin has accepted.
+// GitHub can take a moment to show a push that origin has accepted, whatever the
+// session does next.
 func TestAgentWaitsForItsPushToShow(t *testing.T) {
-	f, claim := claimed(t)
-	commit := agentCommit(t)
-	f.report("push", "next")
-	fixtureGit(t, "update-ref", "--create-reflog", "-m", "update by push", "refs/remotes/origin/feature", commit)
-	r := f.report("wait", "next")
-	if r.Receipt != claim.Receipt || r.LocalWork || r.RecheckAfter == nil || r.RecheckAfter.After(r.Now.Add(time.Minute)) {
-		t.Fatalf("wrong wait for a push: %+v", r)
+	for _, later := range []bool{false, true} {
+		f, claim := claimed(t)
+		commit := agentCommit(t)
+		f.report("push", "next")
+		f.pushes(commit, 0)
+		want := "wait"
+		if later {
+			agentCommit(t)
+			want = "hold"
+		}
+		r := f.report(want, "next")
+		if r.Receipt != claim.Receipt || r.LocalWork != later || r.RecheckAfter == nil || r.RecheckAfter.After(r.Now.Add(time.Minute)) {
+			t.Fatalf("wrong wait for a push: %+v", r)
+		}
+		f.arrives(commit, false)
+		f.settled(want, commit)
 	}
-	f.arrives(commit, false)
-	f.settled("wait", commit)
 	// An old push that does not show is a different problem.
-	f, _ = claimed(t)
-	commit = agentCommit(t)
-	fixtureGit(t, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "update-ref", "--create-reflog", "refs/remotes/origin/feature", commit)
-	log := fixtureGit(t, "rev-parse", "--git-path", "logs/refs/remotes/origin/feature")
-	entry := fmt.Sprintf("%040d %s Test <test@example.invalid> %d +0000\tupdate by push\n", 0, commit, time.Now().Add(-3*time.Minute).Unix())
-	if err := os.WriteFile(log, []byte(entry), 0600); err != nil {
-		t.Fatal(err)
-	}
+	f, _ := claimed(t)
+	f.pushes(agentCommit(t), 3*time.Minute)
 	f.report("push", "next")
 }

@@ -215,8 +215,8 @@ checkout contains it. None of this matters:
 - You pushed before `next` said `push`. The answer then has a `hint`, because
   such a push can throw away a review that is still running.
 
-GitHub can take a moment to show a push. `next` answers `wait` until it does,
-for up to two minutes.
+GitHub can take a moment to show a push. For up to two minutes `next` answers
+`wait`, or `hold` if you have committed or edited more since.
 
 If the new head already has findings, `next` returns `fix` with a new receipt.
 Use the latest top-level `receipt` for subsequent calls. If the original head
@@ -226,10 +226,10 @@ These still need a decision, and `reason` has the command for each way out:
 
 - The new head is not in your checkout. Somebody else pushed, or rewrote the
   branch. Once you fetch and merge that commit, `next` goes on.
-- The new head does not contain the commit that was claimed, so the branch was
-  rewritten.
+- The new head does not contain the commit that was claimed, or one you had
+  pushed since, so the branch was rewritten.
 - Your checkout lost a commit that `next` had recorded, for example through an
-  amend.
+  amend, and nothing is pushed yet.
 - The stack, the base branch or the policy changed before you pushed.
 
 Another session cannot end your claim, and is told what to run in your checkout.

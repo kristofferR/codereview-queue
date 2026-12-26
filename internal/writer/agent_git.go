@@ -67,23 +67,22 @@ func (l agentCheckout) matches(ctx context.Context, p v3.Pull) bool {
 
 // contains reports whether old is commit or part of its history here.
 func contains(ctx context.Context, commit, old string) bool {
-	if commit == old {
-		return true
+	if commit == old || commit == "" {
+		return commit != ""
 	}
 	_, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", old, commit)
 	return ok
 }
 
-// justPushed reports whether origin took this very push in the last two
-// minutes, which GitHub's answers can take a moment to show. Git writes that
-// down. After that something else is wrong, and the agent looks for itself.
-func justPushed(ctx context.Context, p *agentPush) bool {
-	ref := "refs/remotes/" + p.Remote + "/" + strings.TrimPrefix(p.Ref, "refs/heads/")
-	line, ok := agent.Git(ctx, "reflog", "show", "-1", "--date=unix", "--format=%H %gd", ref, "--")
-	head, at, _ := strings.Cut(line, " ")
-	if _, at, _ = strings.Cut(at, "@{"); !ok || head != p.Commit {
-		return false
-	}
+// lastPush is where origin's branch was when this checkout last pushed or
+// fetched it, and since when. Git writes that down.
+func lastPush(ctx context.Context, branch string) (string, time.Time) {
+	line, _ := agent.Git(ctx, "reflog", "show", "-1", "--date=unix", "--format=%H %gd", "refs/remotes/origin/"+branch, "--")
+	commit, at, _ := strings.Cut(line, " ")
+	_, at, _ = strings.Cut(at, "@{")
 	sec, err := strconv.ParseInt(strings.TrimSuffix(at, "}"), 10, 64)
-	return err == nil && time.Since(time.Unix(sec, 0)) < 2*time.Minute
+	if err != nil {
+		return "", time.Time{}
+	}
+	return commit, time.Unix(sec, 0)
 }

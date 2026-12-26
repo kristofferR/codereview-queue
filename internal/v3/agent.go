@@ -155,7 +155,8 @@ func (s *State) manualDecision(repo string, pr int, now time.Time, host string, 
 		}
 		if w.Stack != p.Stack || w.BaseHead != p.BaseHead || w.Branch != p.Branch ||
 			w.BaseBranch != p.BaseBranch || w.PolicyRevision != s.PolicyFor(p.Repo) {
-			d.Action, d.Reason = "blocked", "stack, branch or policy changed since the manual claim, reconcile the receipt"
+			d.Action, d.Reason = "blocked", fmt.Sprintf("the stack, base branch or policy changed since this claim. Keep your work, "+
+				"run crq unclaim --receipt %d --reason \"how it is kept\", then next", w.Receipt)
 			return d, nil
 		}
 		d = s.evaluate(j, now, s.occupied(now))

@@ -456,6 +456,9 @@ func (s *Scheduler) Hint(repo string, pr int) bool {
 	return s.enqueue(target{strings.ToLower(repo), pr}, true)
 }
 
+// ErrSuperseded is a read that something newer overtook. Another one follows.
+var ErrSuperseded = errors.New("a newer GitHub delivery superseded this verification")
+
 // Refresh must see a read that began after the request. It shares the
 // normal priority budget and never attaches to an in-flight observation.
 func (s *Scheduler) Refresh(ctx context.Context, repo string, pr int) error {
@@ -894,7 +897,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 		if check != nil {
 			if !current {
-				check.err = errors.New("a newer GitHub delivery superseded this verification")
+				check.err = ErrSuperseded
 			} else if err != nil {
 				check.err = errors.New(ReadProblem(err))
 			}

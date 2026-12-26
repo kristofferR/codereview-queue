@@ -90,7 +90,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 		if !c.agentEnabled(e.Repo) {
 			return v3.Decision{}, errors.New("publishing needs an active writer")
 		}
-		verified, err := c.verifyStack(ctx, e.Target, true, nil)
+		verified, err := c.verifyStack(ctx, e.Target, true)
 		if err != nil {
 			return v3.Decision{}, err
 		}
@@ -158,7 +158,7 @@ func (c *control) work(ctx context.Context, req workRequest) (v3.Decision, error
 		if err != nil {
 			return v3.Decision{}, err
 		}
-		verified, err = c.verifyStack(ctx, e.Target, true, nil)
+		verified, err = c.verifyStack(ctx, e.Target, true)
 		if err != nil {
 			return v3.Decision{}, err
 		}

@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/agent"
@@ -60,9 +62,27 @@ func (l agentCheckout) matches(ctx context.Context, p v3.Pull) bool {
 	if p.Repo != l.repo || p.Branch != l.branch || p.HeadRepo != "" && p.HeadRepo != p.Repo || len(p.Head) != 40 {
 		return false
 	}
-	if p.Head == l.head {
-		return true
+	return contains(ctx, l.head, p.Head)
+}
+
+// contains reports whether old is commit or part of its history here.
+func contains(ctx context.Context, commit, old string) bool {
+	if commit == old || commit == "" {
+		return commit != ""
 	}
-	_, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", p.Head, l.head)
+	_, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", old, commit)
 	return ok
+}
+
+// lastPush is where origin's branch was when this checkout last pushed or
+// fetched it, and since when. Git writes that down.
+func lastPush(ctx context.Context, branch string) (string, time.Time) {
+	line, _ := agent.Git(ctx, "reflog", "show", "-1", "--date=unix", "--format=%H %gd", "refs/remotes/origin/"+branch, "--")
+	commit, at, _ := strings.Cut(line, " ")
+	_, at, _ = strings.Cut(at, "@{")
+	sec, err := strconv.ParseInt(strings.TrimSuffix(at, "}"), 10, 64)
+	if err != nil {
+		return "", time.Time{}
+	}
+	return commit, time.Unix(sec, 0)
 }

@@ -84,7 +84,7 @@ func (c *control) reviewerGrant(ctx context.Context, in reviewerIntent) (reviewe
 	}
 	var verified uint64
 	if c.intake != nil && c.intake.Watches(in.Repo) {
-		verified, err = c.verifyStack(ctx, in.Target, false, nil)
+		verified, err = c.verifyStack(ctx, in.Target, false)
 		if err != nil {
 			return reviewerTicket{}, err
 		}

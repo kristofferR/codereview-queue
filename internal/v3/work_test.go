@@ -245,3 +245,54 @@ func TestRecheckBeforeFixLaunch(t *testing.T) {
 		})
 	}
 }
+
+// A claim keeps reviewers from being asked about what is pushed during it. A
+// session that comes back hours later must not find its new commit blocked by a
+// reviewer that was never asked.
+func TestClaimDoesNotUseUpAReviewersTime(t *testing.T) {
+	hour := Duration(time.Hour)
+	for _, tc := range []struct {
+		name    string
+		version uint8
+		action  TimeoutAction
+		pushed  bool
+		want    string
+	}{
+		{"nobody could ask", 33, "", true, "ready"},
+		{"an old journal", 32, "", true, "timed_out"},
+		{"a rule means the whole wait", 33, TimeoutHalt, true, "timed_out"},
+		{"the claimed commit could be reviewed", 33, "", false, "timed_out"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			add := func(after time.Duration, e Event) uint64 {
+				t.Helper()
+				e.At, e.Version = base.Add(after), tc.version
+				return apply(t, s, e)
+			}
+			policy := fixPolicy()
+			policy.Reviewers["other"] = Reviewer{Model: "test"}
+			policy.Rules[0].Deadline, policy.Rules[0].OnTimeout = &hour, tc.action
+			add(0, Event{Policy: policy})
+			p := Pull{Target: Target{"example/app", 1, strings.Repeat("a", 40)}, ManagedHead: true, Merge: "ready"}
+			add(0, Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "other"}, Result: "findings", Observed: base,
+				Findings: []Finding{{ID: "f", Title: "check this", Head: p.Head}}}}})
+			work := WorkEvent{Target: p.Target, Action: "claim", Runner: "manual", Host: "test", Lease: Duration(ManualLease)}
+			receipt := add(0, Event{Work: &work})
+			if tc.pushed {
+				p.Head = strings.Repeat("c", 40)
+				add(time.Minute, Event{Pull: &p, Snapshot: true})
+			}
+			for _, action := range []string{"finished", "ack"} {
+				add(5*time.Hour, Event{Work: &WorkEvent{Target: work.Target, Action: action, Host: "test", Receipt: receipt}})
+			}
+			d, err := s.Why(p.Repo, p.PR, s.Now)
+			if err != nil || d.Reviewers[0].Name != "bot" || d.Reviewers[0].Status != tc.want {
+				t.Fatalf("want %s, got %+v (%v)", tc.want, d.Reviewers, err)
+			}
+			if due := d.Reviewers[0].Due(d.Deadline); tc.want == "ready" && !due.Equal(s.Now.Add(time.Duration(hour))) {
+				t.Fatal("not a whole window", due)
+			}
+		})
+	}
+}

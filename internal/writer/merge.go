@@ -83,7 +83,7 @@ func (c *control) mergeOne(parent context.Context, client mergeClient, m v3.Merg
 	if err := client.CheckWrites(); err != nil {
 		return err
 	}
-	verified, err := c.verifyStack(ctx, m.Target, false, nil)
+	verified, err := c.verifyStack(ctx, m.Target, false)
 	if err != nil {
 		return err
 	}

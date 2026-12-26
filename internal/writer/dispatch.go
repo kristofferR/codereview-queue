@@ -110,7 +110,7 @@ func (c *control) dispatchOne(parent context.Context, name string) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	verified, err := c.verifyStack(ctx, candidate.Target, false, nil)
+	verified, err := c.verifyStack(ctx, candidate.Target, false)
 	if err != nil {
 		// The refusal is shown on every PR waiting for this reviewer.
 		return fmt.Errorf("%s: %w", candidate.Target.Key(), err)

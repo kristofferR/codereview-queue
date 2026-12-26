@@ -18,11 +18,11 @@ Run `crq next` in the pull request's checkout, do what `.action` says, repeat.
 
 - fix: address .findings, test, commit, do not push, run crq next
 - push: push .push.commit to .push.ref on .push.remote if it is still at
-  .push.expected_head, run crq next
+  .push.expected_head, run crq next, which ends the claim by itself
 - hold: a review is running, keep commits local, run crq wait
 - wait: nothing to do yet, run crq wait
 - done: reviewed, checks green, mergeable. Stop. Merging is not authorized by it
-- blocked: a person decides, .reason says what. Stop
+- blocked: a person decides, .reason says what and the command after that. Stop
 
 `crq wait` blocks until there is something to do and prints the same JSON. Run
 it as a background task and let its exit wake you. Never sleep or poll, never
@@ -63,6 +63,8 @@ stderr, as JSON with --json.
   waived (account out of credits), skipped (deadline passed), answered_once
 - pending: required reviewers that still owe an answer
 - recheck_after: when something can change by itself
+- hint: what to do differently next time, for example after a push that came
+  before next said push. It needs no answer
 
 ## Guides
 

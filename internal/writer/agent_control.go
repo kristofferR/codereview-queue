@@ -19,6 +19,7 @@ import (
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/github"
+	"github.com/kristofferR/codereview-queue/internal/v3/intake"
 )
 
 // The agent endpoints are private. They include untrusted review bodies and
@@ -56,9 +57,11 @@ type agentIntent struct {
 	Reason         string    `json:"reason,omitempty"`
 	Dismiss        []string  `json:"dismiss,omitempty"`
 
-	// machine and agent come with the address. A writer that does not know
-	// them would refuse a field.
-	machine, agent     string
+	// These come with the address. A writer that does not know them would
+	// refuse a field.
+	machine, agent string
+	landed         bool // the claimed work is on the branch, see settlePush
+
 	dismissed, already []string
 }
 
@@ -85,9 +88,13 @@ func (c *control) agentRoutes(mux *http.ServeMux) {
 			http.Error(w, "agent verification unavailable", http.StatusBadRequest)
 			return
 		}
-		seq, err := c.verifyStack(r.Context(), a.Target, false, &a)
+		seq, err := c.verifyStack(r.Context(), a.Target, false)
 		if err != nil {
-			http.Error(w, "verify PR and stack: "+err.Error(), http.StatusBadRequest)
+			err = fmt.Errorf("verify PR and stack: %w", err)
+			if errors.Is(err, errOvertaken) || errors.Is(err, intake.ErrSuperseded) {
+				err = overtaken(err)
+			}
+			fail(w, err)
 			return
 		}
 		a.Verified, a.ValidUntil = seq, time.Now().UTC().Add(v3.WorkLease/2)
@@ -99,19 +106,24 @@ func (c *control) agentRoutes(mux *http.ServeMux) {
 		if !decodeRequest(w, r, &a) {
 			return
 		}
-		a.machine, a.agent = r.URL.Query().Get("machine"), r.URL.Query().Get("agent")
+		q := r.URL.Query()
+		a.machine, a.agent, a.landed = q.Get("machine"), q.Get("agent"), a.Release && q.Get("landed") == "true"
 		if !a.Release && !hmac.Equal([]byte(a.Proof), []byte(a.proof(key))) {
 			http.Error(w, "agent checkout needs fresh verification", http.StatusBadRequest)
 			return
 		}
-		if err := c.agentUpdate(r.Context(), &a); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		update := c.agentUpdate
+		if a.landed {
+			update = c.settlePush
+		}
+		if err := update(r.Context(), &a); err != nil {
+			fail(w, err)
 			return
 		}
 		c.readJSON(w, func(s *v3.State, now time.Time) (any, error) {
 			d, err := c.agentView(s, now, a.Repo, a.PR, a.Host, a.Receipt, false)
 			if err == nil && a.Verified != 0 && (s.Seq != a.Verified || !a.matches(d.Decision)) {
-				return nil, errors.New("PR or policy changed during verification, rerun next")
+				return nil, errPullChanged
 			}
 			d.Dismissed, d.Already = a.dismissed, a.already
 			return d, err
@@ -274,6 +286,8 @@ func (c *control) agentView(s *v3.State, now time.Time, repo string, pr int, hos
 		if resume && receipt == 0 {
 			receipt = w.Receipt
 		}
+	} else if w != nil && w.Runner == "manual" && w.Host == host && w.Receipt == receipt && w.Pushed {
+		receipt = 0 // its push ended it, and a waiter or a lost answer does not know that yet
 	} else if receipt != 0 {
 		return agentView{}, errors.New("receipt belongs to a different checkout or is no longer active")
 	}
@@ -297,11 +311,35 @@ func (a agentIntent) matches(d v3.Decision) bool {
 		a.BaseBranch == p.BaseBranch && a.BaseHead == p.BaseHead && a.Stack == p.Stack
 }
 
-// A moving base invalidates permission to push. It cannot undo a push
-// already witnessed on the same branch at the exact saved commit.
-func observedManualPush(w *v3.Work, p v3.Pull, host string, receipt uint64, head string) bool {
-	return w != nil && receipt != 0 && w.Receipt == receipt && w.Runner == "manual" && w.Host == host &&
-		!w.Acknowledged && w.Repo == p.Repo && w.PR == p.PR && w.Pushed && w.Commit != w.Head && w.Commit == head && w.Commit == p.Head
+// overtaken is for a request that was right when it was made. The client reads
+// the pull request again and starts over.
+func overtaken(err error) error { return &refusedAction{http.StatusConflict, "changed", err} }
+
+var errPullChanged = overtaken(errors.New("PR or policy changed during verification, rerun next"))
+
+// settlePush ends a claim whose work is on the branch. The client has shown in
+// its own checkout that the new head grew out of the claimed commit and is part
+// of what it has there. GitHub only has to confirm that it is the head. What
+// happened to the base, the stack or the policy in the meantime no longer
+// matters, since the claim was about the old head.
+func (c *control) settlePush(ctx context.Context, a *agentIntent) error {
+	if !c.agentEnabled(a.Repo) {
+		return errors.New("agent work needs an active, verified repository")
+	}
+	var verified bool
+	c.store.Read(func(s *v3.State) {
+		j := s.Jobs[a.Key()]
+		verified = j != nil && j.VerifiedHead()
+	})
+	if !verified {
+		if err := c.intake.Refresh(ctx, a.Repo, a.PR); err != nil {
+			if errors.Is(err, intake.ErrSuperseded) {
+				return overtaken(err)
+			}
+			return fmt.Errorf("recheck pull request: %w", err)
+		}
+	}
+	return c.agentUpdate(ctx, a)
 }
 
 func (a agentIntent) resolution(id string, now time.Time) v3.Event {
@@ -376,17 +414,10 @@ func (c *control) agentUpdate(ctx context.Context, a *agentIntent) error {
 				return v3.Event{}, err
 			}
 			if a.Verified != 0 && (a.Verified != s.Seq || !a.Release && !now.Before(a.ValidUntil)) {
-				return v3.Event{}, errors.New("verification expired or journal changed, rerun next")
+				return v3.Event{}, overtaken(errors.New("verification expired or journal changed, rerun next"))
 			}
-			if a.Verified != 0 && !a.matches(d) {
-				// A post-push refresh may be the first to see the commit
-				// checkpointed by this very receipt.
-				if a.Dismiss == nil && d.Work != nil && observedManualPush(&d.Work.Work, d.Pull, a.Host, a.Receipt, a.LocalHead) {
-					a.Head, a.BaseHead = d.Pull.Head, d.Pull.BaseHead
-				}
-				if !a.matches(d) {
-					return v3.Event{}, errors.New("PR or policy changed during verification, rerun next")
-				}
+			if a.Verified != 0 && !a.matches(d) || a.landed && (a.Head != d.Pull.Head || !s.Jobs[a.Key()].VerifiedHead()) {
+				return v3.Event{}, errPullChanged
 			}
 			if a.Dismiss != nil {
 				if dismissed == 0 {
@@ -470,6 +501,9 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 		}
 		return e, nil
 	}
+	if a.landed && w != nil && w.Receipt == a.Receipt && w.Host == a.Host && w.Acknowledged {
+		return e, errUnchanged // another command of the same session was faster
+	}
 	if w == nil || w.Receipt != a.Receipt || w.Runner != "manual" || w.Host != a.Host || w.Acknowledged || w.Branch != a.Branch {
 		return e, errors.New("receipt no longer belongs to this checkout")
 	}
@@ -488,6 +522,20 @@ func (a agentIntent) work(d v3.Decision, now time.Time) (v3.WorkEvent, error) {
 		// Refresh only the lease. Existing evidence must still cover the
 		// current findings before next can authorize a push.
 		e.Action = "heartbeat"
+		return e, nil
+	}
+	if a.landed {
+		if w.CancelRequested || a.Head == w.Head {
+			return e, errPullChanged
+		}
+		if w.Terminal() { // this began before, and the answer was lost
+			e.Action, e.Reason = "ack", a.Reason
+			return e, nil
+		}
+		e.Action, e.Dirty = "finished", new(bool) // edits after the push are the next fix
+		if !w.Pushed {
+			e.Commit = a.Head
+		}
 		return e, nil
 	}
 	if a.Release {

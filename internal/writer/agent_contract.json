@@ -65,9 +65,9 @@
       "read": ["push.remote", "push.ref", "push.expected_head", "push.commit"],
       "fast_forward_only": true,
       "requires_authorization": true,
-      "instruction": "Check deployment policy, verify a clean checkout at push.commit and confirm the remote ref still points at push.expected_head. Push only this commit once, then run next. On any change or uncertain result, inspect and run next again."
+      "instruction": "Check deployment policy, verify a clean checkout at push.commit and confirm the remote ref still points at push.expected_head. Push only this commit once, then run next, which ends the claim by itself. On any change or uncertain result, inspect and run next again."
     },
-    "blocked": {"stop": true, "read": ["reason", "pending", "work"], "instruction": "Inspect the blocker before continuing."},
+    "blocked": {"stop": true, "read": ["reason", "pending", "work"], "instruction": "A person decides. The reason says what, and the command that goes on from there."},
     "done": {"stop": true, "instruction": "The fix loop converged. Merge requires separate authorization."}
   },
   "unknown_action": "stop",

@@ -245,3 +245,61 @@ func TestRecheckBeforeFixLaunch(t *testing.T) {
 		})
 	}
 }
+
+// Nobody can be asked about a pull request while somebody has it claimed. A
+// session that pushed and came back hours later must not find its new commit
+// blocked by a reviewer that was never asked.
+func TestClaimDoesNotUseUpAReviewersTime(t *testing.T) {
+	hour := Duration(time.Hour)
+	for _, tc := range []struct {
+		name    string
+		version uint8
+		action  TimeoutAction
+		after   time.Duration
+		want    string
+	}{
+		{"it ran out during the claim", 33, "", 5 * time.Hour, "review"},
+		{"it has not run out", 33, "", 30 * time.Minute, "review"},
+		{"an old journal", 32, "", 5 * time.Hour, "blocked"},
+		{"a rule means the whole wait", 33, TimeoutHalt, 5 * time.Hour, "blocked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			add := func(at time.Time, e Event) uint64 {
+				t.Helper()
+				e.At, e.Version = at, tc.version
+				return apply(t, s, e)
+			}
+			policy := fixPolicy()
+			policy.Rules[0].Deadline, policy.Rules[0].OnTimeout = &hour, tc.action
+			policy.Rules[0].Reviewers["bot"] = Selection{Mode: "required", MustAnswer: true}
+			add(base, Event{Policy: policy})
+			pushed := map[string]Pull{}
+			for _, repo := range []string{"example/app", "example/other"} {
+				p := Pull{Target: Target{repo, 1, strings.Repeat("a", 40)}, ManagedHead: true, Merge: "ready"}
+				add(base, Event{Pull: &p, Snapshot: true, Reviews: []Review{{Request: Request{p.Target, "bot"}, Result: "findings", Observed: base,
+					Findings: []Finding{{ID: "f", Title: "check this", Head: p.Head}}}}})
+				p.Head = strings.Repeat("c", 40)
+				pushed[repo] = p
+			}
+			p := pushed["example/app"]
+			old := p.Target
+			old.Head = strings.Repeat("a", 40)
+			receipt := add(base, Event{Work: &WorkEvent{Target: old, Action: "claim", Runner: "manual", Host: "test", Lease: Duration(ManualLease)}})
+			for _, next := range pushed {
+				add(base.Add(time.Minute), Event{Pull: &next, Snapshot: true})
+			}
+			back := base.Add(tc.after)
+			clean := false
+			add(back, Event{Work: &WorkEvent{Target: old, Action: "finished", Host: "test", Receipt: receipt, Commit: p.Head, Dirty: &clean}})
+			add(back, Event{Work: &WorkEvent{Target: old, Action: "ack", Host: "test", Receipt: receipt}})
+			d := why(t, s, p.Target, back, tc.want)
+			if tc.want == "review" && tc.after > time.Duration(hour) && !d.Reviewers[0].Due(d.Deadline).Equal(back.Add(time.Duration(hour))) {
+				t.Fatal("not a whole window", d.Reviewers[0])
+			}
+			if tc.after > time.Duration(hour) { // it was free to be asked all along
+				why(t, s, pushed["example/other"].Target, back, "blocked")
+			}
+		})
+	}
+}

@@ -49,6 +49,7 @@ type agentReport struct {
 	LocalWork       bool            `json:"local_work"`
 	LocalWorkReason string          `json:"local_work_reason,omitempty"`
 	RecheckAfter    *time.Time      `json:"recheck_after,omitempty"`
+	Hint            string          `json:"hint,omitempty"` // what to do differently next time
 }
 
 func (v agentView) feedback() agentReport {

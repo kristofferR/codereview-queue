@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -122,6 +123,19 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	q.Set("pr", strconv.Itoa(v.Pull.PR))
 	q.Del("branch")
 	initial := local
+	hint, tries := "", 0
+	// The pull request can move while a request about it is under way, most of
+	// all right after a push. Look at it again instead of giving up.
+	again := func(err error) (bool, error) {
+		var refused *refusedAction
+		if cmd == "dismiss" || o.Renew || tries == 3 || !errors.As(err, &refused) || refused.code != "changed" {
+			return false, err
+		}
+		tries++
+		q.Set("receipt", strconv.FormatUint(v.Receipt, 10))
+		v, err = agentRequest[agentView](ctx, link, "/api/agent?"+q.Encode(), nil)
+		return err == nil, err
+	}
 	for {
 		p, w := v.Pull, v.Work
 		reportBlocked := func(reason string) error {
@@ -144,17 +158,47 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			local.repo != p.Repo || local.branch != branch {
 			return reportBlocked("checkout or branch does not match the pull request")
 		}
-		if !release && !local.matches(ctx, p) {
-			return reportBlocked("checkout does not contain the observed PR head, refresh or reconcile the branch")
-		}
-		if !release && v.Receipt != 0 && w != nil && w.Commit != "" && w.Commit != local.head {
-			if _, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", w.Commit, local.head); !ok {
-				return reportBlocked("checkout no longer contains the recorded commit, reconcile the receipt")
+		if !release {
+			here := local.matches(ctx, p)
+			// A claim is about one head. A newer one that grew out of it and is
+			// part of this checkout is what the claim was for, no matter who
+			// pushed when or what was committed here since.
+			moved := v.Enabled && v.Receipt != 0 && w != nil && !w.CancelRequested && p.Head != w.Head
+			if moved && cmd != "dismiss" && (w.Pushed || here && contains(ctx, p.Head, w.Head)) {
+				intent := agentIntent{Target: p.Target, Branch: local.branch, Host: local.host, Receipt: v.Receipt,
+					LocalHead: local.head, Release: true, Reason: "pushed, the pull request is at " + p.Head}
+				settled, err := agentRequest[agentView](ctx, link, "/api/agent?landed=true", &intent)
+				if err != nil {
+					if retry, err := again(err); !retry {
+						return err
+					}
+					continue
+				}
+				if !w.Pushed {
+					hint = fmt.Sprintf("the pull request moved to %.10s before next said push, and that ended this claim. If you pushed it: a push can throw away a review that is still running, so commit, run next, and push when it says so", p.Head)
+				}
+				v, o.Renew = settled, false
+				continue
+			}
+			switch {
+			case !here && moved:
+				return reportBlocked(fmt.Sprintf("the pull request is at %.10s now, and this checkout does not contain that commit. Somebody else pushed it, or the branch was rewritten. "+
+					"Look at it before you go on. To build on it, fetch and merge it here and run next. To give up this claim, run crq unclaim --receipt %d --reason \"how your work is kept\"", p.Head, v.Receipt))
+			case p.HeadRepo != "" && p.HeadRepo != p.Repo:
+				return reportBlocked("the pull request comes from the fork " + p.HeadRepo + ", and next only works on branches of " + p.Repo)
+			case !here:
+				return reportBlocked(fmt.Sprintf("this checkout does not contain %.10s, the head of the pull request. Fetch and merge it here, then run next", p.Head))
+			case moved:
+				return reportBlocked(fmt.Sprintf("the branch was rewritten: %.10s does not contain %.10s, the commit this claim is for. "+
+					"Check that nothing got lost, run crq unclaim --receipt %d --reason \"what became of the old commits\", then next", p.Head, w.Head, v.Receipt))
+			case v.Receipt != 0 && w != nil && w.Commit != "" && !contains(ctx, local.head, w.Commit):
+				return reportBlocked(fmt.Sprintf("this checkout lost %.10s, which next recorded for this claim, as after an amend or a rebase. "+
+					"Bring it back with git merge, or run crq unclaim --receipt %d --reason \"what replaced it\", then next", w.Commit, v.Receipt))
 			}
 		}
 		update := v.Action == "fix" || v.Action == "done"
 		if v.Receipt != 0 && w != nil && !w.Expired && !w.CancelRequested {
-			update = update || w.Pushed || local.head != w.Head && (local.head != w.Commit || w.Dirty != local.dirty) ||
+			update = update || local.head != w.Head && (local.head != w.Commit || w.Dirty != local.dirty) ||
 				!w.LeaseUntil.IsZero() && !v.Now.Before(agentHeartbeat(w))
 		}
 		if cmd == "dismiss" && (!v.Enabled || v.Receipt == 0) {
@@ -170,20 +214,27 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			if !release {
 				intent, err = agentRequest[agentIntent](ctx, link, "/api/agent/verify", &intent)
 				if err != nil {
-					return err
+					if retry, err := again(err); !retry {
+						return err
+					}
+					continue
 				}
-				if again, err := checkout(); err != nil || again != local {
+				if now, err := checkout(); err != nil || now != local {
 					return reportBlocked("checkout changed during verification, rerun next")
 				}
 			}
-			v, err = agentRequest[agentView](ctx, link, "/api/agent?"+url.Values{"machine": {local.machine}, "agent": {local.agent}}.Encode(), &intent)
+			updated, err := agentRequest[agentView](ctx, link, "/api/agent?"+url.Values{"machine": {local.machine}, "agent": {local.agent}}.Encode(), &intent)
 			if err != nil {
-				return err
+				if retry, err := again(err); !retry {
+					return err
+				}
+				continue
 			}
+			v = updated
 			if release || cmd == "dismiss" {
 				return printJSON(out, v.feedback())
 			}
-			if again, err := checkout(); err != nil || again != local {
+			if now, err := checkout(); err != nil || now != local {
 				return reportBlocked("checkout changed during verification, rerun next")
 			}
 			// The GitHub refresh may have taken a while. Only release after
@@ -191,21 +242,23 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 			if v.canRelease(local) {
 				intent.Target, intent.Receipt, intent.BaseHead = v.Pull.Target, v.Receipt, v.Pull.BaseHead
 				intent.Release, intent.Verified, intent.Renew = true, v.Sequence, false
-				v, err = agentRequest[agentView](ctx, link, "/api/agent", &intent)
+				released, err := agentRequest[agentView](ctx, link, "/api/agent", &intent)
 				if err != nil {
-					return err
-				}
-				// A new review may have beaten the acknowledgement. Claim
-				// it through the normal verification path on the new head.
-				if v.Action == "fix" && v.Receipt == 0 && v.Work != nil && v.Work.Pushed && v.Work.Acknowledged {
-					if again, err := checkout(); err != nil || again != local {
-						return reportBlocked("checkout changed after acknowledgement, rerun next without the old receipt")
+					if retry, err := again(err); !retry {
+						return err
 					}
 					continue
 				}
+				v = released
 			}
 		}
 		r := v.plan(local)
+		r.Hint, tries = hint, 0
+		if r.Push != nil && justPushed(ctx, r.Push) {
+			soon := v.Now.Add(10 * time.Second)
+			r.Action, r.Reason, r.Push, r.RecheckAfter = "wait", "the push has arrived, but GitHub does not show it on the pull request yet", nil, &soon
+			r.LocalWork, r.LocalWorkReason = false, ""
+		}
 		if !o.Wait || r.RecheckAfter == nil {
 			return printJSON(out, r)
 		}
@@ -223,13 +276,10 @@ func agentCommand(ctx context.Context, link http.RoundTripper, cmd string, args 
 	}
 }
 
+// canRelease reports a claim that needed no commit after all.
 func (v agentView) canRelease(local agentCheckout) bool {
 	w, p := v.Work, v.Pull
-	if v.Receipt == 0 || w == nil || w.CancelRequested || w.Expired || w.Dirty || local.dirty ||
-		local.head != p.Head || v.Unverified || w.Branch != p.Branch ||
-		w.BaseBranch != p.BaseBranch || w.Stack != p.Stack || w.PolicyRevision != v.PolicyRevision {
-		return false
-	}
-	return observedManualPush(&w.Work, p, local.host, v.Receipt, local.head) ||
-		w.BaseHead == p.BaseHead && w.Target == p.Target && w.Commit == "" && v.Action == "done"
+	return v.Action == "done" && v.Receipt != 0 && w != nil && w.Commit == "" && w.Target == p.Target &&
+		!w.CancelRequested && !w.Expired && !w.Dirty && !local.dirty && local.head == p.Head && !v.Unverified &&
+		w.Branch == p.Branch && w.BaseBranch == p.BaseBranch && w.BaseHead == p.BaseHead && w.Stack == p.Stack && w.PolicyRevision == v.PolicyRevision
 }

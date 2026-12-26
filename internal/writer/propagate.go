@@ -156,7 +156,7 @@ func (c *control) stackOperation(ctx context.Context, q stackRequest) (stackView
 			return stackView{}, errors.New("verifying a publication needs an active writer")
 		}
 		publish := q.Publish != nil
-		if _, err := c.verifyChain(ctx, v.Target, publish, nil, v.Grant); err != nil {
+		if _, err := c.verifyChain(ctx, v.Target, publish, v.Grant); err != nil {
 			return stackView{}, err
 		}
 		if err := c.active.check(ctx, e.Parent, publish); err != nil {

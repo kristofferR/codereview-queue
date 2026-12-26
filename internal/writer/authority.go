@@ -28,9 +28,11 @@ func (c *control) agentEnabled(repo string) bool {
 // Refresh each witnessed ancestor first, then the target itself.
 // A caller committing a dependent action must still see the returned revision
 // under the journal lock. That binds the action to the chain we verified.
-func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent) (uint64, error) {
-	return c.verifyChain(ctx, t, autofix, manual, nil)
+func (c *control) verifyStack(ctx context.Context, t v3.Target, autofix bool) (uint64, error) {
+	return c.verifyChain(ctx, t, autofix, nil)
 }
+
+var errOvertaken = errors.New("stack, verification or policy changed during verification")
 
 // Unrelated jobs can advance while the caller is preparing an action.
 // Every verified layer and the policy must still be current at admission.
@@ -51,17 +53,13 @@ func verifiedChain(s *v3.State, target v3.Target, revision uint64) bool {
 	return true
 }
 
-func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, manual *agentIntent, confirming *v3.StackGrant) (uint64, error) {
+func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, confirming *v3.StackGrant) (uint64, error) {
 	if c.intake == nil || !c.intake.Watches(t.Repo) {
 		return 0, errors.New("verification needs a watched repository")
 	}
 	var parents []v3.Target
 	var revision uint64
 	var stale bool
-	published := func(j *v3.Job) bool {
-		return manual != nil && !manual.Dirty && manual.Dismiss == nil &&
-			observedManualPush(j.Work, j.Pull, manual.Host, manual.Receipt, manual.LocalHead)
-	}
 	c.store.Read(func(s *v3.State) {
 		j := s.Jobs[t.Key()]
 		if j == nil {
@@ -71,7 +69,7 @@ func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, ma
 		parents, stale = s.StackParents(j.Pull)
 		recovering := confirming != nil && !autofix && j.Work != nil && !j.Work.Acknowledged &&
 			j.Work.Propagation != nil && *j.Work.Propagation == *confirming
-		if stale && len(parents) != 0 && (published(j) || recovering) {
+		if stale && len(parents) != 0 && recovering {
 			// A child can arrive first, or a restart can invalidate the
 			// chain. Refresh it before enforcing the post-push checks.
 			stale = false
@@ -104,18 +102,11 @@ func (c *control) verifyChain(ctx context.Context, t v3.Target, autofix bool, ma
 			return
 		}
 		current, changed := s.StackParents(j.Pull)
-		stale = changed || j.Unverified || revision != s.PolicyRevision
-		if !stale && !slices.Equal(current, parents) {
-			// Only an already published fix can tolerate new commits on
-			// the same chain of freshly verified parent PRs.
-			stale = !published(j) || !slices.EqualFunc(current, parents, func(a, b v3.Target) bool {
-				return a.Repo == b.Repo && a.PR == b.PR
-			})
-		}
+		stale = changed || j.Unverified || revision != s.PolicyRevision || !slices.Equal(current, parents)
 		revision = s.Seq
 	})
 	if stale {
-		return 0, errors.New("stack, verification or policy changed during verification")
+		return 0, errOvertaken
 	}
 	return revision, ctx.Err()
 }

@@ -91,9 +91,9 @@ never waits for a reviewer. `wait` and `next --wait` stay attached through
 | `fix` | Read `findings` and `fix_evidence`. Address every genuine finding, test the changes and commit them. Run `next` again with the same receipt before resolving any remote work. |
 | `hold` | Keep local work. Wait with `wait` or check again at `recheck_after`. |
 | `wait` | A review, CI, verification or another owner is outstanding. Use the same wait command. |
-| `push` | Check authorization and deployment policy. Verify a clean tree at `push.commit` (`local_head`) and check that `push.ref` on `push.remote` (`origin`) still points to `push.expected_head` (`head`). Push only that commit to that full branch ref with a normal fast-forward push. Rerun `next` immediately. |
+| `push` | Check authorization and deployment policy. Verify a clean tree at `push.commit` (`local_head`) and check that `push.ref` on `push.remote` (`origin`) still points to `push.expected_head` (`head`). Push only that commit to that full branch ref with a normal fast-forward push. Rerun `next` immediately, which ends the claim and asks for the review of the new head. |
 | `done` | The observed head matches the clean checkout and the configured review and merge gates passed. Stop the fix loop. Merge authorization is separate. |
-| `blocked` | Stop and inspect `reason`, `work`, `pending` and `reviewers`. Check for a [pending stack update](v3-stacks.md) before manually restacking a branch behind its parent. |
+| `blocked` | Stop. `reason` says what a person has to decide, and the command that goes on from there. `work`, `pending` and `reviewers` have the details. Check for a [pending stack update](v3-stacks.md) before manually restacking a branch behind its parent. |
 
 Late findings still require a fix. With the fix saved, a required reviewer
 that missed the deadline, is unavailable or exceeds a budget can prevent
@@ -201,12 +201,38 @@ If the response is lost, rerun ordinary `next` with the same receipt and
 inspect the lease before retrying. When the original checkout is unavailable,
 use the [explicit work recovery commands](v3.md) after verifying the owner.
 
-After the writer sees that exact saved commit as the current head and
-the checkout is clean, `next` can acknowledge the result and wait for the
-new review. If that review already has actionable findings, `next` verifies
-the new head again and returns `fix` with a new receipt. Use the latest
-top-level `receipt` for subsequent calls. If the original head converges
-without changes, `next` can also release a clean claim.
+## After a push
+
+A claim is about one head. Once your work is on the pull request, the next
+`next` or `wait` in the same session and checkout ends the claim by itself and
+goes on, normally with the review of the new head. Nobody has to run `unclaim`.
+What counts is that the new head grew out of the claimed commit and that your
+checkout contains it. None of this matters:
+
+- You have committed or edited more since the push. That work gets `hold`.
+- The base, the stack or the policy changed in the meantime.
+- The claim ran out before you came back.
+- You pushed before `next` said `push`. The answer then has a `hint`, because
+  such a push can throw away a review that is still running.
+
+GitHub can take a moment to show a push. `next` answers `wait` until it does,
+for up to two minutes.
+
+If the new head already has findings, `next` returns `fix` with a new receipt.
+Use the latest top-level `receipt` for subsequent calls. If the original head
+converges without changes, `next` also releases a clean claim.
+
+These still need a decision, and `reason` has the command for each way out:
+
+- The new head is not in your checkout. Somebody else pushed, or rewrote the
+  branch. Once you fetch and merge that commit, `next` goes on.
+- The new head does not contain the commit that was claimed, so the branch was
+  rewritten.
+- Your checkout lost a commit that `next` had recorded, for example through an
+  amend.
+- The stack, the base branch or the policy changed before you pushed.
+
+Another session cannot end your claim, and is told what to run in your checkout.
 
 To stop early from the same checkout, use
 `crq unclaim --receipt N`. If edits, unpublished commits or superseded work remain,

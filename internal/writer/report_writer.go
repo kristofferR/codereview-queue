@@ -55,7 +55,7 @@ func (c *control) prepareReport(ctx context.Context, client github.ReportClient,
 		// The observation that changed the report is fresh. The send still
 		// checks ownership, the head and the published comment.
 		c.store.Read(func(s *v3.State) { seq = s.Seq })
-	} else if seq, err = c.verifyStack(ctx, target, false, nil); err != nil {
+	} else if seq, err = c.verifyStack(ctx, target, false); err != nil {
 		return reportPlan{}, nil, errors.New("report requires fresh stack verification and active ownership")
 	}
 	live, err := github.ReadReport(ctx, client, target)

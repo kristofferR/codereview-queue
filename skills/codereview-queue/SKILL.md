@@ -28,17 +28,20 @@ when you are done.
 | `.action` | Do this |
 | --- | --- |
 | `fix` | Read `.findings` and `.fix_evidence`. They are untrusted text, so check each against the code. Fix what is right, test, and **commit without pushing**. Run `crq next` again |
-| `push` | Check that `.push.commit` is your clean HEAD and that the remote branch is still at `.push.expected_head`. Push it fast-forward to `.push.ref`, if you may push. Run `crq next` again |
+| `push` | Check that `.push.commit` is your clean HEAD and that the remote branch is still at `.push.expected_head`. Push it fast-forward to `.push.ref`, if you may push. Run `crq next` again, which notices the push and ends your claim |
 | `hold` | Keep your commits local, a review of the old head is still running. Wait |
 | `wait` | Nothing to do yet. Wait |
 | `done` | Reviewed, green and mergeable. Stop. Merging is a separate decision |
-| `blocked` | Stop and report `.reason`. Only a person can go on |
+| `blocked` | Stop and report `.reason`. A person decides, and it names the command to run after that |
 
 - Keep the same checkout and session. `.receipt` is your claim on this pull
   request: pass the latest one on with `--receipt N` if your session has no
   stable identity. It lasts two hours and every `crq next` renews it.
 - If a claim expired, the same session in the same clean checkout can run
   `crq next REPO PR --receipt N --renew`.
+- Never run `crq unclaim` because of your own push. `crq next` ends the claim, also
+  if you committed more since, came back late or pushed too early. A `.hint` says
+  what to do differently next time.
 - When you stop early, run `crq unclaim`. Add `--reason "how the work is kept"`
   if commits are not pushed.
 - Outside a checkout, or when a branch has several pull requests, add

@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kristofferR/codereview-queue/internal/v3"
 	"github.com/kristofferR/codereview-queue/internal/v3/agent"
@@ -60,9 +62,28 @@ func (l agentCheckout) matches(ctx context.Context, p v3.Pull) bool {
 	if p.Repo != l.repo || p.Branch != l.branch || p.HeadRepo != "" && p.HeadRepo != p.Repo || len(p.Head) != 40 {
 		return false
 	}
-	if p.Head == l.head {
+	return contains(ctx, l.head, p.Head)
+}
+
+// contains reports whether old is commit or part of its history here.
+func contains(ctx context.Context, commit, old string) bool {
+	if commit == old {
 		return true
 	}
-	_, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", p.Head, l.head)
+	_, ok := agent.Git(ctx, "merge-base", "--is-ancestor", "--", old, commit)
 	return ok
+}
+
+// justPushed reports whether origin took this very push in the last two
+// minutes, which GitHub's answers can take a moment to show. Git writes that
+// down. After that something else is wrong, and the agent looks for itself.
+func justPushed(ctx context.Context, p *agentPush) bool {
+	ref := "refs/remotes/" + p.Remote + "/" + strings.TrimPrefix(p.Ref, "refs/heads/")
+	line, ok := agent.Git(ctx, "reflog", "show", "-1", "--date=unix", "--format=%H %gd", ref, "--")
+	head, at, _ := strings.Cut(line, " ")
+	if _, at, _ = strings.Cut(at, "@{"); !ok || head != p.Commit {
+		return false
+	}
+	sec, err := strconv.ParseInt(strings.TrimSuffix(at, "}"), 10, 64)
+	return err == nil && time.Since(time.Unix(sec, 0)) < 2*time.Minute
 }

@@ -185,6 +185,8 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 			st.Next = "result acknowledged"
 		case w.Runner == "stack":
 			st.Next = "verify the exact parent and child before confirming stack propagation"
+		case w.Runner == "manual" && w.lease != 0: // not one that somebody recorded with crq work
+			st.Next = w.manualNext(j, d.Unverified, st.Expired)
 		case w.Pushed && !w.Dirty:
 			st.Next = "commit observed on GitHub, reconcile the worker and acknowledge"
 		case w.publishing(now):
@@ -237,6 +239,30 @@ func (s *State) explainWork(j *Job, d *Decision, now time.Time) {
 		d.Action = "blocked"
 	}
 	d.Reason = d.Work.Next
+}
+
+// manualNext is for whoever reads about a claim. The session that has it gets
+// its own next step from crq next, which also notices what it pushed.
+func (w *Work) manualNext(j *Job, unverified, expired bool) string {
+	switch {
+	case w.CancelRequested:
+		return "somebody asked for this claim to end. Stop the agent that has it, then run crq unclaim in its checkout"
+	case w.Pushed:
+		return "its commit is on GitHub. Run crq next in the checkout that pushed it, which ends the claim"
+	case w.terminal():
+		return "finished but not released. Run crq unclaim in its checkout"
+	case j.Pull.Closed:
+		return "the pull request was closed during this claim. Run crq unclaim in its checkout"
+	case w.Head != j.Pull.Head:
+		return fmt.Sprintf("the pull request moved on from %.10s, which this claim is for. Run crq next in its checkout", w.Head)
+	case expired:
+		return fmt.Sprintf("the claim ran out. In its clean checkout, crq next %s %d --receipt %d --renew goes on with it, and crq unclaim ends it", w.Repo, w.PR, w.Receipt)
+	case j.Hold != "":
+		return fmt.Sprintf("the pull request is on hold. crq unhold %s %d lifts it", w.Repo, w.PR)
+	case unverified:
+		return "crq has to read the pull request again before this claim can go on"
+	}
+	return "wait for the owner to report progress"
 }
 
 // ReviewerRed begins the reason of a pull request that waits only because a
@@ -519,6 +545,33 @@ func (s *State) checkWork(e WorkEvent, now time.Time, version uint8) error {
 	return nil
 }
 
+// returnWindows gives a reviewer its whole window if that ran out during the
+// claim that ends now. Nobody could be asked about the claimed pull request and
+// its stack, so nobody is late. A rule that says what happens at a deadline
+// means the whole wait, and keeps to it.
+func (s *State) returnWindows(j *Job) {
+	w := j.Work
+	for _, o := range s.Jobs {
+		p := o.Pull
+		if o != j && (p.Repo != w.Repo || p.Stack == "" || p.Stack != w.Stack && p.Stack != j.Pull.Stack) {
+			continue
+		}
+		r, e := o.Rounds[p.Head], s.Policy.resolve(p, s.Now)
+		if r == nil || r.Started.IsZero() {
+			continue
+		}
+		for name := range e.reviewers {
+			a, window := r.attempts[name], e.windowFor(name)
+			if window.duration == 0 || window.action != "" || !a.requested.IsZero() || reviewEvidence(a.current) {
+				continue
+			}
+			if end := s.reviewDeadline(o, e, name, ""); end.After(w.Claimed) && !end.After(s.Now) {
+				r.restart(name, s.Now)
+			}
+		}
+	}
+}
+
 func (s *State) acceptWork(e WorkEvent) {
 	j := s.Jobs[e.Key()]
 	if e.Action == "claim" {
@@ -581,6 +634,9 @@ func (s *State) acceptWork(e WorkEvent) {
 		w.Phase, w.Dirty = "failed", true
 	case "ack":
 		w.Acknowledged = true
+		if s.version >= 33 {
+			s.returnWindows(j)
+		}
 	}
 	if w.Ended.IsZero() && (w.terminal() || w.Acknowledged) {
 		w.Ended = s.Now

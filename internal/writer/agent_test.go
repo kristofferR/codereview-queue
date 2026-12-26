@@ -210,17 +210,21 @@ func TestAgentPublishedStackMove(t *testing.T) {
 		f.live.Store(&child)
 		if order == "parent hint" {
 			for _, autofix := range []bool{false, true} {
-				if _, err := f.c.verifyStack(t.Context(), f.p.Target, autofix, nil); err == nil {
+				if _, err := f.c.verifyStack(t.Context(), f.p.Target, autofix); err == nil {
 					t.Fatal("unverified parent accepted for automated work")
 				}
 			}
 		}
-		if order == "unpublished" || order == "still stale" {
-			f.reject("stack, verification or policy changed", "next")
+		if order == "unpublished" {
+			if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt == 0 || !strings.Contains(r.Reason, "crq unclaim --receipt") {
+				t.Fatal("a moved parent released unpublished work", r.Reason)
+			}
 			continue
 		}
+		// The claim was for the old head. The parent only matters for what the
+		// new one needs next.
 		if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
-			t.Fatal("verified child push stayed reserved after a consistent parent update")
+			t.Fatal("a pushed child stayed reserved because of its parent", order)
 		}
 	}
 }
@@ -710,7 +714,7 @@ func TestAgentFollowUpReceipt(t *testing.T) {
 	next := f.report("fix", "next", "o/r", "1", "--receipt", id)
 	if next.Receipt <= first.Receipt || next.Work == nil || next.Work.Receipt != next.Receipt ||
 		next.Work.Head != f.p.Head || next.Work.Commit != "" || next.LocalWork || next.Work.Acknowledged ||
-		len(next.Findings) != 1 || next.Findings[0].ID != "two" || f.reads.Load()-reads != 2 {
+		len(next.Findings) != 1 || next.Findings[0].ID != "two" || f.reads.Load()-reads != 1 {
 		t.Fatal("new review did not get an independent verified claim")
 	}
 	f.reject("stale manual receipt", "next", "o/r", "1", "--receipt", id)
@@ -728,12 +732,7 @@ func TestAgentPublishedAfterBaseMove(t *testing.T) {
 	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
 		t.Fatal("base change released unpublished work")
 	}
-	f.p.Head, f.p.Merge, f.p.BaseBranch = commit, "ready", "release"
-	f.seed(f.snapshot(""))
-	if r := f.report("blocked", "next"); r.Work.Acknowledged || r.Receipt != claim.Receipt {
-		t.Fatal("retargeted pull released the previous assignment")
-	}
-	f.p.BaseBranch = "main"
+	f.p.Head, f.p.Merge = commit, "ready"
 	f.seed(f.snapshot(""))
 	if r := f.report("wait", "next"); !r.Work.Acknowledged || r.Receipt != 0 {
 		t.Fatal("verified push stayed reserved after the base moved")
